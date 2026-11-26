@@ -1,0 +1,9 @@
+[package]
+name = "rigpanel-inzone-h6-air"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+rigpanel-devices = { path = "../../crates/devices" }
+rigpanel-plugin-api = { path = "../../crates/plugin-api" }

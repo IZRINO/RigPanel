@@ -1,0 +1,11 @@
+[package]
+name = "rigpanel-cli"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+rigpanel-platform = { path = "../platform" }
+
+[dev-dependencies]
+tempfile = "3"

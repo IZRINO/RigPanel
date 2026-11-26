@@ -1,0 +1,8 @@
+[package]
+name = "rigpanel-plugin-api"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+rigpanel-devices = { path = "../devices" }

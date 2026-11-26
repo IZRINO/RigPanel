@@ -1,0 +1,9 @@
+/target/
+**/target/
+/crates/*/Cargo.lock
+/plugins/*/Cargo.lock
+/.lingtu/
+/.scratch/
+/.vs/
+*.pdb
+*.dmp
