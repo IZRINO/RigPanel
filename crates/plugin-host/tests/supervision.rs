@@ -85,6 +85,7 @@ mod suite {
                     "private-error" => Err("secret-serial-number-not-for-ipc".into()),
                     "boundary" => Ok("é".repeat(2048)), // exactly 4096 UTF-8 bytes
                     "too-large" => Ok("x".repeat(4097)),
+                    "multibyte-too-large" => Ok("é".repeat(2048) + "x"),
                     "child-limit" => {
                         let child = Command::new(std::env::current_exe().unwrap())
                             .arg("descendant")
@@ -159,7 +160,7 @@ mod suite {
                 inspect(PLUGIN, PLAIN),
                 Err(HostError::OperationFailed)
             )),
-            "too-large" => assert!(matches!(
+            "too-large" | "multibyte-too-large" => assert!(matches!(
                 inspect(PLUGIN, PLAIN),
                 Err(HostError::ResponseTooLarge)
             )),
@@ -217,6 +218,7 @@ mod suite {
             "private-error",
             "boundary",
             "too-large",
+            "multibyte-too-large",
             "child-limit",
         ] {
             let marker = Marker::unique(scenario);

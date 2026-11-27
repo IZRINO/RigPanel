@@ -2,7 +2,7 @@
 
 RigPanel 是面向 Windows 11 的游戏外设控制平台，使用 Rust 和 [GPUI Kit](https://github.com/longbridge/gpui-kit)。第一期只做 **Sony INZONE H6 Air**。华硕天选磁轴键盘与 ATK 鼠标在后续范围内，当前不会为它们推荐未经验证的插件。
 
-**当前是可运行的初始化版，不是 INZONE Hub 完整替代品。** 通过 USB Type-C 音频盒连接后，桌面启动会列出匹配的本地插件。扫描不安装；点击「安装插件」后才能「读取状态」，可随时移除。在实机上，该检查列出了同一只音频盒下的 1 个播放和 1 个录音端点。仅插 3.5 mm 时不会猜测耳机型号。能枚举端点不代表能正常出声。
+**当前是可运行的初始化版，不是 INZONE Hub 完整替代品。** 通过 USB Type-C 音频盒连接后，桌面启动会列出匹配的本地插件。扫描不安装；点击「安装插件」后才能「读取状态」，可随时移除。在已装索尼驱动的样机上，该检查列出了同一只音频盒下的 1 个播放和 1 个录音端点。仅插 3.5 mm 时不会猜测耳机型号。能枚举端点不代表能正常出声。
 
 ### 运行
 
@@ -30,7 +30,9 @@ cargo run --locked -p rigpanel-cli -- remove sony.inzone-h6-air
 | 从这里开始 | 内容 |
 | --- | --- |
 | [一期验收表](docs/phase-one.md) | 对照原厂功能区分已完成、待验证、未实现与可选项 |
-| [架构与插件接入](docs/architecture.md) | 如何扩展到新设备，授权、超时与失败如何处理 |
+| [架构与职责分工](docs/architecture.md) | 主软件管理状态、授权和恢复；设备插件只声明能力并适配协议；区分只读现状与写入设计 |
+| [插件开发说明](docs/plugin-development.md) | 标准能力、约束、双向翻译、接入步骤与测试夹具 |
+| [功能大纲与演进路线](docs/feature-roadmap.md) | 一期 #1–#6 的分工，后续 ATK 鼠标、华硕天选磁轴键盘的证据门槛 |
 | [测试与实机验收](docs/testing.md) | 本地命令、无索尼软件验证、断声与恢复场景 |
 | [H6 Air 证据](docs/research/h6-air.md) / [GPUI Kit 选型](docs/research/gpui.md) | 设备匹配依据、原厂能力、上游依赖和验证局限 |
 | [术语表](GLOSSARY.md) / [决策记录](docs/adr) / [Issues](https://github.com/IZRINO/RigPanel/issues) | 同一份项目范围与待办 |

@@ -1,0 +1,160 @@
+# 插件开发说明
+
+本文约定随附设备插件如何接入主软件。**现状：标准模型、值校验器和类型化只读检查已落地；写入、采集命令、会话物理连接代次及动态控件均未实现。** 唯一注册项仍是 H6 Air USB 盒。先读[架构](architecture.md)、[一期验收表](phase-one.md)和[硬件证据](research/h6-air.md)。后文的多域能力、写接口与示例是设计，不是当前兼容清单。
+
+## 三条原则
+
+1. **声明即界面（Manifest-Driven UI）。** 主软件定义能力的含义、单位、控件和命令。插件只声明本设备经验证的子集和约束；未声明的项不生成控件。未知参数不是“采用通用默认值”。
+2. **无状态协议翻译（Stateless Codec）。** 相同的标准输入与设备约束产生相同的协议操作；设备回复解码成标准值。一次调用内可以持有句柄、缓冲区，但不记住上一次的设备、Profile、快照或授权。实际 I/O 在受监督的 worker 内进行；插件不是宏播放器、进程监听器或音频处理器。
+3. **零默认设备回退。** 发现回答“有这种型号吗”，写入必须回答“是刚才选中的这一台、这个接口吗”。遇到两台无法区分、拔插、目的端点不明或权限失败就停止；不尝试系统默认声卡、第一只鼠标或同一接收器下的其他设备。
+
+## 标准能力模型（Canonical Capability Schema）
+
+标准模型由主软件定义，插件引用，不为每家厂商复制一份。区分四件事：**描述**列出可以表达的值，**补丁**指定期望值，**命令**请求一次动作，**读回**才说明观察到的状态。型号的清单不能充当物理目标，Profile 里的值不能充当读回。
+
+```rust
+// 概念结构，不是 IPC 帧。随附描述实际使用静态引用，只读型号目前只有一条匹配规则。
+struct CapabilityManifest {
+    plugin_id: PluginId, schema_version: u16, grant_version: u16,
+    matches: Vec<MatchRule>, capabilities: Vec<CapabilityDescriptor>,
+}
+struct CapabilityDescriptor {
+    id: CapabilityId, scope: TargetRole, value: ValueSpec,
+    access: Map<Operation, GrantClass>, atomic_unit: AtomicUnit,
+    readback: ReadbackRule, evidence: EvidenceRef,
+}
+enum ValueSpec {
+    Bool, Integer { unit: Unit, min: i64, max: i64, step: i64 },
+    Choice(BoundedEnum), Record(TypedFields), List { item: Box<ValueSpec>, max_items: u16 },
+}
+enum Operation { Read, Write, Invoke }
+enum GrantClass { Inspect, Adjust, Onboard, SampleMic }
+struct CanonicalPatch   { capability: CapabilityId, selector: Option<Selector>, value: Value }
+struct CanonicalCommand { capability: CapabilityId, action: ActionId, args: TypedArgs }
+struct ObservedState    { capability: CapabilityId, selector: Option<Selector>, result: Observation }
+enum Observation { Known(Value), Unknown(Reason), Unavailable(Reason) }
+```
+
+`MatchRule` 描述精确 VID/PID、连接模式、物理父子关系与目标接口/集合角色；依赖固件或接收器配对时也须限定。`selector` 只能是核心认识且在约束内的频段、档位、键、层或槽，不能是端点路径或厂商命令。`Value` 必须符合对应的 `ValueSpec`，不是任意 JSON。
+
+`scope` 指作用在哪种目标上，不是目标的地址。`atomic_unit` 指一旦改动必须一起快照、验证和恢复的最小完整设置。`readback` 声明如何比较：精确相等，或按有实测依据的量化规则；没有可核验的读回就不能声明设置写入。`schema_version` 标识标准语义，`grant_version` 标识授权范围，两者均不是 IPC 版本。
+
+### 当前只读接口
+
+- [`CapabilityManifest`](../crates/plugin-api/src/lib.rs) 列出静态描述。[共用校验器](../crates/plugin-api/src/schema.rs)先查描述，再按原值检查布尔、整数步进、枚举、有界列表和完整记录；不做类型转换或修正。`validate_patch` 对未声明的能力、未声明的写操作直接拒绝；即使通过数据校验也不产生授权。`CanonicalCommand` 目前没有执行入口。
+- H6 Air 声明的唯一能力是 `audio.endpoint_inventory`：单只物理盒的播放与采集端点计数，精确整数，只准 `Read + Inspect`。`Known` 的零是确实枚举到零；枚举不完整是 `Unknown`，不是零。模型另有 `Unavailable`；若没发现匹配盒，当前插件直接返回目标失效，不虚构一行。每次检查不含可用作写目标的选择子或物理标识。
+- [`RGP1` 检查正文编解码](../crates/platform/src/inspect_wire.rs)仅用于同一可执行文件的宿主与 worker。编码为 `{"version":1,"report":{"total":…,"observations":[…]}}`，标准值带类型标签、记录键有确定顺序。两端检查能力和值，接收时先验 **4096 字节**上限；仅接受本编码器产生的紧凑表示（允许 JSON 外层空白），未知字段、重复键、错能力、无效值或非规范结构均拒绝。最多列前 16 只且保留总数。帧仍是 6 字节无正文请求；错误仍无正文，插件内部错误不会透传。
+- 型号行、授权文件和显示序号都不是 `SessionBinding`。当前读路径在调用前与 worker 内分别验证原 `v1` 授权；没有写许可、写回调、写锁或 `RGP2`。
+
+### 能力域
+
+下表是核心词汇，不是三款外设的功能表。每款设备只选有证据的行及字段；枚举、维度和步进不能由品牌、另一型号或 Windows 控件反推。
+
+| 域与能力 ID 示例 | 标准值 / 行为 | 声明时必须交代 |
+| --- | --- | --- |
+| `audio.output.volume`、`audio.output.mute`；`audio.mic.volume`、`audio.mic.mute` | 播放或采集端点的归一化音量（整数千分比），软件静音为布尔值。 | 端点方向、可读写项、量化精度；软件静音不是实体开关状态。 |
+| `audio.eq.preset`、`audio.eq.geq`、`audio.eq.peq` | 预设为有出处的枚举；GEQ 是频率 Hz 与增益（百分之一 dB）的频段；PEQ 另有滤波类型和定点 Q 值（千分之一）。 | 固定/可变中心频率、频段数、增益/频率/Q 的范围与步进；整条曲线或独立频段。支持一种 EQ 不代表支持另一种。 |
+| `audio.drc` | 按证据描述启用、离散档位或可调参数；有阈值时注明单位及量程。 | 不凭空添加压缩比、阈值、档名。参数回读不能替代对目标应用的输入/输出测量。 |
+| `audio.mic.sidetone`、`audio.mic.agc`、`audio.mic.test` | 侧音只到本盒；AGC 描述启用或经验证的调节项；测试是主动开始/停止的命令，不是 Profile 属性。 | 测试须单独同意、限时、可停止，只返回电平等摘要，不保存原始音频；回听另行明确选择。不得绕过实体静音或误开其他麦克风。 |
+| `mouse.dpi.stage`、`mouse.dpi.active` | 按档设置 X/Y DPI（整数），活动档单列。 | 档数、档索引、各轴范围和步进、是否只能联动两轴。不能把分别设置的 X/Y 静默合并。 |
+| `mouse.polling_rate`、`mouse.lod`、`mouse.debounce`、`mouse.remap` | 回报率 Hz；静默高度（LOD）为已测距离或有出处的枚举；防抖为时长 ms 或枚举；改键为逻辑键到标准动作的映射。 | 列出允许的速率、单位、枚举、可映射键及动作；没有距离换算依据就不显示毫米。 |
+| `keyboard.remap`、`keyboard.layer` | `(层, 键) → 标准动作`，层的选择/内容按声明区分。 | 层数、键集合、保留键、作用域以及一键或整层提交。 |
+| `keyboard.actuation`、`keyboard.rapid_trigger`、`keyboard.socd`、`keyboard.polling_rate` | 磁轴触发行程用整数 µm；Rapid Trigger（RT）含启用和按下/抬起行程；SOCD 为相反方向键的处理规则；回报率 Hz。 | 每键或整组、有效行程与精度、RT 是否分方向、SOCD 允许的配对/模式；各项独立声明。 |
+| `macro.onboard` | 用下述 Macro IR 表达板载宏，按归属槽编译。 | 支持的事件、触发模式、事件数、时长、槽容量，是否可覆盖后读回并恢复。主软件托管执行是另一种权限和运行方式。 |
+| `lighting.effect`、`lighting.brightness` | 基础原语如关闭、常亮、呼吸；颜色、周期只在该原语支持时出现；亮度为整数千分比。 | 分区/单灯/整机、原语枚举、亮度范围及步进。灯效是可选声明。 |
+| `power.battery`、`power.sleep_timeout`；`device.slots`、`device.active_slot`、`device.firmware_version` | 电量为只读百分比或未知，休眠以秒或明确枚举表示；板载槽信息、固件版本只读，切换活动槽是另一项操作。 | 不把未知电量显示为零。切槽若隐含修改多项且不能完整验证、恢复，就不开放写入。固件信息不授予升级权限。 |
+
+### 约束怎样变成控件
+
+以下 JSON 是同一份**虚构的离线夹具**中的描述、输入和回读，不是完整清单或线上帧。步进 `100` 仅为测试整步校验，不是 H6 Air 的能力参数。
+
+```json
+{
+  "descriptor": {
+    "id": "audio.output.volume",
+    "scope": "playback_endpoint",
+    "value": {"kind": "integer", "unit": "permille", "min": 0, "max": 1000, "step": 100},
+    "access": {"read": "inspect", "write": "adjust"},
+    "atomic_unit": "endpoint", "readback": "exact", "evidence": "fixture-only"
+  },
+  "patch": {"capability": "audio.output.volume", "selector": null, "value": 600},
+  "observed": {"capability": "audio.output.volume", "selector": null, "result": {"known": 600}}
+}
+```
+
+GPUI 对布尔值画开关，对 `choice` 的稳定枚举 ID 画选项，对定点数给带单位的输入/步进控件；有界记录、列表使用核心的频段、档位、键位或宏编辑器。CLI、导入器和 worker 使用同一套校验：整数须在 `[min,max]`、`step > 0` 且 `(value - min)` 整除 `step`；同时检查枚举成员、列表上限、必填字段和跨字段限制。拒绝越界、未知字段或不支持的组合，不静默取整、截断或降级。
+
+`access` 是**可申请**的操作及权限类别，不是已授权位图：只读值只展示；可写但未授权时可请求单独授权；断开、绑定失效或读数未知时不得据此写入。主动测麦的 `invoke: sample_mic` 和板载写的 `write: onboard` 均不由 `adjust` 隐含授予。界面与 CLI 不解释厂商私有字段。
+
+### 宏中间表示（Macro IR）
+
+核心记录、编辑、存储带版本的 IR：逻辑按键按下/抬起、延时（整数 ms）、鼠标按钮按下/抬起、相对移动与滚轮；触发模式可表达按一次、按住或切换。记录须由用户主动开始/停止，不默认全局监听输入。以下仅是标准 IR 示例，没有设备字节：
+
+```json
+{
+  "ir_version": 1, "trigger": "once_on_press",
+  "events": [
+    {"op": "key_down", "key": "KeyA"},
+    {"op": "delay", "ms": 20},
+    {"op": "key_up", "key": "KeyA"}
+  ]
+}
+```
+
+核心先检查事件成对、时间/长度上限、触发能否停止，以及设备是否支持每一种事件。**硬件板载编译**只翻译已支持的 IR；不支持精度、触发方式或容量就明确拒绝，不丢事件。编译不写槽，写槽另需板载授权、可读快照和验证。**主软件托管执行**涉及输入注入、焦点与异常释放，留待后续评审；编译失败不能自动转为主机播放。本阶段没有宏录制或执行实现。
+
+## 适配契约（Adapter Contract）
+
+下列是 `BundledPlugin` 的演进接口，不是 ABI。目前只有静态 `manifest` 和返回类型化观察的 `inspect`；后者不等于针对会话物理目标的 `read_state`。核心决定“是否做、对谁做、失败怎么办”，适配器决定“这个设备怎样表示它”。
+
+| 接口（概念签名） | 输入、输出与禁止事项 |
+| --- | --- |
+| `manifest → CapabilityManifest` | 编译期静态数据。核心可在不运行插件的情况下查看规则、能力和约束；清单不执行硬件探测。现有 Rust 接口是 `manifest` 字段。 |
+| `probe/discover(evidence) → MatchFacts` | 启动推荐由平台只读 PnP 按清单匹配，不执行插件。授权后的 worker 才能就候选接口补充只读证据；返回匹配/不匹配/无法确定，不能触发试写。 |
+| `verify_target(binding, role, transport) → VerifiedTarget` | 平台先核对会话引用与连接代次；适配器核对物理归属、方向、接口/集合与模式。返回仅本次调用有效的已验证目标。不能凭 VID/PID 重建绑定，不能接收 Profile 指定的设备路径。 |
+| `read_state(target, capability, selector) → ObservedState` | 从已验证目标读取并解码；区分确定值、未知和不可用。数值与单位和描述一致，状态不附厂商帧或实例串。 |
+| `apply_patch(target, patch, expected_before) → WriteReceipt` | 单能力、单单元，在同一已验证句柄上比对写前值，编码并提交。回执不是成功验收，核心另用 `read_state` 对照。适配器不能替宿主重发或回滚。 |
+| `compile_macro(ir, constraints) → CompiledPlan`（可选） | 纯编译，不接触设备。预检只回支持/拒绝和有界摘要；实际写槽时 `apply_patch` 在本次 worker 内从同一 IR 重新编译，不跨 worker 缓存字节，不提供外部原始帧入口。 |
+
+`CanonicalCommand` 走独立的 `Invoke` 分派，不伪装成可保存属性。例如主动测麦由核心管同意、停止和资源释放；适配器只给出已绑定的采集目标或经证实的命令映射。不经 IPC 传 PCM，不占用游戏或语音应用的声流，也不为了测试延长 worker 的 4 秒截止时间。
+
+### 例一：端点音量，不打开音频流
+
+1. 输入上述标准补丁。核心验证目标角色是播放端点、操作授权和清单约束；选择的是盒 A 时，确认端点由盒 A 的接口提供，方向正确。即使两个盒名称相同也不借用盒 B。`600` 是夹具值，非推荐音量。
+2. 以受控会话中**已证实归属的端点 ID** 调用 Core Audio 的 `IMMDeviceEnumerator::GetDevice`，在该设备上 `IMMDevice::Activate(IAudioEndpointVolume)`；解析不出同一目标即停止，不调用 `GetDefaultAudioEndpoint`。读出原 `GetMasterVolumeLevelScalar`，转为可无损恢复或在已验证精度内恢复的标准快照，交回核心。
+3. 写 worker 再验授权、绑定和前置值。在夹具映射中将千分比 `600` 换算为归一化标量 `0.6`，在同一端点调用 `SetMasterVolumeLevelScalar`。此量不是 dB，也不是与听感或声压线性对应的百分比。静音是独立能力，不能用写零音量代替。
+4. 从同一目标读回标量、解码成标准值，按事前声明且实测的精度比较；差异按[失败流程](architecture.md#写操作生命周期)处理。这里只说明系统接口的转换，**不构成 H6 Air 写入或无索尼软件验证**。系统接口出处及样机条件见[研究记录](research/h6-air.md)。
+
+### 例二：类雷蛇 / ATK HID 鼠标的一档 DPI
+
+**结构示意，不是真机抓包，不是兼容声明；ATK 的每个协议字段均待硬件实测验证。** 不能把另一品牌或型号的报告号、字节序、校验方式或 DPI 换算公式搬过来。
+
+```text
+标准输入：mouse.dpi.stage，selector = 档 S，value = { x: X, y: Y }
+写方向：标准值 → 该型号的档位和轴值编码 → 目标集合的一次设置操作
+帧的字段角色（不表示字节顺序）：<报告标识?> <操作?> <档?> <轴值?> <其他必需字段?>
+读方向：目标集合的状态报告 → 解码档、X、Y → 同一 selector 的标准读回
+```
+
+1. 核心核验档 S 存在、两轴是否能独立设置、范围/步进及写权限。用会话绑定选定物理鼠标、传输模式与 HID 集合；无线接收器还须证明对应哪只配对鼠标，不能只认接收器 VID/PID。
+2. 适配器解码对该档的真实读回，核心留下写前快照。只有受审证据能确定报告类型、字段位置/长度、字节序、轴换算及是否需要校验；任一未知就没有可写描述，不试发探测帧。
+3. 写前复核同一集合与快照，将 `S/X/Y` 编到已核实的设备操作并提交；用已证明的读操作取回实际档和轴值，再解码、比较。仅收到 ACK 不算成功。只支持整张档表且不能安全快照、提交、恢复时，不冒充支持独立档写入。
+
+## 新增设备 / 新增写能力 SOP
+
+1. **先存证据。** 在 `docs/research/<型号>.md` 记录精确 SKU、固件、连接模式、型号级 VID/PID、接口拓扑、读回来源、已证/未知和复验条件。有线、2.4G 和不同固件分别判断。公开夹具用合成标识和获准记录的字段关系；不提交实例串、序列号、端点 GUID、设备日志、录音、账户路径、凭据或厂商专有数据。无证据标“待硬件实测验证”，不注册可写能力。
+2. **先对齐语义。** 优先复用已有标准能力；新含义先在核心定义单位、范围、操作、失败和恢复语义，提供共用展示/校验，再做适配。不能用 `vendor.raw`、脚本、二进制配置包绕过模型。确定可逆单元，预检它的请求和回复都能在新协议的 4096 字节 UTF-8 正文及每次 4 秒预算内完成；否则拒绝该操作。细则见[架构](architecture.md#工作进程与单能力调用)。
+3. **接入随附目录。** 每款设备在 `plugins/` 下单建 Rust crate、`src/lib.rs` 及离线测试，在 `crates/platform/Cargo.toml` 加编译期依赖，在 `CATALOG` 绑定唯一插件 ID 和永久非零 `NonZeroU8` 槽号。例如现有目录为 `plugins/inzone-h6-air/`，ID 为 `sony.inzone-h6-air`，槽号为 1。停用的槽号不复用，0 不分给设备。候选匹配不产生授权，不为型号改 GPUI、CLI 或宿主监督分支。
+4. **显式升级授权。** 新能力、由读变写、增加采集/板载副作用、扩大目标、约束或操作权限，只要使旧同意覆盖更广，都要提高 `grant_version` 并重新让用户选择操作。旧授权不继承新范围；纯文案修改不扩大授权。撤销即禁止下一次调用、补偿也不能越权。
+5. **先失败测试，后实现。** 从核心公开操作经假传输记录“对哪个目标写了几次”，不要只比 UI 文案。根据下表加离线夹具，再实现最小适配，运行[测试指南](testing.md)的离线验证。
+6. **另做 `#[ignore]` 真机用例。** 标明所需 SKU、固件、连接模式、独立测试机、显式授权和恢复步骤，人工选择单个用例；默认 CI 不触碰设备。H6 Air 写测试在 #1 通过后才进入干净机，区分播放/采集、另一默认端点、双盒、拔插与睡眠；有其他默认端点是环境前提，不在脚本里改路由。新外设须同时证明另一台未被更改。按许可做读回、恢复及实效测量，不改在用游戏机驱动/音量、不自动开麦克风。按型号公开脱敏结果；离线通过不等于真机通过。
+
+| 必备离线夹具 | 应观察到的结果 |
+| --- | --- |
+| 同厂错 PID、相似名称、只有子接口、固件/接收器拓扑不符 | 不匹配或只给有依据的只读能力；不试写。 |
+| 两个同型号目标、扫描顺序对调、拔出再插回、睡眠后代次变化 | 只命中所选实例；旧绑定报失效，另一台写入次数为零。 |
+| 旧 `grant_version`、只读权限、读取快照后撤权或目标消失 | 在第一笔写前拒绝；无默认目标调用，不自动换绑。 |
+| 约束上下界、非整步、未知枚举、编解码往返、多字节 UTF-8 的 4096/4097 字节边界 | 可表示值双向一致；超界在副作用前拒绝；畸形/超量回复不能算成功。 |
+| CLI 与桌面同时写、只拿到上一次 `scan` 的型号或行号 | 已开始的写入不被另一笔打断，竞争者报忙；只有型号/行号时不派发写请求。 |
+| worker 崩溃、4 秒超时、清理未确认、写后丢回复 | 仅回收本次 worker，结果未知时不重放；不影响其他设备的只读检查。 |
+| 读回不符、复合配置中途失败、外部修改、回滚再失败 | 停止后续项；只对可归因的已改项逆序补偿并核验。不可确认就列出未恢复项，不报告“已恢复”。 |

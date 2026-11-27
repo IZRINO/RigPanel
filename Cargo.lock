@@ -5210,6 +5210,7 @@ name = "rigpanel-cli"
 version = "0.1.0"
 dependencies = [
  "rigpanel-platform",
+ "rigpanel-presentation",
  "tempfile",
 ]
 
@@ -5219,6 +5220,7 @@ version = "0.1.0"
 dependencies = [
  "gpui-kit",
  "rigpanel-platform",
+ "rigpanel-presentation",
 ]
 
 [[package]]
@@ -5244,6 +5246,7 @@ dependencies = [
  "rigpanel-inzone-h6-air",
  "rigpanel-plugin-api",
  "rigpanel-plugin-host",
+ "serde",
  "serde_json",
  "tempfile",
 ]
@@ -5253,6 +5256,7 @@ name = "rigpanel-plugin-api"
 version = "0.1.0"
 dependencies = [
  "rigpanel-devices",
+ "serde",
 ]
 
 [[package]]
@@ -5260,6 +5264,13 @@ name = "rigpanel-plugin-host"
 version = "0.1.0"
 dependencies = [
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rigpanel-presentation"
+version = "0.1.0"
+dependencies = [
+ "rigpanel-platform",
 ]
 
 [[package]]

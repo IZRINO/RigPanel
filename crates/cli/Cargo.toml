@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 rigpanel-platform = { path = "../platform" }
+rigpanel-presentation = { path = "../presentation" }
 
 [dev-dependencies]
 tempfile = "3"

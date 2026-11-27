@@ -6,3 +6,4 @@ publish = false
 
 [dependencies]
 rigpanel-devices = { path = "../devices" }
+serde = { version = "1", features = ["derive"] }

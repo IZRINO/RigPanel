@@ -1,3 +1,4 @@
+use rigpanel_presentation as text;
 use std::process::ExitCode;
 
 const HELP: &str = "RigPanel · Windows 11 外设诊断\n\
@@ -11,7 +12,7 @@ fn run(args: &[String]) -> Result<(), String> {
         [] => println!("{HELP}"),
         [cmd] if cmd == "--help" || cmd == "-h" => println!("{HELP}"),
         [cmd] if cmd == "scan" => {
-            let panel = rigpanel_platform::refresh()?;
+            let panel = rigpanel_platform::refresh().map_err(text::platform_error)?;
             if panel.devices.is_empty() {
                 println!("未发现匹配的设备或已选装的插件。");
             }
@@ -20,7 +21,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     "{} | {} | {} | {} | {}",
                     row.plugin_id,
                     row.name,
-                    row.connection,
+                    text::connection(&row),
                     if row.connected { "在线" } else { "离线" },
                     if row.installed {
                         "已安装"
@@ -32,7 +33,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         [cmd, id] if cmd == "install" || cmd == "remove" => {
             let install = cmd == "install";
-            rigpanel_platform::set_installed(id, install)?;
+            rigpanel_platform::set_installed(id, install).map_err(text::platform_error)?;
             println!(
                 "{}",
                 if install {
@@ -42,7 +43,11 @@ fn run(args: &[String]) -> Result<(), String> {
                 }
             );
         }
-        [cmd, id] if cmd == "inspect" => println!("{}", rigpanel_platform::inspect(id)?),
+        [cmd, id] if cmd == "inspect" => {
+            let result =
+                rigpanel_platform::inspect(id).and_then(|report| text::inspection(&report));
+            println!("{}", result.map_err(text::error)?);
+        }
         _ => return Err(HELP.into()),
     }
     Ok(())

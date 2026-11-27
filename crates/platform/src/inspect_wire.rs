@@ -1,0 +1,42 @@
+//! Only the successful inspect *body* is structured here. RGP1 framing stays in plugin-host.
+use rigpanel_plugin_api::{BundledPlugin, CapabilityError, Inspection};
+use rigpanel_plugin_host::MAX_REPLY_BYTES;
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Body<T> {
+    version: u8,
+    report: T,
+}
+
+pub(super) fn encode(
+    plugin: &BundledPlugin,
+    report: &Inspection,
+) -> Result<String, CapabilityError> {
+    report.validate(&plugin.manifest, plugin.inspect_capability)?;
+    let text = serde_json::to_string(&Body { version: 1, report })
+        .map_err(|_| CapabilityError::InvalidResponse)?;
+    if text.len() > MAX_REPLY_BYTES {
+        return Err(CapabilityError::ResponseTooLarge);
+    }
+    Ok(text)
+}
+
+pub(super) fn decode(plugin: &BundledPlugin, bytes: &[u8]) -> Result<Inspection, CapabilityError> {
+    if bytes.len() > MAX_REPLY_BYTES {
+        return Err(CapabilityError::ResponseTooLarge);
+    }
+    let body: Body<Inspection> =
+        serde_json::from_slice(bytes).map_err(|_| CapabilityError::InvalidResponse)?;
+    if body.version != 1 {
+        return Err(CapabilityError::InvalidResponse);
+    }
+    // The peer is this executable. Require named records in our deterministic
+    // encoding, not Serde's alternative positional-array representation of a struct.
+    let canonical = encode(plugin, &body.report).map_err(|_| CapabilityError::InvalidResponse)?;
+    if bytes.trim_ascii() != canonical.as_bytes() {
+        return Err(CapabilityError::InvalidResponse);
+    }
+    Ok(body.report)
+}

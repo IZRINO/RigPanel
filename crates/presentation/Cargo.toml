@@ -1,0 +1,8 @@
+[package]
+name = "rigpanel-presentation"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+rigpanel-platform = { path = "../platform" }

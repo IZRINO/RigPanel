@@ -4,7 +4,8 @@ use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, IconName, Theme, button::*, label::Label,
 };
 use gpui_kit::{prelude::*, *};
-use rigpanel_platform::{Dashboard, DeviceRow};
+use rigpanel_platform::{Dashboard, ModelRow};
+use rigpanel_presentation as text;
 
 pub(crate) fn open() -> ExitCode {
     let failed = Rc::new(Cell::new(false));
@@ -81,19 +82,27 @@ impl Command {
                             "插件已移除"
                         }),
                     ),
-                    Err(err) => Update::Notice(Notice::error("未能更改插件", err)),
+                    Err(err) => Update::Notice(Notice::error(
+                        "未能更改插件",
+                        text::platform_error(err).into(),
+                    )),
                 }
             }
-            Self::Inspect { id } => Update::Notice(match rigpanel_platform::inspect(&id) {
-                Ok(value) => Notice::info("读取结果", value),
-                Err(err) => Notice::error("未能读取设备状态", err),
-            }),
+            Self::Inspect { id } => Update::Notice(
+                match rigpanel_platform::inspect(&id).and_then(|report| text::inspection(&report)) {
+                    Ok(value) => Notice::info("读取结果", value),
+                    Err(err) => Notice::error("未能读取设备状态", text::error(err).into()),
+                },
+            ),
         }
     }
 }
 
 enum Update {
-    Snapshot(Result<Dashboard, String>, Option<&'static str>),
+    Snapshot(
+        Result<Dashboard, rigpanel_platform::PlatformError>,
+        Option<&'static str>,
+    ),
     Notice(Notice),
 }
 
@@ -159,9 +168,10 @@ impl Panel {
                     }
                     Update::Snapshot(Err(err), done) => {
                         view.dashboard = None;
+                        let err = text::platform_error(err);
                         let detail = match done {
                             Some(done) => format!("{done}，但未能刷新设备清单：{err}"),
-                            None => err,
+                            None => err.into(),
                         };
                         view.notice = Some(Notice::error("设备清单不可用", detail));
                     }
@@ -174,7 +184,7 @@ impl Panel {
         cx.notify();
     }
 
-    fn device(&self, index: usize, device: &DeviceRow, cx: &mut Context<Self>) -> impl IntoElement {
+    fn device(&self, index: usize, device: &ModelRow, cx: &mut Context<Self>) -> impl IntoElement {
         let installed = device.installed;
         let connected = device.connected;
         let busy = self.busy.is_some();
@@ -230,7 +240,7 @@ impl Panel {
                                 Label::new(device.name.clone()).font_weight(FontWeight::SEMIBOLD),
                             )
                             .child(
-                                Label::new(device.connection.clone())
+                                Label::new(text::connection(device))
                                     .text_sm()
                                     .text_color(muted),
                             ),
@@ -258,7 +268,7 @@ impl Panel {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(Label::new(device.plugin_name.clone()).text_sm())
+                            .child(Label::new(text::plugin_name(device)).text_sm())
                             .child(
                                 Label::new(if installed {
                                     "本地插件 · 已安装"
