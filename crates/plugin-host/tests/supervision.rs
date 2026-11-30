@@ -1,14 +1,15 @@
 #[cfg(windows)]
 mod suite {
     use rigpanel_plugin_host::{
-        BuiltinPlugin, HostError, discover, health_check, inspect, worker_entry_with,
+        BuiltinPlugin, HostError, control, discover, health_check, inspect, worker_entry_with,
+        worker_entry_with_control,
     };
     use std::{
         fs,
         io::{self, Read, Write},
         os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
         path::PathBuf,
-        process::{Command, ExitCode},
+        process::{Command, ExitCode, Stdio},
         thread,
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
@@ -24,6 +25,45 @@ mod suite {
     const PLAIN: Duration = Duration::from_secs(5);
 
     fn worker(case: &str) -> ExitCode {
+        if let Some(reply) = match case {
+            "control-wrong-reply-version" => Some(&b"RGP1\x04\x02\0\0\0"[..]),
+            "control-wrong-reply-op" => Some(&b"RGP2\x03\x02\0\0\0"[..]),
+            "control-wrong-reply-slot" => Some(&b"RGP2\x04\x01\0\0\0"[..]),
+            "control-bad-reply-status" => Some(&b"RGP2\x04\x02\x01\x01\0x"[..]),
+            "control-short-reply" => Some(&b"RGP2\x04\x02\0\x01\0"[..]),
+            "control-invalid-reply-utf8" => Some(&b"RGP2\x04\x02\0\x01\0\xff"[..]),
+            "control-trailing-reply" => Some(&b"RGP2\x04\x02\0\0\0x"[..]),
+            "control-too-large-reply" => Some(&b"RGP2\x04\x02\0\x01\x10"[..]),
+            _ => None,
+        } {
+            io::stdin().read_to_end(&mut Vec::new()).unwrap();
+            io::stdout().write_all(reply).unwrap();
+            return ExitCode::SUCCESS;
+        }
+        if case == "control-no-stdin" {
+            fs::write(
+                std::env::var_os(MARKER).unwrap(),
+                std::process::id().to_string(),
+            )
+            .unwrap();
+            thread::sleep(Duration::from_secs(8));
+            return ExitCode::FAILURE;
+        }
+        if case == "control" {
+            return worker_entry_with_control(
+                || Ok("discovered".into()),
+                |_| Ok("inspected".into()),
+                |slot, request| {
+                    assert_eq!(slot, SECOND);
+                    match request {
+                        "private" => Err("private validation detail".into()),
+                        "too-large" => Ok("é".repeat(2049)),
+                        _ => Ok(request.into()),
+                    }
+                },
+            )
+            .unwrap();
+        }
         if matches!(
             case,
             "hang"
@@ -117,6 +157,46 @@ mod suite {
 
     fn run_case(case: &str) {
         match case {
+            "control-wrong-reply-version"
+            | "control-wrong-reply-op"
+            | "control-wrong-reply-slot"
+            | "control-bad-reply-status"
+            | "control-short-reply"
+            | "control-invalid-reply-utf8"
+            | "control-trailing-reply" => assert!(matches!(
+                control(SECOND, "", PLAIN),
+                Err(HostError::InvalidResponse)
+            )),
+            "control-too-large-reply" => assert!(matches!(
+                control(SECOND, "", PLAIN),
+                Err(HostError::ResponseTooLarge)
+            )),
+            "control" => {
+                let boundary = "é".repeat(2048);
+                assert_eq!(control(SECOND, &boundary, PLAIN).unwrap(), boundary);
+                assert!(matches!(
+                    control(SECOND, &("é".repeat(2048) + "x"), PLAIN),
+                    Err(HostError::RequestTooLarge)
+                ));
+                assert!(matches!(
+                    control(SECOND, "private", PLAIN),
+                    Err(HostError::OperationFailed)
+                ));
+                assert!(matches!(
+                    control(SECOND, "too-large", PLAIN),
+                    Err(HostError::ResponseTooLarge)
+                ));
+                assert_eq!(inspect(SECOND, PLAIN).unwrap(), "inspected");
+            }
+            "control-no-stdin" => {
+                let start = Instant::now();
+                let error = control(SECOND, &"x".repeat(4096), Duration::from_millis(650));
+                assert!(matches!(error, Err(HostError::TimedOut)));
+                assert!(start.elapsed() < Duration::from_secs(4));
+                let marker = PathBuf::from(std::env::var_os(MARKER).unwrap());
+                let pid: u32 = fs::read_to_string(&marker).unwrap().parse().unwrap();
+                assert!(process_ended(pid), "control left its worker alive");
+            }
             "normal" => {
                 assert_eq!(discover(PLAIN).unwrap(), "device-list");
                 assert_eq!(inspect(PLUGIN, PLAIN).unwrap(), "read-only status");
@@ -193,6 +273,20 @@ mod suite {
         }
     }
 
+    fn rejects_request(case: &str, frame: &[u8]) {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg("--rigpanel-worker")
+            .env(CASE, case)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(frame).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+    }
+
     pub fn main() -> ExitCode {
         let case = std::env::var(CASE).unwrap_or_default();
         let arg = std::env::args().nth(1);
@@ -220,6 +314,16 @@ mod suite {
             "too-large",
             "multibyte-too-large",
             "child-limit",
+            "control",
+            "control-no-stdin",
+            "control-wrong-reply-version",
+            "control-wrong-reply-op",
+            "control-wrong-reply-slot",
+            "control-bad-reply-status",
+            "control-short-reply",
+            "control-invalid-reply-utf8",
+            "control-trailing-reply",
+            "control-too-large-reply",
         ] {
             let marker = Marker::unique(scenario);
             let result = Command::new(std::env::current_exe().unwrap())
@@ -233,6 +337,19 @@ mod suite {
                 .expect("host can start a healthy worker after the scenario");
             println!("passed: {scenario}");
         }
+        for frame in [
+            &b"RGP2\x04\x00\0\0"[..],       // zero slot
+            &b"RGP2\x03\x02\0\0"[..],       // wrong operation
+            &b"RGP2\x04\x02\x01\x10"[..],   // declared body too large
+            &b"RGP2\x04\x02\x01\0"[..],     // truncated body
+            &b"RGP2\x04\x02\x01\0\xff"[..], // invalid UTF-8
+            &b"RGP2\x04\x02\0\0x"[..],      // trailing data
+            &b"RGP1\x03\x02x"[..],          // legacy trailing data
+        ] {
+            rejects_request("control", frame);
+        }
+        rejects_request("normal", b"RGP2\x04\x02\0\0");
+        println!("passed: malformed requests");
         let marker = Marker::unique("host-exit");
         let mut host = Command::new(std::env::current_exe().unwrap())
             .arg("client-case")

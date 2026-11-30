@@ -1,4 +1,44 @@
-use rigpanel_plugin_api::{CapabilityError, Unit, Value, ValueSpec};
+use rigpanel_plugin_api::{
+    CapabilityError, FIRMWARE_VERSION, FirmwareVersion, Unit, Value, ValueSpec,
+};
+
+#[test]
+fn firmware_version_preserves_numeric_fields_and_rejects_malformed_readback() {
+    let version = FirmwareVersion::parse("0.10").unwrap();
+    let value: Value = version.into();
+    assert_eq!(FIRMWARE_VERSION.validate(&value), Ok(()));
+    assert_eq!(FirmwareVersion::try_from(&value).unwrap().as_str(), "0.10");
+
+    let max_length = "1".repeat(32);
+    let value: Value = FirmwareVersion::parse(&max_length).unwrap().into();
+    assert_eq!(FIRMWARE_VERSION.validate(&value), Ok(()));
+
+    for malformed in ["", ".5", "0.", "0..5", " 0.5", "0.5\n", "０.５", "v0.5"] {
+        assert_eq!(
+            FirmwareVersion::parse(malformed),
+            Err(CapabilityError::ConstraintViolation)
+        );
+    }
+    let overlong = "1".repeat(33);
+    assert_eq!(
+        FirmwareVersion::parse(&overlong),
+        Err(CapabilityError::ConstraintViolation)
+    );
+    for invalid in [
+        Value::FirmwareVersion("0..5".into()),
+        Value::FirmwareVersion(overlong),
+        Value::Choice("0.5".into()),
+    ] {
+        assert_eq!(
+            FIRMWARE_VERSION.validate(&invalid),
+            Err(CapabilityError::ConstraintViolation)
+        );
+        assert_eq!(
+            FirmwareVersion::try_from(&invalid),
+            Err(CapabilityError::ConstraintViolation)
+        );
+    }
+}
 
 #[test]
 fn integer_bounds_and_steps_reject_instead_of_rounding() {

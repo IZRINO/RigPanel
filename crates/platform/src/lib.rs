@@ -1,4 +1,4 @@
-//! Shared lifecycle for the native panel and the read-only diagnostics CLI.
+//! Shared lifecycle for the native panel and diagnostics CLI.
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -6,19 +6,38 @@ use std::{
     time::Duration,
 };
 
+mod controls;
 mod inspect_wire;
-use rigpanel_plugin_api::{BundledPlugin, CapabilityManifest, GrantClass, Operation};
-pub use rigpanel_plugin_api::{
-    CapabilityError, CapabilityId, Connection, EndpointCounts, Inspection, Observation,
-    ObservedState, Reason,
+mod presets;
+pub use controls::{
+    ApplyResult, ControlPermissions, Controls, SessionBinding, apply_setting, controls,
+    set_control_permission,
 };
+pub use presets::{
+    EqPreset, PresetGroup, delete_user_preset, load_presets, refresh_official_presets,
+    save_user_preset,
+};
+pub use rigpanel_plugin_api::{
+    AmplifierMode, CapabilityDescriptor, CapabilityError, CapabilityId, Connection, DigitalFilter,
+    EndpointCounts, EqBand, EqCurve, FirmwareVersion, GrantClass, Inspection, Observation,
+    ObservedState, Operation, OutputGain, Reason, Setting, ValueSpec,
+};
+use rigpanel_plugin_api::{BundledPlugin, CapabilityManifest};
 use rigpanel_plugin_host::{self as host, BuiltinPlugin, HostError};
 
-// The only application registration for this device. A wire slot is never reused.
-const CATALOG: &[(BuiltinPlugin, BundledPlugin)] = &[(
-    std::num::NonZeroU8::new(1).unwrap(),
-    rigpanel_inzone_h6_air::PLUGIN,
-)];
+type CatalogEntry = (BuiltinPlugin, BundledPlugin);
+
+// Wire slots are permanent. Discovery counts follow catalog order.
+const CATALOG: &[CatalogEntry] = &[
+    (
+        BuiltinPlugin::new(1).unwrap(),
+        rigpanel_inzone_h6_air::PLUGIN,
+    ),
+    (
+        BuiltinPlugin::new(2).unwrap(),
+        rigpanel_nicehck_pureaural::PLUGIN,
+    ),
+];
 const TIMEOUT: Duration = Duration::from_secs(4);
 
 pub struct Dashboard {
@@ -35,20 +54,10 @@ pub struct ModelRow {
     pub inspect_capability: CapabilityId,
     pub installed: bool,
     pub connected: bool,
+    pub controls_available: bool,
+    pub control_permissions: ControlPermissions,
+    pub eq_sample_rate_hz: Option<u32>,
 }
-
-/// A physical-session binding cannot be minted from a model, slot or display ordinal.
-/// Uninhabited until a transport can prove continuity between workers.
-///
-/// ```compile_fail
-/// use rigpanel_platform::{ModelRow, SessionBinding};
-/// fn select(row: ModelRow) -> SessionBinding { row.into() }
-/// ```
-/// ```compile_fail
-/// use rigpanel_platform::SessionBinding;
-/// fn select(ordinal: usize) -> SessionBinding { ordinal.into() }
-/// ```
-pub enum SessionBinding {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlatformError {
@@ -90,7 +99,9 @@ fn host_error(err: HostError) -> CapabilityError {
         HostError::CleanupPending => CapabilityError::CleanupPending,
         HostError::OperationFailed => CapabilityError::WorkerFailed,
         HostError::InvalidResponse => CapabilityError::InvalidResponse,
-        HostError::ResponseTooLarge => CapabilityError::ResponseTooLarge,
+        HostError::RequestTooLarge | HostError::ResponseTooLarge => {
+            CapabilityError::ResponseTooLarge
+        }
         HostError::Exited(_) => CapabilityError::WorkerExited,
         HostError::Io(_) => CapabilityError::WorkerIo,
     }
@@ -121,7 +132,7 @@ fn granted(path: &Path) -> Result<bool, PlatformError> {
     }
 }
 
-fn lookup(id: &str) -> Result<(usize, &'static (BuiltinPlugin, BundledPlugin)), PlatformError> {
+fn lookup(id: &str) -> Result<(usize, &'static CatalogEntry), PlatformError> {
     CATALOG
         .iter()
         .enumerate()
@@ -130,10 +141,10 @@ fn lookup(id: &str) -> Result<(usize, &'static (BuiltinPlugin, BundledPlugin)), 
 }
 
 /// Both sides of RGP1 enforce this before activating the adapter.
-/// A v1 file is consent to the original inspection only, not a grant of the whole manifest.
+/// Each v1 file authorizes one fixed inspection scope.
 fn authorize_v1(
     root: &Path,
-    plugin: &BundledPlugin,
+    (key, plugin): &CatalogEntry,
     capability: CapabilityId,
     op: Operation,
     class: GrantClass,
@@ -146,8 +157,15 @@ fn authorize_v1(
     {
         return Err(CapabilityError::UnsupportedCapability);
     }
-    // Historical consent is independent of what a later manifest claims.
-    if capability != CapabilityId::AudioEndpointInventory {
+    // Bind existing consent to these scopes independently of the adapter's current declaration.
+    if !matches!(
+        (key.get(), plugin.manifest.plugin_id, capability),
+        (
+            1,
+            "sony.inzone-h6-air",
+            CapabilityId::AudioEndpointInventory
+        ) | (2, "nicehck.pureaural", CapabilityId::DeviceFirmwareVersion)
+    ) {
         return Err(CapabilityError::PermissionDenied);
     }
     match granted(&grant_path(root, &plugin.manifest)) {
@@ -179,12 +197,16 @@ impl<B: Backend> Platform<B> {
     fn refresh(&self) -> Result<Dashboard, PlatformError> {
         let counts = self.counts()?;
         let mut devices = Vec::new();
-        for ((_, plugin), count) in CATALOG.iter().zip(counts) {
+        for (entry, count) in CATALOG.iter().zip(counts) {
+            let plugin = &entry.1;
             let m = &plugin.manifest;
             let installed = granted(&grant_path(&self.grants, m))?;
             if count == 0 && !installed {
                 continue;
             }
+            let (controls_available, control_permissions) =
+                controls::permissions(&self.grants, entry, installed)
+                    .map_err(PlatformError::Worker)?;
             devices.push(ModelRow {
                 name: m.device.into(),
                 connection: m.matches.connection,
@@ -194,6 +216,9 @@ impl<B: Backend> Platform<B> {
                 inspect_capability: plugin.inspect_capability,
                 installed,
                 connected: count != 0,
+                controls_available,
+                control_permissions,
+                eq_sample_rate_hz: controls::eq_sample_rate(entry),
             });
         }
         Ok(Dashboard { devices })
@@ -211,25 +236,32 @@ impl<B: Backend> Platform<B> {
 
     fn inspect_requested(
         &self,
-        (key, plugin): &(BuiltinPlugin, BundledPlugin),
+        entry: &CatalogEntry,
         capability: CapabilityId,
         op: Operation,
         class: GrantClass,
     ) -> Result<Inspection, CapabilityError> {
-        authorize_v1(&self.grants, plugin, capability, op, class)?;
+        authorize_v1(&self.grants, entry, capability, op, class)?;
+        let (key, plugin) = entry;
         let text = self.backend.inspect(*key)?;
         inspect_wire::decode(plugin, text.as_bytes())
     }
 
     fn set_installed(&self, id: &str, install: bool) -> Result<(), PlatformError> {
-        let (index, (_, plugin)) = lookup(id)?;
+        let (index, entry) = lookup(id)?;
+        let plugin = &entry.1;
+        let _lock = controls::lock_if_controlled(&self.grants, entry, false)
+            .map_err(PlatformError::Worker)?;
+        let _worker_lock = controls::lock_if_controlled(&self.grants, entry, true)
+            .map_err(PlatformError::Worker)?;
         let path = grant_path(&self.grants, &plugin.manifest);
         if !install {
-            return match fs::remove_file(&path) {
+            match fs::remove_file(&path) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
                 Err(_) => Err(PlatformError::RemoveGrant),
-            };
+            }?;
+            return controls::revoke_all(&self.grants, entry);
         }
         if granted(&path)? {
             return Ok(());
@@ -237,6 +269,7 @@ impl<B: Backend> Platform<B> {
         if self.counts()?[index] == 0 {
             return Err(PlatformError::NoConnectedMatch);
         }
+        controls::revoke_all(&self.grants, entry)?;
         fs::create_dir_all(&self.grants).map_err(|_| PlatformError::CreateGrantDir)?;
         // Each grant is an empty, versioned file: create_new is the entire commit.
         match fs::File::create_new(&path) {
@@ -266,7 +299,7 @@ pub fn set_installed(plugin_id: &str, installed: bool) -> Result<(), PlatformErr
 
 /// Embed first in each executable's `main`. No UI or logging before dispatch.
 pub fn worker_entry() -> Option<ExitCode> {
-    host::worker_entry_with(
+    host::worker_entry_with_control(
         || {
             let ids: Vec<_> = CATALOG
                 .iter()
@@ -280,23 +313,36 @@ pub fn worker_entry() -> Option<ExitCode> {
             serde_json::to_string(&counts).map_err(|e| e.to_string())
         },
         |key| {
-            let (_, plugin) = CATALOG
+            let entry = CATALOG
                 .iter()
                 .find(|(k, _)| *k == key)
                 .ok_or_else(String::new)?;
-            authorize_v1(
-                &grant_root().map_err(|_| String::new())?,
-                plugin,
-                plugin.inspect_capability,
-                Operation::Read,
-                GrantClass::Inspect,
-            )
-            .and_then(|()| plugin.inspect())
-            .and_then(|report| inspect_wire::encode(plugin, &report))
-            // IPC v1 errors have no body or private device identifiers.
-            .map_err(|_| String::new())
+            inspect_in_worker(&grant_root().map_err(|_| String::new())?, entry)
+                // IPC v1 errors have no body or private device identifiers.
+                .map_err(|_| String::new())
+        },
+        |key, body| {
+            let entry = CATALOG
+                .iter()
+                .find(|(k, _)| *k == key)
+                .ok_or_else(String::new)?;
+            controls::worker(&grant_root().map_err(|_| String::new())?, entry, body)
+                .map_err(|_| String::new())
         },
     )
+}
+
+fn inspect_in_worker(root: &Path, entry: &CatalogEntry) -> Result<String, CapabilityError> {
+    let plugin = &entry.1;
+    let _lock = controls::lock_if_controlled(root, entry, true)?;
+    authorize_v1(
+        root,
+        entry,
+        plugin.inspect_capability,
+        Operation::Read,
+        GrantClass::Inspect,
+    )?;
+    inspect_wire::encode(plugin, &plugin.inspect()?)
 }
 
 #[cfg(test)]

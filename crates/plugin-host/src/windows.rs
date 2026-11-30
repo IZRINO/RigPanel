@@ -5,7 +5,7 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::CommandExt,
     },
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdin, Command, Stdio},
     ptr,
     time::{Duration, Instant},
 };
@@ -18,7 +18,7 @@ use windows_sys::Win32::{
             JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
             JobObjectExtendedLimitInformation, SetInformationJobObject,
         },
-        Pipes::PeekNamedPipe,
+        Pipes::{PIPE_NOWAIT, PeekNamedPipe, SetNamedPipeHandleState},
         Threading::{CREATE_NO_WINDOW, WaitForSingleObject},
     },
 };
@@ -57,7 +57,11 @@ fn single_worker_job() -> io::Result<OwnedHandle> {
     Ok(job)
 }
 
-pub(super) fn run(operation: Operation, timeout: Duration) -> Result<Vec<u8>, HostError> {
+pub(super) fn run(
+    operation: Operation,
+    request: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>, HostError> {
     if timeout.is_zero() {
         return Err(HostError::TimedOut);
     }
@@ -76,12 +80,8 @@ pub(super) fn run(operation: Operation, timeout: Duration) -> Result<Vec<u8>, Ho
         if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
             return Err(io::Error::last_os_error().into());
         }
-        // This is the first and only write (6 bytes) to an initially empty pipe.
-        child
-            .stdin
-            .take()
-            .expect("piped stdin")
-            .write_all(&operation.request())?;
+        let input = child.stdin.take().expect("piped stdin");
+        write_request(input, &mut child, request, start, timeout)?;
         read_reply(&mut child, operation, start, timeout)
     })();
 
@@ -99,6 +99,43 @@ pub(super) fn run(operation: Operation, timeout: Duration) -> Result<Vec<u8>, Ho
     result
 }
 
+fn write_request(
+    mut input: ChildStdin,
+    child: &mut Child,
+    mut request: &[u8],
+    start: Instant,
+    timeout: Duration,
+) -> Result<(), HostError> {
+    // SAFETY: this handle is the supervisor's write end of the byte pipe.
+    // PIPE_NOWAIT permits a zero-byte or partial write when its buffer is
+    // full. The worker's read handle keeps its default blocking mode.
+    if unsafe {
+        SetNamedPipeHandleState(
+            input.as_raw_handle(),
+            &PIPE_NOWAIT,
+            ptr::null(),
+            ptr::null(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    while !request.is_empty() {
+        remaining_time(start, timeout)?;
+        let n = input.write(request)?;
+        if n != 0 {
+            request = &request[n..];
+            continue;
+        }
+        if let Some(status) = child.try_wait()? {
+            return Err(HostError::Exited(status.code()));
+        }
+        wait_for_worker(child, remaining_time(start, timeout)?)?;
+    }
+    // Dropping this handle delivers the EOF required before dispatch.
+    Ok(())
+}
+
 fn read_reply(
     child: &mut Child,
     operation: Operation,
@@ -108,10 +145,7 @@ fn read_reply(
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut frame = Vec::new();
     loop {
-        let remaining = timeout.saturating_sub(start.elapsed());
-        if remaining.is_zero() {
-            return Err(HostError::TimedOut);
-        }
+        remaining_time(start, timeout)?;
 
         // Check exit *before* checking available bytes, to avoid losing the last write.
         let status = child.try_wait()?;
@@ -133,13 +167,15 @@ fn read_reply(
                 ptr::null_mut(),
             )
         };
-        if ok == 0 {
+        let eof = if ok == 0 {
             let err = io::Error::last_os_error();
             match err.raw_os_error().map(|code| code as u32) {
-                Some(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED) => available = 0,
+                Some(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED) => true,
                 _ => return Err(err.into()),
             }
-        }
+        } else {
+            false
+        };
         let n = available as usize;
         if n > HEADER + MAX_REPLY_BYTES - frame.len() {
             return Err(HostError::ResponseTooLarge);
@@ -152,14 +188,32 @@ fn read_reply(
             reply_length(operation, &frame)?;
             continue;
         }
-        if status.is_some() {
+        if eof && status.is_some() {
             return Ok(frame);
         }
-        // A signalled process wakes us immediately. No helper thread owns an indefinite read.
-        let wait_ms = remaining.as_millis().clamp(1, 10) as u32;
-        // SAFETY: we exclusively own the child handle through this bounded wait.
-        if unsafe { WaitForSingleObject(child.as_raw_handle(), wait_ms) } == WAIT_FAILED {
-            return Err(io::Error::last_os_error().into());
+        let remaining = remaining_time(start, timeout)?;
+        if status.is_some() {
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        } else {
+            wait_for_worker(child, remaining)?;
         }
     }
+}
+
+fn remaining_time(start: Instant, timeout: Duration) -> Result<Duration, HostError> {
+    let remaining = timeout.saturating_sub(start.elapsed());
+    if remaining.is_zero() {
+        return Err(HostError::TimedOut);
+    }
+    Ok(remaining)
+}
+
+fn wait_for_worker(child: &Child, remaining: Duration) -> Result<(), HostError> {
+    // A signalled process wakes us immediately. Each pipe wait has a deadline.
+    let wait_ms = remaining.as_millis().clamp(1, 10) as u32;
+    // SAFETY: the Child owns a valid process handle through the bounded wait.
+    if unsafe { WaitForSingleObject(child.as_raw_handle(), wait_ms) } == WAIT_FAILED {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(())
 }

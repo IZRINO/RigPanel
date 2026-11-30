@@ -1,4 +1,7 @@
-//! Present USB hardware in the local Windows PnP tree. No audio or HID streams.
+//! Discover present USB hardware and perform bounded HID queries.
+
+mod hid;
+pub use hid::{HidCollection, HidQueryError, HidQueryResults, HidSession, open_hid, query_hid};
 
 #[cfg(windows)]
 mod windows;
@@ -116,6 +119,21 @@ impl Inventory {
         self.physical.insert(node, matched);
     }
 
+    fn composite_hid_owner(
+        &self,
+        collection: u32,
+        model: UsbId,
+        parent: impl Fn(u32) -> Option<u32>,
+    ) -> Option<(u32, u32)> {
+        let interface = parent(collection)?;
+        let physical = parent(interface)?;
+        let device = self.physical.get(&physical)?.as_ref()?;
+        (device.id == model
+            && !self.physical.contains_key(&collection)
+            && !self.physical.contains_key(&interface))
+        .then_some((physical, interface))
+    }
+
     fn endpoint(
         &mut self,
         mut node: u32,
@@ -168,6 +186,40 @@ mod tests {
         vid: 0x054c,
         pid: 0x0fc0,
     };
+
+    #[test]
+    fn hid_collections_attach_to_each_exact_physical_usb_owner() {
+        let model = UsbId {
+            vid: 0x3302,
+            pid: 0x4322,
+        };
+        let mut inventory = Inventory::new(&[model]);
+        inventory.usb(10, [r"USB\VID_3302&PID_4322"]);
+        inventory.usb(20, [r"USB\VID_3302&PID_4322"]);
+        inventory.usb(30, [r"USB\VID_3302&PID_0000"]);
+        let parent = |node| match node {
+            12 | 15 => Some(11),
+            11 | 30 => Some(10),
+            22 => Some(21),
+            21 => Some(20),
+            32 => Some(31),
+            31 => Some(30),
+            18 => Some(10),
+            _ => None,
+        };
+        for (node, expected) in [
+            (12, Some((10, 11))),
+            (22, Some((20, 21))),
+            (32, None),
+            (18, None),
+            (99, None),
+        ] {
+            assert_eq!(inventory.composite_hid_owner(node, model, parent), expected);
+        }
+
+        let changed = |node| if node == 11 { None } else { parent(node) };
+        assert_eq!(inventory.composite_hid_owner(15, model, changed), None,);
+    }
 
     #[test]
     fn only_the_exact_physical_product_is_offered() {

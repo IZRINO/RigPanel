@@ -2,15 +2,33 @@
 
 mod observation;
 mod schema;
+mod settings;
 pub use observation::*;
 pub use rigpanel_devices::UsbId;
 pub use schema::*;
 use serde::{Deserialize, Serialize};
+pub use settings::*;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum CapabilityId {
     #[serde(rename = "audio.endpoint_inventory")]
     AudioEndpointInventory,
+    #[serde(rename = "device.firmware_version")]
+    DeviceFirmwareVersion,
+    #[serde(rename = "audio.device.volume")]
+    AudioDeviceVolume,
+    #[serde(rename = "audio.output.gain")]
+    AudioOutputGain,
+    #[serde(rename = "audio.amplifier.mode")]
+    AudioAmplifierMode,
+    #[serde(rename = "audio.digital_filter")]
+    AudioDigitalFilter,
+    #[serde(rename = "audio.mic.gain")]
+    AudioMicGain,
+    #[serde(rename = "audio.channel_balance")]
+    AudioChannelBalance,
+    #[serde(rename = "audio.eq.peq")]
+    AudioPeq,
     // Vocabulary, not declarations of device support.
     #[serde(rename = "audio.output.volume")]
     AudioOutputVolume,
@@ -25,7 +43,8 @@ pub enum Operation {
     Invoke,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum GrantClass {
     Inspect,
     Adjust,
@@ -58,6 +77,7 @@ pub struct EvidenceRef(pub &'static str);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Connection {
     UsbTypeCAudioBox,
+    Usb,
 }
 
 pub struct MatchRule {

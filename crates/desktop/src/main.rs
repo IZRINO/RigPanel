@@ -2,6 +2,9 @@
 
 use std::process::ExitCode;
 
+#[cfg(any(windows, test))]
+mod numeric;
+
 #[cfg(windows)]
 mod panel;
 

@@ -6,6 +6,11 @@ use serde::{Deserialize, Serialize};
 pub enum Reason {
     IncompleteInventory,
     Disconnected,
+    ControlCollectionUnverified,
+    ControlCollectionAmbiguous,
+    InvalidReadback,
+    NoResponse,
+    ReadFailed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,10 +54,23 @@ impl Inspection {
             if state.capability != expected || state.selector.is_some() {
                 return Err(CapabilityError::InvalidResponse);
             }
-            match &state.result {
-                Observation::Known(value) => d.value.validate(value)?,
-                Observation::Unknown(Reason::IncompleteInventory)
-                | Observation::Unavailable(Reason::Disconnected) => {}
+            match (expected, &state.result) {
+                (_, Observation::Known(value)) => d.value.validate(value)?,
+                (
+                    CapabilityId::AudioEndpointInventory,
+                    Observation::Unknown(Reason::IncompleteInventory),
+                )
+                | (
+                    CapabilityId::DeviceFirmwareVersion,
+                    Observation::Unknown(
+                        Reason::ControlCollectionUnverified
+                        | Reason::ControlCollectionAmbiguous
+                        | Reason::InvalidReadback
+                        | Reason::NoResponse
+                        | Reason::ReadFailed,
+                    ),
+                )
+                | (_, Observation::Unavailable(Reason::Disconnected)) => {}
                 _ => return Err(CapabilityError::InvalidResponse),
             }
         }

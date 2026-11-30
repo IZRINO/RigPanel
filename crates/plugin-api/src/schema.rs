@@ -1,3 +1,4 @@
+use crate::EqCurve;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -5,15 +6,22 @@ use std::collections::BTreeMap;
 pub enum Unit {
     Count,
     Permille,
+    Percent,
+    Decibel,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CapabilityError {
     InvalidDescriptor,
     ConstraintViolation,
     PermissionDenied,
     TargetInvalid,
     TargetAmbiguous,
+    UnsupportedFirmware,
+    UnsafeWrite,
+    Busy,
+    ExternalChange,
     UnsupportedCapability,
     UnsupportedOperation,
     ReadbackMismatch,
@@ -27,6 +35,11 @@ pub enum CapabilityError {
     WorkerIo,
     WorkerExited,
     TimedOut,
+    SettingsStorage,
+    InvalidPreset,
+    DuplicatePreset,
+    PresetNotFound,
+    PresetSource,
 }
 
 impl std::fmt::Display for CapabilityError {
@@ -42,8 +55,53 @@ pub enum Value {
     Bool(bool),
     Integer(i64),
     Choice(String),
+    FirmwareVersion(String),
+    Peq(EqCurve),
     Record(#[serde(deserialize_with = "unique_fields")] BTreeMap<String, Value>),
     List(Vec<Value>),
+}
+
+pub const FIRMWARE_VERSION: ValueSpec = ValueSpec::FirmwareVersion;
+
+/// Dot-separated ASCII numeric fields, preserved as reported by the device.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FirmwareVersion(String);
+
+impl FirmwareVersion {
+    pub fn parse(text: &str) -> Result<Self, CapabilityError> {
+        if !Self::is_valid(text) {
+            return Err(CapabilityError::ConstraintViolation);
+        }
+        Ok(Self(text.into()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn is_valid(text: &str) -> bool {
+        text.len() <= 32
+            && text
+                .split('.')
+                .all(|field| !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_digit()))
+    }
+}
+
+impl From<FirmwareVersion> for Value {
+    fn from(version: FirmwareVersion) -> Self {
+        Self::FirmwareVersion(version.0)
+    }
+}
+
+impl TryFrom<&Value> for FirmwareVersion {
+    type Error = CapabilityError;
+
+    fn try_from(value: &Value) -> Result<Self, Self::Error> {
+        let Value::FirmwareVersion(text) = value else {
+            return Err(CapabilityError::ConstraintViolation);
+        };
+        Self::parse(text)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -56,6 +114,8 @@ pub enum ValueSpec {
         step: i64,
     },
     Choice(&'static [&'static str]),
+    FirmwareVersion,
+    Peq,
     Record(&'static [(&'static str, ValueSpec)]),
     List {
         item: &'static ValueSpec,
@@ -66,7 +126,7 @@ pub enum ValueSpec {
 impl ValueSpec {
     pub fn validate_descriptor(&self) -> Result<(), CapabilityError> {
         let valid = match self {
-            Self::Bool => true,
+            Self::Bool | Self::FirmwareVersion | Self::Peq => true,
             Self::Integer { min, max, step, .. } => min <= max && *step > 0,
             Self::Choice(items) => {
                 !items.is_empty()
@@ -105,6 +165,10 @@ impl ValueSpec {
                 n >= min && n <= max && (i128::from(*n) - i128::from(*min)) % i128::from(*step) == 0
             }
             (Self::Choice(items), Value::Choice(s)) => items.contains(&s.as_str()),
+            (Self::FirmwareVersion, Value::FirmwareVersion(text)) => {
+                FirmwareVersion::is_valid(text)
+            }
+            (Self::Peq, Value::Peq(curve)) => curve.validate().is_ok(),
             (Self::List { item, max_items }, Value::List(values)) => {
                 values.len() <= usize::from(*max_items) && values.iter().all(|v| item.accepts(v))
             }

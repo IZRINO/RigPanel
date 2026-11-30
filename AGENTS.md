@@ -1,6 +1,6 @@
 # RigPanel 开发约定
 
-先读 [一期验收表](docs/phase-one.md) 和 [架构](docs/architecture.md)。本轮骨架、一期完整耳机控制、后续键鼠是三个不同的范围。只发布有证据的功能；界面上的「已连接」不是「可以出声」。
+先读 [H6 Air 原验收表](docs/phase-one.md) 和 [架构](docs/architecture.md)。当前开发目标为 NICEHCK PureAural，当前能力和后续门槛见 [PureAural 开发记录](docs/pureaural-development.md)。只发布有证据的功能，基础播放和采集须独立验收。
 
 - Windows 11 x64、普通用户、Rust + GPUI Kit。桌面线程只呈现状态，不等待 Win32 枚举或子进程。根 `Cargo.lock` 随代码提交。
 - 不依赖任何索尼软件；不复制厂商二进制或专有数据。不给断开设备、未知型号或默认音频端点试写。厂商相关逻辑放在设备插件，不塞进 UI。

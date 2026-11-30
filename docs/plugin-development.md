@@ -1,6 +1,6 @@
 # 插件开发说明
 
-本文约定随附设备插件如何接入主软件。**现状：标准模型、值校验器和类型化只读检查已落地；写入、采集命令、会话物理连接代次及动态控件均未实现。** 唯一注册项仍是 H6 Air USB 盒。先读[架构](architecture.md)、[一期验收表](phase-one.md)和[硬件证据](research/h6-air.md)。后文的多域能力、写接口与示例是设计，不是当前兼容清单。
+本文约定随附设备插件如何接入主软件。当前实现涵盖 H6 Air USB 盒端点、PureAural 固件和 PureAural 单项设置。其余设备域、Profile 和联动是规划。[架构](architecture.md) · [PureAural 开发记录](pureaural-development.md) · [H6 Air 原验收表](phase-one.md) · [H6 Air 硬件证据](research/h6-air.md)
 
 ## 三条原则
 
@@ -39,12 +39,13 @@ enum Observation { Known(Value), Unknown(Reason), Unavailable(Reason) }
 
 `scope` 指作用在哪种目标上，不是目标的地址。`atomic_unit` 指一旦改动必须一起快照、验证和恢复的最小完整设置。`readback` 声明如何比较：精确相等，或按有实测依据的量化规则；没有可核验的读回就不能声明设置写入。`schema_version` 标识标准语义，`grant_version` 标识授权范围，两者均不是 IPC 版本。
 
-### 当前只读接口
+### 当前检查与设置接口
 
 - [`CapabilityManifest`](../crates/plugin-api/src/lib.rs) 列出静态描述。[共用校验器](../crates/plugin-api/src/schema.rs)先查描述，再按原值检查布尔、整数步进、枚举、有界列表和完整记录；不做类型转换或修正。`validate_patch` 对未声明的能力、未声明的写操作直接拒绝；即使通过数据校验也不产生授权。`CanonicalCommand` 目前没有执行入口。
 - H6 Air 声明的唯一能力是 `audio.endpoint_inventory`：单只物理盒的播放与采集端点计数，精确整数，只准 `Read + Inspect`。`Known` 的零是确实枚举到零；枚举不完整是 `Unknown`，不是零。模型另有 `Unavailable`；若没发现匹配盒，当前插件直接返回目标失效，不虚构一行。每次检查不含可用作写目标的选择子或物理标识。
+- PureAural 的 `device.firmware_version` 同样只授予 `Read + Inspect`。工作进程在已核验归属的 HID 集合上执行查询，返回版本或标准失败原因。固件值保留各段数字，例如 `0.10`。[PureAural 开发记录](pureaural-development.md)
 - [`RGP1` 检查正文编解码](../crates/platform/src/inspect_wire.rs)仅用于同一可执行文件的宿主与 worker。编码为 `{"version":1,"report":{"total":…,"observations":[…]}}`，标准值带类型标签、记录键有确定顺序。两端检查能力和值，接收时先验 **4096 字节**上限；仅接受本编码器产生的紧凑表示（允许 JSON 外层空白），未知字段、重复键、错能力、无效值或非规范结构均拒绝。最多列前 16 只且保留总数。帧仍是 6 字节无正文请求；错误仍无正文，插件内部错误不会透传。
-- 型号行、授权文件和显示序号都不是 `SessionBinding`。当前读路径在调用前与 worker 内分别验证原 `v1` 授权；没有写许可、写回调、写锁或 `RGP2`。
+- PureAural 的设置使用 `RGP2`。`DeviceControl` 在当次验证过的句柄上读取、预编码和提交一个 `Setting`。`SessionBinding` 由平台明确建立，只在当前宿主内存保留。必要时适配器可提供从读回取得的比较标记。例如 PureAural 会确认设备预设编号在预检、提交和读回时一致，编号不会进入主程序预设库或界面。读取、调节与板载写入使用独立 `v2` 文件。
 
 ### 能力域
 
@@ -53,7 +54,7 @@ enum Observation { Known(Value), Unknown(Reason), Unavailable(Reason) }
 | 域与能力 ID 示例 | 标准值 / 行为 | 声明时必须交代 |
 | --- | --- | --- |
 | `audio.output.volume`、`audio.output.mute`；`audio.mic.volume`、`audio.mic.mute` | 播放或采集端点的归一化音量（整数千分比），软件静音为布尔值。 | 端点方向、可读写项、量化精度；软件静音不是实体开关状态。 |
-| `audio.eq.preset`、`audio.eq.geq`、`audio.eq.peq` | 预设为有出处的枚举；GEQ 是频率 Hz 与增益（百分之一 dB）的频段；PEQ 另有滤波类型和定点 Q 值（千分之一）。 | 固定/可变中心频率、频段数、增益/频率/Q 的范围与步进；整条曲线或独立频段。支持一种 EQ 不代表支持另一种。 |
+| `audio.eq.preset`、`audio.eq.geq`、`audio.eq.peq` | 预设为主程序管理的曲线。GEQ 是频率与增益。现有 PEQ 类型包含十段峰值滤波、整数 Hz、百分之一 dB 与百分之一 Q，以及整数 dB 的全局增益。 | 固定/可变中心频率、频段数、增益/频率/Q 的范围与步进、滤波类型、整条曲线或独立频段。 |
 | `audio.drc` | 按证据描述启用、离散档位或可调参数；有阈值时注明单位及量程。 | 不凭空添加压缩比、阈值、档名。参数回读不能替代对目标应用的输入/输出测量。 |
 | `audio.mic.sidetone`、`audio.mic.agc`、`audio.mic.test` | 侧音只到本盒；AGC 描述启用或经验证的调节项；测试是主动开始/停止的命令，不是 Profile 属性。 | 测试须单独同意、限时、可停止，只返回电平等摘要，不保存原始音频；回听另行明确选择。不得绕过实体静音或误开其他麦克风。 |
 | `mouse.dpi.stage`、`mouse.dpi.active` | 按档设置 X/Y DPI（整数），活动档单列。 | 档数、档索引、各轴范围和步进、是否只能联动两轴。不能把分别设置的 X/Y 静默合并。 |
@@ -105,7 +106,7 @@ GPUI 对布尔值画开关，对 `choice` 的稳定枚举 ID 画选项，对定�
 
 ## 适配契约（Adapter Contract）
 
-下列是 `BundledPlugin` 的演进接口，不是 ABI。目前只有静态 `manifest` 和返回类型化观察的 `inspect`；后者不等于针对会话物理目标的 `read_state`。核心决定“是否做、对谁做、失败怎么办”，适配器决定“这个设备怎样表示它”。
+下列是 `BundledPlugin` 的演进接口。当前 `manifest` 与 `inspect` 支持静态发现及固定检查，`DeviceControl` 支持绑定后的设置读取和提交。核心决定是否做、对谁做、失败怎么办。适配器负责标准值与设备协议之间的转换。
 
 | 接口（概念签名） | 输入、输出与禁止事项 |
 | --- | --- |

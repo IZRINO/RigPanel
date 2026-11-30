@@ -1,19 +1,25 @@
 use super::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 #[derive(Default)]
 struct Fake {
     count: Cell<usize>,
+    pureaural_count: Cell<usize>,
     inspections: Cell<usize>,
+    pureaural_reply: RefCell<String>,
 }
 
 impl Backend for Fake {
     fn connected(&self) -> Result<Vec<usize>, PlatformError> {
-        Ok(vec![self.count.get()])
+        Ok(vec![self.count.get(), self.pureaural_count.get()])
     }
 
-    fn inspect(&self, _: BuiltinPlugin) -> Result<String, CapabilityError> {
+    fn inspect(&self, key: BuiltinPlugin) -> Result<String, CapabilityError> {
         self.inspections.set(self.inspections.get() + 1);
+        if key.get() == 2 {
+            return Ok(self.pureaural_reply.borrow().clone());
+        }
+        assert_eq!(key.get(), 1);
         inspect_wire::encode(
             &CATALOG[0].1,
             &inventory([Observation::Known(
@@ -28,6 +34,146 @@ impl Backend for Fake {
 }
 
 const ID: &str = "sony.inzone-h6-air";
+const PUREAURAL: &str = "nicehck.pureaural";
+const VERSION_REPLY: &str = concat!(
+    r#"{"version":1,"report":{"total":1,"observations":[{"capability":"device.firmware_version","#,
+    r#""selector":null,"result":{"known":{"firmware_version":"0.10"}}}]}}"#,
+);
+
+#[test]
+fn discovers_pureaural_without_reusing_the_h6_air_grant() {
+    let temp = tempfile::tempdir().unwrap();
+    let panel = Platform::new(temp.path().into(), Fake::default());
+    panel.backend.count.set(1);
+    panel.set_installed(ID, true).unwrap();
+    panel.backend.pureaural_count.set(2);
+    let dashboard = panel.refresh().unwrap();
+    let candidate = dashboard
+        .devices
+        .iter()
+        .find(|row| row.plugin_id == PUREAURAL)
+        .unwrap();
+    assert_eq!(candidate.connected_count, 2);
+    assert!(candidate.connected && !candidate.installed);
+    assert_eq!(
+        candidate.inspect_capability,
+        CapabilityId::DeviceFirmwareVersion
+    );
+    assert_eq!(
+        panel.inspect(PUREAURAL),
+        Err(CapabilityError::PermissionDenied)
+    );
+    assert_eq!(panel.backend.inspections.get(), 0);
+}
+
+#[test]
+fn pureaural_reads_firmware_only_until_its_authorization_is_revoked() {
+    let temp = tempfile::tempdir().unwrap();
+    let grants = temp.path().join("grants");
+    fs::create_dir(&grants).unwrap();
+    let panel = Platform::new(grants.clone(), Fake::default());
+    panel.backend.pureaural_count.set(1);
+    panel.backend.pureaural_reply.replace(VERSION_REPLY.into());
+    let plugin = rigpanel_nicehck_pureaural::PLUGIN;
+    let entry = (
+        BuiltinPlugin::new(2).unwrap(),
+        BundledPlugin::new(plugin.manifest, plugin.inspect_capability, || {
+            panic!("a denied worker must not invoke the adapter")
+        }),
+    );
+    let assert_denied = || {
+        assert_eq!(
+            panel.inspect(PUREAURAL),
+            Err(CapabilityError::PermissionDenied)
+        );
+        assert_eq!(
+            inspect_in_worker(&grants, &entry),
+            Err(CapabilityError::PermissionDenied)
+        );
+    };
+
+    fs::File::create(grants.join("sony.inzone-h6-air.v1.enabled")).unwrap();
+    assert_denied();
+    assert_eq!(panel.backend.inspections.get(), 0);
+    panel.set_installed(PUREAURAL, true).unwrap();
+    let report = panel.inspect(PUREAURAL).unwrap();
+    assert_eq!(report.total, 1);
+    let Observation::Known(value) = &report.observations[0].result else {
+        panic!("expected a typed firmware version");
+    };
+    assert_eq!(FirmwareVersion::try_from(value).unwrap().as_str(), "0.10");
+    panel.set_installed(PUREAURAL, false).unwrap();
+    assert_denied();
+    assert_eq!(panel.backend.inspections.get(), 1);
+}
+
+#[test]
+fn pureaural_inspection_rejects_malformed_versions_and_cross_capability_replies() {
+    let temp = tempfile::tempdir().unwrap();
+    let panel = Platform::new(temp.path().join("grants"), Fake::default());
+    panel.backend.pureaural_count.set(1);
+    panel.set_installed(PUREAURAL, true).unwrap();
+    for wire in [
+        VERSION_REPLY[..VERSION_REPLY.len() - 1].into(),
+        VERSION_REPLY.replace("\"0.10\"", "\"0..10\""),
+        VERSION_REPLY.replace("\"0.10\"", "0.10"),
+        VERSION_REPLY.replace("\"version\":1", "\"version\":2"),
+        VERSION_REPLY.replace("device.firmware_version", "audio.endpoint_inventory"),
+        VERSION_REPLY.replace("\"selector\":null", "\"selector\":{\"slot\":2}"),
+    ] {
+        panel.backend.pureaural_reply.replace(wire);
+        assert_eq!(
+            panel.inspect(PUREAURAL),
+            Err(CapabilityError::InvalidResponse)
+        );
+    }
+}
+
+#[test]
+fn version_files_cannot_extend_pureaural_consent_to_another_slot_or_scope() {
+    let temp = tempfile::tempdir().unwrap();
+    let grants = temp.path().join("grants");
+    fs::create_dir(&grants).unwrap();
+    for filename in [
+        "sony.inzone-h6-air.v1.enabled",
+        "nicehck.pureaural.v1.enabled",
+        "nicehck.pureaural.v2.enabled",
+    ] {
+        fs::File::create(grants.join(filename)).unwrap();
+    }
+    let panel = Platform::new(grants.clone(), Fake::default());
+    for (slot, plugin_id, grant_version) in
+        [(1, PUREAURAL, 1), (1, ID, 1), (2, ID, 1), (2, PUREAURAL, 2)]
+    {
+        let real = rigpanel_nicehck_pureaural::PLUGIN;
+        let entry = (
+            BuiltinPlugin::new(slot).unwrap(),
+            BundledPlugin::new(
+                CapabilityManifest {
+                    plugin_id,
+                    grant_version,
+                    ..real.manifest
+                },
+                CapabilityId::DeviceFirmwareVersion,
+                || panic!("an incompatible grant must not invoke the adapter"),
+            ),
+        );
+        assert_eq!(
+            panel.inspect_requested(
+                &entry,
+                entry.1.inspect_capability,
+                Operation::Read,
+                GrantClass::Inspect
+            ),
+            Err(CapabilityError::PermissionDenied)
+        );
+        assert_eq!(
+            inspect_in_worker(&grants, &entry),
+            Err(CapabilityError::PermissionDenied)
+        );
+    }
+    assert_eq!(panel.backend.inspections.get(), 0);
+}
 
 fn inventory(results: impl IntoIterator<Item = Observation>) -> Inspection {
     let observations: Vec<_> = results
@@ -125,48 +271,47 @@ fn changing_an_inspect_callback_to_a_different_declared_capability_does_not_expa
     let temp = tempfile::tempdir().unwrap();
     fs::File::create(temp.path().join("sony.inzone-h6-air.v1.enabled")).unwrap();
     assert_eq!(
-        authorize_v1(
-            temp.path(),
-            &plugin,
-            plugin.inspect_capability,
-            Operation::Read,
-            GrantClass::Inspect
-        ),
+        inspect_in_worker(temp.path(), &(BuiltinPlugin::new(1).unwrap(), plugin)),
         Err(CapabilityError::PermissionDenied)
     );
 }
 
 #[test]
-fn legacy_v1_file_never_dispatches_a_write_sampling_or_an_undeclared_read() {
+fn inspection_grants_never_dispatch_writes_sampling_or_another_devices_capability() {
     let temp = tempfile::tempdir().unwrap();
-    std::fs::File::create(temp.path().join("sony.inzone-h6-air.v1.enabled")).unwrap();
     let panel = Platform::new(temp.path().into(), Fake::default());
-    let entry = &CATALOG[0];
-    let cap = entry.1.inspect_capability;
-    for op in [Operation::Read, Operation::Write, Operation::Invoke] {
-        for class in [
-            GrantClass::Inspect,
-            GrantClass::Adjust,
-            GrantClass::Onboard,
-            GrantClass::SampleMic,
-        ] {
-            if (op, class) != (Operation::Read, GrantClass::Inspect) {
-                assert_eq!(
-                    panel.inspect_requested(entry, cap, op, class),
-                    Err(CapabilityError::PermissionDenied)
-                );
+    for (id, wrong_capability) in [
+        (ID, CapabilityId::DeviceFirmwareVersion),
+        (PUREAURAL, CapabilityId::AudioEndpointInventory),
+    ] {
+        fs::File::create(temp.path().join(format!("{id}.v1.enabled"))).unwrap();
+        let (_, entry) = lookup(id).unwrap();
+        let cap = entry.1.inspect_capability;
+        for op in [Operation::Read, Operation::Write, Operation::Invoke] {
+            for class in [
+                GrantClass::Inspect,
+                GrantClass::Adjust,
+                GrantClass::Onboard,
+                GrantClass::SampleMic,
+            ] {
+                if (op, class) != (Operation::Read, GrantClass::Inspect) {
+                    assert_eq!(
+                        panel.inspect_requested(entry, cap, op, class),
+                        Err(CapabilityError::PermissionDenied)
+                    );
+                }
             }
         }
+        assert_eq!(
+            panel.inspect_requested(
+                entry,
+                wrong_capability,
+                Operation::Read,
+                GrantClass::Inspect
+            ),
+            Err(CapabilityError::UnsupportedCapability)
+        );
     }
-    assert_eq!(
-        panel.inspect_requested(
-            entry,
-            CapabilityId::AudioOutputVolume,
-            Operation::Read,
-            GrantClass::Inspect
-        ),
-        Err(CapabilityError::UnsupportedCapability)
-    );
     assert_eq!(panel.backend.inspections.get(), 0);
     assert!(panel.inspect(ID).is_ok());
     assert_eq!(panel.backend.inspections.get(), 1);

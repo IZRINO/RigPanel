@@ -1,8 +1,10 @@
 # RigPanel
 
-RigPanel 是面向 Windows 11 的游戏外设控制平台，使用 Rust 和 [GPUI Kit](https://github.com/longbridge/gpui-kit)。第一期只做 **Sony INZONE H6 Air**。华硕天选磁轴键盘与 ATK 鼠标在后续范围内，当前不会为它们推荐未经验证的插件。
+RigPanel 是面向 Windows 11 的游戏外设控制平台，使用 Rust 和 GPUI Kit。当前开发目标为 **NICEHCK PureAural**。Sony INZONE H6 Air 开发暂停，华硕天选磁轴键盘与 ATK 鼠标仍在后续范围。[GPUI Kit](https://github.com/longbridge/gpui-kit) · [PureAural 开发记录](docs/pureaural-development.md)
 
-**当前是可运行的初始化版，不是 INZONE Hub 完整替代品。** 通过 USB Type-C 音频盒连接后，桌面启动会列出匹配的本地插件。扫描不安装；点击「安装插件」后才能「读取状态」，可随时移除。在已装索尼驱动的样机上，该检查列出了同一只音频盒下的 1 个播放和 1 个录音端点。仅插 3.5 mm 时不会猜测耳机型号。能枚举端点不代表能正常出声。
+连接 PureAural 后，点击「安装插件」，再打开「设备设置」。面板提供设备音量、输出增益、功放工作模式、数字滤波、麦克风增益、左右平衡、音乐与游戏预设，以及十段参数均衡器。点击「刷新官方预设」可获取 8 套原厂曲线。自定义曲线可在本机创建、改名、保存和删除。
+
+设备读取、标量调节和板载 EQ 分别授权，应用设置需主动点击。当前样机固件 `0.5` 已验收全部七项读取。设置写入、断电保留和基础音频连续性仍待硬件验收。H6 Air 随附 USB 音频盒仍可查询端点清单。
 
 ### 运行
 
@@ -12,28 +14,32 @@ RigPanel 是面向 Windows 11 的游戏外设控制平台，使用 Rust 和 [GPU
 cargo run --locked -p rigpanel-desktop
 ```
 
-也可使用相同后台的命令行工具。`scan` 不产生授权文件，下面后三条分别对应用户明确选择的安装、检查和移除：
+命令行可检查固件版本并读取全部设置：
 
 ```powershell
 cargo run --locked -p rigpanel-cli -- scan
-cargo run --locked -p rigpanel-cli -- install sony.inzone-h6-air
-cargo run --locked -p rigpanel-cli -- inspect sony.inzone-h6-air
-cargo run --locked -p rigpanel-cli -- remove sony.inzone-h6-air
+cargo run --locked -p rigpanel-cli -- install nicehck.pureaural
+cargo run --locked -p rigpanel-cli -- inspect nicehck.pureaural
+cargo run --locked -p rigpanel-cli -- grant-read nicehck.pureaural
+cargo run --locked -p rigpanel-cli -- settings nicehck.pureaural
+cargo run --locked -p rigpanel-cli -- remove nicehck.pureaural
 ```
 
-此版本的「安装」只为当前用户授权**随应用提供的插件**，不会下载可执行文件、安装系统驱动或改默认声卡。授权保存在 `%LOCALAPPDATA%\RigPanel\grants`。一次操作对应一个可回收的工作进程；没有常驻系统服务、音频转发、录音、上传或自动重启服务。
+「安装」为当前用户授权使用**随应用提供的插件**。授权保存在 `%LOCALAPPDATA%\RigPanel\grants`。设置引擎按阶段启动受监督的短命工作进程，基础音频由 Windows 和设备独立提供。
 
-### 第一期做到什么才算完成
+### H6 Air 原定一期验收（已暂停）
 
 目标是在**没有索尼软件、厂商驱动和 APO** 的 Windows 11 上，支持 H6 Air 的原厂预设 EQ、自定义 EQ、动态范围、麦克风控制，以及配置文件和应用联动。空间音频及个性化声场可选。当前测试机已有厂商音频栈，尚未验证干净系统上的能力，**不能承诺已解决全机断声**。
 
 | 从这里开始 | 内容 |
 | --- | --- |
-| [一期验收表](docs/phase-one.md) | 对照原厂功能区分已完成、待验证、未实现与可选项 |
-| [架构与职责分工](docs/architecture.md) | 主软件管理状态、授权和恢复；设备插件只声明能力并适配协议；区分只读现状与写入设计 |
+| [PureAural 开发记录](docs/pureaural-development.md) | 设置入口、代码分工及硬件验收 |
+| [PureAural 网页调研](docs/research/nicehck-pureaural.md) | 网页控件、完整预设配置出处与 HID 读写证据 |
+| [H6 Air 一期验收表](docs/phase-one.md) | 已暂停的一期验收标准与证据 |
+| [架构与职责分工](docs/architecture.md) | 主软件管理状态、授权和恢复策略，设备插件声明能力并适配协议 |
 | [插件开发说明](docs/plugin-development.md) | 标准能力、约束、双向翻译、接入步骤与测试夹具 |
-| [功能大纲与演进路线](docs/feature-roadmap.md) | 一期 #1–#6 的分工，后续 ATK 鼠标、华硕天选磁轴键盘的证据门槛 |
-| [测试与实机验收](docs/testing.md) | 本地命令、无索尼软件验证、断声与恢复场景 |
+| [功能大纲与演进路线](docs/feature-roadmap.md) | 当前 PureAural 顺序、原 H6 Air #1–#6、后续键鼠的证据门槛 |
+| [测试与实机验收](docs/testing.md) | 自动化、设置读写验收和原 H6 Air 实物验收 |
 | [H6 Air 证据](docs/research/h6-air.md) / [GPUI Kit 选型](docs/research/gpui.md) | 设备匹配依据、原厂能力、上游依赖和验证局限 |
 | [术语表](GLOSSARY.md) / [决策记录](docs/adr) / [Issues](https://github.com/IZRINO/RigPanel/issues) | 同一份项目范围与待办 |
 

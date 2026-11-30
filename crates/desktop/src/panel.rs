@@ -7,6 +7,9 @@ use gpui_kit::{prelude::*, *};
 use rigpanel_platform::{Dashboard, ModelRow};
 use rigpanel_presentation as text;
 
+mod controls;
+use controls::{BackToDevices, SettingsPanel};
+
 pub(crate) fn open() -> ExitCode {
     let failed = Rc::new(Cell::new(false));
     let failed_on_start = Rc::clone(&failed);
@@ -22,7 +25,7 @@ pub(crate) fn open() -> ExitCode {
                 }),
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(760.), px(504.)),
+                    size(px(860.), px(680.)),
                     cx,
                 ))),
                 window_min_size: Some(size(px(480.), px(360.))),
@@ -134,6 +137,8 @@ struct Panel {
     dashboard: Option<Dashboard>,
     busy: Option<&'static str>,
     notice: Option<Notice>,
+    settings: Option<Entity<SettingsPanel>>,
+    _settings_events: Option<Subscription>,
 }
 
 impl Panel {
@@ -142,6 +147,8 @@ impl Panel {
             dashboard: None,
             busy: None,
             notice: None,
+            settings: None,
+            _settings_events: None,
         };
         panel.begin(Command::Refresh, cx);
         panel
@@ -190,6 +197,7 @@ impl Panel {
         let busy = self.busy.is_some();
         let install_id = device.plugin_id.clone();
         let inspect_id = device.plugin_id.clone();
+        let settings_id = device.plugin_id.clone();
         let muted = cx.theme().muted_foreground;
         let install = Button::new(("install", index))
             .disabled(busy || (!connected && !installed))
@@ -300,14 +308,45 @@ impl Panel {
                                         })),
                                 )
                             })
+                            .when(installed && device.controls_available, |actions| {
+                                actions.child(
+                                    Button::new(("device-settings", index))
+                                        .primary()
+                                        .label("设备设置")
+                                        .disabled(busy)
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            view.open_settings(&settings_id, window, cx);
+                                        })),
+                                )
+                            })
                             .child(install),
                     ),
             )
+    }
+
+    fn open_settings(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(device) = self
+            .dashboard
+            .as_ref()
+            .and_then(|dashboard| dashboard.devices.iter().find(|row| row.plugin_id == id))
+        else {
+            return;
+        };
+        let settings = cx.new(|cx| SettingsPanel::new(device, window, cx));
+        self._settings_events = Some(cx.subscribe(&settings, |view, _, _: &BackToDevices, cx| {
+            view.settings = None;
+            view.begin(Command::Refresh, cx);
+        }));
+        self.settings = Some(settings);
+        cx.notify();
     }
 }
 
 impl Render for Panel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(settings) = &self.settings {
+            return settings.clone().into_any_element();
+        }
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
         let mut list = div()
@@ -432,9 +471,8 @@ impl Render for Panel {
                     .py_3()
                     .text_sm()
                     .text_color(muted)
-                    .child(Label::new(
-                        "当前插件仅可读取设备信息，不更改系统驱动或音频设置。",
-                    )),
+                    .child(Label::new("在设备设置中管理调节权限。")),
             )
+            .into_any_element()
     }
 }
