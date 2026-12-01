@@ -626,7 +626,8 @@ fn handle(
         Request::Read { target, capability } => {
             write_scope(entry, profile, capability)?;
             let mut device = open(profile, Some(target))?;
-            readback(entry, capability, &mut *device, |device, value| {
+            let value = device.read(capability)?;
+            readback(entry, capability, &mut *device, value, |device, value| {
                 device.prepare_write(value)
             })
             .map(Reply::Read)
@@ -660,7 +661,8 @@ fn read_all(
     let mut readings = Vec::with_capacity(profile.scopes.len());
     for &(capability, _) in profile.scopes {
         let reply = write_scope(entry, profile, capability).and_then(|_| {
-            readback(entry, capability, device, |device, value| {
+            let value = device.read_in_batch(capability)?;
+            readback(entry, capability, device, value, |device, value| {
                 device.check_write_encoding(value)
             })
         });
@@ -702,9 +704,9 @@ fn readback(
     entry: &CatalogEntry,
     capability: CapabilityId,
     device: &mut dyn DeviceControl,
+    value: Setting,
     check_encoding: impl FnOnce(&mut dyn DeviceControl, &Setting) -> Result<(), CapabilityError>,
 ) -> Result<Readback, CapabilityError> {
-    let value = device.read(capability)?;
     validate_setting(entry, capability, &value)?;
     let context = device.read_context(capability);
     let writable = check_encoding(device, &value).is_ok();
@@ -735,7 +737,7 @@ fn commit(
     authorize_write()?;
     if device.write(desired).is_ok()
         && device
-            .read(capability)
+            .read_after_write(capability)
             .as_ref()
             .is_ok_and(|value| value == desired)
         && device.read_context(capability) == context

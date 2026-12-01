@@ -136,6 +136,21 @@ impl DeviceControl for PureAuralControl {
         Ok(setting)
     }
 
+    fn read_in_batch(&mut self, capability: CapabilityId) -> Result<Setting, CapabilityError> {
+        if capability == CapabilityId::AudioPeq {
+            return self.read(capability);
+        }
+        confirm_scalar_read(|| self.read(capability))
+    }
+
+    fn read_after_write(&mut self, capability: CapabilityId) -> Result<Setting, CapabilityError> {
+        // A mode change can drop the first query even when the write took effect.
+        if capability == CapabilityId::AudioAmplifierMode {
+            return confirm_scalar_read(|| self.read(capability));
+        }
+        self.read(capability)
+    }
+
     fn check_write_encoding(&self, setting: &Setting) -> Result<(), CapabilityError> {
         self.encode_setting(setting).map(drop)
     }
@@ -276,6 +291,23 @@ fn confirm_peq_snapshot<T: Eq>(
     Ok(snapshot)
 }
 
+fn confirm_scalar_read(
+    mut read: impl FnMut() -> Result<Setting, CapabilityError>,
+) -> Result<Setting, CapabilityError> {
+    match read() {
+        Err(CapabilityError::TimedOut) => {
+            let snapshot = read()?;
+            // TTGK has no transaction ID. Confirm the whole value (both
+            // channels for balance) without reissuing any failed query.
+            if read()? != snapshot {
+                return Err(CapabilityError::ReadbackMismatch);
+            }
+            Ok(snapshot)
+        }
+        result => result,
+    }
+}
+
 fn decode_output_gain(value: u8) -> Result<OutputGain, CapabilityError> {
     match value {
         0 => Ok(OutputGain::Low),
@@ -320,6 +352,62 @@ fn hid_error(error: HidQueryError) -> CapabilityError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scalar_batch_read_accepts_a_timed_out_mic_only_after_two_matching_reads() {
+        let value = Setting::MicGain(0);
+        let mut reads = [
+            Err(CapabilityError::TimedOut),
+            Ok(value.clone()),
+            Ok(value.clone()),
+        ]
+        .into_iter();
+        assert_eq!(
+            confirm_scalar_read(|| reads.next().expect("at most three reads")),
+            Ok(value)
+        );
+        assert_eq!(reads.next(), None);
+    }
+
+    #[test]
+    fn scalar_batch_read_rejects_an_unconfirmed_or_disconnected_device() {
+        for (reads, expected) in [
+            (
+                vec![
+                    Err(CapabilityError::TimedOut),
+                    Ok(Setting::ChannelBalance(-1)),
+                    Ok(Setting::ChannelBalance(1)),
+                ],
+                CapabilityError::ReadbackMismatch,
+            ),
+            (
+                vec![
+                    Err(CapabilityError::TimedOut),
+                    Err(CapabilityError::TimedOut),
+                ],
+                CapabilityError::TimedOut,
+            ),
+            (
+                vec![
+                    Err(CapabilityError::TimedOut),
+                    Ok(Setting::ChannelBalance(0)),
+                    Err(CapabilityError::TimedOut),
+                ],
+                CapabilityError::TimedOut,
+            ),
+            (
+                vec![Err(CapabilityError::TargetInvalid)],
+                CapabilityError::TargetInvalid,
+            ),
+        ] {
+            let mut reads = reads.into_iter();
+            assert_eq!(
+                confirm_scalar_read(|| reads.next().expect("only the prescribed reads")),
+                Err(expected)
+            );
+            assert_eq!(reads.next(), None);
+        }
+    }
 
     #[test]
     fn one_peq_timeout_budget_covers_every_query_and_only_timeouts() {

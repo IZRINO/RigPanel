@@ -179,10 +179,19 @@ impl Setting {
 }
 
 /// One already identified device connection in a supervised worker. No
-/// authorization, settings storage, retry or rollback lives in the adapter.
+/// authorization, settings storage, write retry or rollback lives in the adapter.
 pub trait DeviceControl {
     fn binding(&self) -> [u64; 8];
     fn read(&mut self, capability: CapabilityId) -> Result<Setting, CapabilityError>;
+    /// Read for a read-only batch. Any protocol-level confirmation must stay
+    /// within the same connection and deadline, and must not send a write.
+    fn read_in_batch(&mut self, capability: CapabilityId) -> Result<Setting, CapabilityError> {
+        self.read(capability)
+    }
+    /// Read back a successfully sent setting; never replay the write.
+    fn read_after_write(&mut self, capability: CapabilityId) -> Result<Setting, CapabilityError> {
+        self.read(capability)
+    }
     /// Optional context from the last successful read that must be unchanged
     /// for a write, even if the canonical setting compares equal.
     fn read_context(&self, _capability: CapabilityId) -> Option<u64> {

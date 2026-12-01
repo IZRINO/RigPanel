@@ -47,6 +47,7 @@ struct ReadScenario {
     firmware_error: Option<CapabilityError>,
     firmware_version: Option<&'static str>,
     read_error: Option<(CapabilityId, CapabilityError)>,
+    batch_read_can_recover: bool,
     unsafe_encoding: Option<CapabilityId>,
 }
 
@@ -73,6 +74,15 @@ impl DeviceControl for ReadDevice {
             return Err(error);
         }
         Ok(reading(capability))
+    }
+
+    fn read_in_batch(&mut self, capability: CapabilityId) -> Result<Setting, CapabilityError> {
+        match self.read(capability) {
+            Err(CapabilityError::TimedOut) if self.scenario.batch_read_can_recover => {
+                Ok(reading(capability))
+            }
+            result => result,
+        }
     }
 
     fn read_context(&self, _: CapabilityId) -> Option<u64> {
@@ -158,6 +168,23 @@ fn opening_device_settings_uses_one_worker_and_one_verified_session() {
         controls.readings,
         CAPABILITIES.map(|capability| (capability, Ok(reading(capability))))
     );
+}
+
+#[test]
+fn read_all_uses_device_read_only_recovery() {
+    let capability = CapabilityId::AudioMicGain;
+    let (controls, trace) = read_with_fake_device(ReadScenario {
+        read_error: Some((capability, CapabilityError::TimedOut)),
+        batch_read_can_recover: true,
+        ..ReadScenario::default()
+    });
+    let controls = controls.unwrap();
+    assert!(
+        controls
+            .readings
+            .contains(&(capability, Ok(Setting::MicGain(-12))))
+    );
+    assert_eq!((trace.workers, trace.opens), (1, 1));
 }
 
 #[test]
@@ -398,6 +425,55 @@ fn failed_write_with_desired_readback_does_not_authorize_restoring() {
     );
     assert_eq!(device.writes, 1);
     assert_eq!(device.actual, desired);
+}
+
+#[test]
+fn commit_can_confirm_a_settling_amplifier_without_replaying_the_write() {
+    struct SettlingAmplifier {
+        actual: Setting,
+        writes: usize,
+    }
+
+    impl DeviceControl for SettlingAmplifier {
+        fn binding(&self) -> [u64; 8] {
+            TARGET
+        }
+
+        fn read(&mut self, _: CapabilityId) -> Result<Setting, CapabilityError> {
+            if self.writes == 0 {
+                Ok(self.actual.clone())
+            } else {
+                Err(CapabilityError::TimedOut)
+            }
+        }
+
+        fn read_after_write(
+            &mut self,
+            capability: CapabilityId,
+        ) -> Result<Setting, CapabilityError> {
+            assert_eq!(capability, CapabilityId::AudioAmplifierMode);
+            assert_eq!(self.writes, 1);
+            Ok(self.actual.clone())
+        }
+
+        fn write(&mut self, setting: &Setting) -> Result<(), CapabilityError> {
+            self.writes += 1;
+            self.actual = setting.clone();
+            Ok(())
+        }
+    }
+
+    let before = Setting::AmplifierMode(AmplifierMode::ClassAb);
+    let desired = Setting::AmplifierMode(AmplifierMode::ClassH);
+    let mut device = SettlingAmplifier {
+        actual: before.clone(),
+        writes: 0,
+    };
+    assert_eq!(
+        commit(&mut device, &before, &desired, None, || Ok(())),
+        Ok(ApplyResult::Applied)
+    );
+    assert_eq!(device.writes, 1);
 }
 
 #[test]
