@@ -1,0 +1,98 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-01T16:08:38+08:00",
+  "title": "Design System: RigPanel",
+  "extensions": {
+    "breakpoints": [
+      { "name": "window-minimum", "value": "520px" },
+      { "name": "device-grid-two-columns", "value": "640px" },
+      { "name": "device-grid-three-columns", "value": "1040px" },
+      { "name": "equalizer-two-panes", "value": "1120px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "写入设备",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "主提交按钮的填充色来自原生主题的对比度调整。",
+      "html": "<button class='ds-primary' type='button'>写入设备</button>",
+      "css": ".ds-primary { box-sizing:border-box; height:32px; padding:0 12px; border:1px solid transparent; border-radius:6px; background:#2c72e0; color:#fff; font:500 13px 'Segoe UI Variable Text','Microsoft YaHei UI','Segoe UI',sans-serif; cursor:pointer; }\n.ds-primary:hover { background:#3c75cc; }\n.ds-primary:active { background:#2c72e0; }\n.ds-primary:focus-visible { outline:2px solid #2f7cf6; outline-offset:2px; }"
+    },
+    {
+      "name": "重新读取",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "html": "<button class='ds-secondary' type='button'><svg aria-hidden='true' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'><path d='M20 7v5h-5M4 17v-5h5'/><path d='M5.8 8a7 7 0 0 1 11.6-1.7L20 12M4 12l2.6 5.7A7 7 0 0 0 18.2 16'/></svg>重新读取</button>",
+      "css": ".ds-secondary { box-sizing:border-box; display:inline-flex; align-items:center; gap:8px; height:32px; padding:0 12px; border:1px solid #2b303a; border-radius:6px; background:#20242b; color:#eef1f5; font:500 13px 'Segoe UI Variable Text','Microsoft YaHei UI','Segoe UI',sans-serif; cursor:pointer; }\n.ds-secondary:hover { background:#262b33; border-color:#3b4250; }\n.ds-secondary:active { background:#192840; }\n.ds-secondary:focus-visible { outline:2px solid #2f7cf6; outline-offset:2px; }\n@media (prefers-color-scheme:light) { .ds-secondary { background:#f8f9fb; border-color:#dde1e8; color:#14171c; } .ds-secondary:hover { background:#eceff3; border-color:#c4cbd6; } .ds-secondary:active { background:#e8f1fe; } }"
+    },
+    {
+      "name": "频率输入",
+      "kind": "input",
+      "html": "<label class='ds-field'>频率 (Hz)<input type='text' inputmode='numeric' value='1000'></label>",
+      "css": ".ds-field { display:inline-flex; align-items:center; gap:12px; color:#eef1f5; font:400 13px 'Segoe UI Variable Text','Microsoft YaHei UI','Segoe UI',sans-serif; }\n.ds-field input { box-sizing:border-box; width:80px; height:24px; padding:0 8px; border:1px solid #3b4250; border-radius:6px; background:#20242b; color:inherit; caret-color:#2f7cf6; text-align:center; font:500 12px 'Cascadia Mono',Consolas,monospace; font-variant-numeric:tabular-nums; }\n.ds-field input:focus-visible { outline:2px solid #2f7cf6; outline-offset:2px; }\n.ds-field input::selection { background:#192840; }\n@media (prefers-color-scheme:light) { .ds-field { color:#14171c; } .ds-field input { border-color:#c4cbd6; background:#f8f9fb; } .ds-field input::selection { background:#e8f1fe; } }"
+    },
+    {
+      "name": "详情页导航",
+      "kind": "nav",
+      "html": "<nav class='ds-nav' aria-label='设备设置'><button type='button'>常规设置</button><button type='button' aria-current='page'>均衡器</button><button type='button'>权限与安全</button></nav>",
+      "css": ".ds-nav { display:flex; flex-wrap:wrap; gap:8px; padding:0 0 8px; border-bottom:1px solid #2b303a; }\n.ds-nav button { box-sizing:border-box; height:32px; padding:0 12px; border:1px solid transparent; border-radius:6px; background:transparent; color:#eef1f5; font:500 13px 'Segoe UI Variable Text','Microsoft YaHei UI','Segoe UI',sans-serif; cursor:pointer; }\n.ds-nav button:hover { background:#262b33; }\n.ds-nav button:focus-visible { outline:2px solid #2f7cf6; outline-offset:2px; }\n.ds-nav button[aria-current] { background:#192840; border-color:#2f7cf6; }\n@media (prefers-color-scheme:light) { .ds-nav { border-color:#dde1e8; } .ds-nav button { color:#14171c; } .ds-nav button:hover { background:#eceff3; } .ds-nav button[aria-current] { background:#e8f1fe; } }"
+    },
+    {
+      "name": "连接方式与固件",
+      "kind": "custom",
+      "refersTo": "status-pill",
+      "html": "<div class='ds-status'><span>USB-C</span><span aria-hidden='true'>·</span><span>固件 <data value='0.5'>0.5</data></span><span aria-hidden='true'>·</span><span class='ds-online'>已连接</span></div>",
+      "css": ".ds-status { display:inline-flex; align-items:center; flex-wrap:wrap; gap:6px; padding:2px 6px; border-radius:4px; background:#20242b; color:#9aa3b2; font:400 12px 'Segoe UI Variable Text','Microsoft YaHei UI','Segoe UI',sans-serif; }\n.ds-status data { font:500 12px 'Cascadia Mono',Consolas,monospace; font-variant-numeric:tabular-nums; }\n.ds-online { display:inline-flex; gap:4px; align-items:center; }\n.ds-online::before { content:''; width:6px; height:6px; border-radius:999px; background:#22b573; }\n@media (prefers-color-scheme:light) { .ds-status { background:#f8f9fb; color:#555e6e; } }"
+    },
+    {
+      "name": "设备卡片",
+      "kind": "card",
+      "refersTo": "device-card",
+      "description": "未读取工况时的有线耳放卡片。示例名称来自合成烟测。",
+      "html": "<button type='button' class='ds-device'><span class='ds-device-header'><strong>测试耳放</strong><span class='ds-device-link'>USB-C</span><span class='ds-device-online'>已连接</span></span><span class='ds-device-stage'><svg aria-hidden='true' width='192' height='96' viewBox='0 0 192 96' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'><path d='M56 31h91l13 11v17l-13 12H56l-9-9V40z'/><path d='M58 37h86l8 6M58 65h86l8-7M140 31v40'/><path d='M47 42H29a7 7 0 0 0 0 14h18M29 47h13m-13 4h13'/><path d='M67 45h46m-46 6h37m-37 6h46'/><path d='M160 42h5a5 5 0 0 1 5 5v7a5 5 0 0 1-5 5h-5'/><circle cx='150' cy='50.5' r='4.25'/></svg></span><span class='ds-device-footer'>点击卡片打开设置</span></button>",
+      "css": ".ds-device { box-sizing:border-box; display:grid; grid-template-rows:auto 112px 1fr; gap:12px; width:min(100%,340px); height:256px; padding:16px; border:1px solid #2b303a; border-radius:12px; background:#181b20; color:#eef1f5; text-align:left; font:400 13px 'Segoe UI Variable Text','Microsoft YaHei UI','Segoe UI',sans-serif; cursor:pointer; }\n.ds-device:hover { background:#262b33; border-color:#3b4250; }\n.ds-device:focus-visible { outline:2px solid #2f7cf6; outline-offset:2px; }\n.ds-device-header { display:flex; align-items:center; gap:6px; min-width:0; }\n.ds-device-header strong { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:14px; font-weight:600; }\n.ds-device-link { padding:2px 6px; border-radius:4px; background:#20242b; color:#9aa3b2; font-size:12px; white-space:nowrap; }\n.ds-device-online { margin-left:auto; display:flex; align-items:center; gap:4px; color:#9aa3b2; font-size:12px; white-space:nowrap; }\n.ds-device-online::before { content:''; width:6px; height:6px; border-radius:999px; background:#22b573; }\n.ds-device-stage { display:grid; place-items:center; color:#9aa3b2; }\n.ds-device-footer { display:flex; align-items:center; border-top:1px solid #2b303a; color:#9aa3b2; }\n@media (prefers-color-scheme:light) { .ds-device { background:#fff; border-color:#dde1e8; color:#14171c; } .ds-device:hover { background:#eceff3; border-color:#c4cbd6; } .ds-device-link { background:#f8f9fb; color:#555e6e; } .ds-device-online,.ds-device-stage,.ds-device-footer { color:#555e6e; } .ds-device-footer { border-color:#dde1e8; } }"
+    },
+    {
+      "name": "频响预览图",
+      "kind": "custom",
+      "description": "合成曲线展示草稿、设备当前曲线和参考线的区别，以及选中频段的双环。",
+      "html": "<figure class='ds-response'><figcaption><span class='ds-draft'>草稿曲线</span><span>设备当前曲线</span><span class='ds-guide'>平直参考线</span></figcaption><div class='ds-response-main'><div class='ds-response-y'><span>12.0 dB</span><span>0.0 dB</span><span>−12.0 dB</span></div><div class='ds-response-plot'><svg role='img' aria-label='合成频响曲线，已选中第四频段' viewBox='0 0 360 200' preserveAspectRatio='none'><path class='ds-response-grid' d='M0 0H360M0 50H360M0 150H360M0 200H360M0 0V200M84 0V200M204 0V200M324 0V200M360 0V200'/><path class='ds-response-reference' d='M0 100H360'/><path class='ds-response-current' d='M0 113Q75 114 102 129T205 119Q235 106 266 110T360 113'/><path class='ds-response-draft' d='M0 98Q18 98 24 96T58 90Q78 90 94 83T130 59Q143 49 166 85T203 110Q230 122 239 109T275 84Q298 82 310 92T348 99L360 99'/><path class='ds-response-nodes' d='M24 96h.1M58 90h.1M94 83h.1M166 85h.1M203 110h.1M239 109h.1M275 84h.1M310 92h.1M348 99h.1'/><circle class='ds-response-selection' cx='130' cy='59' r='7'/><circle class='ds-response-selection' cx='130' cy='59' r='4'/></svg><div class='ds-response-x'><span>20</span><span>100</span><span>1k</span><span>10k</span><span>20k Hz</span></div></div></div></figure>",
+      "css": ".ds-response { --ds-axis:#9aa3b2; --ds-grid:#2b303a; --ds-canvas:#111316; box-sizing:border-box; width:min(100%,540px); margin:0; padding:12px; border:1px solid var(--ds-grid); border-radius:12px; background:var(--ds-canvas); color:#eef1f5; }\n.ds-response figcaption { display:flex; flex-wrap:wrap; gap:4px 16px; margin-bottom:12px; font:400 12px 'Segoe UI Variable Text','Microsoft YaHei UI','Segoe UI',sans-serif; }\n.ds-response figcaption span { display:inline-flex; gap:4px; align-items:center; }\n.ds-response figcaption span::before { content:''; width:18px; border-top:1.5px solid var(--ds-axis); }\n.ds-response figcaption .ds-draft::before { border-top:2px solid #2f7cf6; }\n.ds-response figcaption .ds-guide::before { border-top:1px dashed var(--ds-axis); }\n.ds-response-main { display:grid; grid-template-columns:80px minmax(0,1fr); color:var(--ds-axis); font:500 12px 'Cascadia Mono',Consolas,monospace; font-variant-numeric:tabular-nums; }\n.ds-response-y { display:flex; flex-direction:column; justify-content:space-between; height:214px; padding-top:3px; text-align:right; }\n.ds-response-plot { min-width:0; padding:10px 10px 0; }\n.ds-response-plot svg { display:block; width:100%; height:200px; overflow:visible; }\n.ds-response-plot svg path,.ds-response-plot svg circle { vector-effect:non-scaling-stroke; }\n.ds-response-grid { fill:none; stroke:var(--ds-grid); stroke-width:1px; }\n.ds-response-reference { fill:none; stroke:var(--ds-axis); stroke-width:1px; stroke-dasharray:5 4; opacity:.7; }\n.ds-response-current { fill:none; stroke:var(--ds-axis); stroke-width:1.5px; }\n.ds-response-draft { fill:none; stroke:#2f7cf6; stroke-width:2px; }\n.ds-response-nodes { fill:none; stroke:#2f7cf6; stroke-width:5px; stroke-linecap:round; }\n.ds-response-selection { fill:var(--ds-canvas); stroke:#2f7cf6; stroke-width:1.5px; }\n.ds-response-x { display:flex; justify-content:space-between; gap:4px; margin-top:10px; white-space:nowrap; }\n@media (prefers-color-scheme:light) { .ds-response { --ds-canvas:#f4f5f7; --ds-grid:#dde1e8; --ds-axis:#555e6e; color:#14171c; } }\n@media (max-width:360px) { .ds-response-x span:nth-child(4) { display:none; } }"
+    }
+  ],
+  "narrative": {
+    "northStar": "Anodized Desk Rig",
+    "overview": "RigPanel 是面向 Windows 11 桌面玩家的硬件控制面（Operate 模式）。界面服务于「一眼确认外设状态 → 最少点击完成调节 → 明确知道是否已写入设备」的真实使用场景。\n\n设计语言从阳极氧化铝合金与专业音频/外设仪表汲取克制、精准与材质层次：",
+    "keyCharacteristics": [
+      "暗色优先，完整适配 Windows 11 系统浅色。炭灰底色契合玩家桌面低照度环境；跟随系统外观自动切换高对比浅色。",
+      "硬件是主角，界面退居二线。主页卡片中央展示真实去背渲染图或精确几何线稿简图，底部只呈现与设备类型匹配的真实工况。",
+      "拒绝“电竞光污染”与“AI 默认灰屏”。不用霓虹发光边框、玻璃拟态、无意义的眉标（Eyebrow）或装饰性渐变。颜色只承担明确的状态或选中语义。",
+      "签名视觉。等宽数字读数（Tabular Numerals）、统一描边（1.5px）的几何硬件简图和实时频响曲线预览图。"
+    ],
+    "rules": [
+      {
+        "name": "Mono Means Measurement",
+        "body": "Cascadia Mono / Consolas 与等宽数字仅用于音量百分比、增益 dB、频率 Hz、Q 值、DPI、回报率、电池百分比和固件版本号，避免拖动滑块时读数左右抖动。普通说明不使用等宽字体。",
+        "section": "typography"
+      },
+      {
+        "name": "Declare Elevation Once",
+        "body": "GPUI 原生界面采用 Tonal Surface + 1px Hairline Border，不在描边下再叠宽泛的弥散阴影。",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do 按真实硬件类别及供电形态选择底部工况。",
+      "Do 给数字读数使用等宽数字，确保滑动与切换时不抖动。",
+      "Do 隐藏未连接、未授权或不支持读取的指标，或显示未读取提示。",
+      "Do 所有矢量硬件简图保持统一的几何精度与 1.5px 描边。"
+    ],
+    "donts": [
+      "Don't 在有线设备卡片上加电池图标或「无电池/N/A」占位。",
+      "Don't 使用霓虹发光、渐变文字、玻璃模糊或卡片套卡片。",
+      "Don't 在界面暴露「本地插件」「工作进程」「设备读回」「能力声明」等实现术语。",
+      "Don't 在卡片标题上方堆全大写眉标或装饰性编号（01 / 02）。"
+    ]
+  }
+}

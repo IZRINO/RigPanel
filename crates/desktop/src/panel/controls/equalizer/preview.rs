@@ -1,7 +1,9 @@
+use std::{cell::Cell, rc::Rc};
+
 use gpui_kit::{
     component::{
-        ActiveTheme, Selectable, Sizable,
-        button::*,
+        Selectable, Sizable,
+        button::ButtonVariants,
         input::{InputState, NumberInput},
         label::Label,
     },
@@ -10,7 +12,9 @@ use gpui_kit::{
 };
 use rigpanel_platform::EqCurve;
 
-use super::{Field, SettingsPanel, decimal_units};
+use crate::theme::{BODY, CAPTION, Palette, RADIUS_CARD, RADIUS_MD, SECTION_TITLE, mono_font};
+
+use super::{Field, SettingsPanel, decimal_units, eq_button};
 
 pub(super) struct Preview {
     frequency: Entity<InputState>,
@@ -41,12 +45,18 @@ impl Preview {
     }
 
     fn controls(&self, anchor_valid: bool, cx: &mut Context<SettingsPanel>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
+        let Palette {
+            muted,
+            raised,
+            border,
+            danger,
+            ..
+        } = Palette::new(cx);
         div()
             .border_1()
             .border_color(border)
-            .rounded(cx.theme().radius)
+            .rounded(RADIUS_MD)
+            .bg(raised)
             .px_3()
             .py_2()
             .flex()
@@ -63,12 +73,13 @@ impl Preview {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(Label::new("参考频率 (Hz)").text_sm())
+                            .child(Label::new("参考频率 (Hz)").text_size(BODY))
                             .child(
-                                div().w_20().child(
+                                div().w(px(80.)).child(
                                     NumberInput::new(&self.frequency)
                                         .small()
                                         .stepper(false)
+                                        .font(mono_font(cx))
                                         .accessibility_label("标准化参考频率，赫兹"),
                                 ),
                             ),
@@ -78,19 +89,19 @@ impl Preview {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(Label::new("参考频响 (dB)").text_sm())
+                            .child(Label::new("参考频响 (dB)").text_size(BODY))
                             .child(
-                                div().w_20().child(
+                                div().w(px(80.)).child(
                                     NumberInput::new(&self.response)
                                         .small()
                                         .stepper(false)
+                                        .font(mono_font(cx))
                                         .accessibility_label("标准化参考频响，分贝"),
                                 ),
                             ),
                     )
                     .child(
-                        Button::new("reset-normalization")
-                            .small()
+                        eq_button("reset-normalization")
                             .ghost()
                             .label("恢复参考值")
                             .on_click(cx.listener(|view, _, window, cx| {
@@ -106,17 +117,24 @@ impl Preview {
                     ),
             )
             .child(
-                Label::new("各条曲线分别上下平移，使它们在参考频率与平直参考线对齐。仅影响预览。")
-                    .text_xs()
+                Label::new("参考值仅影响预览，不会修改草稿或设备。")
+                    .text_size(CAPTION)
                     .text_color(muted),
             )
             .when(!anchor_valid, |d| {
                 d.child(
-                    Label::new(
-                        "暂未标准化。参考频率须为 20–20 000 Hz，参考频响须为 −120 至 120 dB。",
-                    )
-                    .text_xs()
-                    .text_color(cx.theme().danger),
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(div().size(px(5.)).rounded_full().bg(danger))
+                        .child(Label::new("未标准化，请将参考值设在").text_size(CAPTION))
+                        .child(
+                            Label::new("20–20 000 Hz · −120–120 dB")
+                                .font(mono_font(cx))
+                                .text_size(CAPTION),
+                        ),
                 )
             })
     }
@@ -139,7 +157,7 @@ impl SettingsPanel {
             .or(self.eq_sample_rate_hz)
             .filter(|rate| *rate > 40_000);
         let rate = sample_rate.unwrap_or(48_000);
-        let muted = cx.theme().muted_foreground;
+        let muted = Palette::new(cx).muted;
         div()
             .flex()
             .flex_col()
@@ -156,23 +174,36 @@ impl SettingsPanel {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(Label::new("频响预览").font_weight(FontWeight::SEMIBOLD))
                             .child(
-                                Label::new(format!(
-                                    "采样率 {rate} Hz{} · 理论频响",
-                                    if sample_rate.is_some() {
-                                        ""
-                                    } else {
-                                        "（预览）"
-                                    }
-                                ))
-                                .text_xs()
-                                .text_color(muted),
+                                Label::new("频响预览")
+                                    .text_size(SECTION_TITLE)
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Label::new(if sample_rate.is_some() {
+                                            "计算采样率"
+                                        } else {
+                                            "预览采样率"
+                                        })
+                                        .text_size(CAPTION)
+                                        .text_color(muted),
+                                    )
+                                    .child(
+                                        Label::new(format!("{rate} Hz"))
+                                            .font(mono_font(cx))
+                                            .text_size(CAPTION)
+                                            .text_color(muted),
+                                    ),
                             ),
                     )
                     .child(
-                        Button::new("eq-normalization")
-                            .small()
+                        eq_button("eq-normalization")
                             .ghost()
                             .label("标准化")
                             .selected(has_preview)
@@ -190,7 +221,7 @@ impl SettingsPanel {
             .when(draft.is_none(), |d| {
                 d.child(
                     Label::new("修正草稿数值后可查看整条草稿曲线。")
-                        .text_sm()
+                        .text_size(BODY)
                         .text_color(muted),
                 )
             })
@@ -285,12 +316,23 @@ fn plot_position(bounds: Bounds<Pixels>, x: f32, y: f32) -> Point<Pixels> {
     bounds.origin + point(bounds.size.width * x, bounds.size.height * y)
 }
 
-fn centered_marker(bounds: Bounds<Pixels>, x: f32, y: f32, diameter: Pixels) -> Bounds<Pixels> {
+fn centered_marker(center: Point<Pixels>, diameter: Pixels) -> Bounds<Pixels> {
     let half = diameter * 0.5;
-    Bounds::new(
-        plot_position(bounds, x, y) - point(half, half),
-        size(diameter, diameter),
-    )
+    Bounds::new(center - point(half, half), size(diameter, diameter))
+}
+
+fn hit_band(nodes: &[Point<Pixels>], click: Point<Pixels>) -> Option<usize> {
+    const HIT_RADIUS: f32 = 10.;
+    nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &node)| {
+            let offset = click - node;
+            let squared = f32::from(offset.x).powi(2) + f32::from(offset.y).powi(2);
+            (squared <= HIT_RADIUS * HIT_RADIUS).then_some((index, squared))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(index, _)| index)
 }
 
 fn legend_entry(id: &'static str, label: &'static str, key: impl IntoElement) -> impl IntoElement {
@@ -299,8 +341,12 @@ fn legend_entry(id: &'static str, label: &'static str, key: impl IntoElement) ->
         .items_center()
         .gap_1()
         .child(key)
-        .child(Label::new(label).id(id).text_xs())
+        .child(Label::new(label).id(id).text_size(CAPTION))
 }
+
+const PLOT_HEIGHT: Pixels = px(200.);
+const PLOT_INSET: Pixels = px(10.);
+const AXIS_WIDTH: Pixels = px(80.);
 
 fn graph(
     draft: Option<&EqCurve>,
@@ -308,15 +354,14 @@ fn graph(
     rate: u32,
     anchor: Option<(f64, f64)>,
     selected_band: Option<usize>,
-    cx: &App,
+    cx: &mut Context<SettingsPanel>,
 ) -> impl IntoElement {
-    const HEIGHT: Pixels = px(200.);
     const TICKS: [(f64, &str); 5] = [
         (20., "20"),
         (100., "100"),
         (1_000., "1k"),
         (10_000., "10k"),
-        (20_000., "20k Hz"),
+        (20_000., "20k"),
     ];
     let selected = selected_band.and_then(|index| {
         draft
@@ -326,15 +371,37 @@ fn graph(
     let plot = Plot::sample(draft, current, rate, anchor);
     let axis_y = plot.axis_labels();
     let anchor_x = anchor.map(|(frequency, _)| log_position(frequency));
-    let border = cx.theme().border;
-    let neutral = cx.theme().muted_foreground;
-    let accent = cx.theme().primary;
-    let focus = cx.theme().foreground;
+    let Palette {
+        border,
+        muted: neutral,
+        accent,
+        canvas: chart_bg,
+        ..
+    } = Palette::new(cx);
     let guide = neutral.opacity(0.7);
-    let chart_bg = cx.theme().background;
+    let draft_nodes = plot
+        .draft
+        .as_ref()
+        .map(|curve| curve.nodes.map(|(x, db)| (x, plot.vertical_fraction(db))));
+    let click_nodes = Rc::new(Cell::new(None));
     let plot_canvas = canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
+        {
+            let click_nodes = Rc::clone(&click_nodes);
+            move |bounds, _, _| {
+                let plot_bounds = Bounds::new(
+                    bounds.origin + point(PLOT_INSET, PLOT_INSET),
+                    size(
+                        (bounds.size.width - PLOT_INSET * 2.).max(px(0.)),
+                        PLOT_HEIGHT,
+                    ),
+                );
+                let nodes =
+                    draft_nodes.map(|nodes| nodes.map(|(x, y)| plot_position(plot_bounds, x, y)));
+                click_nodes.set(nodes);
+                (plot_bounds, nodes)
+            }
+        },
+        move |_, (bounds, nodes), window, _| {
             let width = bounds.size.width;
             let height = bounds.size.height;
             for (frequency, _) in TICKS {
@@ -377,46 +444,54 @@ fn graph(
                     }
                 }
             }
-            let nodes = plot.draft.as_ref().or(plot.current.as_ref());
-            if let Some(curve) = nodes {
-                let color = if plot.draft.is_some() {
-                    accent
-                } else {
-                    neutral
-                };
-                for (x, db) in curve.nodes {
+            if let Some(anchor_x) = anchor_x {
+                window.paint_quad(
+                    fill(
+                        centered_marker(plot_position(bounds, anchor_x, 0.5), px(5.)),
+                        chart_bg,
+                    )
+                    .border_color(guide)
+                    .border_widths(Edges::all(px(1.))),
+                );
+            }
+            if let Some(nodes) = nodes {
+                for node in nodes {
                     window.paint_quad(
-                        fill(
-                            centered_marker(bounds, x, plot.vertical_fraction(db), px(5.)),
-                            color,
-                        )
-                        .corner_radii(Corners::all(px(2.5))),
+                        fill(centered_marker(node, px(5.)), accent)
+                            .corner_radii(Corners::all(px(2.5))),
                     );
                 }
                 if let Some((index, _)) = selected {
-                    let (x, db) = curve.nodes[index];
-                    let y = plot.vertical_fraction(db);
-                    window.paint_quad(
-                        fill(centered_marker(bounds, x, y, px(12.)), chart_bg)
-                            .corner_radii(Corners::all(px(6.)))
-                            .border_color(focus)
-                            .border_widths(Edges::all(px(1.))),
-                    );
-                    window.paint_quad(
-                        fill(centered_marker(bounds, x, y, px(6.)), accent)
-                            .corner_radii(Corners::all(px(3.))),
-                    );
+                    for (diameter, stroke) in [(14., 1.), (8., 1.5)] {
+                        window.paint_quad(
+                            fill(centered_marker(nodes[index], px(diameter)), chart_bg)
+                                .corner_radii(Corners::all(px(diameter / 2.)))
+                                .border_color(accent)
+                                .border_widths(Edges::all(px(stroke))),
+                        );
+                    }
                 }
-            }
-            if let Some(anchor_x) = anchor_x {
-                window.paint_quad(
-                    fill(centered_marker(bounds, anchor_x, 0.5, px(5.)), chart_bg)
-                        .border_color(guide)
-                        .border_widths(Edges::all(px(1.))),
-                );
             }
         },
     );
+    let plot_area = div()
+        .id("eq-response-plot")
+        .role(accesskit::Role::Image)
+        .aria_label("均衡器频响曲线")
+        .when(draft.is_some(), |d| {
+            d.cursor_crosshair().on_click(cx.listener(
+                move |view, event: &ClickEvent, window, cx| {
+                    if !matches!(event, ClickEvent::Keyboard(_))
+                        && let Some(band) = click_nodes
+                            .get()
+                            .and_then(|nodes| hit_band(&nodes, event.position()))
+                    {
+                        view.equalizer.select_band(band, window, cx);
+                    }
+                },
+            ))
+        })
+        .child(plot_canvas.h(PLOT_HEIGHT + PLOT_INSET * 2.).w_full());
     let line_key = |color, stroke| div().w(px(18.)).h(stroke).rounded_full().bg(color);
     let draft_key = div()
         .relative()
@@ -442,15 +517,17 @@ fn graph(
         .id("eq-response-chart")
         .role(accesskit::Role::Group)
         .aria_label("频响图")
-        .aria_description("横轴为 20 至 20 000 Hz 的对数刻度。纵轴为 dB。圆点标示频段的中心频率。")
+        .aria_description(
+            "横轴为 20 至 20 000 Hz 的对数刻度，纵轴为 dB。点击草稿圆点，或切到滑块后用频段按钮选择。",
+        )
         .flex()
         .flex_col()
-        .gap_3()
+        .gap(px(12.))
         .border_1()
         .border_color(border)
-        .rounded(cx.theme().radius)
+        .rounded(RADIUS_CARD)
         .bg(chart_bg)
-        .p_3()
+        .p(px(12.))
         .child(
             div()
                 .flex()
@@ -480,30 +557,23 @@ fn graph(
                     "eq-legend-reference",
                     "平直参考线",
                     reference_key,
-                ))
-                .when_some(selected, |d, (index, frequency)| {
-                    d.child(
-                        Label::new(format!("选中频段 {} · {frequency} Hz", index + 1))
-                            .text_xs()
-                            .text_color(neutral),
-                    )
-                }),
+                )),
         )
         .child(
             div()
                 .flex()
-                .gap_2()
-                .child(div().relative().h(HEIGHT).w_16().flex_shrink_0().children(
+                .child(div().relative().w(AXIS_WIDTH).flex_shrink_0().children(
                     axis_y.into_iter().enumerate().map(|(index, db)| {
                         div()
                             .id(("eq-response-tick", index))
                             .absolute()
                             .right_0()
-                            .top(HEIGHT * (index as f32 * 0.5))
-                            .mt(px(-8.))
+                            .top(PLOT_INSET + PLOT_HEIGHT * (index as f32 * 0.5) - px(8.))
                             .child(
                                 Label::new(format!("{db:.1} dB"))
-                                    .text_xs()
+                                    .font(mono_font(cx))
+                                    .text_size(CAPTION)
+                                    .line_height(px(16.))
                                     .text_color(neutral),
                             )
                     }),
@@ -514,30 +584,53 @@ fn graph(
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .child(plot_canvas.h(HEIGHT).w_full())
+                        .child(plot_area)
                         .child(
                             div()
-                                .relative()
-                                .h_4()
-                                .children(TICKS.into_iter().enumerate().map(
-                                    |(index, (frequency, label))| {
+                                .px(PLOT_INSET)
+                                .child(div().relative().h(px(16.)).children(
+                                    TICKS.into_iter().enumerate().map(|(index, (frequency, label))| {
                                         let tick = div()
                                             .id(("eq-frequency-tick", index))
                                             .absolute()
-                                            .top_1()
-                                            .child(Label::new(label).text_xs().text_color(neutral));
+                                            .top_0()
+                                            .child(
+                                                Label::new(label)
+                                                    .font(mono_font(cx))
+                                                    .text_size(CAPTION)
+                                                    .line_height(px(16.))
+                                                    .text_color(neutral),
+                                            );
                                         if frequency == 20_000. {
                                             tick.right_0()
                                         } else if frequency == 20. {
                                             tick.left_0()
                                         } else {
-                                            tick.left(relative(log_position(frequency))).ml(px(-8.))
+                                            tick.left(relative(log_position(frequency)))
+                                                .ml(px(-14.))
+                                                .w(px(28.))
+                                                .text_center()
                                         }
-                                    },
+                                    }),
                                 )),
                         ),
                 ),
         )
+        .when_some(selected, |d, (index, frequency)| {
+            d.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Label::new(format!("选中频段 {}", index + 1)).text_size(CAPTION))
+                    .child(
+                        Label::new(format!("{frequency} Hz"))
+                            .font(mono_font(cx))
+                            .text_size(CAPTION)
+                            .text_color(neutral),
+                    ),
+            )
+        })
 }
 
 fn log_position(frequency: f64) -> f32 {
@@ -546,9 +639,25 @@ fn log_position(frequency: f64) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Plot, centered_marker, log_position};
+    use super::{Plot, centered_marker, hit_band, log_position, plot_position};
     use gpui_kit::{Bounds, point, px, size};
     use rigpanel_platform::{EqBand, EqCurve};
+
+    #[test]
+    fn response_chart_hits_the_nearest_band_in_screen_space() {
+        let nodes = [
+            point(px(140.), px(140.)),
+            point(px(145.), px(142.)),
+            point(px(170.), px(180.)),
+            point(px(170.), px(180.)),
+        ];
+        assert_eq!(hit_band(&nodes, point(px(143.), px(142.))), Some(1));
+        assert_eq!(hit_band(&nodes, point(px(130.), px(140.))), Some(0));
+        assert_eq!(hit_band(&nodes, point(px(170.), px(180.))), Some(2));
+        assert_eq!(hit_band(&nodes, point(px(131.), px(131.))), None);
+        assert_eq!(hit_band(&nodes, point(px(160.), px(147.))), None);
+        assert_eq!(hit_band(&[], point(px(140.), px(140.))), None);
+    }
 
     #[test]
     fn normalization_aligns_each_curve_independently_at_the_chosen_frequency() {
@@ -591,7 +700,7 @@ mod tests {
         assert_eq!(plot.vertical_fraction(-132.), 1.);
         let bounds = Bounds::new(point(px(15.), px(20.)), size(px(300.), px(200.)));
         assert_eq!(
-            centered_marker(bounds, log_position(200.), 0.5, px(5.)),
+            centered_marker(plot_position(bounds, log_position(200.), 0.5), px(5.)),
             Bounds::new(point(px(112.5), px(117.5)), size(px(5.), px(5.)))
         );
     }

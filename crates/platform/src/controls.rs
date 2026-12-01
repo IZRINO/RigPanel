@@ -110,10 +110,56 @@ impl ControlPermissions {
 pub struct Controls {
     pub binding: SessionBinding,
     pub readings: Vec<(CapabilityId, Result<Setting, CapabilityError>)>,
+    pub firmware: Option<FirmwareVersion>,
     pub permissions: ControlPermissions,
     pub descriptors: Vec<&'static CapabilityDescriptor>,
     pub writable: Vec<CapabilityId>,
     pub eq_sample_rate_hz: u32,
+}
+
+#[cfg(feature = "test-fixtures")]
+impl Controls {
+    /// Generates readings for native UI tests without I/O. Its binding cannot be dispatched.
+    #[doc(hidden)]
+    pub fn fixture(
+        permissions: ControlPermissions,
+        values: Vec<Setting>,
+        firmware: Option<FirmwareVersion>,
+    ) -> Self {
+        let readings = values
+            .into_iter()
+            .map(|value| (value.capability(), Ok(value)))
+            .collect::<Vec<_>>();
+        let writable = readings.iter().map(|(id, _)| *id).collect();
+        let entry = CATALOG
+            .iter()
+            .find(|entry| profile(entry).is_some())
+            .expect("bundled settings fixture has a schema");
+        let descriptors = readings
+            .iter()
+            .map(|(id, _)| {
+                entry
+                    .1
+                    .manifest
+                    .descriptor(*id)
+                    .expect("fixture capability")
+            })
+            .collect();
+        Self {
+            binding: SessionBinding {
+                plugin_id: "",
+                target: [0; 8],
+                contexts: Vec::new(),
+                active: Arc::new(AtomicBool::new(false)),
+            },
+            readings,
+            firmware,
+            permissions,
+            descriptors,
+            writable,
+            eq_sample_rate_hz: eq_sample_rate(entry).expect("bundled fixture has an EQ rate"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +200,8 @@ struct Readback {
 struct BatchReadback {
     target: [u64; 8],
     readings: Vec<(CapabilityId, Result<Readback, CapabilityError>)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    firmware: Option<FirmwareVersion>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -372,6 +420,14 @@ fn write_scope(
     Ok(*class)
 }
 
+fn can_read_firmware(entry: &CatalogEntry) -> bool {
+    entry
+        .1
+        .manifest
+        .required_grant(CapabilityId::DeviceFirmwareVersion, Operation::Read)
+        == Ok(GrantClass::Inspect)
+}
+
 fn exchange(entry: &CatalogEntry, request: &Request) -> Exchange {
     exchange_with(request, |body| call_worker(entry, body))
 }
@@ -405,7 +461,9 @@ fn controls_in(
     let Reply::ReadAll(batch) = exchange_with(&Request::ReadAll, call)?? else {
         return Err(CapabilityError::InvalidResponse);
     };
-    if batch.readings.len() != profile.scopes.len() {
+    if batch.readings.len() != profile.scopes.len()
+        || (batch.firmware.is_some() && !can_read_firmware(entry))
+    {
         return Err(CapabilityError::InvalidResponse);
     }
     let mut descriptors = Vec::with_capacity(profile.scopes.len());
@@ -442,6 +500,7 @@ fn controls_in(
             active: Arc::new(AtomicBool::new(true)),
         },
         readings,
+        firmware: batch.firmware,
         permissions: permissions(root, entry, true)?.1,
         descriptors,
         writable,
@@ -627,7 +686,16 @@ fn read_all(
             }
         }
     }
-    Ok(BatchReadback { target, readings })
+    let firmware = if can_read_firmware(entry) {
+        device.observed_firmware().cloned()
+    } else {
+        None
+    };
+    Ok(BatchReadback {
+        target,
+        readings,
+        firmware,
+    })
 }
 
 fn readback(

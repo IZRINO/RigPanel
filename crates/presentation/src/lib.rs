@@ -6,36 +6,33 @@ use rigpanel_platform::{
 };
 
 pub fn connection(row: &ModelRow) -> String {
-    let label = match row.connection {
-        Connection::UsbTypeCAudioBox => "USB Type-C 音频盒",
-        Connection::Usb => "USB",
-    };
+    let label = connection_label(row.connection);
     if row.connected_count > 1 {
-        format!("{label} × {}", row.connected_count)
+        format!("{label} ×{}", row.connected_count)
     } else {
         label.into()
     }
 }
 
-pub fn plugin_name(row: &ModelRow) -> String {
-    format!(
-        "{} · {}",
-        row.short_name,
-        capability(row.inspect_capability)
-    )
+pub fn connection_label(connection: Connection) -> &'static str {
+    match connection {
+        Connection::UsbTypeCAudioBox => "USB 音频盒",
+        Connection::UsbTypeC => "USB-C",
+        Connection::Usb => "USB",
+    }
 }
 
 pub fn capability(id: CapabilityId) -> &'static str {
     match id {
-        CapabilityId::AudioEndpointInventory => "音频端点检查",
-        CapabilityId::DeviceFirmwareVersion => "固件版本检查",
+        CapabilityId::AudioEndpointInventory => "播放与麦克风",
+        CapabilityId::DeviceFirmwareVersion => "固件版本",
         CapabilityId::AudioDeviceVolume => "设备音量",
         CapabilityId::AudioOutputGain => "输出增益",
-        CapabilityId::AudioAmplifierMode => "功放工作模式",
+        CapabilityId::AudioAmplifierMode => "功放模式",
         CapabilityId::AudioDigitalFilter => "数字滤波器",
         CapabilityId::AudioMicGain => "麦克风增益",
         CapabilityId::AudioChannelBalance => "左右声道平衡",
-        CapabilityId::AudioPeq => "参数均衡器",
+        CapabilityId::AudioPeq => "均衡器",
         CapabilityId::AudioOutputVolume => "播放音量",
         CapabilityId::AudioMicTest => "麦克风测试",
     }
@@ -81,7 +78,7 @@ pub fn inspection(report: &Inspection) -> Result<String, Error> {
         .ok_or(Error::InvalidResponse)?
         .capability;
     let (device, note) = match capability {
-        AudioEndpointInventory => ("音频盒", "端点已枚举不等于能够出声。"),
+        AudioEndpointInventory => ("音频盒", "此结果不代表声音或麦克风正常。"),
         DeviceFirmwareVersion => ("设备", ""),
         _ => return Err(Error::UnsupportedCapability),
     };
@@ -93,13 +90,13 @@ pub fn inspection(report: &Inspection) -> Result<String, Error> {
         let value = match (capability, &state.result) {
             (AudioEndpointInventory, Observation::Known(value)) => {
                 let counts = EndpointCounts::try_from(value)?;
-                format!("播放 {}，录音 {}", counts.playback, counts.capture)
+                format!("播放 {}，麦克风 {}", counts.playback, counts.capture)
             }
             (AudioEndpointInventory, Observation::Unknown(Reason::IncompleteInventory)) => {
-                "端点状态未知".into()
+                "未能确认播放与麦克风数量".into()
             }
             (AudioEndpointInventory, Observation::Unavailable(Reason::Disconnected)) => {
-                "端点不可用".into()
+                "设备已断开".into()
             }
             (DeviceFirmwareVersion, Observation::Known(value)) => {
                 let version = FirmwareVersion::try_from(value)?;
@@ -107,11 +104,11 @@ pub fn inspection(report: &Inspection) -> Result<String, Error> {
             }
             (DeviceFirmwareVersion, Observation::Unknown(reason)) => {
                 let detail = match reason {
-                    Reason::ControlCollectionUnverified => "控制接口未核实",
-                    Reason::ControlCollectionAmbiguous => "控制接口不唯一",
-                    Reason::InvalidReadback => "设备回复无效",
+                    Reason::ControlCollectionUnverified => "无法确认设备连接",
+                    Reason::ControlCollectionAmbiguous => "存在多个连接，无法确定目标",
+                    Reason::InvalidReadback => "设备返回了无法识别的数据",
                     Reason::NoResponse => "设备未回复",
-                    Reason::ReadFailed => "设备读取失败",
+                    Reason::ReadFailed => "无法读取设备",
                     _ => return Err(Error::InvalidResponse),
                 };
                 format!("固件版本未知（{detail}）")
@@ -133,32 +130,31 @@ pub fn inspection(report: &Inspection) -> Result<String, Error> {
 
 pub fn error(error: Error) -> &'static str {
     match error {
-        Error::InvalidDescriptor => "能力声明无效",
-        Error::ConstraintViolation => "设备返回值不符合能力约束",
-        Error::PermissionDenied => "没有本次操作的授权；请先安装匹配的插件",
-        Error::GrantUnavailable => "本地插件授权记录无效或无法读取；未运行插件",
-        Error::TargetInvalid => "目标设备已断开或失效",
-        Error::TargetAmbiguous => "无法确认目标设备",
-        Error::UnsupportedFirmware => "当前固件未通过写入兼容性检查",
-        Error::UnsafeWrite => "无法核实设置的编码或恢复条件",
-        Error::Busy => "该设备正在处理另一项操作",
+        Error::InvalidDescriptor => "设备设置无法显示，请更新 RigPanel 后重试",
+        Error::ConstraintViolation => "设置超出设备支持的范围，请重新读取或调整参数",
+        Error::PermissionDenied => "未开启这项权限，请检查设备的权限与安全设置",
+        Error::GrantUnavailable => "无法读取设备权限，请停用后重新启用设备",
+        Error::TargetInvalid => "设备已断开或连接已变化，请重新连接后再读取",
+        Error::TargetAmbiguous => "无法确定要操作哪台设备，请只连接一台同型号设备后重试",
+        Error::UnsupportedFirmware => "当前固件仅支持查看，暂不支持修改",
+        Error::UnsafeWrite => "无法安全写入这项设置，请重新读取设备后再试",
+        Error::Busy => "设备正在处理另一项操作，请稍后重试",
         Error::ExternalChange => "设备设置已变化，请重新读取",
-        Error::UnsupportedCapability => "未声明此能力或不在随附插件目录中",
-        Error::UnsupportedOperation => "此能力不支持该操作",
-        Error::ReadbackMismatch => "设备读回值不一致",
-        Error::CleanupPending => "未能确认工作进程已退出；请关闭 RigPanel 后重试",
-        Error::EnumerationFailed => "Windows 设备枚举失败",
-        Error::InvalidResponse | Error::ResponseTooLarge => "工作进程返回了无效数据",
+        Error::UnsupportedCapability => "这台设备不支持此功能",
+        Error::UnsupportedOperation => "设备不支持这项操作",
+        Error::ReadbackMismatch => "设备当前值与请求值不一致，请重新读取确认",
+        Error::CleanupPending => "设备通信未正常结束，请重启 RigPanel 后再试",
+        Error::EnumerationFailed => "Windows 未能找到设备列表，请刷新后重试",
+        Error::InvalidResponse | Error::ResponseTooLarge => "设备返回了无法识别的数据",
         Error::UnsupportedPlatform => "设备操作仅支持 Windows",
-        Error::WorkerFailed => "设备已断开、授权已移除，或 Windows 无法读取设备；请刷新后重试",
-        Error::WorkerIo => "无法启动工作进程或与它通信",
-        Error::WorkerExited => "工作进程已异常退出；可以手动重试",
-        Error::TimedOut => "操作超时。可以重新连接设备并重试",
-        Error::SettingsStorage => "无法读取或保存本地预设",
-        Error::InvalidPreset => "预设名称、说明或曲线参数无效",
-        Error::DuplicatePreset => "已有同名的自定义预设",
-        Error::PresetNotFound => "该自定义预设已不存在",
-        Error::PresetSource => "无法获取或验证官方预设",
+        Error::WorkerFailed => "未能读取设备，请确认连接和权限后刷新",
+        Error::WorkerIo | Error::WorkerExited => "与设备通信中断，请重试",
+        Error::TimedOut => "设备未及时响应，请重新连接后重试",
+        Error::SettingsStorage => "无法读取或保存本地预设，请检查本机存储后重试",
+        Error::InvalidPreset => "预设名称、说明或曲线参数有误，请调整后重试",
+        Error::DuplicatePreset => "已有同名预设，请换个名称",
+        Error::PresetNotFound => "这套预设已不存在，请重新选择",
+        Error::PresetSource => "未能获取可用的官方预设，请稍后重试",
     }
 }
 
@@ -166,16 +162,15 @@ pub fn platform_error(err: rigpanel_platform::PlatformError) -> &'static str {
     use rigpanel_platform::PlatformError::*;
     match err {
         Worker(cause) => error(cause),
-        DiscoveryFormat => "无法识别设备发现结果",
-        CatalogMismatch => "设备目录与发现结果不匹配",
-        UnknownPlugin => "不在随附插件目录中",
-        NoConnectedMatch => "这项插件没有匹配的已连接设备；请刷新",
-        MissingLocalData => "缺少当前用户的本地数据目录",
-        InvalidGrant => "本地插件授权记录无效；未运行插件",
-        ReadGrant => "无法读取本地插件授权",
-        RemoveGrant => "无法移除本地插件授权",
-        CreateGrantDir => "无法创建用户插件目录",
-        SaveGrant => "无法保存本地插件授权",
+        DiscoveryFormat => "无法识别设备列表，请刷新后重试",
+        CatalogMismatch => "无法确认设备型号，请刷新后重试",
+        UnknownPlugin => "当前版本不支持这台设备",
+        NoConnectedMatch => "未找到这台设备，请确认连接后刷新",
+        MissingLocalData => "找不到本机设置目录，无法更改设备权限",
+        InvalidGrant => "设备权限记录有误，请停用后重新启用",
+        ReadGrant => "无法读取设备权限，请刷新后重试",
+        RemoveGrant => "未能关闭设备权限，请重试",
+        CreateGrantDir | SaveGrant => "未能保存设备权限，请检查本机存储后重试",
     }
 }
 
@@ -208,9 +203,10 @@ mod tests {
         assert_eq!(
             inspection(&report).unwrap(),
             concat!(
-                "设备 1：固件版本 0.10；设备 2：固件版本未知（控制接口未核实）；",
-                "设备 3：固件版本未知（控制接口不唯一）；设备 4：固件版本未知（设备回复无效）；",
-                "设备 5：固件版本未知（设备未回复）；设备 6：固件版本未知（设备读取失败）；",
+                "设备 1：固件版本 0.10；设备 2：固件版本未知（无法确认设备连接）；",
+                "设备 3：固件版本未知（存在多个连接，无法确定目标）；",
+                "设备 4：固件版本未知（设备返回了无法识别的数据）；",
+                "设备 5：固件版本未知（设备未回复）；设备 6：固件版本未知（无法读取设备）；",
                 "设备 7：设备已断开。"
             )
         );
@@ -241,7 +237,34 @@ mod tests {
         };
         assert_eq!(
             inspection(&report).unwrap(),
-            "音频盒 1：播放 0，录音 1；音频盒 2：端点状态未知；音频盒 3：端点不可用。端点已枚举不等于能够出声。"
+            "音频盒 1：播放 0，麦克风 1；音频盒 2：未能确认播放与麦克风数量；音频盒 3：设备已断开。此结果不代表声音或麦克风正常。"
         );
+    }
+
+    #[test]
+    fn communication_errors_explain_what_to_do_without_internal_terms() {
+        assert_eq!(
+            error(Error::CleanupPending),
+            "设备通信未正常结束，请重启 RigPanel 后再试"
+        );
+        assert_eq!(error(Error::WorkerExited), "与设备通信中断，请重试");
+        assert_eq!(error(Error::WorkerIo), error(Error::WorkerExited));
+        assert_eq!(error(Error::InvalidResponse), "设备返回了无法识别的数据");
+        assert_eq!(
+            error(Error::ResponseTooLarge),
+            error(Error::InvalidResponse)
+        );
+        assert_ne!(error(Error::TargetInvalid), error(Error::ExternalChange));
+        assert_ne!(
+            error(Error::PermissionDenied),
+            error(Error::UnsupportedFirmware)
+        );
+    }
+
+    #[test]
+    fn connections_use_identifiable_names() {
+        assert_eq!(connection_label(Connection::UsbTypeC), "USB-C");
+        assert_eq!(connection_label(Connection::UsbTypeCAudioBox), "USB 音频盒");
+        assert_eq!(connection_label(Connection::Usb), "USB");
     }
 }

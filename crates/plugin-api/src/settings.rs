@@ -1,5 +1,5 @@
 //! Canonical settings exchanged between the engine and audio adapters.
-use crate::{CapabilityError, CapabilityId, Value};
+use crate::{CapabilityError, CapabilityId, FirmwareVersion, Value};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,6 +191,11 @@ pub trait DeviceControl {
     /// Checks device-wide compatibility on the verified session.
     fn check_write_support(&mut self) -> Result<(), CapabilityError> {
         Ok(())
+    }
+    /// Version already read on this session, even if the version is not
+    /// compatible with writing. This accessor performs no I/O.
+    fn observed_firmware(&self) -> Option<&FirmwareVersion> {
+        None
     }
     /// Checks whether a value can be re-encoded in the current read context
     /// without device I/O; device-wide compatibility is checked separately.

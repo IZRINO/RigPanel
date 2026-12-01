@@ -45,6 +45,7 @@ struct ReadTrace {
 #[derive(Clone, Copy, Default)]
 struct ReadScenario {
     firmware_error: Option<CapabilityError>,
+    firmware_version: Option<&'static str>,
     read_error: Option<(CapabilityId, CapabilityError)>,
     unsafe_encoding: Option<CapabilityId>,
 }
@@ -53,6 +54,7 @@ struct ReadDevice {
     session: usize,
     trace: Rc<RefCell<ReadTrace>>,
     scenario: ReadScenario,
+    observed_firmware: Option<FirmwareVersion>,
 }
 
 impl DeviceControl for ReadDevice {
@@ -79,7 +81,15 @@ impl DeviceControl for ReadDevice {
 
     fn check_write_support(&mut self) -> Result<(), CapabilityError> {
         self.trace.borrow_mut().firmware_checks += 1;
+        self.observed_firmware = self
+            .scenario
+            .firmware_version
+            .map(|version| FirmwareVersion::parse(version).unwrap());
         self.scenario.firmware_error.map_or(Ok(()), Err)
+    }
+
+    fn observed_firmware(&self) -> Option<&FirmwareVersion> {
+        self.observed_firmware.as_ref()
     }
 
     fn check_write_encoding(&self, value: &Setting) -> Result<(), CapabilityError> {
@@ -120,6 +130,7 @@ fn read_with_fake_device(scenario: ReadScenario) -> (Result<Controls, Capability
                 session,
                 trace: Rc::clone(&trace),
                 scenario,
+                observed_firmware: None,
             }))
         })?;
         let mut trace = trace.borrow_mut();
@@ -138,6 +149,7 @@ fn opening_device_settings_uses_one_worker_and_one_verified_session() {
     assert_eq!(trace.opens, 1);
     assert_eq!(trace.reads, CAPABILITIES.map(|capability| (1, capability)));
     assert_eq!(controls.binding.target, TARGET);
+    assert!(controls.firmware.is_none());
     assert_eq!(
         controls.binding.read_context(CapabilityId::AudioPeq),
         Some(u64::MAX)
@@ -174,11 +186,49 @@ fn opening_device_settings_checks_firmware_once_even_if_the_check_fails() {
 }
 
 #[test]
+fn unsupported_firmware_is_reported_verbatim_and_settings_stay_read_only() {
+    let (controls, trace) = read_with_fake_device(ReadScenario {
+        firmware_error: Some(CapabilityError::UnsupportedFirmware),
+        firmware_version: Some("0.10"),
+        ..ReadScenario::default()
+    });
+    let controls = controls.unwrap();
+    assert_eq!(
+        controls.firmware.as_ref().map(FirmwareVersion::as_str),
+        Some("0.10")
+    );
+    assert!(!controls.permissions.adjust);
+    assert!(controls.writable.is_empty());
+    assert_eq!(trace.workers, 1);
+    assert_eq!(trace.opens, 1);
+    assert_eq!(trace.firmware_checks, 1);
+}
+
+#[test]
+fn read_all_reply_rejects_malformed_firmware() {
+    let read_with_version = |version: &str| {
+        let mut reply =
+            r#"{"Ok":{"read_all":{"target":[0,0,0,0,0,0,0,0],"readings":[],"firmware":"#.to_owned();
+        reply.push_str(&serde_json::to_string(version).unwrap());
+        reply.push_str("}}}");
+        decode::<Result<Reply, CapabilityError>>(&reply)
+    };
+    assert!(read_with_version("0.5").is_ok());
+    for malformed in ["", "0..5", "123456789012345678901234567890123"] {
+        assert_eq!(
+            read_with_version(malformed).err(),
+            Some(CapabilityError::InvalidResponse)
+        );
+    }
+}
+
+#[test]
 fn a_failed_capability_does_not_prevent_other_readings() {
     let failed = CapabilityId::AudioAmplifierMode;
     let error = CapabilityError::TimedOut;
     let (controls, trace) = read_with_fake_device(ReadScenario {
         read_error: Some((failed, error)),
+        firmware_version: Some("0.5"),
         ..ReadScenario::default()
     });
     let controls = controls.unwrap();
@@ -200,6 +250,10 @@ fn a_failed_capability_does_not_prevent_other_readings() {
     assert!(!controls.writable.contains(&failed));
     assert!(controls.writable.contains(&CapabilityId::AudioPeq));
     assert_eq!(controls.binding.read_context(failed), None);
+    assert_eq!(
+        controls.firmware.as_ref().map(FirmwareVersion::as_str),
+        Some("0.5")
+    );
 }
 
 #[test]
@@ -252,6 +306,7 @@ fn largest_full_control_reply_is_well_below_the_rgp2_frame_limit() {
     // use the longest legal values, all 20-digit u64s, and `false` (5 bytes).
     let (controls, trace) = read_with_fake_device(ReadScenario {
         firmware_error: Some(CapabilityError::UnsupportedFirmware),
+        firmware_version: Some("12345678901234567890123456789012"),
         ..ReadScenario::default()
     });
     assert_eq!(controls.unwrap().readings.len(), CAPABILITIES.len());

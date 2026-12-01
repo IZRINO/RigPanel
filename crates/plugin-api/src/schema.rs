@@ -64,8 +64,19 @@ pub enum Value {
 pub const FIRMWARE_VERSION: ValueSpec = ValueSpec::FirmwareVersion;
 
 /// Dot-separated ASCII numeric fields, preserved as reported by the device.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct FirmwareVersion(String);
+
+impl<'de> Deserialize<'de> for FirmwareVersion {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let version = String::deserialize(deserializer)?;
+        if Self::is_valid(&version) {
+            Ok(Self(version))
+        } else {
+            Err(serde::de::Error::custom("invalid firmware version"))
+        }
+    }
+}
 
 impl FirmwareVersion {
     pub fn parse(text: &str) -> Result<Self, CapabilityError> {

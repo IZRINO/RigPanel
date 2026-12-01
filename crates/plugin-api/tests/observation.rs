@@ -1,7 +1,7 @@
 use rigpanel_plugin_api::{
     AtomicUnit, CapabilityDescriptor, CapabilityError, CapabilityId, CapabilityManifest,
-    Connection, ENDPOINT_COUNTS, EvidenceRef, FIRMWARE_VERSION, Inspection, MatchRule, Observation,
-    ObservedState, ReadbackRule, Reason, TargetRole, UsbId,
+    Connection, DeviceCategory, ENDPOINT_COUNTS, EvidenceRef, FIRMWARE_VERSION, Inspection,
+    MatchRule, Observation, ObservedState, PowerSource, ReadbackRule, Reason, TargetRole, UsbId,
 };
 
 const ENDPOINTS: CapabilityId = CapabilityId::AudioEndpointInventory;
@@ -10,6 +10,9 @@ const MANIFEST: CapabilityManifest = CapabilityManifest {
     plugin_id: "test.device",
     device: "Test device",
     short_name: "Test",
+    category: DeviceCategory::AudioBox,
+    power_source: PowerSource::WiredOnly,
+    image_asset: None,
     matches: MatchRule {
         usb: UsbId { vid: 0, pid: 0 },
         connection: Connection::Usb,

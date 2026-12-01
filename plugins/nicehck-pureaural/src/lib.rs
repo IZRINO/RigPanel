@@ -5,9 +5,9 @@ mod ttgk;
 use rigpanel_devices::{HidCollection, HidQueryError, query_hid};
 use rigpanel_plugin_api::{
     AtomicUnit, BundledPlugin, CapabilityDescriptor, CapabilityError, CapabilityId,
-    CapabilityManifest, Connection, EvidenceRef, FIRMWARE_VERSION, GrantClass, Inspection,
-    MAX_DISPLAY_DEVICES, MatchRule, Observation, ObservedState, Operation, ReadbackRule, Reason,
-    TargetRole, Unit, UsbId, ValueSpec,
+    CapabilityManifest, Connection, DeviceCategory, EvidenceRef, FIRMWARE_VERSION, GrantClass,
+    Inspection, MAX_DISPLAY_DEVICES, MatchRule, Observation, ObservedState, Operation, PowerSource,
+    ReadbackRule, Reason, TargetRole, Unit, UsbId, ValueSpec,
 };
 use std::time::Duration;
 
@@ -71,9 +71,12 @@ pub const PLUGIN: BundledPlugin = BundledPlugin::new(
         plugin_id: "nicehck.pureaural",
         short_name: "PureAural",
         device: "NICEHCK PureAural",
+        category: DeviceCategory::DacAmp,
+        power_source: PowerSource::WiredOnly,
+        image_asset: None,
         matches: MatchRule {
             usb: USB,
-            connection: Connection::Usb,
+            connection: Connection::UsbTypeC,
         },
         schema_version: 1,
         grant_version: 1,

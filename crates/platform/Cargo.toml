@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 publish = false
 
+[features]
+test-fixtures = []
+
 [dependencies]
 rigpanel-devices = { path = "../devices" }
 rigpanel-inzone-h6-air = { path = "../../plugins/inzone-h6-air" }

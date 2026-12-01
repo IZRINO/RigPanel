@@ -1,6 +1,6 @@
 use gpui_kit::{
     component::{
-        ActiveTheme, Selectable, Sizable,
+        Selectable, Sizable,
         button::*,
         input::InputState,
         label::Label,
@@ -9,6 +9,8 @@ use gpui_kit::{
     prelude::*,
     *,
 };
+
+use crate::theme::{BODY, CAPTION, Palette, mono_font};
 
 use super::{BAND_FIELDS, Draft, Field, SettingsPanel};
 
@@ -72,8 +74,13 @@ impl SliderField {
             .id(("eq-slider-row", field.index()))
             .flex()
             .items_center()
-            .gap_3()
-            .child(Label::new(field.name()).w_24().text_sm().flex_shrink_0())
+            .gap(px(12.))
+            .child(
+                Label::new(field.name())
+                    .w(px(96.))
+                    .text_size(BODY)
+                    .flex_shrink_0(),
+            )
             .child(
                 Slider::new(&self.slider)
                     .accessibility_label(format!("{}滑块", field.label(band)))
@@ -81,7 +88,7 @@ impl SliderField {
             )
             .child(
                 div()
-                    .w_20()
+                    .w(px(80.))
                     .flex_shrink_0()
                     .child(field.render(band, &self.input, cx)),
             )
@@ -142,14 +149,21 @@ impl BandSliders {
         &self,
         draft: &Draft,
         unstable: &[bool; 10],
-        viewport_width: Pixels,
+        one_row: bool,
         cx: &mut Context<SettingsPanel>,
     ) -> impl IntoElement {
-        let danger = cx.theme().danger;
+        let Palette {
+            accent,
+            accent_subtle,
+            border,
+            danger,
+            raised,
+            ..
+        } = Palette::new(cx);
         div()
             .grid()
-            .grid_cols(if viewport_width >= px(840.) { 10 } else { 5 })
-            .gap_1p5()
+            .grid_cols(if one_row { 10 } else { 5 })
+            .gap(px(6.))
             .children(draft.bands.iter().zip(unstable).enumerate().map(
                 |(index, (inputs, unsafe_band))| {
                     let unsafe_band = *unsafe_band;
@@ -174,53 +188,51 @@ impl BandSliders {
                     } else {
                         "增益待填写"
                     };
+                    let active = index == self.band;
                     Button::new(("eq-band", index))
                         .small()
                         .outline()
-                        .h(px(61.))
+                        .h(px(64.))
                         .min_w_0()
-                        .when(unsafe_band, |button| button.border_color(danger))
+                        .px(px(4.))
+                        .bg(if active { accent_subtle } else { raised })
+                        .border_color(if unsafe_band {
+                            danger
+                        } else if active {
+                            accent
+                        } else {
+                            border
+                        })
                         .accessibility_label(format!(
                             "编辑频段 {}，{spoken_frequency}，{spoken_gain}{}",
                             index + 1,
                             if unsafe_band {
-                                "，系数不稳定"
+                                "，超出稳定范围"
                             } else {
                                 ""
                             }
                         ))
-                        .selected(index == self.band)
-                        .toggled(index == self.band)
+                        .selected(active)
+                        .toggled(active)
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .items_center()
                                 .gap_0p5()
-                                .text_xs()
+                                .font(mono_font(cx))
+                                .text_size(CAPTION)
+                                .line_height(px(14.))
                                 .child(
                                     div()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .child(format!("{:02}", index + 1)),
+                                        .child((index + 1).to_string()),
                                 )
                                 .child(frequency_note)
                                 .child(div().font_weight(FontWeight::SEMIBOLD).child(gain_note)),
                         )
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            if view
-                                .equalizer
-                                .sliders
-                                .as_ref()
-                                .is_some_and(|s| s.band == index)
-                            {
-                                return;
-                            }
-                            view.equalizer.sliders = view
-                                .equalizer
-                                .draft
-                                .as_ref()
-                                .map(|draft| Self::new(draft, index, window, cx));
-                            cx.notify();
+                            view.equalizer.select_band(index, window, cx);
                         }))
                 },
             ))
@@ -232,8 +244,8 @@ impl BandSliders {
             .flex_col()
             .gap_2()
             .child(
-                Label::new(format!("频段 {:02} 精调", self.band + 1))
-                    .text_sm()
+                Label::new(format!("频段 {} 精调", self.band + 1))
+                    .text_size(BODY)
                     .font_weight(FontWeight::SEMIBOLD),
             )
             .children(

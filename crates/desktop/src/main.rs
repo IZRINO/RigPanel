@@ -8,6 +8,9 @@ mod numeric;
 #[cfg(windows)]
 mod panel;
 
+#[cfg(windows)]
+mod theme;
+
 fn main() -> ExitCode {
     if let Some(code) = rigpanel_platform::worker_entry() {
         return code;

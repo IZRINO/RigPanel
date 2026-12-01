@@ -5,13 +5,26 @@ use std::cell::{Cell, RefCell};
 struct Fake {
     count: Cell<usize>,
     pureaural_count: Cell<usize>,
+    pureaural_epoch: Cell<Option<u64>>,
     inspections: Cell<usize>,
     pureaural_reply: RefCell<String>,
 }
 
 impl Backend for Fake {
-    fn connected(&self) -> Result<Vec<usize>, PlatformError> {
-        Ok(vec![self.count.get(), self.pureaural_count.get()])
+    fn connected(&self) -> Result<Vec<ConnectedModel>, PlatformError> {
+        Ok(vec![
+            ConnectedModel {
+                count: self.count.get(),
+                epoch: None,
+            },
+            ConnectedModel {
+                count: self.pureaural_count.get(),
+                epoch: self
+                    .pureaural_epoch
+                    .get()
+                    .map(|stamp| ConnectionEpoch::fixture(stamp).0),
+            },
+        ])
     }
 
     fn inspect(&self, key: BuiltinPlugin) -> Result<String, CapabilityError> {
@@ -39,6 +52,118 @@ const VERSION_REPLY: &str = concat!(
     r#"{"version":1,"report":{"total":1,"observations":[{"capability":"device.firmware_version","#,
     r#""selector":null,"result":{"known":{"firmware_version":"0.10"}}}]}}"#,
 );
+
+#[test]
+fn dashboard_does_not_equate_unchanged_counts_with_the_same_device_connection() {
+    let temp = tempfile::tempdir().unwrap();
+    let panel = Platform::new(temp.path().into(), Fake::default());
+    panel.backend.pureaural_count.set(1);
+    panel.backend.pureaural_epoch.set(Some(71));
+    panel.set_installed(PUREAURAL, true).unwrap();
+    let initial = panel.refresh().unwrap().devices.pop().unwrap();
+    assert!(initial.connection_epoch.is_some());
+    let unchanged = panel.refresh().unwrap().devices.pop().unwrap();
+    assert!(initial.connection_epoch == unchanged.connection_epoch);
+
+    panel.backend.pureaural_epoch.set(Some(72));
+    let reconnected = panel.refresh().unwrap().devices.pop().unwrap();
+    assert_eq!(initial.connected_count, reconnected.connected_count);
+    assert!(initial.connection_epoch != reconnected.connection_epoch);
+    assert!(reconnected.installed && reconnected.connected);
+
+    panel.backend.pureaural_epoch.set(None);
+    let unknown = panel.refresh().unwrap().devices.pop().unwrap();
+    assert_eq!(initial.connected_count, unknown.connected_count);
+    assert!(unknown.connection_epoch.is_none());
+    assert_eq!(panel.backend.inspections.get(), 0);
+}
+
+#[test]
+fn discovery_pipe_preserves_complete_evidence_and_rejects_partial_evidence() {
+    use rigpanel_devices::{MAX_CONNECTION_EVIDENCE_DEVICES, UsbConnectionEvidence, UsbPresence};
+
+    let presence = || UsbPresence {
+        count: MAX_CONNECTION_EVIDENCE_DEVICES,
+        evidence: Some(UsbConnectionEvidence {
+            power: [u64::MAX; 2],
+            arrivals: (0..MAX_CONNECTION_EVIDENCE_DEVICES as u32)
+                .rev()
+                .map(|i| (u32::MAX - i, u64::MAX))
+                .collect(),
+        }),
+    };
+    let wire = encode_discovery((0..CATALOG.len()).map(|_| presence()).collect()).unwrap();
+    assert!(wire.len() < host::MAX_REPLY_BYTES);
+    let decoded = decode_discovery(&wire).unwrap();
+    assert!(decoded.iter().all(|row| {
+        let Some(evidence) = &row.epoch else {
+            return false;
+        };
+        row.count == MAX_CONNECTION_EVIDENCE_DEVICES
+            && evidence.power == [u64::MAX; 2]
+            && evidence.arrivals.last() == Some(&(u32::MAX, u64::MAX))
+    }));
+
+    for models in [
+        r#"[{"count":0,"epoch":{"power":[0,0],"arrivals":[[1,4]]}}]"#,
+        r#"[{"count":3,"epoch":{"power":[0,0],"arrivals":[[1,4],[2,5]]}}]"#,
+        r#"[{"count":2,"epoch":{"power":[0,0],"arrivals":[[1,4],[1,5]]}}]"#,
+        r#"[{"count":2,"epoch":{"power":[0,0],"arrivals":[[2,4],[1,5]]}}]"#,
+        r#"[{"count":1,"epoch":{"power":[0,0],"arrivals":[[1,0]]}}]"#,
+        r#"[{"count":1}]"#,
+    ] {
+        let wire = format!(r#"{{"version":1,"models":{models}}}"#);
+        assert!(matches!(
+            decode_discovery(&wire),
+            Err(PlatformError::DiscoveryFormat)
+        ));
+    }
+    assert!(matches!(
+        decode_discovery(r#"{"version":2,"models":[]}"#),
+        Err(PlatformError::DiscoveryFormat)
+    ));
+
+    let oversized_catalog = encode_discovery((0..24).map(|_| presence()).collect()).unwrap();
+    let count_only = decode_discovery(&oversized_catalog).unwrap();
+    assert_eq!(count_only.len(), 24);
+    assert!(
+        count_only
+            .iter()
+            .all(|row| { row.count == MAX_CONNECTION_EVIDENCE_DEVICES && row.epoch.is_none() })
+    );
+}
+
+#[test]
+fn dashboard_exposes_the_bundled_models_card_metadata() {
+    let temp = tempfile::tempdir().unwrap();
+    let panel = Platform::new(temp.path().into(), Fake::default());
+    panel.backend.count.set(1);
+    panel.set_installed(ID, true).unwrap();
+    panel.backend.count.set(0);
+    panel.backend.pureaural_count.set(1);
+
+    let dashboard = panel.refresh().unwrap();
+    let row = |id| {
+        dashboard
+            .devices
+            .iter()
+            .find(|row| row.plugin_id == id)
+            .unwrap()
+    };
+    let audio_box = row(ID);
+    assert_eq!(audio_box.category, DeviceCategory::AudioBox);
+    assert_eq!(audio_box.power_source, PowerSource::WiredOnly);
+    assert_eq!(audio_box.image_asset, None);
+    assert!(audio_box.installed && !audio_box.connected);
+
+    let dac = row(PUREAURAL);
+    assert_eq!(dac.category, DeviceCategory::DacAmp);
+    assert_eq!(dac.power_source, PowerSource::WiredOnly);
+    assert_eq!(dac.image_asset, None);
+    assert_eq!(dac.connection, Connection::UsbTypeC);
+    assert!(dac.connected && !dac.installed);
+    assert_eq!(panel.backend.inspections.get(), 0);
+}
 
 #[test]
 fn discovers_pureaural_without_reusing_the_h6_air_grant() {

@@ -372,7 +372,7 @@ fn has_interface_id(node: u32, expected: &[u16]) -> Result<bool, HidQueryError> 
         }))
 }
 
-fn arrival(node: u32) -> Result<u64, HidQueryError> {
+pub(super) fn arrival(node: u32) -> Result<u64, HidQueryError> {
     let mut device_status = 0;
     let mut problem = 0;
     // SAFETY: both values are writable local out parameters.
@@ -649,7 +649,7 @@ impl HidSession {
     }
 }
 
-fn power_generation() -> Result<[u64; 2], HidQueryError> {
+pub(super) fn power_generation() -> Result<[u64; 2], HidQueryError> {
     fn read(level: POWER_INFORMATION_LEVEL) -> Result<u64, HidQueryError> {
         let mut stamp = 0u64;
         // SAFETY: Both levels accept an eight-byte output with no input.

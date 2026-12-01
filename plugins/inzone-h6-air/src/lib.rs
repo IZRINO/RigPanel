@@ -1,9 +1,9 @@
 use rigpanel_devices::UsbDevice;
 use rigpanel_plugin_api::{
     AtomicUnit, BundledPlugin, CapabilityDescriptor, CapabilityError, CapabilityId,
-    CapabilityManifest, Connection, ENDPOINT_COUNTS, EndpointCounts, EvidenceRef, GrantClass,
-    Inspection, MAX_DISPLAY_DEVICES, MatchRule, Observation, ObservedState, Operation,
-    ReadbackRule, Reason, TargetRole, UsbId,
+    CapabilityManifest, Connection, DeviceCategory, ENDPOINT_COUNTS, EndpointCounts, EvidenceRef,
+    GrantClass, Inspection, MAX_DISPLAY_DEVICES, MatchRule, Observation, ObservedState, Operation,
+    PowerSource, ReadbackRule, Reason, TargetRole, UsbId,
 };
 
 const INVENTORY: CapabilityId = CapabilityId::AudioEndpointInventory;
@@ -16,6 +16,9 @@ pub const PLUGIN: BundledPlugin = BundledPlugin::new(
         plugin_id: "sony.inzone-h6-air",
         short_name: "H6 Air",
         device: "Sony INZONE H6 Air",
+        category: DeviceCategory::AudioBox,
+        power_source: PowerSource::WiredOnly,
+        image_asset: None,
         matches: MatchRule {
             usb: USB,
             connection: Connection::UsbTypeCAudioBox,

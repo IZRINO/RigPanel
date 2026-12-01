@@ -1,23 +1,48 @@
-use std::{cell::Cell, process::ExitCode, rc::Rc};
+use std::{cell::Cell, collections::HashMap, process::ExitCode, rc::Rc};
 
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, Sizable, Theme, button::*, label::Label,
+    Disableable, Icon, IconName, Sizable, Theme, ThemeMode, button::*, label::Label,
 };
 use gpui_kit::{prelude::*, *};
-use rigpanel_platform::{Dashboard, ModelRow};
+use rigpanel_platform::{Dashboard, Inspection, ModelRow, PlatformError};
 use rigpanel_presentation as text;
 
+use crate::theme::{self, BODY, CAPTION, PAGE_TITLE, Palette, RADIUS_MD, SECTION_TITLE};
+
+mod cards;
 mod controls;
+mod illustrations;
+#[cfg(test)]
+mod smoke;
+
+use cards::CardTelemetry;
 use controls::{BackToDevices, SettingsPanel};
 
+actions!(rigpanel, [RefreshDevices]);
+
 pub(crate) fn open() -> ExitCode {
+    run(Panel::new, None)
+}
+
+fn run(
+    make_panel: impl FnOnce(&mut Window, &mut Context<Panel>) -> Panel + 'static,
+    forced_theme: Option<ThemeMode>,
+) -> ExitCode {
     let failed = Rc::new(Cell::new(false));
     let failed_on_start = Rc::clone(&failed);
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(illustrations::DeviceAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            Theme::sync_system_appearance(None, cx);
+            theme::install(cx);
+            if let Some(mode) = forced_theme {
+                Theme::change(mode, None, cx);
+            }
+            cx.bind_keys([
+                KeyBinding::new("f5", RefreshDevices, Some("RigPanelDevices")),
+                KeyBinding::new("ctrl-r", RefreshDevices, Some("RigPanelDevices")),
+            ]);
+            controls::bind_keys(cx);
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some("RigPanel".into()),
@@ -25,13 +50,22 @@ pub(crate) fn open() -> ExitCode {
                 }),
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(860.), px(680.)),
+                    size(px(960.), px(700.)),
                     cx,
                 ))),
-                window_min_size: Some(size(px(480.), px(360.))),
+                window_min_size: Some(size(px(520.), px(400.))),
                 ..Default::default()
             };
-            if let Err(err) = gpui_kit::open_window(options, cx, |_, cx| cx.new(Panel::new)) {
+            if let Err(err) = gpui_kit::open_window(options, cx, move |window, cx| {
+                if forced_theme.is_none() {
+                    window
+                        .observe_window_appearance(|window, cx| {
+                            Theme::sync_system_appearance(Some(window), cx);
+                        })
+                        .detach();
+                }
+                cx.new(move |cx| make_panel(window, cx))
+            }) {
                 eprintln!("未能打开 RigPanel 窗口：{err}");
                 failed_on_start.set(true);
                 cx.quit();
@@ -60,18 +94,17 @@ enum Command {
 impl Command {
     fn pending(&self) -> &'static str {
         match self {
-            Self::Refresh => "正在扫描设备…",
+            Self::Refresh => "正在查找设备…",
             Self::SetInstalled {
                 installed: true, ..
-            } => "正在安装本地插件…",
+            } => "正在启用设备…",
             Self::SetInstalled {
                 installed: false, ..
-            } => "正在移除插件…",
-            Self::Inspect { .. } => "正在读取设备状态…",
+            } => "正在停用设备…",
+            Self::Inspect { .. } => "正在检测设备状态…",
         }
     }
 
-    // This method is only called by the background executor.
     fn execute(self) -> Update {
         match self {
             Self::Refresh => Update::Snapshot(rigpanel_platform::refresh(), None),
@@ -80,32 +113,41 @@ impl Command {
                     Ok(()) => Update::Snapshot(
                         rigpanel_platform::refresh(),
                         Some(if installed {
-                            "插件已安装"
+                            "设备已启用"
                         } else {
-                            "插件已移除"
+                            "设备已停用"
                         }),
                     ),
                     Err(err) => Update::Notice(Notice::error(
-                        "未能更改插件",
+                        if installed {
+                            "未能启用设备"
+                        } else {
+                            "未能停用设备"
+                        },
                         text::platform_error(err).into(),
                     )),
                 }
             }
-            Self::Inspect { id } => Update::Notice(
-                match rigpanel_platform::inspect(&id).and_then(|report| text::inspection(&report)) {
-                    Ok(value) => Notice::info("读取结果", value),
-                    Err(err) => Notice::error("未能读取设备状态", text::error(err).into()),
-                },
-            ),
+            Self::Inspect { id } => {
+                let result = rigpanel_platform::inspect(&id)
+                    .and_then(|report| Ok((text::inspection(&report)?, report)));
+                Update::Inspection {
+                    id,
+                    dashboard: rigpanel_platform::refresh(),
+                    result,
+                }
+            }
         }
     }
 }
 
 enum Update {
-    Snapshot(
-        Result<Dashboard, rigpanel_platform::PlatformError>,
-        Option<&'static str>,
-    ),
+    Snapshot(Result<Dashboard, PlatformError>, Option<&'static str>),
+    Inspection {
+        id: String,
+        dashboard: Result<Dashboard, PlatformError>,
+        result: Result<(String, Inspection), rigpanel_platform::CapabilityError>,
+    },
     Notice(Notice),
 }
 
@@ -132,17 +174,52 @@ impl Notice {
         }
     }
 
+    fn detail_label(&self, color: Hsla, cx: &App) -> impl IntoElement {
+        let ui = theme::ui_font(cx);
+        let mono = theme::mono_font(cx);
+        let mut runs = Vec::<TextRun>::new();
+        for character in self.detail.chars() {
+            let font = if character.is_ascii_digit() || matches!(character, '.' | '%') {
+                &mono
+            } else {
+                &ui
+            };
+            if let Some(last) = runs.last_mut()
+                && last.font == *font
+            {
+                last.len += character.len_utf8();
+            } else {
+                runs.push(TextRun {
+                    len: character.len_utf8(),
+                    font: font.clone(),
+                    color,
+                    ..Default::default()
+                });
+            }
+        }
+        div()
+            .id("notice-detail")
+            .role(Role::Label)
+            .aria_value(self.detail.clone())
+            .text_size(CAPTION)
+            .line_height(px(18.))
+            .whitespace_normal()
+            .child(StyledText::new(self.detail.clone()).with_runs(runs))
+    }
+
     fn render(&self, id: &'static str, dismiss: Button, cx: &App) -> impl IntoElement {
-        let theme = cx.theme();
+        let p = Palette::new(cx);
         div()
             .id(id)
             .flex()
             .items_start()
             .gap_3()
             .flex_shrink_0()
-            .border_b_1()
-            .border_color(theme.border)
-            .px_6()
+            .rounded(RADIUS_MD)
+            .border_1()
+            .border_color(p.border)
+            .bg(p.raised)
+            .px_3()
             .py_2()
             .child(
                 Icon::new(if self.error {
@@ -153,11 +230,7 @@ impl Notice {
                 .mt_1()
                 .size_4()
                 .flex_shrink_0()
-                .text_color(if self.error {
-                    theme.danger
-                } else {
-                    theme.success
-                }),
+                .text_color(if self.error { p.danger } else { p.online }),
             )
             .child(
                 div()
@@ -167,39 +240,98 @@ impl Notice {
                     .flex_col()
                     .child(
                         Label::new(self.title)
-                            .text_sm()
+                            .text_size(BODY)
                             .font_weight(FontWeight::SEMIBOLD),
                     )
                     .when(!self.detail.is_empty(), |column| {
-                        column.child(
-                            Label::new(self.detail.clone())
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .whitespace_normal(),
-                        )
+                        column.child(self.detail_label(p.muted, cx))
                     }),
             )
             .child(dismiss.ghost().small().icon(IconName::Close))
     }
 }
 
+fn grid_columns(width: Pixels) -> usize {
+    if width >= px(1040.) {
+        3
+    } else if width >= px(640.) {
+        2
+    } else {
+        1
+    }
+}
+
+fn content_width() -> Div {
+    div().w_full().max_w(px(1200.)).mx_auto().px_6()
+}
+
+fn model<'a>(dashboard: &'a Dashboard, id: &str) -> Option<&'a ModelRow> {
+    dashboard.devices.iter().find(|row| row.plugin_id == id)
+}
+
+fn same_connection(before: &ModelRow, after: &ModelRow) -> bool {
+    before.installed
+        && after.installed
+        && before.connected
+        && after.connected
+        && before.connected_count == after.connected_count
+        && before.connection_epoch.is_some()
+        && before.connection_epoch == after.connection_epoch
+}
+
+fn retain_connected(
+    telemetry: &mut HashMap<String, CardTelemetry>,
+    before: Option<&Dashboard>,
+    after: &Dashboard,
+) {
+    telemetry.retain(|id, cache| {
+        let Some(row) = model(after, id) else {
+            return false;
+        };
+        if !before
+            .and_then(|before| model(before, id))
+            .is_some_and(|previous| same_connection(previous, row))
+        {
+            return false;
+        }
+        if !row.control_permissions.read || row.connected_count != 1 {
+            cache.clear_settings();
+        }
+        !cache.is_empty()
+    });
+}
+
 struct Panel {
     dashboard: Option<Dashboard>,
     busy: Option<&'static str>,
     notice: Option<Notice>,
+    telemetry: HashMap<String, CardTelemetry>,
+    focus: FocusHandle,
     settings: Option<Entity<SettingsPanel>>,
     _settings_events: Option<Subscription>,
+    #[cfg(test)]
+    synthetic: bool,
 }
 
 impl Panel {
-    fn new(cx: &mut Context<Self>) -> Self {
-        let mut panel = Self {
+    fn empty(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        Self {
             dashboard: None,
             busy: None,
             notice: None,
+            telemetry: HashMap::new(),
+            focus,
             settings: None,
             _settings_events: None,
-        };
+            #[cfg(test)]
+            synthetic: false,
+        }
+    }
+
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut panel = Self::empty(window, cx);
         panel.begin(Command::Refresh, cx);
         panel
     }
@@ -208,30 +340,123 @@ impl Panel {
         if self.busy.is_some() {
             return;
         }
+        #[cfg(test)]
+        if self.synthetic {
+            self.smoke_command(command, cx);
+            return;
+        }
+        if let Command::SetInstalled { id, .. } = &command {
+            self.telemetry.remove(id);
+        }
         self.busy = Some(command.pending());
         let work = cx
             .background_executor()
             .spawn(async move { command.execute() });
         cx.spawn(async move |view, cx| {
             let update = work.await;
-            // Closing the panel while the OS or plugin is answering is normal.
             let _ = view.update(cx, |view, cx| {
                 view.busy = None;
-                match update {
-                    Update::Snapshot(Ok(dashboard), done) => {
-                        view.dashboard = Some(dashboard);
-                        view.notice = done.map(|title| Notice::info(title, String::new()));
-                    }
-                    Update::Snapshot(Err(err), done) => {
-                        view.dashboard = None;
-                        let err = text::platform_error(err);
-                        let detail = match done {
-                            Some(done) => format!("{done}，但未能刷新设备清单：{err}"),
-                            None => err.into(),
-                        };
-                        view.notice = Some(Notice::error("设备清单不可用", detail));
-                    }
-                    Update::Notice(notice) => view.notice = Some(notice),
+                view.receive(update);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn receive(&mut self, update: Update) {
+        match update {
+            Update::Snapshot(Ok(dashboard), done) => {
+                retain_connected(&mut self.telemetry, self.dashboard.as_ref(), &dashboard);
+                self.dashboard = Some(dashboard);
+                if let Some(title) = done {
+                    self.notice = Some(Notice::info(title, String::new()));
+                }
+            }
+            Update::Snapshot(Err(err), done) => {
+                self.dashboard = None;
+                self.telemetry.clear();
+                let err = text::platform_error(err);
+                let detail = match done {
+                    Some(done) => format!("{done}，但未能刷新设备列表：{err}"),
+                    None => err.into(),
+                };
+                self.notice = Some(Notice::error("设备列表不可用", detail));
+            }
+            Update::Inspection {
+                id,
+                dashboard,
+                result,
+            } => {
+                let previous = self.dashboard.as_ref().and_then(|d| model(d, &id));
+                let current = dashboard.as_ref().ok().and_then(|d| model(d, &id));
+                let verified = previous
+                    .zip(current)
+                    .is_some_and(|(a, b)| same_connection(a, b));
+                let changed = previous.zip(current).is_some_and(|(a, b)| {
+                    a.connected_count != b.connected_count
+                        || (a.connection_epoch.is_some()
+                            && b.connection_epoch.is_some()
+                            && a.connection_epoch != b.connection_epoch)
+                });
+                let still_available =
+                    !changed && current.is_some_and(|row| row.connected && row.installed);
+                self.receive(Update::Snapshot(dashboard, None));
+                self.record_inspection(id, result, verified, still_available);
+            }
+            Update::Notice(notice) => self.notice = Some(notice),
+        }
+    }
+
+    fn record_inspection(
+        &mut self,
+        id: String,
+        result: Result<(String, Inspection), rigpanel_platform::CapabilityError>,
+        verified: bool,
+        still_available: bool,
+    ) {
+        self.notice = Some(match result {
+            Ok((detail, report)) if verified => {
+                self.telemetry
+                    .entry(id)
+                    .or_default()
+                    .observe_inspection(&report);
+                Notice::info("检测结果", detail)
+            }
+            Ok((detail, _)) if still_available => Notice::info("本次检测结果", detail),
+            Ok(_) => Notice::error(
+                "未能确认设备状态",
+                "请检查设备连接和权限，刷新后重新检测。".into(),
+            ),
+            Err(err) => {
+                self.telemetry.remove(&id);
+                Notice::error("未能检测设备状态", text::error(err).into())
+            }
+        });
+    }
+
+    fn open_settings(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        #[cfg(test)]
+        if self.synthetic {
+            self.show_settings(id, window, cx);
+            return;
+        }
+        self.busy = Some("正在确认设备连接…");
+        let id = id.to_owned();
+        let work = cx
+            .background_executor()
+            .spawn(async { rigpanel_platform::refresh() });
+        cx.spawn_in(window, async move |view, cx| {
+            let snapshot = work.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                view.busy = None;
+                let available = snapshot.is_ok();
+                view.receive(Update::Snapshot(snapshot, None));
+                if available {
+                    view.show_settings(&id, window, cx);
                 }
                 cx.notify();
             });
@@ -240,284 +465,293 @@ impl Panel {
         cx.notify();
     }
 
-    fn device(&self, index: usize, device: &ModelRow, cx: &mut Context<Self>) -> impl IntoElement {
-        let installed = device.installed;
-        let connected = device.connected;
-        let busy = self.busy.is_some();
-        let install_id = device.plugin_id.clone();
-        let inspect_id = device.plugin_id.clone();
-        let settings_id = device.plugin_id.clone();
-        let muted = cx.theme().muted_foreground;
-        let install = Button::new(("install", index))
-            .disabled(busy || (!connected && !installed))
-            .icon(if installed {
-                IconName::Minus
-            } else {
-                IconName::Plus
-            })
-            .label(if installed {
-                "移除插件"
-            } else {
-                "安装插件"
-            })
-            .when(installed, |b| b.ghost())
-            .when(!installed, |b| b.primary())
-            .on_click(cx.listener(move |view, _, _, cx| {
-                view.begin(
-                    Command::SetInstalled {
-                        id: install_id.clone(),
-                        installed: !installed,
-                    },
-                    cx,
-                );
-            }));
+    fn show_settings(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(device) = self
+            .dashboard
+            .as_ref()
+            .and_then(|dashboard| model(dashboard, id))
+            .filter(|row| row.installed && row.controls_available)
+        else {
+            self.notice = Some(Notice::error(
+                "无法打开设备设置",
+                "请确认设备已启用后再试。".into(),
+            ));
+            return;
+        };
+        let firmware = self
+            .telemetry
+            .get(id)
+            .and_then(CardTelemetry::inspected_firmware)
+            .cloned();
+        let settings = cx.new(|cx| {
+            #[cfg(test)]
+            if self.synthetic {
+                return SettingsPanel::smoke(device, firmware, window, cx);
+            }
+            SettingsPanel::new(device, firmware, window, cx)
+        });
+        let id = id.to_owned();
+        self._settings_events = Some(cx.subscribe_in(
+            &settings,
+            window,
+            move |view, source, _: &BackToDevices, window, cx| {
+                #[cfg(test)]
+                if view.synthetic {
+                    view.sync_smoke_permissions(&id, source.read(cx).smoke_permissions());
+                }
+                let settings = source.read(cx).card_telemetry().unwrap_or_default();
+                let cache = view.telemetry.entry(id.clone()).or_default();
+                if cache.inspected_firmware().is_some() && source.read(cx).firmware().is_none() {
+                    cache.clear_inspection();
+                }
+                cache.replace_settings(settings);
+                view.settings = None;
+                view._settings_events = None;
+                view.focus.focus(window, cx);
+                view.begin(Command::Refresh, cx);
+                cx.notify();
+            },
+        ));
+        self.settings = Some(settings);
+        cx.notify();
+    }
 
+    fn device_grid(&self, columns: usize, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut grid = content_width().py_2().pb_6().flex().flex_col().gap_4();
+        match &self.dashboard {
+            Some(dashboard) if dashboard.devices.is_empty() => {
+                grid = grid.child(
+                    div()
+                        .py_6()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap_2()
+                        .child(Icon::new(IconName::Inbox).size_6().text_color(p.muted))
+                        .child(
+                            Label::new("未检测到支持的设备")
+                                .text_size(SECTION_TITLE)
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .child(
+                            Label::new("插入 USB 设备或接收器后点击刷新")
+                                .text_size(BODY)
+                                .text_color(p.muted),
+                        ),
+                );
+            }
+            Some(dashboard) => {
+                for rows in dashboard.devices.chunks(columns) {
+                    let mut line = div().flex().gap(px(16.)).w_full();
+                    for row in rows {
+                        line = line.child(
+                            div().flex_1().min_w_0().child(cards::card(
+                                row,
+                                self.telemetry
+                                    .get(&row.plugin_id)
+                                    .filter(|_| self.busy.is_none()),
+                                self.busy.is_some(),
+                                cx,
+                            )),
+                        );
+                    }
+                    for _ in rows.len()..columns {
+                        line = line.child(div().flex_1().min_w_0());
+                    }
+                    grid = grid.child(line);
+                }
+            }
+            None => {}
+        }
+        grid
+    }
+}
+
+impl Render for Panel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(settings) = &self.settings {
+            return settings.clone().into_any_element();
+        }
+        let p = Palette::new(cx);
+        let inventory = self
+            .dashboard
+            .as_ref()
+            .map(|d| d.devices.iter().map(|r| r.connected_count).sum::<usize>());
+        let columns = grid_columns(window.viewport_size().width);
         div()
-            .id(("device", index))
+            .id("devices")
+            .key_context("RigPanelDevices")
+            .track_focus(&self.focus)
+            .on_action(
+                cx.listener(|view, _: &RefreshDevices, _, cx| view.begin(Command::Refresh, cx)),
+            )
+            .size_full()
             .flex()
             .flex_col()
-            .gap_3()
-            .py_4()
-            .border_b_1()
-            .border_color(cx.theme().border)
+            .bg(p.canvas)
+            .text_color(p.ink)
+            .font(theme::ui_font(cx))
+            .text_size(BODY)
             .child(
-                div()
+                content_width()
+                    .pt_5()
+                    .pb_3()
                     .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(Icon::new(IconName::HardDrive).size_5().text_color(muted))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                Label::new(device.name.clone()).font_weight(FontWeight::SEMIBOLD),
-                            )
-                            .child(
-                                Label::new(text::connection(device))
-                                    .text_sm()
-                                    .text_color(muted),
-                            ),
-                    )
-                    .child(connection_status(connected, cx)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
+                    .flex_shrink_0()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap_3()
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(Label::new(text::plugin_name(device)).text_sm())
-                            .child(
-                                Label::new(if installed {
-                                    "本地插件 · 已安装"
-                                } else {
-                                    "本地插件 · 未安装"
-                                })
-                                .text_xs()
-                                .text_color(muted),
-                            ),
+                        Label::new("我的设备")
+                            .text_size(PAGE_TITLE)
+                            .line_height(px(25.))
+                            .font_weight(FontWeight::SEMIBOLD),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .when(installed, |actions| {
-                                actions.child(
-                                    Button::new(("inspect", index))
-                                        .icon(IconName::Eye)
-                                        .label("读取状态")
-                                        .disabled(busy || !connected)
-                                        .on_click(cx.listener(move |view, _, _, cx| {
-                                            view.begin(
-                                                Command::Inspect {
-                                                    id: inspect_id.clone(),
-                                                },
-                                                cx,
-                                            );
-                                        })),
+                            .gap_3()
+                            .when_some(self.busy, |line, pending| {
+                                line.child(
+                                    Label::new(pending).text_size(CAPTION).text_color(p.muted),
                                 )
                             })
-                            .when(installed && device.controls_available, |actions| {
-                                actions.child(
-                                    Button::new(("device-settings", index))
-                                        .primary()
-                                        .label("设备设置")
-                                        .disabled(busy)
-                                        .on_click(cx.listener(move |view, _, window, cx| {
-                                            view.open_settings(&settings_id, window, cx);
-                                        })),
-                                )
+                            .when(self.busy.is_none(), |line| {
+                                line.when_some(inventory, |line, count| {
+                                    line.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_size(CAPTION)
+                                            .child(Label::new("已连接").text_color(p.muted))
+                                            .child(
+                                                Label::new(count.to_string())
+                                                    .font(theme::mono_font(cx)),
+                                            )
+                                            .child(Label::new("台").text_color(p.muted)),
+                                    )
+                                })
                             })
-                            .child(install),
-                    ),
-            )
-    }
-
-    fn open_settings(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(device) = self
-            .dashboard
-            .as_ref()
-            .and_then(|dashboard| dashboard.devices.iter().find(|row| row.plugin_id == id))
-        else {
-            return;
-        };
-        let settings = cx.new(|cx| SettingsPanel::new(device, window, cx));
-        self._settings_events = Some(cx.subscribe(&settings, |view, _, _: &BackToDevices, cx| {
-            view.settings = None;
-            view.begin(Command::Refresh, cx);
-        }));
-        self.settings = Some(settings);
-        cx.notify();
-    }
-}
-
-impl Render for Panel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(settings) = &self.settings {
-            return settings.clone().into_any_element();
-        }
-        let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
-        let mut list = div()
-            .id("device-list")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px_6()
-            .py_2();
-        if let Some(dashboard) = &self.dashboard {
-            if dashboard.devices.is_empty() {
-                list = list.child(
-                    div()
-                        .py_6()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(Icon::new(IconName::Inbox).size_6().text_color(muted))
-                        .child(Label::new("未发现受支持的设备").font_weight(FontWeight::SEMIBOLD))
-                        .child(
-                            Label::new("连接设备后刷新。仅显示有匹配插件的外设。")
-                                .text_sm()
-                                .text_color(muted),
-                        ),
-                );
-            } else {
-                for (i, device) in dashboard.devices.iter().enumerate() {
-                    list = list.child(self.device(i, device, cx));
-                }
-            }
-        }
-        let inventory = match (self.busy, &self.dashboard) {
-            (Some(task), _) => task.to_owned(),
-            (None, Some(d)) => format!(
-                "已连接 {} 项",
-                d.devices.iter().filter(|r| r.connected).count()
-            ),
-            _ => "未取得清单".to_owned(),
-        };
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .px_6()
-                    .py_5()
-                    .child(
-                        Label::new("设备与插件")
-                            .text_2xl()
-                            .font_weight(FontWeight::SEMIBOLD),
-                    )
-                    .child(
-                        Button::new("refresh")
-                            .icon(IconName::RefreshCw)
-                            .label("刷新")
-                            .disabled(self.busy.is_some())
-                            .on_click(
-                                cx.listener(|view, _, _, cx| view.begin(Command::Refresh, cx)),
+                            .child(
+                                Button::new("refresh")
+                                    .icon(IconName::RefreshCw)
+                                    .label("刷新")
+                                    .tooltip("刷新设备 (F5 / Ctrl+R)")
+                                    .disabled(self.busy.is_some())
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.begin(Command::Refresh, cx)
+                                    })),
                             ),
                     ),
             )
-            .child(
-                div()
-                    .px_6()
-                    .py_2()
-                    .border_y_1()
-                    .border_color(border)
-                    .bg(cx.theme().muted)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_sm()
-                    .child(Label::new("本机设备"))
-                    .child(Label::new(inventory)),
-            )
             .when_some(self.notice.as_ref(), |root, notice| {
                 root.child(
-                    notice.render(
-                        "panel-notice",
-                        Button::new("dismiss-panel-notice")
-                            .accessibility_label("关闭设备清单提示")
-                            .tooltip("关闭提示")
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.notice = None;
-                                cx.notify();
-                            })),
-                        cx,
+                    content_width().pb_2().flex_shrink_0().child(
+                        notice.render(
+                            "panel-notice",
+                            Button::new("dismiss-panel-notice")
+                                .accessibility_label("关闭设备列表提示")
+                                .tooltip("关闭提示")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.notice = None;
+                                    cx.notify();
+                                })),
+                            cx,
+                        ),
                     ),
                 )
             })
-            .child(list)
             .child(
                 div()
-                    .border_t_1()
-                    .border_color(border)
-                    .px_6()
-                    .py_3()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(Label::new("在设备设置中管理调节权限。")),
+                    .id("device-grid-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(self.device_grid(columns, p, cx)),
             )
             .into_any_element()
     }
 }
 
-fn connection_status(connected: bool, cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    div()
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .gap_2()
-        .child(div().size(px(7.)).rounded_full().bg(if connected {
-            theme.success
-        } else {
-            theme.muted_foreground
-        }))
-        .child(
-            Label::new(if connected { "已连接" } else { "未连接" })
-                .text_sm()
-                .text_color(if connected {
-                    theme.foreground
-                } else {
-                    theme.muted_foreground
-                }),
-        )
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use rigpanel_platform::{
+        CapabilityId, ConnectionEpoch, Dashboard, DeviceCategory, FirmwareVersion, Inspection,
+        Observation, ObservedState, PowerSource, Setting,
+    };
+
+    use super::{CardTelemetry, grid_columns, px, retain_connected, smoke::model};
+
+    #[test]
+    fn card_grid_changes_columns_at_the_two_viewport_breakpoints() {
+        assert_eq!(grid_columns(px(520.)), 1);
+        assert_eq!(grid_columns(px(639.)), 1);
+        assert_eq!(grid_columns(px(640.)), 2);
+        assert_eq!(grid_columns(px(1039.)), 2);
+        assert_eq!(grid_columns(px(1040.)), 3);
+        assert_eq!(grid_columns(px(1800.)), 3);
+    }
+
+    #[test]
+    fn session_cache_drops_disconnected_changed_and_disabled_rows() {
+        let device = |count, installed| {
+            model(
+                "a",
+                "Synthetic",
+                DeviceCategory::DacAmp,
+                PowerSource::WiredOnly,
+                count,
+                installed,
+            )
+        };
+        let before = Dashboard {
+            devices: vec![device(1, true)],
+        };
+        let version = FirmwareVersion::parse("0.10").unwrap();
+        let known = || {
+            let mut item = CardTelemetry::default();
+            item.observe_inspection(&Inspection {
+                total: 1,
+                observations: vec![ObservedState {
+                    capability: CapabilityId::DeviceFirmwareVersion,
+                    selector: None,
+                    result: Observation::Known(version.clone().into()),
+                }],
+            });
+            item
+        };
+        for row in [device(0, true), device(2, true), device(1, false)] {
+            let mut cache = HashMap::from([("a".into(), known())]);
+            retain_connected(&mut cache, Some(&before), &Dashboard { devices: vec![row] });
+            assert!(cache.is_empty());
+        }
+
+        let mut cache = HashMap::from([("a".into(), known())]);
+        retain_connected(&mut cache, Some(&before), &before);
+        assert_eq!(cache["a"].inspected_firmware(), Some(&version));
+
+        for epoch in [Some(ConnectionEpoch::fixture(2)), None] {
+            let mut row = device(1, true);
+            row.connection_epoch = epoch;
+            retain_connected(&mut cache, Some(&before), &Dashboard { devices: vec![row] });
+            assert!(
+                cache.is_empty(),
+                "same model and count do not prove the same device"
+            );
+            cache.insert("a".into(), known());
+        }
+
+        // v2 permission loss drops verified settings but does not confer or
+        // revoke the separately consented firmware inspection.
+        let mut settings = HashMap::from([(
+            "a".into(),
+            CardTelemetry::from_settings([&Setting::DeviceVolume(30)], None, &[]),
+        )]);
+        retain_connected(&mut settings, Some(&before), &before);
+        assert!(settings.is_empty());
+    }
 }

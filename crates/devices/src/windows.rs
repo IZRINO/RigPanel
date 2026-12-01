@@ -15,7 +15,7 @@ use windows_sys::Win32::Media::Audio::{DEVINTERFACE_AUDIO_CAPTURE, DEVINTERFACE_
 use windows_sys::Win32::System::Registry::REG_MULTI_SZ;
 use windows_sys::core::GUID;
 
-use super::{DiscoveryError, Flow, Inventory, UsbDevice, UsbId};
+use super::{DiscoveryError, Flow, Inventory, UsbDevice, UsbId, UsbPresence};
 
 mod hid;
 pub(super) use hid::{HidSession, open_hid, query_hid};
@@ -27,6 +27,17 @@ pub(super) fn connected_usb(models: &[UsbId]) -> Result<Vec<UsbId>, DiscoveryErr
         .flatten()
         .map(|device| device.id)
         .collect())
+}
+
+pub(super) fn usb_presence(models: &[UsbId]) -> Result<Vec<UsbPresence>, DiscoveryError> {
+    let before = hid::power_generation().ok();
+    let mut models = scan_usb(models)?.presence(models, before, |node| hid::arrival(node).ok());
+    if before.is_some() && hid::power_generation().ok() != before {
+        for model in &mut models {
+            model.evidence = None;
+        }
+    }
+    Ok(models)
 }
 
 fn scan_usb(models: &[UsbId]) -> Result<Inventory, DiscoveryError> {

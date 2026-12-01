@@ -26,6 +26,21 @@ pub struct UsbDevice {
     pub endpoints: Option<AudioEndpoints>,
 }
 
+/// Limit the size of model connection evidence. Discovery still counts every device.
+pub const MAX_CONNECTION_EVIDENCE_DEVICES: usize = 16;
+
+pub struct UsbPresence {
+    pub count: usize,
+    pub evidence: Option<UsbConnectionEvidence>,
+}
+
+/// Transient local PnP evidence. For comparison in memory and over the local
+/// worker pipe only. It contains neither an instance string nor a serial number.
+pub struct UsbConnectionEvidence {
+    pub power: [u64; 2],
+    pub arrivals: Vec<(u32, u64)>,
+}
+
 /// A discovery-stage error. Contains no instance identifiers or device paths.
 #[derive(Debug)]
 pub enum DiscoveryError {
@@ -53,6 +68,22 @@ pub fn connected_usb(models: &[UsbId]) -> Result<Vec<UsbId>, DiscoveryError> {
     #[cfg(windows)]
     {
         windows::connected_usb(models)
+    }
+    #[cfg(not(windows))]
+    {
+        Err(DiscoveryError::UnsupportedPlatform)
+    }
+}
+
+/// Model counts in input order, with connection evidence only when every
+/// matched physical device can be accounted for. Uses read-only PnP properties.
+pub fn usb_presence(models: &[UsbId]) -> Result<Vec<UsbPresence>, DiscoveryError> {
+    if models.is_empty() {
+        return Ok(Vec::new());
+    }
+    #[cfg(windows)]
+    {
+        windows::usb_presence(models)
     }
     #[cfg(not(windows))]
     {
@@ -89,8 +120,8 @@ enum Flow {
 #[derive(Default)]
 struct Inventory {
     models: Vec<(UsbId, String)>,
-    // A devnode number is transient and never leaves this scan. Unmatched
-    // physical devices remain boundaries when following endpoint ancestry.
+    // Transient device nodes form the scan graph and connection evidence.
+    // Unmatched physical devices remain boundaries for endpoint ancestry.
     physical: std::collections::BTreeMap<u32, Option<UsbDevice>>,
 }
 
@@ -117,6 +148,39 @@ impl Inventory {
                 })
         });
         self.physical.insert(node, matched);
+    }
+
+    fn presence(
+        &self,
+        models: &[UsbId],
+        power: Option<[u64; 2]>,
+        mut arrival: impl FnMut(u32) -> Option<u64>,
+    ) -> Vec<UsbPresence> {
+        models
+            .iter()
+            .map(|model| {
+                let nodes = self.physical.iter().filter_map(|(&node, found)| {
+                    found.filter(|device| device.id == *model).map(|_| node)
+                });
+                let count = nodes.clone().count();
+                let evidence = power
+                    .filter(|_| (1..=MAX_CONNECTION_EVIDENCE_DEVICES).contains(&count))
+                    .and_then(|power| {
+                        let arrivals: Option<Vec<_>> = nodes
+                            .map(|node| {
+                                arrival(node)
+                                    .filter(|&stamp| stamp != 0)
+                                    .map(|stamp| (node, stamp))
+                            })
+                            .collect();
+                        Some(UsbConnectionEvidence {
+                            power,
+                            arrivals: arrivals?,
+                        })
+                    });
+                UsbPresence { count, evidence }
+            })
+            .collect()
     }
 
     fn composite_hid_owner(
@@ -186,6 +250,48 @@ mod tests {
         vid: 0x054c,
         pid: 0x0fc0,
     };
+
+    #[test]
+    fn pnp_connection_evidence_tracks_same_node_reconnections_and_requires_all_members() {
+        let mut inventory = Inventory::new(&[SONY]);
+        inventory.usb(20, [r"USB\VID_054C&PID_0FC0"]);
+        inventory.usb(10, [r"USB\VID_054C&PID_0FC0"]);
+        inventory.usb(30, [r"USB\VID_054C&PID_0FC1"]);
+        let initial = inventory.presence(&[SONY], Some([10, 20]), |node| match node {
+            10 => Some(500),
+            20 => Some(502),
+            _ => panic!("nonmatching device cannot contribute to the epoch"),
+        });
+        assert_eq!(initial[0].count, 2);
+        let initial = initial[0].evidence.as_ref().unwrap();
+        assert_eq!(initial.arrivals, [(10, 500), (20, 502)]);
+
+        let replacement = inventory.presence(&[SONY], Some([10, 20]), |node| match node {
+            10 => Some(510),
+            20 => Some(502),
+            _ => unreachable!(),
+        });
+        assert_eq!(replacement[0].count, 2);
+        assert_eq!(
+            replacement[0].evidence.as_ref().unwrap().arrivals,
+            [(10, 510), (20, 502)]
+        );
+
+        for partial in [
+            inventory.presence(&[SONY], Some([10, 20]), |node| (node == 20).then_some(502)),
+            inventory.presence(&[SONY], None, |_| Some(500)),
+        ] {
+            assert_eq!(partial[0].count, 2);
+            assert!(partial[0].evidence.is_none());
+        }
+
+        for node in 100..=100 + MAX_CONNECTION_EVIDENCE_DEVICES as u32 {
+            inventory.usb(node, [r"USB\VID_054C&PID_0FC0"]);
+        }
+        let large = inventory.presence(&[SONY], Some([10, 20]), |_| Some(500));
+        assert_eq!(large[0].count, MAX_CONNECTION_EVIDENCE_DEVICES + 3);
+        assert!(large[0].evidence.is_none());
+    }
 
     #[test]
     fn hid_collections_attach_to_each_exact_physical_usb_owner() {

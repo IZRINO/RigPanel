@@ -77,7 +77,23 @@ pub struct EvidenceRef(pub &'static str);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Connection {
     UsbTypeCAudioBox,
+    UsbTypeC,
     Usb,
+}
+
+/// Physical form factor; never a declaration of control support.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceCategory {
+    DacAmp,
+    AudioBox,
+    Mouse,
+    Keyboard,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerSource {
+    WiredOnly,
+    Battery,
 }
 
 pub struct MatchRule {
@@ -99,6 +115,10 @@ pub struct CapabilityManifest {
     pub plugin_id: &'static str,
     pub device: &'static str,
     pub short_name: &'static str,
+    pub category: DeviceCategory,
+    pub power_source: PowerSource,
+    /// Optional bundled PNG/WebP filename within the plugin ID's asset directory.
+    pub image_asset: Option<&'static str>,
     pub matches: MatchRule,
     pub schema_version: u16,
     /// Increment when capabilities expand; an old grant must not authorize them.

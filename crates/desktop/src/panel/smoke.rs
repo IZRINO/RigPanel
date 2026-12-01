@@ -1,0 +1,189 @@
+//! Synthetic devices for the isolated, opt-in native window test only.
+
+use std::{ffi::OsStr, process::ExitCode};
+
+use gpui_kit::{Context, Window, component::ThemeMode};
+use rigpanel_platform::{
+    CapabilityId, Connection, ConnectionEpoch, ControlPermissions, Dashboard, DeviceCategory,
+    EndpointCounts, FirmwareVersion, Inspection, ModelRow, Observation, ObservedState, PowerSource,
+};
+
+use super::{
+    CardTelemetry, Command, Notice, Panel,
+    cards::{BatteryTelemetry, MouseTelemetry},
+    run,
+};
+
+pub(super) fn model(
+    id: &str,
+    name: &str,
+    category: DeviceCategory,
+    power_source: PowerSource,
+    connected_count: usize,
+    installed: bool,
+) -> ModelRow {
+    let controls_available = category == DeviceCategory::DacAmp;
+    ModelRow {
+        name: name.into(),
+        connection: match category {
+            DeviceCategory::DacAmp => Connection::UsbTypeC,
+            DeviceCategory::AudioBox => Connection::UsbTypeCAudioBox,
+            _ => Connection::Usb,
+        },
+        category,
+        power_source,
+        image_asset: None,
+        connected_count,
+        connection_epoch: (connected_count != 0).then(|| ConnectionEpoch::fixture(1)),
+        plugin_id: id.into(),
+        short_name: name.into(),
+        inspect_capability: match category {
+            DeviceCategory::AudioBox => CapabilityId::AudioEndpointInventory,
+            _ => CapabilityId::DeviceFirmwareVersion,
+        },
+        installed,
+        connected: connected_count != 0,
+        controls_available,
+        control_permissions: ControlPermissions {
+            read: matches!(category, DeviceCategory::Mouse),
+            ..Default::default()
+        },
+        eq_sample_rate_hz: controls_available.then_some(96_000),
+    }
+}
+
+fn inspection(row: &ModelRow) -> (String, Inspection) {
+    let value = match row.inspect_capability {
+        CapabilityId::DeviceFirmwareVersion => FirmwareVersion::parse("0.5").unwrap().into(),
+        CapabilityId::AudioEndpointInventory => EndpointCounts {
+            playback: 1,
+            capture: 1,
+        }
+        .into(),
+        _ => unreachable!("fixture only produces these two inspections"),
+    };
+    let report = Inspection {
+        total: 1,
+        observations: vec![ObservedState {
+            capability: row.inspect_capability,
+            selector: None,
+            result: Observation::Known(value),
+        }],
+    };
+    (rigpanel_presentation::inspection(&report).unwrap(), report)
+}
+
+impl Panel {
+    fn smoke(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut panel = Self::empty(window, cx);
+        panel.synthetic = true;
+        use DeviceCategory::{AudioBox, DacAmp, Keyboard, Mouse};
+        use PowerSource::{Battery, WiredOnly};
+        let devices = vec![
+            model("fixture.amp", "测试耳放", DacAmp, WiredOnly, 1, true),
+            model("fixture.mouse", "测试无线鼠标", Mouse, Battery, 1, true),
+            model(
+                "fixture.keyboard",
+                "测试磁轴键盘",
+                Keyboard,
+                WiredOnly,
+                1,
+                false,
+            ),
+            model(
+                "fixture.offline",
+                "离线测试音频盒",
+                AudioBox,
+                WiredOnly,
+                0,
+                true,
+            ),
+            model(
+                "fixture.audio",
+                "已连接测试音频盒",
+                AudioBox,
+                WiredOnly,
+                1,
+                true,
+            ),
+        ];
+        let mut mouse = CardTelemetry::default();
+        mouse.battery = Some(BatteryTelemetry {
+            percent: 18,
+            charging: false,
+        });
+        mouse.mouse = MouseTelemetry {
+            dpi: Some(1600),
+            report_rate_hz: Some(4000),
+            profile: Some("灵敏度 A".into()),
+        };
+        panel.telemetry.insert("fixture.mouse".into(), mouse);
+        panel.dashboard = Some(Dashboard { devices });
+        panel
+    }
+
+    pub(super) fn sync_smoke_permissions(&mut self, id: &str, permissions: ControlPermissions) {
+        if let Some(row) = self
+            .dashboard
+            .as_mut()
+            .and_then(|d| d.devices.iter_mut().find(|row| row.plugin_id == id))
+        {
+            row.control_permissions = permissions;
+        }
+    }
+
+    pub(super) fn smoke_command(&mut self, command: Command, cx: &mut Context<Self>) {
+        match command {
+            Command::Refresh => {}
+            Command::SetInstalled { id, installed } => {
+                self.telemetry.remove(&id);
+                if let Some(row) = self
+                    .dashboard
+                    .as_mut()
+                    .unwrap()
+                    .devices
+                    .iter_mut()
+                    .find(|row| row.plugin_id == id)
+                {
+                    row.installed = installed;
+                    self.notice = Some(Notice::info(
+                        if installed {
+                            "设备已启用"
+                        } else {
+                            "设备已停用"
+                        },
+                        String::new(),
+                    ));
+                }
+            }
+            Command::Inspect { id } => {
+                let result = self
+                    .dashboard
+                    .as_ref()
+                    .unwrap()
+                    .devices
+                    .iter()
+                    .find(|row| row.plugin_id == id && row.connected && row.installed)
+                    .map(inspection)
+                    .ok_or(rigpanel_platform::CapabilityError::TargetInvalid);
+                self.record_inspection(id, result, true, true);
+            }
+        }
+        cx.notify();
+    }
+}
+
+#[test]
+#[ignore = "opens a native Windows window; use scripts/smoke-desktop.ps1"]
+fn native_desktop_smoke() {
+    assert_eq!(
+        std::env::var_os("RIGPANEL_NATIVE_SMOKE").as_deref(),
+        Some(OsStr::new("1")),
+        "launch with the isolated native smoke script"
+    );
+    let dark = std::env::var_os("RIGPANEL_SMOKE_THEME").as_deref() == Some(OsStr::new("dark"));
+    assert_eq!(
+        run(Panel::smoke, dark.then_some(ThemeMode::Dark)),
+        ExitCode::SUCCESS
+    );
+}

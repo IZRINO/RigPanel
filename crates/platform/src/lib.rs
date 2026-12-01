@@ -18,16 +18,17 @@ pub use presets::{
     save_user_preset,
 };
 pub use rigpanel_plugin_api::{
-    AmplifierMode, CapabilityDescriptor, CapabilityError, CapabilityId, Connection, DigitalFilter,
-    EndpointCounts, EqBand, EqCurve, FirmwareVersion, GrantClass, Inspection, Observation,
-    ObservedState, Operation, OutputGain, Reason, Setting, ValueSpec,
+    AmplifierMode, CapabilityDescriptor, CapabilityError, CapabilityId, Connection, DeviceCategory,
+    DigitalFilter, EndpointCounts, EqBand, EqCurve, FirmwareVersion, GrantClass, Inspection,
+    Observation, ObservedState, Operation, OutputGain, PowerSource, Reason, Setting, ValueSpec,
 };
 use rigpanel_plugin_api::{BundledPlugin, CapabilityManifest};
 use rigpanel_plugin_host::{self as host, BuiltinPlugin, HostError};
+use serde::{Deserialize, Serialize};
 
 type CatalogEntry = (BuiltinPlugin, BundledPlugin);
 
-// Wire slots are permanent. Discovery counts follow catalog order.
+// Wire slots are permanent. Discovery rows follow catalog order.
 const CATALOG: &[CatalogEntry] = &[
     (
         BuiltinPlugin::new(1).unwrap(),
@@ -39,6 +40,7 @@ const CATALOG: &[CatalogEntry] = &[
     ),
 ];
 const TIMEOUT: Duration = Duration::from_secs(4);
+const DISCOVERY_VERSION: u8 = 1;
 
 pub struct Dashboard {
     pub devices: Vec<ModelRow>,
@@ -48,7 +50,12 @@ pub struct Dashboard {
 pub struct ModelRow {
     pub name: String,
     pub connection: Connection,
+    pub category: DeviceCategory,
+    pub power_source: PowerSource,
+    pub image_asset: Option<&'static str>,
     pub connected_count: usize,
+    /// Evidence for keeping cached information across scans in this session.
+    pub connection_epoch: Option<ConnectionEpoch>,
     pub plugin_id: String,
     pub short_name: String,
     pub inspect_capability: CapabilityId,
@@ -57,6 +64,104 @@ pub struct ModelRow {
     pub controls_available: bool,
     pub control_permissions: ControlPermissions,
     pub eq_sample_rate_hz: Option<u32>,
+}
+
+/// Equality-only evidence for one complete set of present physical USB nodes.
+/// The private contents are confined to memory and the local discovery pipe.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConnectionEpoch(DiscoveryEvidence);
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiscoveryEvidence {
+    power: [u64; 2],
+    arrivals: Vec<(u32, u64)>,
+}
+
+impl DiscoveryEvidence {
+    fn valid_for(&self, count: usize) -> bool {
+        (1..=rigpanel_devices::MAX_CONNECTION_EVIDENCE_DEVICES).contains(&count)
+            && self.arrivals.len() == count
+            && self
+                .arrivals
+                .iter()
+                .all(|&(node, stamp)| node != 0 && stamp != 0)
+            && self.arrivals.windows(2).all(|pair| pair[0].0 < pair[1].0)
+    }
+}
+
+#[cfg(any(test, feature = "test-fixtures"))]
+impl ConnectionEpoch {
+    #[doc(hidden)]
+    pub fn fixture(stamp: u64) -> Self {
+        Self(DiscoveryEvidence {
+            power: [0, 0],
+            arrivals: vec![(1, stamp)],
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConnectedModel {
+    count: usize,
+    #[serde(deserialize_with = "Option::deserialize")]
+    epoch: Option<DiscoveryEvidence>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Discovery {
+    version: u8,
+    models: Vec<ConnectedModel>,
+}
+
+fn decode_discovery(wire: &str) -> Result<Vec<ConnectedModel>, PlatformError> {
+    if wire.len() > host::MAX_REPLY_BYTES {
+        return Err(PlatformError::DiscoveryFormat);
+    }
+    let value: Discovery =
+        serde_json::from_str(wire).map_err(|_| PlatformError::DiscoveryFormat)?;
+    if value.version != DISCOVERY_VERSION
+        || value.models.iter().any(|model| {
+            model
+                .epoch
+                .as_ref()
+                .is_some_and(|epoch| !epoch.valid_for(model.count))
+        })
+    {
+        return Err(PlatformError::DiscoveryFormat);
+    }
+    Ok(value.models)
+}
+
+fn encode_discovery(presence: Vec<rigpanel_devices::UsbPresence>) -> Result<String, String> {
+    let mut discovery = Discovery {
+        version: DISCOVERY_VERSION,
+        models: presence
+            .into_iter()
+            .map(|model| ConnectedModel {
+                count: model.count,
+                epoch: model
+                    .evidence
+                    .map(|evidence| DiscoveryEvidence {
+                        power: evidence.power,
+                        arrivals: evidence.arrivals,
+                    })
+                    .filter(|epoch| epoch.valid_for(model.count)),
+            })
+            .collect(),
+    };
+    let encode = |value: &Discovery| serde_json::to_string(value).map_err(|_| String::new());
+    let wire = encode(&discovery)?;
+    if wire.len() <= host::MAX_REPLY_BYTES {
+        return Ok(wire);
+    }
+    // Avoid claiming partial physical evidence if the catalog grows.
+    for model in &mut discovery.models {
+        model.epoch = None;
+    }
+    encode(&discovery)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,16 +180,16 @@ pub enum PlatformError {
 }
 
 trait Backend {
-    fn connected(&self) -> Result<Vec<usize>, PlatformError>;
+    fn connected(&self) -> Result<Vec<ConnectedModel>, PlatformError>;
     fn inspect(&self, plugin: BuiltinPlugin) -> Result<String, CapabilityError>;
 }
 
 struct Windows;
 
 impl Backend for Windows {
-    fn connected(&self) -> Result<Vec<usize>, PlatformError> {
+    fn connected(&self) -> Result<Vec<ConnectedModel>, PlatformError> {
         let wire = host::discover(TIMEOUT).map_err(|e| PlatformError::Worker(host_error(e)))?;
-        serde_json::from_str(&wire).map_err(|_| PlatformError::DiscoveryFormat)
+        decode_discovery(&wire)
     }
 
     fn inspect(&self, plugin: BuiltinPlugin) -> Result<String, CapabilityError> {
@@ -185,19 +290,19 @@ impl<B: Backend> Platform<B> {
         Self { grants, backend }
     }
 
-    fn counts(&self) -> Result<Vec<usize>, PlatformError> {
-        let counts = self.backend.connected()?;
-        if counts.len() == CATALOG.len() {
-            Ok(counts)
+    fn connected_models(&self) -> Result<Vec<ConnectedModel>, PlatformError> {
+        let models = self.backend.connected()?;
+        if models.len() == CATALOG.len() {
+            Ok(models)
         } else {
             Err(PlatformError::CatalogMismatch)
         }
     }
 
     fn refresh(&self) -> Result<Dashboard, PlatformError> {
-        let counts = self.counts()?;
+        let connected = self.connected_models()?;
         let mut devices = Vec::new();
-        for (entry, count) in CATALOG.iter().zip(counts) {
+        for (entry, ConnectedModel { count, epoch }) in CATALOG.iter().zip(connected) {
             let plugin = &entry.1;
             let m = &plugin.manifest;
             let installed = granted(&grant_path(&self.grants, m))?;
@@ -210,7 +315,11 @@ impl<B: Backend> Platform<B> {
             devices.push(ModelRow {
                 name: m.device.into(),
                 connection: m.matches.connection,
+                category: m.category,
+                power_source: m.power_source,
+                image_asset: m.image_asset,
                 connected_count: count,
+                connection_epoch: epoch.map(ConnectionEpoch),
                 plugin_id: m.plugin_id.into(),
                 short_name: m.short_name.into(),
                 inspect_capability: plugin.inspect_capability,
@@ -266,7 +375,7 @@ impl<B: Backend> Platform<B> {
         if granted(&path)? {
             return Ok(());
         }
-        if self.counts()?[index] == 0 {
+        if self.connected_models()?[index].count == 0 {
             return Err(PlatformError::NoConnectedMatch);
         }
         controls::revoke_all(&self.grants, entry)?;
@@ -305,12 +414,8 @@ pub fn worker_entry() -> Option<ExitCode> {
                 .iter()
                 .map(|(_, p)| p.manifest.matches.usb)
                 .collect();
-            let present = rigpanel_devices::connected_usb(&ids).map_err(|e| e.to_string())?;
-            let counts: Vec<_> = ids
-                .iter()
-                .map(|id| present.iter().filter(|p| *p == id).count())
-                .collect();
-            serde_json::to_string(&counts).map_err(|e| e.to_string())
+            let presence = rigpanel_devices::usb_presence(&ids).map_err(|_| String::new())?;
+            encode_discovery(presence)
         },
         |key| {
             let entry = CATALOG

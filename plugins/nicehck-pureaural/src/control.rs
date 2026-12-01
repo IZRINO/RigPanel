@@ -1,8 +1,8 @@
 use crate::{CONTROL, PLUGIN, USB, ttgk};
 use rigpanel_devices::{HidQueryError, HidSession, open_hid};
 use rigpanel_plugin_api::{
-    AmplifierMode, CapabilityError, CapabilityId, DeviceControl, DigitalFilter, Operation,
-    OutputGain, Setting,
+    AmplifierMode, CapabilityError, CapabilityId, DeviceControl, DigitalFilter, FirmwareVersion,
+    Operation, OutputGain, Setting,
 };
 use std::time::Duration;
 
@@ -10,7 +10,7 @@ struct PureAuralControl {
     session: HidSession,
     active_peq: Option<ttgk::ActivePeq>,
     written_peq: Option<ttgk::ActivePeq>,
-    writable_firmware: Option<bool>,
+    firmware: Option<FirmwareVersion>,
     prepared: Option<PreparedWrite>,
 }
 
@@ -34,7 +34,7 @@ pub fn open_control(
         session: open_hid(USB, CONTROL, target, timeout).map_err(hid_error)?,
         active_peq: None,
         written_peq: None,
-        writable_firmware: None,
+        firmware: None,
         prepared: None,
     })
 }
@@ -52,21 +52,23 @@ impl DeviceControl for PureAuralControl {
     }
 
     fn check_write_support(&mut self) -> Result<(), CapabilityError> {
-        let supported = if let Some(supported) = self.writable_firmware {
-            supported
-        } else {
+        if self.firmware.is_none() {
             let report = self
                 .session
                 .query(&ttgk::VERSION_QUERY, ttgk::is_version_reply)
                 .map_err(hid_error)?;
             let version = ttgk::decode_version(&report).ok_or(CapabilityError::InvalidResponse)?;
-            let supported = version.as_str() == "0.5";
-            self.writable_firmware = Some(supported);
-            supported
-        };
-        supported
+            self.firmware = Some(version);
+        }
+        self.firmware
+            .as_ref()
+            .is_some_and(|version| version.as_str() == "0.5")
             .then_some(())
             .ok_or(CapabilityError::UnsupportedFirmware)
+    }
+
+    fn observed_firmware(&self) -> Option<&FirmwareVersion> {
+        self.firmware.as_ref()
     }
 
     fn read(&mut self, capability: CapabilityId) -> Result<Setting, CapabilityError> {

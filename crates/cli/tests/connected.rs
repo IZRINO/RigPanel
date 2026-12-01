@@ -35,7 +35,8 @@ fn first_launch_install_inspect_remove() {
     ok(run(&["install", id]));
     assert!(ok(run(&["scan"])).contains("已安装"));
     let status = ok(run(&["inspect", id]));
-    assert!(status.contains("音频盒") && status.contains("端点"));
+    assert!(status.contains("音频盒") && status.contains("播放") && status.contains("麦克风"));
+    assert!(status.contains("此结果不代表声音或麦克风正常。"));
     println!("{scan}\n{status}");
     ok(run(&["remove", id]));
     assert!(!run(&["inspect", id]).status.success());
@@ -50,7 +51,7 @@ fn pureaural_first_launch_install_inspect_remove() {
     let scan = ok(run(&["scan"]));
     assert!(
         scan.lines()
-            .any(|line| line == "nicehck.pureaural | NICEHCK PureAural | USB | 在线 | 未安装"),
+            .any(|line| line == "nicehck.pureaural | NICEHCK PureAural | USB-C | 在线 | 未安装"),
         "{scan}"
     );
     assert!(!data.path().join("RigPanel").exists());
@@ -58,7 +59,7 @@ fn pureaural_first_launch_install_inspect_remove() {
     let assert_denied = || {
         let denied = run(&["inspect", id]);
         assert!(!denied.status.success() && denied.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&denied.stderr).contains("没有本次操作的授权"));
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("未开启这项权限"));
     };
     assert_denied();
     ok(run(&["install", id]));
@@ -66,7 +67,7 @@ fn pureaural_first_launch_install_inspect_remove() {
     assert!(
         scan_installed
             .lines()
-            .any(|line| line == "nicehck.pureaural | NICEHCK PureAural | USB | 在线 | 已安装"),
+            .any(|line| line == "nicehck.pureaural | NICEHCK PureAural | USB-C | 在线 | 已安装"),
         "{scan_installed}"
     );
     let status = ok(run(&["inspect", id]));
@@ -90,7 +91,7 @@ fn pureaural_reads_seven_settings_with_separate_permission() {
     for label in [
         "设备音量",
         "输出增益",
-        "功放工作模式",
+        "功放模式",
         "数字滤波器",
         "麦克风增益",
         "左右声道平衡",
@@ -104,7 +105,7 @@ fn pureaural_reads_seven_settings_with_separate_permission() {
     assert!(
         status
             .lines()
-            .any(|line| line.starts_with("参数均衡器：10 段，全局增益 ")),
+            .any(|line| line.starts_with("均衡器：10 段，全局增益 ")),
         "{status}"
     );
     assert_eq!(status.lines().count(), 7);

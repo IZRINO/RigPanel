@@ -1,6 +1,6 @@
 use gpui_kit::{
     component::{
-        ActiveTheme, Disableable, Selectable, Sizable,
+        Disableable, Selectable, Sizable,
         button::*,
         label::Label,
         slider::{Slider, SliderState, SliderValue},
@@ -9,100 +9,149 @@ use gpui_kit::{
     *,
 };
 use rigpanel_platform::{
-    AmplifierMode, CapabilityId, Controls, DigitalFilter, OutputGain, Setting, ValueSpec,
+    AmplifierMode, CapabilityDescriptor, CapabilityId, Controls, DigitalFilter, OutputGain,
+    Setting, ValueSpec,
 };
 use rigpanel_presentation as text;
+
+use crate::theme::{BODY, CAPTION, Palette, RADIUS_CARD, SECTION_TITLE, mono_font};
 
 use super::SettingsPanel;
 
 enum Editor {
-    Slider(Entity<SliderState>),
+    Slider {
+        state: Entity<SliderState>,
+        _observation: Subscription,
+    },
     Choices(Setting),
+}
+
+struct Field {
+    descriptor: &'static CapabilityDescriptor,
+    confirmed: Setting,
+    editor: Editor,
 }
 
 #[derive(Default)]
 pub(super) struct ScalarDrafts {
-    fields: Vec<(CapabilityId, Editor)>,
-    _observers: Vec<Subscription>,
+    fields: Vec<Field>,
 }
 
 impl ScalarDrafts {
-    pub(super) fn from_readings(controls: &Controls, cx: &mut Context<SettingsPanel>) -> Self {
-        let mut drafts = Self::default();
+    pub(super) fn refresh_from(
+        &mut self,
+        controls: &Controls,
+        preserve: bool,
+        cx: &mut Context<SettingsPanel>,
+    ) {
+        let mut previous = std::mem::take(&mut self.fields);
         for descriptor in &controls.descriptors {
-            let capability = descriptor.id;
-            let Some((_, Ok(current))) = controls.readings.iter().find(|(id, _)| *id == capability)
+            let id = descriptor.id;
+            let old = preserve
+                .then(|| previous.iter().position(|field| field.descriptor.id == id))
+                .flatten()
+                .map(|index| previous.remove(index))
+                .filter(|field| field.changed(cx).is_some());
+            let Some((_, Ok(current))) = controls.readings.iter().find(|(known, _)| *known == id)
             else {
+                // A failed read does not discard an edit retained after a write failure.
+                self.fields.extend(old);
                 continue;
             };
-            let editor = match (descriptor.value, numeric_value(current)) {
+            let draft = old
+                .and_then(|field| field.editor.value(id, cx))
+                .filter(|draft| descriptor.value.validate(&draft.to_value()).is_ok())
+                .unwrap_or_else(|| current.clone());
+            let editor = match (descriptor.value, numeric_value(&draft)) {
                 (ValueSpec::Integer { min, max, step, .. }, Some(value)) => {
-                    let slider = cx.new(|_| {
+                    let state = cx.new(|_| {
                         SliderState::new()
                             .min(min as f32)
                             .max(max as f32)
                             .step(step as f32)
                             .default_value(value)
                     });
-                    drafts
-                        ._observers
-                        .push(cx.observe(&slider, |_, _, cx| cx.notify()));
-                    Editor::Slider(slider)
+                    let observation = cx.observe(&state, |_, _, cx| cx.notify());
+                    Editor::Slider {
+                        state,
+                        _observation: observation,
+                    }
                 }
-                (ValueSpec::Choice(_), _) if !choices(capability).is_empty() => {
-                    Editor::Choices(current.clone())
-                }
+                (ValueSpec::Choice(_), _) if !choices(id).is_empty() => Editor::Choices(draft),
                 _ => continue,
             };
-            drafts.fields.push((capability, editor));
+            self.fields.push(Field {
+                descriptor,
+                confirmed: current.clone(),
+                editor,
+            });
         }
-        drafts
     }
 
-    fn field(&self, id: CapabilityId) -> Option<&Editor> {
-        self.fields
-            .iter()
-            .find(|(capability, _)| *capability == id)
-            .map(|(_, field)| field)
+    fn field(&self, id: CapabilityId) -> Option<&Field> {
+        self.fields.iter().find(|field| field.descriptor.id == id)
     }
 
     fn select(&mut self, setting: Setting) {
-        if let Some((_, Editor::Choices(selected))) = self
+        if let Some(field) = self
             .fields
             .iter_mut()
-            .find(|(id, _)| *id == setting.capability())
+            .find(|field| field.descriptor.id == setting.capability())
+            && let Editor::Choices(selected) = &mut field.editor
         {
             *selected = setting;
         }
     }
 
-    fn restore(&mut self, current: Setting, window: &mut Window, cx: &mut Context<SettingsPanel>) {
-        if let Some((_, editor)) = self
+    fn restore(&mut self, id: CapabilityId, window: &mut Window, cx: &mut Context<SettingsPanel>) {
+        if let Some(field) = self
             .fields
             .iter_mut()
-            .find(|(id, _)| *id == current.capability())
+            .find(|field| field.descriptor.id == id)
         {
-            match editor {
-                Editor::Slider(slider) => {
-                    if let Some(value) = numeric_value(&current) {
-                        slider.update(cx, |state, cx| state.set_value(value, window, cx));
+            match &mut field.editor {
+                Editor::Slider { state, .. } => {
+                    if let Some(value) = numeric_value(&field.confirmed) {
+                        state.update(cx, |state, cx| state.set_value(value, window, cx));
                     }
                 }
-                Editor::Choices(draft) => *draft = current,
+                Editor::Choices(draft) => *draft = field.confirmed.clone(),
             }
             cx.notify();
         }
     }
 
-    pub(super) fn has_changes(&self, controls: &Controls, cx: &App) -> bool {
-        self.fields.iter().any(|(capability, editor)| {
-            let draft = editor.value(*capability, cx);
-            controls
-                .readings
-                .iter()
-                .find(|(id, _)| id == capability)
-                .is_some_and(|(_, reading)| reading.as_ref().ok() != draft.as_ref())
-        })
+    pub(super) fn changes(&self, cx: &App) -> Vec<(Setting, Setting)> {
+        self.fields
+            .iter()
+            .filter_map(|field| {
+                field
+                    .changed(cx)
+                    .map(|draft| (field.confirmed.clone(), draft))
+            })
+            .collect()
+    }
+
+    pub(super) fn has_changes(&self, cx: &App) -> bool {
+        self.fields.iter().any(|field| field.changed(cx).is_some())
+    }
+
+    pub(super) fn confirm_applied(&mut self, setting: &Setting) {
+        if let Some(field) = self
+            .fields
+            .iter_mut()
+            .find(|field| field.descriptor.id == setting.capability())
+        {
+            field.confirmed = setting.clone();
+        }
+    }
+}
+
+impl Field {
+    fn changed(&self, cx: &App) -> Option<Setting> {
+        self.editor
+            .value(self.descriptor.id, cx)
+            .filter(|draft| *draft != self.confirmed)
     }
 }
 
@@ -110,8 +159,8 @@ impl Editor {
     fn value(&self, id: CapabilityId, cx: &App) -> Option<Setting> {
         match self {
             Self::Choices(setting) => Some(setting.clone()),
-            Self::Slider(slider) => {
-                let SliderValue::Single(value) = slider.read(cx).value() else {
+            Self::Slider { state, .. } => {
+                let SliderValue::Single(value) = state.read(cx).value() else {
                     return None;
                 };
                 slider_setting(id, value)
@@ -137,82 +186,164 @@ fn slider_setting(id: CapabilityId, value: f32) -> Option<Setting> {
 
 impl SettingsPanel {
     pub(super) fn render_scalars(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
+        let palette = Palette::new(cx);
+        let changes = self.scalars.changes(cx);
+        let can_apply_all = changes
+            .iter()
+            .all(|(expected, _)| self.can_apply(expected.capability()));
         let mut list = div()
+            .id("scalar-settings")
             .flex()
             .flex_col()
+            .rounded(RADIUS_CARD)
+            .bg(palette.surface)
+            .border_1()
+            .border_color(palette.border)
             .child(
-                Label::new("设备设置")
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD),
-            )
-            .child(
-                Label::new("单项应用后会重新读取设备值。")
-                    .text_sm()
-                    .text_color(muted),
+                div().px_4().pt_4().pb_3().child(
+                    Label::new("设备设置")
+                        .text_size(SECTION_TITLE)
+                        .font_weight(FontWeight::SEMIBOLD),
+                ),
             );
-        if self.permissions.read && !self.permissions.adjust {
-            list = list.child(div().pt_2().child(self.permission_hint(
-                "grant-device-adjust",
-                "开启设备调节权限后可应用修改。",
-                cx,
-            )));
-        }
-        if let Some(controls) = &self.controls {
-            for (index, descriptor) in controls.descriptors.iter().enumerate() {
-                let id = descriptor.id;
-                if let Some((name, detail)) = scalar_name(id) {
-                    list =
-                        list.child(self.scalar_row(index, descriptor.value, id, name, detail, cx));
-                }
-            }
-        } else if self.permissions.read {
+        if changes.len() >= 2 {
+            let count = changes.len();
             list = list.child(
-                Label::new(if self.device_busy() {
-                    "等待读取设备当前值。"
-                } else {
-                    "连接一台设备并读取设置，即可查看当前值。"
-                })
-                .pt_2()
-                .text_sm()
-                .text_color(muted),
+                div()
+                    .id("scalar-bulk-toolbar")
+                    .bg(palette.raised)
+                    .border_t_1()
+                    .border_color(palette.border)
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_4()
+                    .py_2()
+                    .child(
+                        Label::new(format!("已修改 {count} 项"))
+                            .text_size(BODY)
+                            .font_weight(FontWeight::MEDIUM),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                Button::new("restore-all-scalars")
+                                    .small()
+                                    .ghost()
+                                    .label("全部还原")
+                                    .disabled(self.device_busy())
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        if !view.device_busy() {
+                                            for (expected, _) in view.scalars.changes(cx) {
+                                                view.scalars.restore(
+                                                    expected.capability(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("write-all-scalars")
+                                    .small()
+                                    .primary()
+                                    .label("全部写入设备")
+                                    .disabled(!can_apply_all)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.apply_scalars(window, cx);
+                                    })),
+                            ),
+                    ),
             );
-        } else {
-            list = list.child(div().pt_2().child(self.permission_hint(
-                "grant-device-read",
-                "开启读取权限后可查看设备当前值。",
-                cx,
-            )));
         }
-        list
+        let descriptors = match &self.controls {
+            Some(controls) => controls
+                .descriptors
+                .iter()
+                .copied()
+                .filter(|descriptor| descriptor.id != CapabilityId::AudioPeq)
+                .collect::<Vec<_>>(),
+            None => self
+                .scalars
+                .fields
+                .iter()
+                .filter(|field| field.changed(cx).is_some())
+                .map(|field| field.descriptor)
+                .collect(),
+        };
+        if descriptors.is_empty() {
+            let status = if !self.permissions.read {
+                "尚未读取设备设置"
+            } else if self.device_busy() {
+                "等待读取设备设置…"
+            } else {
+                "设备值尚不可用"
+            };
+            list.child(
+                div()
+                    .border_t_1()
+                    .border_color(palette.border)
+                    .px_4()
+                    .py_3()
+                    .child(Label::new(status).text_size(BODY).text_color(palette.muted)),
+            )
+        } else {
+            list.children(
+                descriptors
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, descriptor)| self.scalar_row(index, descriptor, cx)),
+            )
+        }
     }
 
     fn scalar_row(
         &self,
         index: usize,
-        value: ValueSpec,
-        id: CapabilityId,
-        name: &'static str,
-        detail: &'static str,
+        descriptor: &CapabilityDescriptor,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
-        let warning = cx.theme().warning;
+    ) -> impl IntoElement + use<> {
+        let id = descriptor.id;
+        let name = scalar_name(id);
+        let palette = Palette::new(cx);
         let current = self.reading(id);
-        let editor = self.scalars.field(id);
+        let field = self.scalars.field(id);
+        let editor = field.map(|field| &field.editor);
         let draft = editor.and_then(|editor| editor.value(id, cx));
-        let writable = self.writable(id);
-        let can_edit = !self.device_busy() && writable;
-        let changed = draft
-            .as_ref()
-            .zip(current.and_then(|value| value.as_ref().ok()))
-            .is_some_and(|(draft, current)| draft != current);
+        let writable = self.writable(id) && current.is_some_and(Result::is_ok);
+        let can_edit = !self.device_busy() && writable && !self.recover_drafts;
+        let changed = field.is_some_and(|field| field.changed(cx).is_some());
         let can_apply = changed && self.can_apply(id);
-        let current_text = match current {
-            Some(Ok(value)) => format!("设备值 {}", setting_value(value)),
-            Some(Err(err)) => format!("未读到设备值 · {}", text::error(*err)),
-            None => "等待设备读回".into(),
+        let readout = match current {
+            Some(Ok(value)) => div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    Label::new("设备值")
+                        .id("device-value-label")
+                        .text_size(CAPTION)
+                        .text_color(palette.muted),
+                )
+                .child(setting_label(value, CAPTION, palette.ink, cx)),
+            Some(Err(err)) => div().child(
+                Label::new(text::error(*err))
+                    .id("device-value-unavailable")
+                    .text_size(CAPTION)
+                    .text_color(palette.muted)
+                    .whitespace_normal(),
+            ),
+            None => div().child(
+                Label::new("设备值未确认")
+                    .id("device-value-unverified")
+                    .text_size(CAPTION)
+                    .text_color(palette.muted),
+            ),
         };
 
         let mut row = div()
@@ -220,9 +351,10 @@ impl SettingsPanel {
             .flex()
             .flex_col()
             .gap_2()
+            .px_4()
             .py_3()
-            .border_b_1()
-            .border_color(border)
+            .border_t_1()
+            .border_color(palette.border)
             .child(
                 div()
                     .flex()
@@ -235,45 +367,53 @@ impl SettingsPanel {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(Label::new(name).font_weight(FontWeight::MEDIUM))
+                            .child(
+                                Label::new(name)
+                                    .text_size(BODY)
+                                    .font_weight(FontWeight::MEDIUM),
+                            )
                             .when(changed, |heading| {
                                 heading.child(
                                     div()
                                         .flex()
                                         .items_center()
                                         .gap_1()
-                                        .child(div().size(px(5.)).rounded_full().bg(warning))
-                                        .child(Label::new("未应用").text_xs()),
+                                        .child(
+                                            div().size(px(5.)).rounded_full().bg(palette.warning),
+                                        )
+                                        .child(
+                                            Label::new("未应用")
+                                                .text_size(CAPTION)
+                                                .text_color(palette.muted),
+                                        ),
                                 )
                             }),
                     )
-                    .child(Label::new(current_text).text_sm().text_color(muted)),
-            )
-            .when(!detail.is_empty(), |row| {
-                row.child(Label::new(detail).text_xs().text_color(muted))
-            });
+                    .child(readout),
+            );
 
         if let (Some(editor), Some(draft)) = (editor, draft) {
             let mut input = div().flex().flex_wrap().gap_2().items_center().flex_1();
             input = match editor {
-                Editor::Slider(slider) => input
+                Editor::Slider { state, .. } => input
                     .min_w(px(164.))
                     .child(
-                        Slider::new(slider)
+                        Slider::new(state)
                             .accessibility_label(name)
                             .disabled(!can_edit)
                             .flex_1(),
                     )
                     .child(
-                        Label::new(setting_value(&draft))
-                            .text_sm()
+                        div()
+                            .id("scalar-draft-readout")
                             .text_right()
-                            .min_w(px(66.)),
+                            .min_w(px(66.))
+                            .child(setting_label(&draft, BODY, palette.ink, cx)),
                     ),
                 Editor::Choices(_) => input.children(
                     choices(id)
                         .iter()
-                        .filter(|option| value.validate(&option.to_value()).is_ok())
+                        .filter(|option| descriptor.value.validate(&option.to_value()).is_ok())
                         .cloned()
                         .enumerate()
                         .map(|(n, option)| {
@@ -285,7 +425,10 @@ impl SettingsPanel {
                                 .toggled(option == draft)
                                 .disabled(!can_edit)
                                 .on_click(cx.listener(move |view, _, _, cx| {
-                                    if !view.device_busy() && view.writable(id) {
+                                    if !view.device_busy()
+                                        && !view.recover_drafts
+                                        && view.writable(id)
+                                    {
                                         view.scalars.select(option.clone());
                                         cx.notify();
                                     }
@@ -311,27 +454,25 @@ impl SettingsPanel {
                                     .small()
                                     .ghost()
                                     .label("还原")
-                                    .accessibility_label(format!("将{name}草稿还原为设备当前值"))
+                                    .accessibility_label(format!("还原{name}"))
                                     .disabled(!changed || self.device_busy())
                                     .on_click(cx.listener(move |view, _, window, cx| {
-                                        if !view.device_busy()
-                                            && let Some(Ok(current)) = view.reading(id)
-                                        {
-                                            view.scalars.restore(current.clone(), window, cx);
+                                        if !view.device_busy() {
+                                            view.scalars.restore(id, window, cx);
                                         }
                                     })),
                             )
                             .child(
                                 Button::new(("apply-setting", index))
                                     .small()
-                                    .label("应用")
-                                    .accessibility_label(format!("应用{name}"))
+                                    .label("写入设备")
+                                    .accessibility_label(format!("写入{name}"))
                                     .disabled(!can_apply)
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         if let Some(setting) = view
                                             .scalars
                                             .field(id)
-                                            .and_then(|editor| editor.value(id, cx))
+                                            .and_then(|field| field.editor.value(id, cx))
                                         {
                                             view.apply(setting, window, cx);
                                         }
@@ -340,26 +481,36 @@ impl SettingsPanel {
                     ),
             );
         }
-        row.when(!writable, |row| {
+        row.when(!writable && current.is_some_and(Result::is_ok), |row| {
             row.child(
-                Label::new("此次连接仅开放此项的读取。")
-                    .text_xs()
-                    .text_color(muted),
+                Label::new("当前固件仅支持查看，暂不支持修改")
+                    .text_size(CAPTION)
+                    .text_color(palette.muted),
             )
         })
     }
 }
 
-fn scalar_name(id: CapabilityId) -> Option<(&'static str, &'static str)> {
-    Some(match id {
-        CapabilityId::AudioDeviceVolume => ("设备音量", "调整此设备自身的输出音量。"),
-        CapabilityId::AudioOutputGain => ("输出增益", ""),
-        CapabilityId::AudioAmplifierMode => ("工作模式", ""),
-        CapabilityId::AudioDigitalFilter => ("数字滤波器", ""),
-        CapabilityId::AudioMicGain => ("麦克风增益", "设置麦克风电平增益。"),
-        CapabilityId::AudioChannelBalance => ("左右平衡", ""),
-        _ => return None,
-    })
+pub(super) fn scalar_name(id: CapabilityId) -> &'static str {
+    match id {
+        CapabilityId::AudioDeviceVolume => "设备音量",
+        CapabilityId::AudioOutputGain => "输出增益",
+        CapabilityId::AudioAmplifierMode => "功放模式",
+        CapabilityId::AudioDigitalFilter => "数字滤波器",
+        CapabilityId::AudioMicGain => "麦克风增益",
+        CapabilityId::AudioChannelBalance => "左右平衡",
+        _ => "设备设置",
+    }
+}
+
+fn setting_label(setting: &Setting, size: Pixels, color: Hsla, cx: &App) -> Label {
+    Label::new(setting_value(setting))
+        .id("setting-readout")
+        .text_size(size)
+        .text_color(color)
+        .when(numeric_value(setting).is_some(), |label| {
+            label.font(mono_font(cx))
+        })
 }
 
 fn numeric_value(setting: &Setting) -> Option<f32> {

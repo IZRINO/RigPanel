@@ -1,6 +1,6 @@
 use gpui_kit::{
     component::{
-        ActiveTheme, Disableable, IconName, Selectable, Sizable,
+        Disableable, IconName, Selectable, Sizable,
         button::*,
         input::{Input, InputState, NumberInput},
         label::Label,
@@ -14,9 +14,12 @@ use rigpanel_platform::{
 };
 use rigpanel_presentation as text;
 
-use crate::numeric::decimal_units;
+use crate::{
+    numeric::decimal_units,
+    theme::{BODY, CAPTION, Palette, RADIUS_MD, RADIUS_SM, SECTION_TITLE, mono_font},
+};
 
-use super::{Command, SettingsPanel, Tab};
+use super::{Command, GrantClass, SettingsPanel, Tab};
 
 mod preview;
 mod sliders;
@@ -110,6 +113,22 @@ impl EqualizerEditor {
             .find(|p| p.group == key.group && p.name == key.name)
     }
 
+    fn select_band(&mut self, band: usize, window: &mut Window, cx: &mut Context<SettingsPanel>) {
+        if self
+            .sliders
+            .as_ref()
+            .is_some_and(|sliders| sliders.band == band)
+        {
+            return;
+        }
+        if let Some(draft) = &self.draft
+            && draft.bands.get(band).is_some()
+        {
+            self.sliders = Some(BandSliders::new(draft, band, window, cx));
+            cx.notify();
+        }
+    }
+
     fn edit_preset(&mut self, replace: bool, window: &mut Window, cx: &mut Context<SettingsPanel>) {
         let current = self.selected_preset();
         let (replacing, name) = match current {
@@ -184,6 +203,14 @@ impl EqualizerEditor {
                 .as_ref()
                 .is_some_and(|draft| draft.curve(cx).as_ref() != Ok(&draft.base))
     }
+
+    pub(super) fn close_form(&mut self, cx: &mut Context<SettingsPanel>) -> bool {
+        let closed = self.form.take().is_some();
+        if closed {
+            cx.notify();
+        }
+        closed
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -254,9 +281,9 @@ impl Field {
 
     fn error(self, band: Option<usize>) -> String {
         let (min, max) = self.limits();
-        let label = self.label(band);
         format!(
-            "{label}请填写 {} 至 {}。",
+            "请将{}设在 {} 至 {} 之间。",
+            self.label(band),
             self.format(min),
             self.format(max)
         )
@@ -271,12 +298,14 @@ impl Field {
     }
 
     fn render(self, band: Option<usize>, input: &Entity<InputState>, cx: &App) -> NumberInput {
+        let color = Palette::new(cx).danger;
         NumberInput::new(input)
             .small()
             .stepper(false)
+            .font(mono_font(cx))
             .accessibility_label(self.label(band))
             .when(self.parse(&input.read(cx).value()).is_none(), |field| {
-                field.border_color(cx.theme().danger)
+                field.border_color(color)
             })
             .w_full()
     }
@@ -353,8 +382,12 @@ impl Draft {
     }
 
     fn table(&self, unstable: &[bool; 10], cx: &App) -> impl IntoElement {
-        let border = cx.theme().border;
-        let muted = cx.theme().muted_foreground;
+        let Palette {
+            border,
+            muted,
+            danger,
+            ..
+        } = Palette::new(cx);
         let mut table = div().flex().flex_col().gap_1().child(
             div()
                 .flex()
@@ -363,13 +396,22 @@ impl Draft {
                 .pb_2()
                 .border_b_1()
                 .border_color(border)
-                .child(Label::new("频段").text_sm().text_color(muted).w_12())
+                .child(
+                    Label::new("频段")
+                        .text_size(CAPTION)
+                        .text_color(muted)
+                        .w_12(),
+                )
                 .children(BAND_FIELDS.map(|field| {
                     div()
                         .id(("eq-table-heading", field.index()))
                         .flex_1()
                         .min_w_0()
-                        .child(Label::new(field.name()).text_sm().text_color(muted))
+                        .child(
+                            Label::new(field.name())
+                                .text_size(CAPTION)
+                                .text_color(muted),
+                        )
                 })),
         );
         for (index, row) in self.bands.iter().enumerate() {
@@ -381,18 +423,20 @@ impl Draft {
                     .items_center()
                     .gap_3()
                     .child(
-                        Label::new(if unsafe_band {
-                            format!("{:02}  异常", index + 1)
-                        } else {
-                            format!("{:02}", index + 1)
-                        })
-                        .text_xs()
-                        .text_color(if unsafe_band {
-                            cx.theme().danger
-                        } else {
-                            muted
-                        })
-                        .w_12(),
+                        div()
+                            .w_12()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Label::new((index + 1).to_string())
+                                    .font(mono_font(cx))
+                                    .text_size(CAPTION)
+                                    .text_color(muted),
+                            )
+                            .when(unsafe_band, |d| {
+                                d.child(div().size(px(5.)).rounded_full().bg(danger))
+                            }),
                     )
                     .children(row.iter().zip(BAND_FIELDS).map(|(input, field)| {
                         div()
@@ -428,7 +472,7 @@ fn encoding_warning(unstable: &[bool; 10]) -> Option<String> {
         None
     } else {
         Some(format!(
-            "频段 {} 无法以稳定的系数写入设备。请调整频率、增益或 Q 值，或保存到本机。",
+            "频段 {} 参数超出硬件滤波稳定范围，请微调频率、增益或 Q 值",
             affected.join("、")
         ))
     }
@@ -477,8 +521,7 @@ impl SettingsPanel {
     }
 
     pub(super) fn render_quick_eq(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
+        let Palette { muted, border, .. } = Palette::new(cx);
         let active_preset = self.matching_preset();
         let selected = self.equalizer.selected_preset();
         let action = selected.map(|preset| self.quick_preset_action(preset, cx));
@@ -496,8 +539,8 @@ impl SettingsPanel {
             .border_color(border)
             .when_some(active_preset, |d, preset| {
                 d.child(
-                    Label::new(format!("设备曲线匹配 {}", preset.name))
-                        .text_sm()
+                    Label::new(format!("设备当前预设：{}", preset.name))
+                        .text_size(CAPTION)
                         .text_color(muted),
                 )
             })
@@ -517,14 +560,12 @@ impl SettingsPanel {
                         .flex_wrap()
                         .items_center()
                         .gap_3()
-                        .child(Label::new(label).text_sm())
+                        .child(Label::new(label).text_size(BODY))
                         .when(action == Some(QuickPresetAction::ApplyPreset), |row| {
                             row.child(
-                                Button::new("apply-picked-preset")
-                                    .small()
+                                eq_button("apply-picked-preset")
                                     .primary()
-                                    .label("应用预设到设备")
-                                    .tooltip("应用整条曲线并请求板载存储")
+                                    .label("写入预设到设备")
                                     .disabled(
                                         !self.can_apply(CapabilityId::AudioPeq)
                                             || warning.is_some(),
@@ -542,13 +583,12 @@ impl SettingsPanel {
                 )
             })
             .child(
-                Button::new("open-advanced-eq")
-                    .small()
+                eq_button("open-advanced-eq")
                     .ghost()
                     .label(if action == Some(QuickPresetAction::ReviewDraft) {
-                        "前往高级均衡器检查草稿"
+                        "查看均衡器草稿"
                     } else {
-                        "打开高级均衡器"
+                        "打开均衡器"
                     })
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.tab = Tab::Equalizer;
@@ -556,9 +596,8 @@ impl SettingsPanel {
                     })),
             )
             .when_some(warning, |d, warning| {
-                d.child(Label::new(warning).text_sm().text_color(cx.theme().danger))
+                d.child(eq_warning("eq-quick-encoding-warning", warning, cx))
             })
-            .child(self.eq_status(true, cx))
     }
 
     fn quick_preset_action(&self, preset: &EqPreset, cx: &App) -> QuickPresetAction {
@@ -570,7 +609,7 @@ impl SettingsPanel {
         quick_preset_action(&preset.curve, draft.as_ref(), self.device_curve())
     }
 
-    fn matching_preset(&self) -> Option<&EqPreset> {
+    pub(super) fn matching_preset(&self) -> Option<&EqPreset> {
         let curve = self.device_curve()?;
         self.equalizer
             .presets
@@ -586,14 +625,37 @@ impl SettingsPanel {
         }
     }
 
+    pub(super) fn open_eq_save_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab == Tab::Equalizer {
+            self.open_preset_form(true, window, cx);
+        }
+    }
+
+    fn open_preset_form(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.preset_busy()
+            && self.equalizer.form.is_none()
+            && self
+                .equalizer
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.curve(cx).is_ok())
+        {
+            self.equalizer.edit_preset(replace, window, cx);
+        }
+    }
+
     pub(super) fn render_equalizer(
         &self,
         viewport_width: Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
-        let wide = viewport_width >= px(1180.);
+        let Palette {
+            muted,
+            border,
+            warning: changed_color,
+            ..
+        } = Palette::new(cx);
+        let wide = viewport_width >= px(1120.);
         let editor = &self.equalizer;
         let current = self.device_curve();
         let mut content = div()
@@ -603,21 +665,21 @@ impl SettingsPanel {
             .child(self.preset_picker(cx));
         if let Some(preset) = self.matching_preset() {
             content = content.child(
-                Label::new(format!("设备曲线匹配 {}", preset.name))
-                    .text_sm()
+                Label::new(format!("设备当前预设：{}", preset.name))
+                    .text_size(CAPTION)
                     .text_color(muted),
             );
         }
         let Some(draft) = &editor.draft else {
             return content
-                .child(self.eq_status(false, cx))
+                .child(self.eq_status(cx))
                 .child(
                     Label::new("选择一套预设开始编辑，也可新建平直曲线。")
-                        .text_sm()
+                        .text_size(BODY)
                         .text_color(muted),
                 )
                 .child(
-                    div().child(Button::new("new-flat-eq").label("新建平直曲线").on_click(
+                    div().child(eq_button("new-flat-eq").label("新建平直曲线").on_click(
                         cx.listener(|view, _, window, cx| {
                             view.equalizer.use_device(flat_curve(), window, cx);
                             cx.notify();
@@ -642,24 +704,10 @@ impl SettingsPanel {
             .when(wide, |d| d.flex_1())
             .when(!wide, |d| d.w_full())
             .child(self.eq_preview(curve.as_ref().ok(), current, selected_band, cx));
-        let parameters = div()
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .gap_3()
-            .border_color(border)
-            .when(wide, |d| d.w(px(446.)).flex_shrink_0().border_l_1().pl_4())
-            .when(!wide, |d| d.w_full().border_t_1().pt_3())
-            .child(draft.preamp_slider.render(Field::Preamp, None, cx))
-            .child(match &editor.sliders {
-                Some(sliders) => sliders.render(cx).into_any_element(),
-                None => draft.table(&unstable, cx).into_any_element(),
-            });
-        let mode_switch = div().flex().items_center().gap_2().children(
+        let mode_switch = div().flex().items_center().gap_1().children(
             [("eq-table", "表格", false), ("eq-sliders", "滑块", true)].map(
                 |(id, name, sliders)| {
-                    Button::new(id)
-                        .small()
+                    eq_button(id)
                         .ghost()
                         .label(name)
                         .selected(sliders == selected_band.is_some())
@@ -668,19 +716,56 @@ impl SettingsPanel {
                             if sliders == view.equalizer.sliders.is_some() {
                                 return;
                             }
-                            view.equalizer.sliders = if sliders {
-                                view.equalizer
-                                    .draft
-                                    .as_ref()
-                                    .map(|draft| BandSliders::new(draft, 0, window, cx))
+                            if sliders {
+                                view.equalizer.select_band(0, window, cx);
                             } else {
-                                None
-                            };
-                            cx.notify();
+                                view.equalizer.sliders = None;
+                                cx.notify();
+                            }
                         }))
                 },
             ),
         );
+        let parameters = div()
+            .id("eq-parameters")
+            .role(accesskit::Role::Group)
+            .aria_label("频段设置")
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .gap_3()
+            .border_color(border)
+            .when(wide, |d| d.w(px(420.)).flex_shrink_0().border_l_1().pl_4())
+            .when(!wide, |d| d.w_full().border_t_1().pt_4())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        Label::new("频段设置")
+                            .text_size(SECTION_TITLE)
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(mode_switch),
+            )
+            .child(draft.preamp_slider.render(Field::Preamp, None, cx))
+            .child(match &editor.sliders {
+                Some(sliders) => div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(sliders.overview(
+                        draft,
+                        &unstable,
+                        !wide && viewport_width >= px(960.),
+                        cx,
+                    ))
+                    .child(sliders.render(cx))
+                    .into_any_element(),
+                None => draft.table(&unstable, cx).into_any_element(),
+            });
         content.child(
             div()
                 .border_t_1()
@@ -697,28 +782,43 @@ impl SettingsPanel {
                         .justify_between()
                         .gap_2()
                         .child(
-                            Label::new(editor.selected.as_ref().map_or_else(
-                                || "曲线草稿".into(),
-                                |p| format!("曲线草稿 · {}", p.name),
-                            ))
-                            .font_weight(FontWeight::SEMIBOLD),
+                            div()
+                                .flex()
+                                .items_center()
+                                .min_w_0()
+                                .gap_2()
+                                .child(
+                                    Label::new(editor.selected.as_ref().map_or_else(
+                                        || "曲线草稿".into(),
+                                        |p| format!("曲线草稿 · {}", p.name),
+                                    ))
+                                    .text_size(SECTION_TITLE)
+                                    .font_weight(FontWeight::SEMIBOLD),
+                                )
+                                .when(changed, |d| {
+                                    d.child(
+                                        div()
+                                            .size(px(6.))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(changed_color),
+                                    )
+                                    .child(
+                                        Label::new("未保存")
+                                            .text_size(CAPTION)
+                                            .text_color(muted)
+                                            .flex_shrink_0(),
+                                    )
+                                }),
                         )
                         .child(self.eq_actions(can_apply, changed, &curve, cx)),
                 )
-                .child(self.eq_status(false, cx))
+                .child(self.eq_status(cx))
                 .when_some(curve.as_ref().err(), |d, err| {
-                    d.child(
-                        Label::new(err.clone())
-                            .text_sm()
-                            .text_color(cx.theme().danger),
-                    )
+                    d.child(eq_warning("eq-input-warning", err.clone(), cx))
                 })
                 .when_some(warning, |d, warning| {
-                    d.child(Label::new(warning).text_sm().text_color(cx.theme().danger))
-                })
-                .child(mode_switch)
-                .when_some(editor.sliders.as_ref(), |d, sliders| {
-                    d.child(sliders.overview(draft, &unstable, viewport_width, cx))
+                    d.child(eq_warning("eq-encoding-warning", warning, cx))
                 })
                 .child(
                     div()
@@ -735,7 +835,7 @@ impl SettingsPanel {
     fn preset_picker(&self, cx: &mut Context<Self>) -> Div {
         let editor = &self.equalizer;
         let busy = self.preset_busy();
-        let muted = cx.theme().muted_foreground;
+        let muted = Palette::new(cx).muted;
         let mut presets = div().flex().flex_wrap().gap_2();
         let group = editor.group;
         let mut empty = true;
@@ -752,8 +852,7 @@ impl SettingsPanel {
                 .as_ref()
                 .is_some_and(|p| p.group == group && p.name == name);
             presets = presets.child(
-                Button::new(("preset", index))
-                    .small()
+                eq_button(("preset", index))
                     .label(name.clone())
                     .selected(selected)
                     .toggled(selected)
@@ -787,9 +886,9 @@ impl SettingsPanel {
                 Label::new(if group == PresetGroup::Custom {
                     "保存当前草稿，即可在这里找到自己的预设。"
                 } else {
-                    "暂无本地官方预设。点击「刷新官方预设」从官方来源加载。"
+                    "暂无官方预设"
                 })
-                .text_sm()
+                .text_size(CAPTION)
                 .text_color(muted),
             );
         }
@@ -806,12 +905,11 @@ impl SettingsPanel {
                     .gap_2()
                     .child(
                         Label::new("均衡器预设")
-                            .text_lg()
+                            .text_size(SECTION_TITLE)
                             .font_weight(FontWeight::SEMIBOLD),
                     )
                     .child(
-                        Button::new("refresh-official-presets")
-                            .small()
+                        eq_button("refresh-official-presets")
                             .icon(IconName::RefreshCw)
                             .label("刷新官方预设")
                             .disabled(busy)
@@ -828,8 +926,7 @@ impl SettingsPanel {
                         ("custom-presets", "自定义", PresetGroup::Custom),
                     ]
                     .map(|(id, name, tab)| {
-                        Button::new(id)
-                            .small()
+                        eq_button(id)
                             .ghost()
                             .label(name)
                             .selected(tab == group)
@@ -862,8 +959,7 @@ impl SettingsPanel {
             .items_center()
             .gap_2()
             .child(
-                Button::new("eq-use-current")
-                    .small()
+                eq_button("eq-use-current")
                     .ghost()
                     .label("载入设备曲线")
                     .disabled(self.device_busy() || self.device_curve().is_none())
@@ -875,8 +971,7 @@ impl SettingsPanel {
                     })),
             )
             .child(
-                Button::new("eq-reset")
-                    .small()
+                eq_button("eq-reset")
                     .ghost()
                     .label("重置草稿")
                     .disabled(!changed)
@@ -890,8 +985,7 @@ impl SettingsPanel {
             .when_some(selected, |d, preset| {
                 let name = preset.name.clone();
                 d.child(
-                    Button::new("eq-delete")
-                        .small()
+                    eq_button("eq-delete")
                         .ghost()
                         .label("删除预设")
                         .disabled(busy)
@@ -899,7 +993,7 @@ impl SettingsPanel {
                             view.confirm(
                                 &format!("删除「{name}」？"),
                                 "删除本机保存的自定义预设。",
-                                "删除",
+                                "删除预设",
                                 Command::DeletePreset { name: name.clone() },
                                 window,
                                 cx,
@@ -907,31 +1001,27 @@ impl SettingsPanel {
                         })),
                 )
                 .child(
-                    Button::new("eq-save")
-                        .small()
+                    eq_button("eq-save")
                         .label("保存")
                         .disabled(busy || curve.is_err())
                         .on_click(cx.listener(|view, _, window, cx| {
-                            view.equalizer.edit_preset(true, window, cx);
+                            view.open_preset_form(true, window, cx);
                         })),
                 )
             })
             .child(
-                Button::new("eq-save-as")
-                    .small()
+                eq_button("eq-save-as")
                     .label("另存为")
                     .disabled(busy || curve.is_err())
                     .on_click(cx.listener(|view, _, window, cx| {
-                        view.equalizer.edit_preset(false, window, cx);
+                        view.open_preset_form(false, window, cx);
                     })),
             )
             .child(
-                Button::new("eq-apply")
-                    .small()
+                eq_button("eq-apply")
                     .primary()
-                    .label("应用到设备")
+                    .label("写入设备")
                     .disabled(!can_apply)
-                    .tooltip("应用整条曲线并请求板载存储")
                     .on_click(cx.listener(|view, _, window, cx| {
                         if let Some(curve) =
                             view.equalizer.draft.as_ref().and_then(|d| d.curve(cx).ok())
@@ -950,11 +1040,19 @@ impl SettingsPanel {
     ) -> impl IntoElement {
         let disabled = self.preset_busy();
         let name_empty = form.name.read(cx).value().trim().is_empty();
+        let Palette {
+            surface, border, ..
+        } = Palette::new(cx);
         div()
             .flex()
             .flex_col()
             .gap_3()
             .max_w(px(540.))
+            .bg(surface)
+            .border_1()
+            .border_color(border)
+            .rounded(RADIUS_MD)
+            .p_4()
             .child(
                 Label::new(if form.replacing.is_some() {
                     "保存自定义预设"
@@ -962,7 +1060,7 @@ impl SettingsPanel {
                     "另存为自定义预设"
                 })
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_lg(),
+                .text_size(SECTION_TITLE),
             )
             .child(
                 Input::new(&form.name)
@@ -980,19 +1078,16 @@ impl SettingsPanel {
                     .gap_2()
                     .justify_end()
                     .child(
-                        Button::new("cancel-save-preset")
-                            .small()
+                        eq_button("cancel-save-preset")
                             .ghost()
                             .label("取消")
                             .disabled(disabled)
                             .on_click(cx.listener(|view, _, _, cx| {
-                                view.equalizer.form = None;
-                                cx.notify();
+                                view.equalizer.close_form(cx);
                             })),
                     )
                     .child(
-                        Button::new("confirm-save-preset")
-                            .small()
+                        eq_button("confirm-save-preset")
                             .primary()
                             .label("保存到本机")
                             .disabled(disabled || name_empty || curve.is_none())
@@ -1022,35 +1117,67 @@ impl SettingsPanel {
             )
     }
 
-    fn eq_status(&self, quick: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let permission = match (self.permissions.read, self.permissions.onboard) {
-            (false, false) => Some("应用均衡器需要读取设备设置和板载均衡器授权。"),
-            (false, true) => Some("应用均衡器需要读取设备设置授权。"),
-            (true, false) => Some("应用均衡器需要板载均衡器授权。"),
-            (true, true) => None,
-        };
-        if let Some(detail) = permission
-            && (!quick || self.permissions.read)
-        {
-            return div().child(self.permission_hint("eq-permissions", detail, cx));
+    fn eq_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.permissions.read {
+            return div().child(self.permission_hint(
+                "eq-permissions",
+                GrantClass::Inspect,
+                "开启读取权限后，才能查看或写入设备曲线。",
+                cx,
+            ));
         }
-        let detail = if let Some(detail) = permission {
-            detail
-        } else if self.controls.is_none() {
-            "连接一台设备并读取设置后才能应用。"
+        let detail = if self.controls.is_none() {
+            "连接一台设备并读取设置后，才能写入设备。"
         } else if self.device_curve().is_none() {
-            "未读到完整的设备曲线。"
+            "没有读到完整的设备曲线，请重新读取。"
         } else if !self.writable(CapabilityId::AudioPeq) {
-            "当前设备只提供均衡器读回。"
+            "当前固件仅支持查看，暂不支持修改"
+        } else if !self.permissions.onboard {
+            return div().child(self.permission_hint(
+                "eq-permissions",
+                GrantClass::Onboard,
+                "开启控制权限后，才能将均衡器写入设备。",
+                cx,
+            ));
         } else {
-            "应用会请求板载存储。另存为仅保存到本机。"
+            "写入设备后断电保留；另存为仅保存在本机。"
         };
         div().child(
             Label::new(detail)
-                .text_sm()
-                .text_color(cx.theme().muted_foreground),
+                .text_size(CAPTION)
+                .text_color(Palette::new(cx).muted),
         )
     }
+}
+
+fn eq_button(id: impl Into<ElementId>) -> Button {
+    Button::new(id)
+        .small()
+        .h(px(32.))
+        .px(px(12.))
+        .text_size(BODY)
+}
+
+fn eq_warning(id: &'static str, message: String, cx: &App) -> impl IntoElement {
+    let Palette { danger, raised, .. } = Palette::new(cx);
+    div()
+        .id(id)
+        .flex()
+        .items_start()
+        .gap_2()
+        .rounded(RADIUS_SM)
+        .bg(raised)
+        .px_3()
+        .py_2()
+        .child(
+            div()
+                .mt(px(7.))
+                .size(px(6.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(danger),
+        )
+        .child(Label::new(message).min_w_0().text_size(BODY))
 }
 
 #[cfg(test)]
