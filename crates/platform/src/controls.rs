@@ -11,12 +11,14 @@ const CONTROL_VERSION: u16 = 2;
 const DEVICE_BUDGET: Duration = Duration::from_millis(3400);
 
 type OpenDevice = fn(Option<[u64; 8]>, Duration) -> Result<Box<dyn DeviceControl>, CapabilityError>;
+type CheckEqBand = fn(&EqBand, u32) -> Result<(), CapabilityError>;
 
 struct Profile {
     slot: u8,
     plugin_id: &'static str,
     scopes: &'static [(CapabilityId, GrantClass)],
     eq_sample_rate_hz: u32,
+    check_eq_band: CheckEqBand,
     open: OpenDevice,
 }
 
@@ -32,7 +34,8 @@ const PUREAURAL: Profile = Profile {
         (CapabilityId::AudioChannelBalance, GrantClass::Adjust),
         (CapabilityId::AudioPeq, GrantClass::Onboard),
     ],
-    eq_sample_rate_hz: 96_000,
+    eq_sample_rate_hz: rigpanel_nicehck_pureaural::EQ_SAMPLE_RATE_HZ,
+    check_eq_band: |band, rate| band.peaking_biquad_q2_30(rate).map(|_| ()),
     open: |target, timeout| {
         Ok(Box::new(rigpanel_nicehck_pureaural::open_control(
             target, timeout,
@@ -48,6 +51,14 @@ fn profile((slot, plugin): &CatalogEntry) -> Option<&'static Profile> {
 
 pub(super) fn eq_sample_rate(entry: &CatalogEntry) -> Option<u32> {
     profile(entry).map(|p| p.eq_sample_rate_hz)
+}
+
+/// Checks the bundled model's PEQ encoding policy without touching the
+/// device, grants or local storage. The worker checks again before writing.
+pub fn check_eq_band_encoding(id: &str, band: &EqBand) -> Result<(), CapabilityError> {
+    let (_, entry) = lookup(id).map_err(|_| CapabilityError::UnsupportedCapability)?;
+    let profile = profile(entry).ok_or(CapabilityError::UnsupportedCapability)?;
+    (profile.check_eq_band)(band, profile.eq_sample_rate_hz)
 }
 
 #[derive(Clone)]
@@ -117,6 +128,7 @@ pub enum ApplyResult {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Bind,
+    ReadAll,
     Read {
         target: [u64; 8],
         capability: CapabilityId,
@@ -138,10 +150,18 @@ struct Readback {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchReadback {
+    target: [u64; 8],
+    readings: Vec<(CapabilityId, Result<Readback, CapabilityError>)>,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Reply {
     Binding([u64; 8]),
     Read(Readback),
+    ReadAll(BatchReadback),
     Committed(ApplyResult),
 }
 
@@ -353,50 +373,76 @@ fn write_scope(
 }
 
 fn exchange(entry: &CatalogEntry, request: &Request) -> Exchange {
-    let envelope = host::control(entry.0, &encode(request)?, TIMEOUT).map_err(host_error)?;
+    exchange_with(request, |body| call_worker(entry, body))
+}
+
+fn call_worker(entry: &CatalogEntry, body: &str) -> Result<String, CapabilityError> {
+    host::control(entry.0, body, TIMEOUT).map_err(host_error)
+}
+
+fn exchange_with(
+    request: &Request,
+    call: impl FnOnce(&str) -> Result<String, CapabilityError>,
+) -> Exchange {
+    let envelope = call(&encode(request)?)?;
     decode(&envelope)
 }
 
 pub fn controls(id: &str) -> Result<Controls, CapabilityError> {
     let (entry, profile) = find(id)?;
     let root = root()?;
-    let _lock = lock(&root, entry, false)?;
-    authorize(&root, entry, GrantClass::Inspect)?;
-    let Reply::Binding(target) = exchange(entry, &Request::Bind)?? else {
+    controls_in(&root, entry, profile, |body| call_worker(entry, body))
+}
+
+fn controls_in(
+    root: &Path,
+    entry: &'static CatalogEntry,
+    profile: &Profile,
+    call: impl FnOnce(&str) -> Result<String, CapabilityError>,
+) -> Result<Controls, CapabilityError> {
+    let _lock = lock(root, entry, false)?;
+    authorize(root, entry, GrantClass::Inspect)?;
+    let Reply::ReadAll(batch) = exchange_with(&Request::ReadAll, call)?? else {
         return Err(CapabilityError::InvalidResponse);
     };
+    if batch.readings.len() != profile.scopes.len() {
+        return Err(CapabilityError::InvalidResponse);
+    }
     let mut descriptors = Vec::with_capacity(profile.scopes.len());
     let mut readings = Vec::with_capacity(profile.scopes.len());
     let mut writable = Vec::new();
     let mut contexts = Vec::new();
-    for &(capability, _) in profile.scopes {
+    for (&(expected, _), (capability, reply)) in profile.scopes.iter().zip(batch.readings) {
+        if capability != expected {
+            return Err(CapabilityError::InvalidResponse);
+        }
         descriptors.push(entry.1.manifest.descriptor(capability)?);
-        let reply = match read(entry, target, capability) {
-            Err(error @ (CapabilityError::CleanupPending | CapabilityError::TargetInvalid)) => {
-                return Err(error);
-            }
-            reply => reply,
-        };
-        let reading = reply.map(|readback| {
+        if let Err(error @ (CapabilityError::CleanupPending | CapabilityError::TargetInvalid)) =
+            reply
+        {
+            return Err(error);
+        }
+        let reading = reply.and_then(|readback| {
+            validate_setting(entry, capability, &readback.value)?;
             if readback.writable {
                 writable.push(capability);
             }
             if let Some(context) = readback.context {
                 contexts.push((capability, context));
             }
-            readback.value
+            Ok(readback.value)
         });
         readings.push((capability, reading));
     }
     Ok(Controls {
         binding: SessionBinding {
             plugin_id: entry.1.manifest.plugin_id,
-            target,
+            target: batch.target,
             contexts,
             active: Arc::new(AtomicBool::new(true)),
         },
         readings,
-        permissions: permissions(&root, entry, true)?.1,
+        permissions: permissions(root, entry, true)?.1,
         descriptors,
         writable,
         eq_sample_rate_hz: profile.eq_sample_rate_hz,
@@ -484,32 +530,47 @@ pub(super) fn worker(
     entry: &CatalogEntry,
     text: &str,
 ) -> Result<String, CapabilityError> {
-    let request = decode(text)?;
-    encode(&handle(root, entry, request))
+    worker_with(root, entry, text, |profile, target| {
+        (profile.open)(target, DEVICE_BUDGET)
+    })
 }
 
-fn handle(root: &Path, entry: &CatalogEntry, request: Request) -> Result<Reply, CapabilityError> {
+fn worker_with(
+    root: &Path,
+    entry: &CatalogEntry,
+    text: &str,
+    open: impl FnOnce(&Profile, Option<[u64; 8]>) -> Result<Box<dyn DeviceControl>, CapabilityError>,
+) -> Result<String, CapabilityError> {
+    let request = decode(text)?;
+    encode(&handle(root, entry, request, open))
+}
+
+fn handle(
+    root: &Path,
+    entry: &CatalogEntry,
+    request: Request,
+    open: impl FnOnce(&Profile, Option<[u64; 8]>) -> Result<Box<dyn DeviceControl>, CapabilityError>,
+) -> Result<Reply, CapabilityError> {
     let profile = profile(entry).ok_or(CapabilityError::UnsupportedCapability)?;
     authorize(root, entry, GrantClass::Inspect)?;
     let _lock = lock(root, entry, true)?;
     authorize(root, entry, GrantClass::Inspect)?;
     match request {
         Request::Bind => {
-            let device = (profile.open)(None, DEVICE_BUDGET)?;
+            let device = open(profile, None)?;
             Ok(Reply::Binding(device.binding()))
+        }
+        Request::ReadAll => {
+            let mut device = open(profile, None)?;
+            read_all(entry, profile, &mut *device).map(Reply::ReadAll)
         }
         Request::Read { target, capability } => {
             write_scope(entry, profile, capability)?;
-            let mut device = (profile.open)(Some(target), DEVICE_BUDGET)?;
-            let value = device.read(capability)?;
-            validate_setting(entry, capability, &value)?;
-            let context = device.read_context(capability);
-            let writable = device.prepare_write(&value).is_ok();
-            Ok(Reply::Read(Readback {
-                value,
-                writable,
-                context,
-            }))
+            let mut device = open(profile, Some(target))?;
+            readback(entry, capability, &mut *device, |device, value| {
+                device.prepare_write(value)
+            })
+            .map(Reply::Read)
         }
         Request::Commit {
             target,
@@ -522,13 +583,68 @@ fn handle(root: &Path, entry: &CatalogEntry, request: Request) -> Result<Reply, 
             validate_setting(entry, capability, &before)?;
             validate_setting(entry, capability, &desired)?;
             authorize(root, entry, class)?;
-            let mut device = (profile.open)(Some(target), DEVICE_BUDGET)?;
+            let mut device = open(profile, Some(target))?;
             let result = commit(&mut *device, &before, &desired, context, || {
                 authorize(root, entry, class)
             })?;
             Ok(Reply::Committed(result))
         }
     }
+}
+
+fn read_all(
+    entry: &CatalogEntry,
+    profile: &Profile,
+    device: &mut dyn DeviceControl,
+) -> Result<BatchReadback, CapabilityError> {
+    let target = device.binding();
+    let mut readings = Vec::with_capacity(profile.scopes.len());
+    for &(capability, _) in profile.scopes {
+        let reply = write_scope(entry, profile, capability).and_then(|_| {
+            readback(entry, capability, device, |device, value| {
+                device.check_write_encoding(value)
+            })
+        });
+        if let Err(error @ (CapabilityError::CleanupPending | CapabilityError::TargetInvalid)) =
+            reply
+        {
+            return Err(error);
+        }
+        readings.push((capability, reply));
+    }
+    // Let value reads use the session budget before probing write support.
+    match device.check_write_support() {
+        Ok(()) => (),
+        Err(error @ (CapabilityError::CleanupPending | CapabilityError::TargetInvalid)) => {
+            return Err(error);
+        }
+        Err(_) => {
+            for readback in readings
+                .iter_mut()
+                .filter_map(|(_, reply)| reply.as_mut().ok())
+            {
+                readback.writable = false;
+            }
+        }
+    }
+    Ok(BatchReadback { target, readings })
+}
+
+fn readback(
+    entry: &CatalogEntry,
+    capability: CapabilityId,
+    device: &mut dyn DeviceControl,
+    check_encoding: impl FnOnce(&mut dyn DeviceControl, &Setting) -> Result<(), CapabilityError>,
+) -> Result<Readback, CapabilityError> {
+    let value = device.read(capability)?;
+    validate_setting(entry, capability, &value)?;
+    let context = device.read_context(capability);
+    let writable = check_encoding(device, &value).is_ok();
+    Ok(Readback {
+        value,
+        writable,
+        context,
+    })
 }
 
 fn commit(

@@ -76,6 +76,24 @@ impl ScalarDrafts {
         }
     }
 
+    fn restore(&mut self, current: Setting, window: &mut Window, cx: &mut Context<SettingsPanel>) {
+        if let Some((_, editor)) = self
+            .fields
+            .iter_mut()
+            .find(|(id, _)| *id == current.capability())
+        {
+            match editor {
+                Editor::Slider(slider) => {
+                    if let Some(value) = numeric_value(&current) {
+                        slider.update(cx, |state, cx| state.set_value(value, window, cx));
+                    }
+                }
+                Editor::Choices(draft) => *draft = current,
+            }
+            cx.notify();
+        }
+    }
+
     pub(super) fn has_changes(&self, controls: &Controls, cx: &App) -> bool {
         self.fields.iter().any(|(capability, editor)| {
             let draft = editor.value(*capability, cx);
@@ -96,14 +114,24 @@ impl Editor {
                 let SliderValue::Single(value) = slider.read(cx).value() else {
                     return None;
                 };
-                match id {
-                    CapabilityId::AudioDeviceVolume => Some(Setting::DeviceVolume(value as u8)),
-                    CapabilityId::AudioMicGain => Some(Setting::MicGain(value as i8)),
-                    CapabilityId::AudioChannelBalance => Some(Setting::ChannelBalance(value as i8)),
-                    _ => None,
-                }
+                slider_setting(id, value)
             }
         }
+    }
+}
+
+fn slider_setting(id: CapabilityId, value: f32) -> Option<Setting> {
+    if !value.is_finite() {
+        return None;
+    }
+    let value = value.round();
+    match id {
+        CapabilityId::AudioDeviceVolume => Some(Setting::DeviceVolume(value.clamp(0., 100.) as u8)),
+        CapabilityId::AudioMicGain => Some(Setting::MicGain(value.clamp(-12., 12.) as i8)),
+        CapabilityId::AudioChannelBalance => {
+            Some(Setting::ChannelBalance(value.clamp(-50., 50.) as i8))
+        }
+        _ => None,
     }
 }
 
@@ -123,15 +151,14 @@ impl SettingsPanel {
                     .text_sm()
                     .text_color(muted),
             );
+        if self.permissions.read && !self.permissions.adjust {
+            list = list.child(div().pt_2().child(self.permission_hint(
+                "grant-device-adjust",
+                "开启设备调节权限后可应用修改。",
+                cx,
+            )));
+        }
         if let Some(controls) = &self.controls {
-            if !self.permissions.adjust {
-                list = list.child(
-                    Label::new("在「操作授权」中开启设备调节权限后可应用。")
-                        .pt_2()
-                        .text_sm()
-                        .text_color(muted),
-                );
-            }
             for (index, descriptor) in controls.descriptors.iter().enumerate() {
                 let id = descriptor.id;
                 if let Some((name, detail)) = scalar_name(id) {
@@ -139,17 +166,23 @@ impl SettingsPanel {
                         list.child(self.scalar_row(index, descriptor.value, id, name, detail, cx));
                 }
             }
-        } else {
+        } else if self.permissions.read {
             list = list.child(
-                Label::new(if self.permissions.read {
-                    "连接一台设备并读取设置，即可查看当前值。"
+                Label::new(if self.device_busy() {
+                    "等待读取设备当前值。"
                 } else {
-                    "在「操作授权」中开启读取权限后可查看当前值。"
+                    "连接一台设备并读取设置，即可查看当前值。"
                 })
-                .py_3()
+                .pt_2()
                 .text_sm()
                 .text_color(muted),
             );
+        } else {
+            list = list.child(div().pt_2().child(self.permission_hint(
+                "grant-device-read",
+                "开启读取权限后可查看设备当前值。",
+                cx,
+            )));
         }
         list
     }
@@ -165,13 +198,17 @@ impl SettingsPanel {
     ) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
+        let warning = cx.theme().warning;
         let current = self.reading(id);
         let editor = self.scalars.field(id);
         let draft = editor.and_then(|editor| editor.value(id, cx));
         let writable = self.writable(id);
-        let can_edit = self.busy.is_none() && writable;
-        let can_apply =
-            self.can_apply(id) && draft.as_ref() != current.and_then(|value| value.as_ref().ok());
+        let can_edit = !self.device_busy() && writable;
+        let changed = draft
+            .as_ref()
+            .zip(current.and_then(|value| value.as_ref().ok()))
+            .is_some_and(|(draft, current)| draft != current);
+        let can_apply = changed && self.can_apply(id);
         let current_text = match current {
             Some(Ok(value)) => format!("设备值 {}", setting_value(value)),
             Some(Err(err)) => format!("未读到设备值 · {}", text::error(*err)),
@@ -193,7 +230,23 @@ impl SettingsPanel {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(Label::new(name).font_weight(FontWeight::MEDIUM))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(Label::new(name).font_weight(FontWeight::MEDIUM))
+                            .when(changed, |heading| {
+                                heading.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(div().size(px(5.)).rounded_full().bg(warning))
+                                        .child(Label::new("未应用").text_xs()),
+                                )
+                            }),
+                    )
                     .child(Label::new(current_text).text_sm().text_color(muted)),
             )
             .when(!detail.is_empty(), |row| {
@@ -227,12 +280,15 @@ impl SettingsPanel {
                             Button::new(("setting-choice", index * 8 + n))
                                 .small()
                                 .label(setting_value(&option))
+                                .accessibility_label(format!("{name}：{}", setting_value(&option)))
                                 .selected(option == draft)
                                 .toggled(option == draft)
                                 .disabled(!can_edit)
                                 .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.scalars.select(option.clone());
-                                    cx.notify();
+                                    if !view.device_busy() && view.writable(id) {
+                                        view.scalars.select(option.clone());
+                                        cx.notify();
+                                    }
                                 }))
                         }),
                 ),
@@ -245,20 +301,42 @@ impl SettingsPanel {
                     .gap_3()
                     .child(input)
                     .child(
-                        Button::new(("apply-setting", index))
-                            .small()
-                            .label("应用")
-                            .accessibility_label(format!("应用{name}"))
-                            .disabled(!can_apply)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if let Some(setting) = view
-                                    .scalars
-                                    .field(id)
-                                    .and_then(|editor| editor.value(id, cx))
-                                {
-                                    view.apply(setting, window, cx);
-                                }
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .child(
+                                Button::new(("restore-setting", index))
+                                    .small()
+                                    .ghost()
+                                    .label("还原")
+                                    .accessibility_label(format!("将{name}草稿还原为设备当前值"))
+                                    .disabled(!changed || self.device_busy())
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        if !view.device_busy()
+                                            && let Some(Ok(current)) = view.reading(id)
+                                        {
+                                            view.scalars.restore(current.clone(), window, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new(("apply-setting", index))
+                                    .small()
+                                    .label("应用")
+                                    .accessibility_label(format!("应用{name}"))
+                                    .disabled(!can_apply)
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        if let Some(setting) = view
+                                            .scalars
+                                            .field(id)
+                                            .and_then(|editor| editor.value(id, cx))
+                                        {
+                                            view.apply(setting, window, cx);
+                                        }
+                                    })),
+                            ),
                     ),
             );
         }
@@ -334,4 +412,35 @@ fn setting_value(setting: &Setting) -> String {
         Setting::Peq(_) => "均衡器",
     }
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CapabilityId, Setting, slider_setting};
+
+    #[test]
+    fn scalar_slider_values_round_and_stay_within_capability_limits() {
+        use CapabilityId::*;
+        for (id, value, expected) in [
+            (AudioDeviceVolume, 49.999_996, Setting::DeviceVolume(50)),
+            (AudioDeviceVolume, 100.4, Setting::DeviceVolume(100)),
+            (AudioDeviceVolume, 101.5, Setting::DeviceVolume(100)),
+            (AudioDeviceVolume, -5.0, Setting::DeviceVolume(0)),
+            (AudioMicGain, -5.999_999_5, Setting::MicGain(-6)),
+            (AudioMicGain, -12.9, Setting::MicGain(-12)),
+            (AudioMicGain, 12.9, Setting::MicGain(12)),
+            (AudioChannelBalance, -50.4, Setting::ChannelBalance(-50)),
+            (AudioChannelBalance, -51.0, Setting::ChannelBalance(-50)),
+            (AudioChannelBalance, 51.0, Setting::ChannelBalance(50)),
+            (AudioChannelBalance, -0.5, Setting::ChannelBalance(-1)),
+        ] {
+            assert_eq!(
+                slider_setting(id, value),
+                Some(expected),
+                "{value} for {id:?}"
+            );
+        }
+        assert_eq!(slider_setting(AudioPeq, 25.0), None);
+        assert_eq!(slider_setting(AudioDeviceVolume, f32::NAN), None);
+    }
 }

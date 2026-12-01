@@ -8,7 +8,10 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use rigpanel_platform::{CapabilityId, EqBand, EqCurve, EqPreset, PresetGroup, Setting};
+use rigpanel_platform::{
+    CapabilityError, CapabilityId, EqBand, EqCurve, EqPreset, PresetGroup, Setting,
+    check_eq_band_encoding,
+};
 use rigpanel_presentation as text;
 
 use crate::numeric::decimal_units;
@@ -18,7 +21,7 @@ use super::{Command, SettingsPanel, Tab};
 mod preview;
 mod sliders;
 use preview::Preview;
-use sliders::BandSliders;
+use sliders::{BandSliders, SliderField};
 
 #[derive(Clone)]
 struct PresetKey {
@@ -165,9 +168,10 @@ impl EqualizerEditor {
         }
     }
 
-    pub(super) fn applied(&mut self, curve: &EqCurve) {
+    pub(super) fn applied(&mut self, curve: &EqCurve, cx: &App) {
         if self.selected.is_none()
             && let Some(draft) = &mut self.draft
+            && draft.curve(cx).as_ref() == Ok(curve)
         {
             draft.base = curve.clone();
         }
@@ -266,18 +270,11 @@ impl Field {
         }
     }
 
-    fn render(
-        self,
-        band: Option<usize>,
-        input: &Entity<InputState>,
-        busy: bool,
-        cx: &App,
-    ) -> NumberInput {
+    fn render(self, band: Option<usize>, input: &Entity<InputState>, cx: &App) -> NumberInput {
         NumberInput::new(input)
             .small()
             .stepper(false)
             .accessibility_label(self.label(band))
-            .disabled(busy)
             .when(self.parse(&input.read(cx).value()).is_none(), |field| {
                 field.border_color(cx.theme().danger)
             })
@@ -291,6 +288,7 @@ pub(super) struct Draft {
     base: EqCurve,
     bands: [[Entity<InputState>; 3]; 10],
     preamp: Entity<InputState>,
+    preamp_slider: SliderField,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -314,29 +312,36 @@ impl Draft {
                 create_input(Field::Q, i32::from(band.q_centi)),
             ]
         });
-        let preamp = create_input(Field::Preamp, i32::from(base.preamp_db));
+        let preamp_value = i32::from(base.preamp_db);
+        let preamp = create_input(Field::Preamp, preamp_value);
+        let preamp_slider = SliderField::new(Field::Preamp, &preamp, preamp_value, window, cx);
         Self {
             base,
             bands,
             preamp,
+            preamp_slider,
             _subscriptions: subscriptions,
         }
     }
 
+    fn band(&self, index: usize, cx: &App) -> Result<EqBand, String> {
+        let parse = |column: usize| {
+            let field = BAND_FIELDS[column];
+            field
+                .parse(&self.bands[index][column].read(cx).value())
+                .ok_or_else(|| field.error(Some(index)))
+        };
+        Ok(EqBand {
+            frequency_hz: parse(0)? as u16,
+            gain_cdb: parse(1)? as i16,
+            q_centi: parse(2)? as u16,
+        })
+    }
+
     fn curve(&self, cx: &App) -> Result<EqCurve, String> {
         let mut curve = self.base.clone();
-        for (index, (band, inputs)) in curve.bands.iter_mut().zip(&self.bands).enumerate() {
-            let parse = |column: usize| {
-                let field = BAND_FIELDS[column];
-                field
-                    .parse(&inputs[column].read(cx).value())
-                    .ok_or_else(|| field.error(Some(index)))
-            };
-            *band = EqBand {
-                frequency_hz: parse(0)? as u16,
-                gain_cdb: parse(1)? as i16,
-                q_centi: parse(2)? as u16,
-            };
+        for (index, band) in curve.bands.iter_mut().enumerate() {
+            *band = self.band(index, cx)?;
         }
         curve.preamp_db = Field::Preamp
             .parse(&self.preamp.read(cx).value())
@@ -347,7 +352,7 @@ impl Draft {
         Ok(curve)
     }
 
-    fn table(&self, busy: bool, cx: &App) -> impl IntoElement {
+    fn table(&self, unstable: &[bool; 10], cx: &App) -> impl IntoElement {
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         let mut table = div().flex().flex_col().gap_1().child(
@@ -368,6 +373,7 @@ impl Draft {
                 })),
         );
         for (index, row) in self.bands.iter().enumerate() {
+            let unsafe_band = unstable[index];
             table = table.child(
                 div()
                     .id(("eq-table-row", index))
@@ -375,20 +381,56 @@ impl Draft {
                     .items_center()
                     .gap_3()
                     .child(
-                        Label::new(format!("{:02}", index + 1))
-                            .text_sm()
-                            .text_color(muted)
-                            .w_12(),
+                        Label::new(if unsafe_band {
+                            format!("{:02}  异常", index + 1)
+                        } else {
+                            format!("{:02}", index + 1)
+                        })
+                        .text_xs()
+                        .text_color(if unsafe_band {
+                            cx.theme().danger
+                        } else {
+                            muted
+                        })
+                        .w_12(),
                     )
                     .children(row.iter().zip(BAND_FIELDS).map(|(input, field)| {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(field.render(Some(index), input, busy, cx))
+                            .child(field.render(Some(index), input, cx))
                     })),
             );
         }
         table
+    }
+}
+
+fn unstable_bands(plugin_id: &str, bands: [Option<EqBand>; 10]) -> [bool; 10] {
+    bands.map(|band| {
+        band.is_some_and(|band| {
+            matches!(
+                check_eq_band_encoding(plugin_id, &band),
+                Err(CapabilityError::UnsafeWrite | CapabilityError::ConstraintViolation)
+            )
+        })
+    })
+}
+
+fn encoding_warning(unstable: &[bool; 10]) -> Option<String> {
+    let affected = unstable
+        .iter()
+        .enumerate()
+        .filter(|(_, unsafe_band)| **unsafe_band)
+        .map(|(index, _)| (index + 1).to_string())
+        .collect::<Vec<_>>();
+    if affected.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "频段 {} 无法以稳定的系数写入设备。请调整频率、增益或 Q 值，或保存到本机。",
+            affected.join("、")
+        ))
     }
 }
 
@@ -405,6 +447,27 @@ fn flat_curve() -> EqCurve {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuickPresetAction {
+    ReviewDraft,
+    ApplyPreset,
+    AlreadyOnDevice,
+}
+
+fn quick_preset_action(
+    preset: &EqCurve,
+    draft: Option<&EqCurve>,
+    current: Option<&EqCurve>,
+) -> QuickPresetAction {
+    if draft != Some(preset) {
+        QuickPresetAction::ReviewDraft
+    } else if current == Some(preset) {
+        QuickPresetAction::AlreadyOnDevice
+    } else {
+        QuickPresetAction::ApplyPreset
+    }
+}
+
 impl SettingsPanel {
     fn device_curve(&self) -> Option<&EqCurve> {
         match self.reading(CapabilityId::AudioPeq) {
@@ -418,6 +481,15 @@ impl SettingsPanel {
         let border = cx.theme().border;
         let active_preset = self.matching_preset();
         let selected = self.equalizer.selected_preset();
+        let action = selected.map(|preset| self.quick_preset_action(preset, cx));
+        let warning = selected
+            .filter(|_| action == Some(QuickPresetAction::ApplyPreset))
+            .and_then(|preset| {
+                encoding_warning(&unstable_bands(
+                    &self.plugin_id,
+                    preset.curve.bands.map(Some),
+                ))
+            });
         self.preset_picker(cx)
             .pb_4()
             .border_b_1()
@@ -430,47 +502,72 @@ impl SettingsPanel {
                 )
             })
             .when_some(selected, |d, preset| {
-                let draft = self
-                    .equalizer
-                    .draft
-                    .as_ref()
-                    .and_then(|draft| draft.curve(cx).ok());
-                let can_apply = self.can_apply(CapabilityId::AudioPeq)
-                    && draft.as_ref() == Some(&preset.curve)
-                    && self.device_curve() != Some(&preset.curve);
+                let label = match action {
+                    Some(QuickPresetAction::ReviewDraft) => {
+                        format!("已选择 {}（草稿已修改）", preset.name)
+                    }
+                    Some(QuickPresetAction::AlreadyOnDevice) => {
+                        format!("已选择 {} · 设备已是此曲线", preset.name)
+                    }
+                    _ => format!("已选择 {}", preset.name),
+                };
                 d.child(
                     div()
                         .flex()
                         .flex_wrap()
                         .items_center()
                         .gap_3()
-                        .child(Label::new(format!("已选择 {}", preset.name)).text_sm())
-                        .child(
-                            Button::new("apply-picked-preset")
-                                .small()
-                                .primary()
-                                .label("应用到设备")
-                                .tooltip("应用整条曲线并请求板载存储")
-                                .disabled(!can_apply)
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    if let Some(preset) = view.equalizer.selected_preset() {
-                                        view.apply(Setting::Peq(preset.curve.clone()), window, cx);
-                                    }
-                                })),
-                        ),
+                        .child(Label::new(label).text_sm())
+                        .when(action == Some(QuickPresetAction::ApplyPreset), |row| {
+                            row.child(
+                                Button::new("apply-picked-preset")
+                                    .small()
+                                    .primary()
+                                    .label("应用预设到设备")
+                                    .tooltip("应用整条曲线并请求板载存储")
+                                    .disabled(
+                                        !self.can_apply(CapabilityId::AudioPeq)
+                                            || warning.is_some(),
+                                    )
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        if let Some(preset) = view.equalizer.selected_preset()
+                                            && view.quick_preset_action(preset, cx)
+                                                == QuickPresetAction::ApplyPreset
+                                        {
+                                            view.submit_eq(preset.curve.clone(), window, cx);
+                                        }
+                                    })),
+                            )
+                        }),
                 )
-                .child(self.eq_status(cx))
             })
             .child(
                 Button::new("open-advanced-eq")
                     .small()
                     .ghost()
-                    .label("编辑均衡器")
+                    .label(if action == Some(QuickPresetAction::ReviewDraft) {
+                        "前往高级均衡器检查草稿"
+                    } else {
+                        "打开高级均衡器"
+                    })
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.tab = Tab::Equalizer;
                         cx.notify();
                     })),
             )
+            .when_some(warning, |d, warning| {
+                d.child(Label::new(warning).text_sm().text_color(cx.theme().danger))
+            })
+            .child(self.eq_status(true, cx))
+    }
+
+    fn quick_preset_action(&self, preset: &EqPreset, cx: &App) -> QuickPresetAction {
+        let draft = self
+            .equalizer
+            .draft
+            .as_ref()
+            .and_then(|draft| draft.curve(cx).ok());
+        quick_preset_action(&preset.curve, draft.as_ref(), self.device_curve())
     }
 
     fn matching_preset(&self) -> Option<&EqPreset> {
@@ -481,10 +578,22 @@ impl SettingsPanel {
             .find(|preset| &preset.curve == curve)
     }
 
-    pub(super) fn render_equalizer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn submit_eq(&mut self, curve: EqCurve, window: &Window, cx: &mut Context<Self>) {
+        if Some(&curve) != self.device_curve()
+            && !unstable_bands(&self.plugin_id, curve.bands.map(Some)).contains(&true)
+        {
+            self.apply(Setting::Peq(curve), window, cx);
+        }
+    }
+
+    pub(super) fn render_equalizer(
+        &self,
+        viewport_width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
-        let disabled = self.busy.is_some();
+        let wide = viewport_width >= px(1180.);
         let editor = &self.equalizer;
         let current = self.device_curve();
         let mut content = div()
@@ -501,29 +610,77 @@ impl SettingsPanel {
         }
         let Some(draft) = &editor.draft else {
             return content
+                .child(self.eq_status(false, cx))
                 .child(
                     Label::new("选择一套预设开始编辑，也可新建平直曲线。")
                         .text_sm()
                         .text_color(muted),
                 )
                 .child(
-                    Button::new("new-flat-eq")
-                        .label("新建平直曲线")
-                        .disabled(disabled)
-                        .on_click(cx.listener(|view, _, window, cx| {
+                    div().child(Button::new("new-flat-eq").label("新建平直曲线").on_click(
+                        cx.listener(|view, _, window, cx| {
                             view.equalizer.use_device(flat_curve(), window, cx);
                             cx.notify();
-                        })),
+                        }),
+                    )),
                 );
         };
         let curve = draft.curve(cx);
         if let Some(form) = &editor.form {
             return div().child(self.save_preset_form(form, curve.as_ref().ok(), cx));
         }
+        let bands = std::array::from_fn(|index| draft.band(index, cx).ok());
+        let unstable = unstable_bands(&self.plugin_id, bands);
+        let warning = encoding_warning(&unstable);
         let changed = curve.as_ref() != Ok(&draft.base);
-        let has_sliders = editor.sliders.is_some();
+        let selected_band = editor.sliders.as_ref().map(|sliders| sliders.band);
         let can_apply = self.can_apply(CapabilityId::AudioPeq)
-            && curve.as_ref().is_ok_and(|curve| Some(curve) != current);
+            && curve.as_ref().is_ok_and(|curve| Some(curve) != current)
+            && warning.is_none();
+        let preview = div()
+            .min_w_0()
+            .when(wide, |d| d.flex_1())
+            .when(!wide, |d| d.w_full())
+            .child(self.eq_preview(curve.as_ref().ok(), current, selected_band, cx));
+        let parameters = div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .gap_3()
+            .border_color(border)
+            .when(wide, |d| d.w(px(446.)).flex_shrink_0().border_l_1().pl_4())
+            .when(!wide, |d| d.w_full().border_t_1().pt_3())
+            .child(draft.preamp_slider.render(Field::Preamp, None, cx))
+            .child(match &editor.sliders {
+                Some(sliders) => sliders.render(cx).into_any_element(),
+                None => draft.table(&unstable, cx).into_any_element(),
+            });
+        let mode_switch = div().flex().items_center().gap_2().children(
+            [("eq-table", "表格", false), ("eq-sliders", "滑块", true)].map(
+                |(id, name, sliders)| {
+                    Button::new(id)
+                        .small()
+                        .ghost()
+                        .label(name)
+                        .selected(sliders == selected_band.is_some())
+                        .toggled(sliders == selected_band.is_some())
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if sliders == view.equalizer.sliders.is_some() {
+                                return;
+                            }
+                            view.equalizer.sliders = if sliders {
+                                view.equalizer
+                                    .draft
+                                    .as_ref()
+                                    .map(|draft| BandSliders::new(draft, 0, window, cx))
+                            } else {
+                                None
+                            };
+                            cx.notify();
+                        }))
+                },
+            ),
+        );
         content.child(
             div()
                 .border_t_1()
@@ -548,7 +705,7 @@ impl SettingsPanel {
                         )
                         .child(self.eq_actions(can_apply, changed, &curve, cx)),
                 )
-                .child(self.eq_preview(curve.as_ref().ok(), current, cx))
+                .child(self.eq_status(false, cx))
                 .when_some(curve.as_ref().err(), |d, err| {
                     d.child(
                         Label::new(err.clone())
@@ -556,61 +713,28 @@ impl SettingsPanel {
                             .text_color(cx.theme().danger),
                     )
                 })
+                .when_some(warning, |d, warning| {
+                    d.child(Label::new(warning).text_sm().text_color(cx.theme().danger))
+                })
+                .child(mode_switch)
+                .when_some(editor.sliders.as_ref(), |d, sliders| {
+                    d.child(sliders.overview(draft, &unstable, viewport_width, cx))
+                })
                 .child(
                     div()
                         .flex()
-                        .flex_wrap()
-                        .gap_3()
-                        .items_center()
-                        .justify_between()
-                        .child(div().flex().items_center().gap_2().children(
-                            [("eq-table", "表格", false), ("eq-sliders", "滑块", true)].map(
-                                |(id, name, sliders)| {
-                                    Button::new(id)
-                                        .small()
-                                        .ghost()
-                                        .label(name)
-                                        .selected(sliders == has_sliders)
-                                        .toggled(sliders == has_sliders)
-                                        .disabled(disabled)
-                                        .on_click(cx.listener(move |view, _, window, cx| {
-                                            view.equalizer.sliders = if sliders {
-                                                view.equalizer.draft.as_ref().map(|draft| {
-                                                    BandSliders::new(draft, 0, window, cx)
-                                                })
-                                            } else {
-                                                None
-                                            };
-                                            cx.notify();
-                                        }))
-                                },
-                            ),
-                        ))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(Label::new(Field::Preamp.name()).text_sm())
-                                .child(div().w_20().child(Field::Preamp.render(
-                                    None,
-                                    &draft.preamp,
-                                    disabled,
-                                    cx,
-                                ))),
-                        ),
-                )
-                .child(match &editor.sliders {
-                    Some(sliders) => sliders.render(disabled, cx).into_any_element(),
-                    None => draft.table(disabled, cx).into_any_element(),
-                })
-                .child(self.eq_status(cx)),
+                        .items_start()
+                        .gap_4()
+                        .when(!wide, |d| d.flex_col())
+                        .child(preview)
+                        .child(parameters),
+                ),
         )
     }
 
     fn preset_picker(&self, cx: &mut Context<Self>) -> Div {
         let editor = &self.equalizer;
-        let busy = self.busy.is_some();
+        let busy = self.preset_busy();
         let muted = cx.theme().muted_foreground;
         let mut presets = div().flex().flex_wrap().gap_2();
         let group = editor.group;
@@ -633,7 +757,7 @@ impl SettingsPanel {
                     .label(name.clone())
                     .selected(selected)
                     .toggled(selected)
-                    .disabled(busy)
+                    .disabled(busy && editor.form.is_some())
                     .when(!preset.description.is_empty(), |b| {
                         b.tooltip(preset.description.clone())
                     })
@@ -727,7 +851,7 @@ impl SettingsPanel {
         curve: &Result<EqCurve, String>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let busy = self.busy.is_some();
+        let busy = self.preset_busy();
         let eq = &self.equalizer;
         let selected = eq
             .selected_preset()
@@ -742,7 +866,7 @@ impl SettingsPanel {
                     .small()
                     .ghost()
                     .label("载入设备曲线")
-                    .disabled(busy || self.device_curve().is_none())
+                    .disabled(self.device_busy() || self.device_curve().is_none())
                     .on_click(cx.listener(|view, _, window, cx| {
                         if let Some(curve) = view.device_curve().cloned() {
                             view.equalizer.use_device(curve, window, cx);
@@ -755,7 +879,7 @@ impl SettingsPanel {
                     .small()
                     .ghost()
                     .label("重置草稿")
-                    .disabled(busy || !changed)
+                    .disabled(!changed)
                     .on_click(cx.listener(|view, _, window, cx| {
                         if let Some(draft) = &view.equalizer.draft {
                             view.equalizer.use_curve(draft.base.clone(), window, cx);
@@ -812,7 +936,7 @@ impl SettingsPanel {
                         if let Some(curve) =
                             view.equalizer.draft.as_ref().and_then(|d| d.curve(cx).ok())
                         {
-                            view.apply(Setting::Peq(curve), window, cx);
+                            view.submit_eq(curve, window, cx);
                         }
                     })),
             )
@@ -824,7 +948,7 @@ impl SettingsPanel {
         curve: Option<&EqCurve>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let disabled = self.busy.is_some();
+        let disabled = self.preset_busy();
         let name_empty = form.name.read(cx).value().trim().is_empty();
         div()
             .flex()
@@ -898,9 +1022,20 @@ impl SettingsPanel {
             )
     }
 
-    fn eq_status(&self, cx: &App) -> impl IntoElement {
-        let detail = if !self.permissions.read || !self.permissions.onboard {
-            "在「操作授权」中开启读取设备设置及板载均衡器授权，即可应用。"
+    fn eq_status(&self, quick: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let permission = match (self.permissions.read, self.permissions.onboard) {
+            (false, false) => Some("应用均衡器需要读取设备设置和板载均衡器授权。"),
+            (false, true) => Some("应用均衡器需要读取设备设置授权。"),
+            (true, false) => Some("应用均衡器需要板载均衡器授权。"),
+            (true, true) => None,
+        };
+        if let Some(detail) = permission
+            && (!quick || self.permissions.read)
+        {
+            return div().child(self.permission_hint("eq-permissions", detail, cx));
+        }
+        let detail = if let Some(detail) = permission {
+            detail
         } else if self.controls.is_none() {
             "连接一台设备并读取设置后才能应用。"
         } else if self.device_curve().is_none() {
@@ -910,8 +1045,56 @@ impl SettingsPanel {
         } else {
             "应用会请求板载存储。另存为仅保存到本机。"
         };
-        Label::new(detail)
-            .text_sm()
-            .text_color(cx.theme().muted_foreground)
+        div().child(
+            Label::new(detail)
+                .text_sm()
+                .text_color(cx.theme().muted_foreground),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EqBand, QuickPresetAction, flat_curve, quick_preset_action, unstable_bands};
+
+    #[test]
+    fn a_quick_preset_with_a_modified_or_invalid_draft_leads_to_advanced_editing() {
+        let preset = flat_curve();
+        let mut modified = preset.clone();
+        modified.preamp_db = -3;
+        assert_eq!(
+            quick_preset_action(&preset, Some(&modified), Some(&preset)),
+            QuickPresetAction::ReviewDraft
+        );
+        assert_eq!(
+            quick_preset_action(&preset, None, Some(&modified)),
+            QuickPresetAction::ReviewDraft
+        );
+        assert_eq!(
+            quick_preset_action(&preset, Some(&preset), Some(&modified)),
+            QuickPresetAction::ApplyPreset
+        );
+        assert_eq!(
+            quick_preset_action(&preset, Some(&preset), Some(&preset)),
+            QuickPresetAction::AlreadyOnDevice
+        );
+    }
+
+    #[test]
+    fn encoding_preflight_marks_each_unsafe_band_even_with_other_fields_incomplete() {
+        let mut bands = flat_curve().bands.map(Some);
+        bands[1] = None;
+        bands[2] = Some(EqBand {
+            frequency_hz: 6336,
+            gain_cdb: 1200,
+            q_centi: 20,
+        });
+        bands[7] = Some(EqBand {
+            frequency_hz: 6335,
+            ..bands[2].unwrap()
+        });
+        let mut expected = [false; 10];
+        expected[2] = true;
+        assert_eq!(unstable_bands("nicehck.pureaural", bands), expected);
     }
 }

@@ -1,4 +1,275 @@
 use super::*;
+use std::{cell::RefCell, rc::Rc};
+
+const TARGET: [u64; 8] = [u64::MAX; 8];
+const CAPABILITIES: [CapabilityId; 7] = [
+    CapabilityId::AudioDeviceVolume,
+    CapabilityId::AudioOutputGain,
+    CapabilityId::AudioAmplifierMode,
+    CapabilityId::AudioDigitalFilter,
+    CapabilityId::AudioMicGain,
+    CapabilityId::AudioChannelBalance,
+    CapabilityId::AudioPeq,
+];
+
+fn reading(capability: CapabilityId) -> Setting {
+    match capability {
+        CapabilityId::AudioDeviceVolume => Setting::DeviceVolume(100),
+        CapabilityId::AudioOutputGain => Setting::OutputGain(OutputGain::Medium),
+        CapabilityId::AudioAmplifierMode => Setting::AmplifierMode(AmplifierMode::ClassAb),
+        CapabilityId::AudioDigitalFilter => Setting::DigitalFilter(DigitalFilter::NonOversampling),
+        CapabilityId::AudioMicGain => Setting::MicGain(-12),
+        CapabilityId::AudioChannelBalance => Setting::ChannelBalance(-50),
+        CapabilityId::AudioPeq => Setting::Peq(EqCurve {
+            bands: [EqBand {
+                frequency_hz: 20_000,
+                gain_cdb: -1200,
+                q_centi: 1200,
+            }; 10],
+            preamp_db: -12,
+        }),
+        _ => panic!("unexpected capability"),
+    }
+}
+
+#[derive(Default)]
+struct ReadTrace {
+    workers: usize,
+    opens: usize,
+    firmware_checks: usize,
+    reads: Vec<(usize, CapabilityId)>,
+    request_bytes: usize,
+    reply_bytes: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ReadScenario {
+    firmware_error: Option<CapabilityError>,
+    read_error: Option<(CapabilityId, CapabilityError)>,
+    unsafe_encoding: Option<CapabilityId>,
+}
+
+struct ReadDevice {
+    session: usize,
+    trace: Rc<RefCell<ReadTrace>>,
+    scenario: ReadScenario,
+}
+
+impl DeviceControl for ReadDevice {
+    fn binding(&self) -> [u64; 8] {
+        TARGET
+    }
+
+    fn read(&mut self, capability: CapabilityId) -> Result<Setting, CapabilityError> {
+        self.trace
+            .borrow_mut()
+            .reads
+            .push((self.session, capability));
+        if let Some((failed, error)) = self.scenario.read_error
+            && failed == capability
+        {
+            return Err(error);
+        }
+        Ok(reading(capability))
+    }
+
+    fn read_context(&self, _: CapabilityId) -> Option<u64> {
+        Some(u64::MAX)
+    }
+
+    fn check_write_support(&mut self) -> Result<(), CapabilityError> {
+        self.trace.borrow_mut().firmware_checks += 1;
+        self.scenario.firmware_error.map_or(Ok(()), Err)
+    }
+
+    fn check_write_encoding(&self, value: &Setting) -> Result<(), CapabilityError> {
+        if self.scenario.unsafe_encoding == Some(value.capability()) {
+            Err(CapabilityError::UnsafeWrite)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn write(&mut self, _: &Setting) -> Result<(), CapabilityError> {
+        panic!("opening device settings must not write")
+    }
+}
+
+fn permit_reads(root: &Path, entry: &CatalogEntry) {
+    fs::create_dir(root).unwrap();
+    File::create_new(grant_path(root, &entry.1.manifest)).unwrap();
+    File::create_new(permission_path(root, &entry.1, GrantClass::Inspect).unwrap()).unwrap();
+}
+
+fn read_with_fake_device(scenario: ReadScenario) -> (Result<Controls, CapabilityError>, ReadTrace) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("grants");
+    let (entry, profile) = find(PUREAURAL.plugin_id).unwrap();
+    permit_reads(&root, entry);
+    let trace = Rc::new(RefCell::new(ReadTrace::default()));
+    let result = controls_in(&root, entry, profile, |body| {
+        trace.borrow_mut().workers += 1;
+        let reply = worker_with(&root, entry, body, |_, target| {
+            assert_eq!(target, None);
+            let session = {
+                let mut trace = trace.borrow_mut();
+                trace.opens += 1;
+                trace.opens
+            };
+            Ok(Box::new(ReadDevice {
+                session,
+                trace: Rc::clone(&trace),
+                scenario,
+            }))
+        })?;
+        let mut trace = trace.borrow_mut();
+        trace.request_bytes = body.len();
+        trace.reply_bytes = reply.len();
+        Ok(reply)
+    });
+    (result, Rc::into_inner(trace).unwrap().into_inner())
+}
+
+#[test]
+fn opening_device_settings_uses_one_worker_and_one_verified_session() {
+    let (controls, trace) = read_with_fake_device(ReadScenario::default());
+    let controls = controls.unwrap();
+    assert_eq!(trace.workers, 1);
+    assert_eq!(trace.opens, 1);
+    assert_eq!(trace.reads, CAPABILITIES.map(|capability| (1, capability)));
+    assert_eq!(controls.binding.target, TARGET);
+    assert_eq!(
+        controls.binding.read_context(CapabilityId::AudioPeq),
+        Some(u64::MAX)
+    );
+    assert_eq!(
+        controls.readings,
+        CAPABILITIES.map(|capability| (capability, Ok(reading(capability))))
+    );
+}
+
+#[test]
+fn opening_device_settings_checks_firmware_once_even_if_the_check_fails() {
+    for firmware_error in [
+        None,
+        Some(CapabilityError::UnsupportedFirmware),
+        Some(CapabilityError::TimedOut),
+    ] {
+        let (controls, trace) = read_with_fake_device(ReadScenario {
+            firmware_error,
+            ..ReadScenario::default()
+        });
+        let controls = controls.unwrap();
+        assert_eq!(trace.firmware_checks, 1, "{firmware_error:?}");
+        assert_eq!(
+            controls.readings,
+            CAPABILITIES.map(|capability| (capability, Ok(reading(capability))))
+        );
+        if firmware_error.is_none() {
+            assert_eq!(controls.writable, CAPABILITIES);
+        } else {
+            assert!(controls.writable.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_failed_capability_does_not_prevent_other_readings() {
+    let failed = CapabilityId::AudioAmplifierMode;
+    let error = CapabilityError::TimedOut;
+    let (controls, trace) = read_with_fake_device(ReadScenario {
+        read_error: Some((failed, error)),
+        ..ReadScenario::default()
+    });
+    let controls = controls.unwrap();
+    assert_eq!(trace.reads, CAPABILITIES.map(|capability| (1, capability)));
+    assert_eq!(trace.firmware_checks, 1);
+    assert_eq!(
+        controls.readings,
+        CAPABILITIES.map(|capability| {
+            (
+                capability,
+                if capability == failed {
+                    Err(error)
+                } else {
+                    Ok(reading(capability))
+                },
+            )
+        })
+    );
+    assert!(!controls.writable.contains(&failed));
+    assert!(controls.writable.contains(&CapabilityId::AudioPeq));
+    assert_eq!(controls.binding.read_context(failed), None);
+}
+
+#[test]
+fn a_value_that_cannot_be_reencoded_is_visible_but_not_writable() {
+    let capability = CapabilityId::AudioPeq;
+    let (controls, _) = read_with_fake_device(ReadScenario {
+        unsafe_encoding: Some(capability),
+        ..ReadScenario::default()
+    });
+    let controls = controls.unwrap();
+    assert!(
+        controls
+            .readings
+            .contains(&(capability, Ok(reading(capability))))
+    );
+    assert!(!controls.writable.contains(&capability));
+    assert_eq!(controls.writable.len(), CAPABILITIES.len() - 1);
+}
+
+#[test]
+fn an_invalid_binding_or_pending_cleanup_aborts_the_batch() {
+    let capability = CapabilityId::AudioOutputGain;
+    for error in [
+        CapabilityError::TargetInvalid,
+        CapabilityError::CleanupPending,
+    ] {
+        let (controls, trace) = read_with_fake_device(ReadScenario {
+            read_error: Some((capability, error)),
+            ..ReadScenario::default()
+        });
+        assert_eq!(controls.err(), Some(error));
+        assert_eq!(
+            trace.reads,
+            [(1, CapabilityId::AudioDeviceVolume), (1, capability)]
+        );
+        assert_eq!(trace.firmware_checks, 0);
+
+        let (controls, trace) = read_with_fake_device(ReadScenario {
+            firmware_error: Some(error),
+            ..ReadScenario::default()
+        });
+        assert_eq!(controls.err(), Some(error));
+        assert_eq!(trace.firmware_checks, 1);
+    }
+}
+
+#[test]
+fn largest_full_control_reply_is_well_below_the_rgp2_frame_limit() {
+    // The full success vector is wider than per-capability error results:
+    // use the longest legal values, all 20-digit u64s, and `false` (5 bytes).
+    let (controls, trace) = read_with_fake_device(ReadScenario {
+        firmware_error: Some(CapabilityError::UnsupportedFirmware),
+        ..ReadScenario::default()
+    });
+    assert_eq!(controls.unwrap().readings.len(), CAPABILITIES.len());
+    assert!(trace.request_bytes <= host::MAX_REQUEST_BYTES);
+    assert!(
+        trace.reply_bytes < host::MAX_REPLY_BYTES / 2,
+        "largest ReadAll reply: {} of {} allowed UTF-8 bytes",
+        trace.reply_bytes,
+        host::MAX_REPLY_BYTES
+    );
+    println!(
+        "ReadAll: {} request + {} reply bytes ({} bytes allowed each)",
+        trace.request_bytes,
+        trace.reply_bytes,
+        host::MAX_REPLY_BYTES
+    );
+}
+
 struct FakeDevice {
     actual: Setting,
     writes: usize,

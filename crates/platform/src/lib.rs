@@ -10,8 +10,8 @@ mod controls;
 mod inspect_wire;
 mod presets;
 pub use controls::{
-    ApplyResult, ControlPermissions, Controls, SessionBinding, apply_setting, controls,
-    set_control_permission,
+    ApplyResult, ControlPermissions, Controls, SessionBinding, apply_setting,
+    check_eq_band_encoding, controls, set_control_permission,
 };
 pub use presets::{
     EqPreset, PresetGroup, delete_user_preset, load_presets, refresh_official_presets,

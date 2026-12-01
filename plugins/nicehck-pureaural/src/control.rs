@@ -134,19 +134,13 @@ impl DeviceControl for PureAuralControl {
         Ok(setting)
     }
 
+    fn check_write_encoding(&self, setting: &Setting) -> Result<(), CapabilityError> {
+        self.encode_setting(setting).map(drop)
+    }
+
     fn prepare_write(&mut self, setting: &Setting) -> Result<(), CapabilityError> {
         self.prepared = None;
-        let capability = setting.capability();
-        PLUGIN
-            .manifest
-            .required_grant(capability, Operation::Write)?;
-        PLUGIN
-            .manifest
-            .descriptor(capability)?
-            .value
-            .validate(&setting.to_value())?;
-
-        let reports = ttgk::encode_write(setting, self.active_peq)?;
+        let reports = self.encode_setting(setting)?;
         self.check_write_support()?;
 
         self.prepared = Some(PreparedWrite {
@@ -177,6 +171,19 @@ impl DeviceControl for PureAuralControl {
 }
 
 impl PureAuralControl {
+    fn encode_setting(&self, setting: &Setting) -> Result<Vec<Vec<u8>>, CapabilityError> {
+        let capability = setting.capability();
+        PLUGIN
+            .manifest
+            .required_grant(capability, Operation::Write)?;
+        PLUGIN
+            .manifest
+            .descriptor(capability)?
+            .value
+            .validate(&setting.to_value())?;
+        ttgk::encode_write(setting, self.active_peq)
+    }
+
     fn read_byte(&mut self, opcode: u8) -> Result<u8, CapabilityError> {
         let report = self.query(opcode)?;
         ttgk::read_byte(&report, opcode).ok_or(CapabilityError::InvalidResponse)

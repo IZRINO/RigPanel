@@ -1,7 +1,7 @@
 use std::{cell::Cell, process::ExitCode, rc::Rc};
 
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, Theme, button::*, label::Label,
+    ActiveTheme, Disableable, Icon, IconName, Sizable, Theme, button::*, label::Label,
 };
 use gpui_kit::{prelude::*, *};
 use rigpanel_platform::{Dashboard, ModelRow};
@@ -131,6 +131,56 @@ impl Notice {
             error: true,
         }
     }
+
+    fn render(&self, id: &'static str, dismiss: Button, cx: &App) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .id(id)
+            .flex()
+            .items_start()
+            .gap_3()
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(theme.border)
+            .px_6()
+            .py_2()
+            .child(
+                Icon::new(if self.error {
+                    IconName::CircleAlert
+                } else {
+                    IconName::CircleCheck
+                })
+                .mt_1()
+                .size_4()
+                .flex_shrink_0()
+                .text_color(if self.error {
+                    theme.danger
+                } else {
+                    theme.success
+                }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        Label::new(self.title)
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .when(!self.detail.is_empty(), |column| {
+                        column.child(
+                            Label::new(self.detail.clone())
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .whitespace_normal(),
+                        )
+                    }),
+            )
+            .child(dismiss.ghost().small().icon(IconName::Close))
+    }
 }
 
 struct Panel {
@@ -159,7 +209,6 @@ impl Panel {
             return;
         }
         self.busy = Some(command.pending());
-        self.notice = None;
         let work = cx
             .background_executor()
             .spawn(async move { command.execute() });
@@ -253,16 +302,7 @@ impl Panel {
                                     .text_color(muted),
                             ),
                     )
-                    .child(
-                        Label::new(if connected { "已连接" } else { "未连接" })
-                            .flex_shrink_0()
-                            .text_sm()
-                            .text_color(if connected {
-                                cx.theme().foreground
-                            } else {
-                                muted
-                            }),
-                    ),
+                    .child(connection_status(connected, cx)),
             )
             .child(
                 div()
@@ -378,39 +418,6 @@ impl Render for Panel {
                 }
             }
         }
-        if let Some(notice) = &self.notice {
-            list = list.child(
-                div()
-                    .py_4()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(
-                                Icon::new(if notice.error {
-                                    IconName::CircleAlert
-                                } else {
-                                    IconName::CircleCheck
-                                })
-                                .size_4()
-                                .text_color(if notice.error {
-                                    cx.theme().danger
-                                } else {
-                                    muted
-                                }),
-                            )
-                            .child(Label::new(notice.title)),
-                    )
-                    .when(!notice.detail.is_empty(), |d| {
-                        d.child(Label::new(notice.detail.clone()).text_sm())
-                    }),
-            );
-        }
         let inventory = match (self.busy, &self.dashboard) {
             (Some(task), _) => task.to_owned(),
             (None, Some(d)) => format!(
@@ -462,6 +469,21 @@ impl Render for Panel {
                     .child(Label::new("本机设备"))
                     .child(Label::new(inventory)),
             )
+            .when_some(self.notice.as_ref(), |root, notice| {
+                root.child(
+                    notice.render(
+                        "panel-notice",
+                        Button::new("dismiss-panel-notice")
+                            .accessibility_label("关闭设备清单提示")
+                            .tooltip("关闭提示")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.notice = None;
+                                cx.notify();
+                            })),
+                        cx,
+                    ),
+                )
+            })
             .child(list)
             .child(
                 div()
@@ -475,4 +497,27 @@ impl Render for Panel {
             )
             .into_any_element()
     }
+}
+
+fn connection_status(connected: bool, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_2()
+        .child(div().size(px(7.)).rounded_full().bg(if connected {
+            theme.success
+        } else {
+            theme.muted_foreground
+        }))
+        .child(
+            Label::new(if connected { "已连接" } else { "未连接" })
+                .text_sm()
+                .text_color(if connected {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                }),
+        )
 }

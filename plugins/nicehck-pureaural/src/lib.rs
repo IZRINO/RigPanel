@@ -13,6 +13,7 @@ use std::time::Duration;
 
 mod control;
 pub use control::open_control;
+pub const EQ_SAMPLE_RATE_HZ: u32 = ttgk::SAMPLE_RATE_HZ;
 
 const VERSION: CapabilityId = CapabilityId::DeviceFirmwareVersion;
 const USB: UsbId = UsbId {

@@ -36,6 +36,17 @@ pub struct EqBand {
 }
 
 impl EqBand {
+    fn validate(&self) -> Result<(), CapabilityError> {
+        if (20..=20_000).contains(&self.frequency_hz)
+            && (-1200..=1200).contains(&self.gain_cdb)
+            && (20..=1200).contains(&self.q_centi)
+        {
+            Ok(())
+        } else {
+            Err(CapabilityError::ConstraintViolation)
+        }
+    }
+
     /// Normalized coefficients of a parametric peak. The input band and sample
     /// rate must already be valid for the device.
     pub fn peaking_biquad(&self, sample_rate_hz: u32) -> ([f64; 3], [f64; 3]) {
@@ -53,6 +64,38 @@ impl EqBand {
             [1., center / a0, (1. - alpha / amplitude) / a0],
         )
     }
+
+    /// Signed Q2.30 words in the order `b0, b1, b2, -a1, -a2`.
+    /// Quantization rounds ties toward positive infinity. An overflow or
+    /// a quantized pole on or outside the unit circle is an unsafe write.
+    pub fn peaking_biquad_q2_30(&self, sample_rate_hz: u32) -> Result<[i32; 5], CapabilityError> {
+        self.validate()?;
+        if sample_rate_hz <= 2 * u32::from(self.frequency_hz) {
+            return Err(CapabilityError::ConstraintViolation);
+        }
+
+        const SCALE: i32 = 1 << 30;
+        let (b, a) = self.peaking_biquad(sample_rate_hz);
+        let mut coefficients = [0; 5];
+        for (word, coefficient) in coefficients
+            .iter_mut()
+            .zip([b[0], b[1], b[2], -a[1], -a[2]])
+        {
+            let rounded = (coefficient * f64::from(SCALE) + 0.5).floor();
+            if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&rounded) {
+                return Err(CapabilityError::UnsafeWrite);
+            }
+            *word = rounded as i32;
+        }
+        let scale = i64::from(SCALE);
+        let a1 = i64::from(coefficients[3]);
+        let a2 = i64::from(coefficients[4]);
+        // Strict Jury stability conditions for 1 - a1*z^-1 - a2*z^-2.
+        if scale - a1 - a2 <= 0 || scale + a1 - a2 <= 0 || scale + a2 <= 0 {
+            return Err(CapabilityError::UnsafeWrite);
+        }
+        Ok(coefficients)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,14 +107,11 @@ pub struct EqCurve {
 
 impl EqCurve {
     pub fn validate(&self) -> Result<(), CapabilityError> {
-        if !(-12..=8).contains(&self.preamp_db)
-            || self.bands.iter().any(|band| {
-                !(20..=20_000).contains(&band.frequency_hz)
-                    || !(-1200..=1200).contains(&band.gain_cdb)
-                    || !(20..=1200).contains(&band.q_centi)
-            })
-        {
+        if !(-12..=8).contains(&self.preamp_db) {
             return Err(CapabilityError::ConstraintViolation);
+        }
+        for band in &self.bands {
+            band.validate()?;
         }
         Ok(())
     }
@@ -148,12 +188,19 @@ pub trait DeviceControl {
     fn read_context(&self, _capability: CapabilityId) -> Option<u64> {
         None
     }
+    /// Checks device-wide compatibility on the verified session.
     fn check_write_support(&mut self) -> Result<(), CapabilityError> {
         Ok(())
     }
-    /// Checks encoding and hardware compatibility before any settings are sent.
-    fn prepare_write(&mut self, _setting: &Setting) -> Result<(), CapabilityError> {
+    /// Checks whether a value can be re-encoded in the current read context
+    /// without device I/O; device-wide compatibility is checked separately.
+    fn check_write_encoding(&self, _setting: &Setting) -> Result<(), CapabilityError> {
         Ok(())
+    }
+    /// Checks encoding and hardware compatibility before any settings are sent.
+    fn prepare_write(&mut self, setting: &Setting) -> Result<(), CapabilityError> {
+        self.check_write_encoding(setting)?;
+        self.check_write_support()
     }
     fn write(&mut self, setting: &Setting) -> Result<(), CapabilityError>;
 }

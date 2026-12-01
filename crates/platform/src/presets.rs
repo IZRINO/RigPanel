@@ -6,7 +6,8 @@ use std::{
     fs::{self, File, TryLockError},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 const PLUGIN_ID: &str = "nicehck.pureaural";
@@ -18,6 +19,8 @@ const MAX_NAME_CHARS: usize = 48;
 const MAX_DESCRIPTION_CHARS: usize = 240;
 const PRESET_COUNT: usize = 8;
 const STORE_VERSION: u8 = 1;
+const READ_LOCK_WAIT: Duration = Duration::from_secs(1);
+const READ_LOCK_POLL: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -387,6 +390,7 @@ impl PresetStore {
     }
 
     fn load(&self) -> Result<Vec<EqPreset>, CapabilityError> {
+        let _lock = self.read_lock()?;
         let official = self
             .read(StoreKind::Official)?
             .map_or_else(Vec::new, |file| file.presets);
@@ -399,7 +403,7 @@ impl PresetStore {
         fetch: impl FnOnce() -> Result<Vec<u8>, CapabilityError>,
     ) -> Result<(), CapabilityError> {
         let updated = official_presets(&fetch()?)?;
-        let _lock = self.lock()?;
+        let _lock = self.write_lock()?;
         // Compare after taking the lock, since two refreshes can finish out of order.
         if let Ok(Some(existing)) = self.read(StoreKind::Official)
             && existing.source_revision > updated.source_revision
@@ -422,7 +426,7 @@ impl PresetStore {
             return Err(CapabilityError::InvalidPreset);
         }
 
-        let _lock = self.lock()?;
+        let _lock = self.write_lock()?;
         let mut custom = self.custom()?;
         let replacement = replacing
             .map(|prior| {
@@ -460,7 +464,7 @@ impl PresetStore {
     }
 
     fn delete(&self, name: &str) -> Result<(), CapabilityError> {
-        let _lock = self.lock()?;
+        let _lock = self.write_lock()?;
         let mut custom = self.custom()?;
         let index = custom
             .presets
@@ -510,19 +514,42 @@ impl PresetStore {
         Ok(())
     }
 
-    fn lock(&self) -> Result<File, CapabilityError> {
+    fn open_lock(&self) -> Result<File, CapabilityError> {
         let bad = CapabilityError::SettingsStorage;
         fs::create_dir_all(&self.dir).map_err(|_| bad)?;
-        let file = File::options()
+        File::options()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(self.dir.join("write.lock"))
-            .map_err(|_| bad)?;
+            .map_err(|_| bad)
+    }
+
+    fn read_lock(&self) -> Result<File, CapabilityError> {
+        let file = self.open_lock()?;
+        let deadline = Instant::now() + READ_LOCK_WAIT;
+        // Let an in-flight atomic replacement finish before opening either JSON file.
+        loop {
+            match file.try_lock_shared() {
+                Ok(()) => return Ok(file),
+                Err(TryLockError::WouldBlock) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(CapabilityError::Busy);
+                    }
+                    thread::sleep(remaining.min(READ_LOCK_POLL));
+                }
+                Err(TryLockError::Error(_)) => return Err(CapabilityError::SettingsStorage),
+            }
+        }
+    }
+
+    fn write_lock(&self) -> Result<File, CapabilityError> {
+        let file = self.open_lock()?;
         file.try_lock().map_err(|error| match error {
             TryLockError::WouldBlock => CapabilityError::Busy,
-            TryLockError::Error(_) => bad,
+            TryLockError::Error(_) => CapabilityError::SettingsStorage,
         })?;
         Ok(file)
     }
@@ -540,6 +567,7 @@ fn bounded_read(reader: impl Read, max: usize) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::{self, RecvTimeoutError};
 
     fn configuration() -> String {
         let bands: Vec<_> = (0..10)
@@ -693,6 +721,19 @@ mod tests {
     }
 
     #[test]
+    fn loading_presets_reports_busy_while_a_writer_keeps_the_store_locked() {
+        let root = tempfile::tempdir().unwrap();
+        let writer = PresetStore::new(root.path());
+        let reader = PresetStore::new(root.path());
+
+        let lock = writer.write_lock().unwrap();
+        assert_eq!(reader.load(), Err(CapabilityError::Busy));
+        drop(lock);
+
+        assert_eq!(reader.load(), Ok(Vec::new()));
+    }
+
+    #[test]
     fn a_concurrent_writer_cannot_discard_existing_custom_presets() {
         let root = tempfile::tempdir().unwrap();
         let first = PresetStore::new(root.path());
@@ -704,14 +745,27 @@ mod tests {
             .clone();
         first.save(None, "仍应保留", "", curve.clone()).unwrap();
 
-        let lock = first.lock().unwrap();
+        let lock = first.write_lock().unwrap();
         assert_eq!(second.delete("仍应保留"), Err(CapabilityError::Busy));
         assert_eq!(
             second.save(None, "随后新增", "", curve.clone()),
             Err(CapabilityError::Busy)
         );
-        assert_eq!(second.load().unwrap().len(), 1);
-        drop(lock);
+        thread::scope(|scope| {
+            let (started, waiting) = mpsc::sync_channel(0);
+            let (send, receive) = mpsc::channel();
+            let reader = &second;
+            scope.spawn(move || {
+                started.send(()).unwrap();
+                let _ = send.send(reader.load());
+            });
+            let timeout = Duration::from_secs(5);
+            waiting.recv_timeout(timeout).unwrap();
+            let result_while_locked = receive.recv_timeout(Duration::from_millis(50));
+            drop(lock);
+            assert_eq!(result_while_locked, Err(RecvTimeoutError::Timeout));
+            assert_eq!(receive.recv_timeout(timeout).unwrap().unwrap().len(), 1);
+        });
 
         second.save(None, "随后新增", "", curve).unwrap();
         assert_eq!(first.load().unwrap().len(), 2);

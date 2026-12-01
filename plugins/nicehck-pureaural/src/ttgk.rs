@@ -20,8 +20,7 @@ pub(super) const AMPLIFIER_MODE: u8 = 0x1d;
 pub(super) const DEVICE_VOLUME: u8 = 0x85;
 pub(super) const BAND_COUNT: usize = 10;
 const PEAK: u8 = 2;
-const SAMPLE_RATE_HZ: u32 = 96_000;
-const Q30: f64 = 1_073_741_824.0;
+pub(super) const SAMPLE_RATE_HZ: u32 = 96_000;
 
 // Numbered HID output report, followed by the read marker and version opcode.
 pub(super) const VERSION_QUERY: [u8; 3] = query(0x0c);
@@ -277,30 +276,7 @@ fn encode_band(
     preset_index: u8,
     preamp_db: i8,
 ) -> Result<[u8; 37], CapabilityError> {
-    if !(20..=20_000).contains(&band.frequency_hz)
-        || !(-1200..=1200).contains(&band.gain_cdb)
-        || !(20..=1200).contains(&band.q_centi)
-    {
-        return Err(CapabilityError::ConstraintViolation);
-    }
-    let (b, a) = band.peaking_biquad(SAMPLE_RATE_HZ);
-    let coefficients = [
-        signed_q30(b[0])?,
-        signed_q30(b[1])?,
-        signed_q30(b[2])?,
-        signed_q30(-a[1])?,
-        signed_q30(-a[2])?,
-    ];
-    let scale = Q30 as i64;
-    let feedback_a1 = i64::from(coefficients[3]);
-    let feedback_a2 = i64::from(coefficients[4]);
-    // The quantized poles must remain strictly inside the unit circle.
-    if scale - feedback_a1 - feedback_a2 <= 0
-        || scale + feedback_a1 - feedback_a2 <= 0
-        || scale + feedback_a2 <= 0
-    {
-        return Err(CapabilityError::UnsafeWrite);
-    }
+    let coefficients = band.peaking_biquad_q2_30(SAMPLE_RATE_HZ)?;
     let mut report = [0; 37];
     report[..6].copy_from_slice(&[REPORT_ID, WRITE, EQ, 33, 0, index]);
     for (coefficient, bytes) in coefficients
@@ -316,15 +292,6 @@ fn encode_band(
     report[35] = preamp_db.to_le_bytes()[0];
     report[36] = preset_index;
     Ok(report)
-}
-
-fn signed_q30(coefficient: f64) -> Result<i32, CapabilityError> {
-    // The target rounds ties toward +infinity before converting to a signed word.
-    let rounded = (coefficient * Q30 + 0.5).floor();
-    if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&rounded) {
-        return Err(CapabilityError::UnsafeWrite);
-    }
-    Ok(rounded as i32)
 }
 
 fn centi_to_q8(value: i32) -> i16 {

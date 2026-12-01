@@ -26,9 +26,6 @@ enum Tab {
 pub(super) struct BackToDevices;
 
 enum Command {
-    Open {
-        read: bool,
-    },
     Read,
     SetPermission {
         class: GrantClass,
@@ -39,6 +36,7 @@ enum Command {
         expected: Setting,
         desired: Setting,
     },
+    LoadPresets,
     RefreshPresets,
     SavePreset {
         replacing: Option<String>,
@@ -51,13 +49,35 @@ enum Command {
     },
 }
 
+#[derive(Clone, Copy)]
+enum Channel {
+    Device,
+    Presets,
+}
+
+#[derive(Default)]
+struct OperationStatus {
+    pending: Option<&'static str>,
+    notice: Option<Notice>,
+}
+
 impl Command {
+    fn channel(&self) -> Channel {
+        match self {
+            Self::Read | Self::SetPermission { .. } | Self::Apply { .. } => Channel::Device,
+            Self::LoadPresets
+            | Self::RefreshPresets
+            | Self::SavePreset { .. }
+            | Self::DeletePreset { .. } => Channel::Presets,
+        }
+    }
+
     fn pending(&self) -> &'static str {
         match self {
-            Self::Open { .. } => "正在打开设备设置…",
             Self::Read => "正在核对当前设备并读取设置…",
             Self::SetPermission { .. } => "正在更新操作授权…",
             Self::Apply { .. } => "正在应用设置并核对设备读回…",
+            Self::LoadPresets => "正在读取本地预设…",
             Self::RefreshPresets => "正在刷新官方预设…",
             Self::SavePreset { .. } => "正在保存自定义预设…",
             Self::DeletePreset { .. } => "正在删除自定义预设…",
@@ -67,10 +87,6 @@ impl Command {
     fn execute(self, id: &str) -> Update {
         use rigpanel_platform as platform;
         match self {
-            Self::Open { read } => Update::Opened {
-                presets: platform::load_presets(id),
-                readings: read.then(|| platform::controls(id)),
-            },
             Self::Read => Update::Read(platform::controls(id)),
             Self::SetPermission { class, allow } => Update::Permission {
                 class,
@@ -88,6 +104,10 @@ impl Command {
                     result,
                 }
             }
+            Self::LoadPresets => Update::Presets {
+                changed: PresetChange::Load,
+                result: platform::load_presets(id),
+            },
             Self::RefreshPresets => Update::Presets {
                 changed: PresetChange::Refresh,
                 result: platform::refresh_official_presets(id)
@@ -119,16 +139,13 @@ impl Command {
 }
 
 enum PresetChange {
+    Load,
     Refresh,
     Save(String),
     Delete(String),
 }
 
 enum Update {
-    Opened {
-        presets: Result<Vec<EqPreset>, CapabilityError>,
-        readings: Option<Result<Controls, CapabilityError>>,
-    },
     Read(Result<Controls, CapabilityError>),
     Permission {
         class: GrantClass,
@@ -145,12 +162,69 @@ enum Update {
     },
 }
 
+struct ApplyFailure {
+    invalidates_readings: bool,
+    notice: Notice,
+}
+
+fn apply_failure(result: Result<ApplyResult, CapabilityError>) -> Option<ApplyFailure> {
+    let (invalidates_readings, notice) = match result {
+        Ok(ApplyResult::Applied | ApplyResult::AlreadySet) => return None,
+        Ok(ApplyResult::Unconfirmed) => (
+            true,
+            Notice::error(
+                "应用后的状态未能核实",
+                "请先核查设备。重新读取前，设备调节已暂停。".into(),
+            ),
+        ),
+        Err(CapabilityError::CleanupPending) => (
+            true,
+            Notice::error(
+                "未能确认设置进程已退出",
+                "请先核查设备状态。重新读取前，设备调节已暂停。".into(),
+            ),
+        ),
+        Err(CapabilityError::TargetInvalid) => (
+            true,
+            Notice::error(
+                "目标设备已断开或失效",
+                "确认设备已连接后，点击「读取设备设置」重新绑定。".into(),
+            ),
+        ),
+        Err(CapabilityError::ExternalChange) => (
+            false,
+            Notice::error(
+                "设备状态已变化",
+                "草稿已保留。请先点击「读取设备设置」，核对设备当前值。".into(),
+            ),
+        ),
+        Err(err) => (
+            false,
+            Notice::error(
+                "未能应用设置",
+                match err {
+                    CapabilityError::PermissionDenied => {
+                        "本次设置没有所需授权，请检查「操作授权」。"
+                    }
+                    CapabilityError::ConstraintViolation => "所选设置或设备读回不符合能力约束。",
+                    _ => text::error(err),
+                }
+                .into(),
+            ),
+        ),
+    };
+    Some(ApplyFailure {
+        invalidates_readings,
+        notice,
+    })
+}
+
 pub(super) struct SettingsPanel {
     plugin_id: String,
     name: String,
     tab: Tab,
-    busy: Option<&'static str>,
-    notice: Option<Notice>,
+    device_status: OperationStatus,
+    preset_status: OperationStatus,
     permissions: ControlPermissions,
     eq_sample_rate_hz: Option<u32>,
     controls: Option<Controls>,
@@ -166,30 +240,49 @@ impl SettingsPanel {
             plugin_id: device.plugin_id.clone(),
             name: device.name.clone(),
             tab: Tab::Adjust,
-            busy: None,
-            notice: None,
+            device_status: OperationStatus::default(),
+            preset_status: OperationStatus::default(),
             permissions: device.control_permissions,
             eq_sample_rate_hz: device.eq_sample_rate_hz,
             controls: None,
             scalars: ScalarDrafts::default(),
             equalizer: EqualizerEditor::default(),
         };
-        view.begin(
-            Command::Open {
-                read: view.permissions.read && device.connected,
-            },
-            window,
-            cx,
-        );
+        view.begin(Command::LoadPresets, window, cx);
+        if view.permissions.read && device.connected {
+            view.begin(Command::Read, window, cx);
+        }
         view
     }
 
+    fn device_busy(&self) -> bool {
+        self.device_status.pending.is_some()
+    }
+
+    fn preset_busy(&self) -> bool {
+        self.preset_status.pending.is_some()
+    }
+
+    fn can_start(&self, command: &Command) -> bool {
+        !match command.channel() {
+            Channel::Device => self.device_busy(),
+            Channel::Presets => self.preset_busy(),
+        }
+    }
+
+    fn status_mut(&mut self, channel: Channel) -> &mut OperationStatus {
+        match channel {
+            Channel::Device => &mut self.device_status,
+            Channel::Presets => &mut self.preset_status,
+        }
+    }
+
     fn begin(&mut self, command: Command, window: &Window, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
+        if !self.can_start(&command) {
             return;
         }
-        self.busy = Some(command.pending());
-        self.notice = None;
+        let channel = command.channel();
+        self.status_mut(channel).pending = Some(command.pending());
         let plugin_id = self.plugin_id.clone();
         let work = cx
             .background_executor()
@@ -197,7 +290,7 @@ impl SettingsPanel {
         cx.spawn_in(window, async move |view, cx| {
             let update = work.await;
             let _ = view.update_in(cx, |view, window, cx| {
-                view.busy = None;
+                view.status_mut(channel).pending = None;
                 view.update_settings(update, window, cx);
                 cx.notify();
             });
@@ -208,15 +301,6 @@ impl SettingsPanel {
 
     fn update_settings(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
         match update {
-            Update::Opened { presets, readings } => {
-                match presets {
-                    Ok(presets) => self.equalizer.presets = presets,
-                    Err(err) => self.error("未能读取本地预设", err),
-                }
-                if let Some(readings) = readings {
-                    self.receive_readings(readings, window, cx);
-                }
-            }
             Update::Read(result) => self.receive_readings(result, window, cx),
             Update::Permission {
                 class,
@@ -234,12 +318,11 @@ impl SettingsPanel {
                         if allow {
                             self.begin(Command::Read, window, cx);
                         } else {
-                            self.controls = None;
-                            self.scalars = ScalarDrafts::default();
+                            self.clear_readings();
                         }
                     }
-                    if self.busy.is_none() {
-                        self.notice = Some(Notice::info(
+                    if !self.device_busy() {
+                        self.device_status.notice = Some(Notice::info(
                             if allow {
                                 "授权已开启"
                             } else {
@@ -251,10 +334,15 @@ impl SettingsPanel {
                 }
                 Err(err) => self.error("未能更改操作授权", err),
             },
-            Update::Applied { setting, result } => match result {
-                Ok(ApplyResult::Applied | ApplyResult::AlreadySet) => {
+            Update::Applied { setting, result } => {
+                if let Some(failure) = apply_failure(result) {
+                    if failure.invalidates_readings {
+                        self.clear_readings();
+                    }
+                    self.device_status.notice = Some(failure.notice);
+                } else {
                     let title = if let Setting::Peq(curve) = &setting {
-                        self.equalizer.applied(curve);
+                        self.equalizer.applied(curve, cx);
                         "已核对设备均衡器读回"
                     } else {
                         "已核对设备设置"
@@ -267,43 +355,36 @@ impl SettingsPanel {
                     {
                         *state = Ok(setting);
                     }
-                    self.notice = Some(Notice::info(title, String::new()));
+                    self.device_status.notice = Some(Notice::info(title, String::new()));
                 }
-                Ok(ApplyResult::Unconfirmed) => {
-                    self.controls = None;
-                    self.notice = Some(Notice::error(
-                        "应用后的状态未能核实",
-                        "请先核查设备。重新读取前，设备调节已暂停。".into(),
-                    ));
-                }
-                Err(CapabilityError::CleanupPending) => {
-                    self.controls = None;
-                    self.notice = Some(Notice::error(
-                        "未能确认设置进程已退出",
-                        "请先核查设备状态。重新读取前，设备调节已暂停。".into(),
-                    ));
-                }
-                Err(err) => {
-                    self.controls = None;
-                    self.error("未能应用设置，请重新读取设备", err);
-                }
-            },
+            }
             Update::Presets { changed, result } => match result {
                 Ok(presets) => {
                     self.equalizer.presets = presets;
-                    self.notice = Some(match changed {
-                        PresetChange::Refresh => Notice::info("官方预设已刷新", String::new()),
+                    self.preset_status.notice = match changed {
+                        PresetChange::Load => None,
+                        PresetChange::Refresh => {
+                            Some(Notice::info("官方预设已刷新", String::new()))
+                        }
                         PresetChange::Save(name) => {
                             self.equalizer.saved(name);
-                            Notice::info("自定义预设已保存到本机", String::new())
+                            Some(Notice::info("自定义预设已保存到本机", String::new()))
                         }
                         PresetChange::Delete(name) => {
                             self.equalizer.deleted(&name);
-                            Notice::info("自定义预设已删除", String::new())
+                            Some(Notice::info("自定义预设已删除", String::new()))
                         }
-                    });
+                    };
                 }
-                Err(err) => self.error("未能更新预设", err),
+                Err(err) => {
+                    let title = match changed {
+                        PresetChange::Load => "未能读取本地预设",
+                        PresetChange::Refresh => "未能刷新官方预设",
+                        PresetChange::Save(_) => "未能保存自定义预设",
+                        PresetChange::Delete(_) => "未能删除自定义预设",
+                    };
+                    self.preset_error(title, err);
+                }
             },
         }
     }
@@ -327,10 +408,10 @@ impl SettingsPanel {
                     self.equalizer.use_device(curve.clone(), window, cx);
                 }
                 self.controls = Some(controls);
+                self.device_status.notice = None;
             }
             Err(err) => {
-                self.controls = None;
-                self.scalars = ScalarDrafts::default();
+                self.clear_readings();
                 if err == CapabilityError::PermissionDenied {
                     self.permissions.read = false;
                 }
@@ -339,8 +420,21 @@ impl SettingsPanel {
         }
     }
 
+    fn clear_readings(&mut self) {
+        self.controls = None;
+        self.scalars = ScalarDrafts::default();
+    }
+
     fn error(&mut self, title: &'static str, err: CapabilityError) {
-        self.notice = Some(Notice::error(title, text::error(err).into()));
+        self.device_status.notice = Some(Notice::error(title, text::error(err).into()));
+    }
+
+    fn preset_error(&mut self, title: &'static str, err: CapabilityError) {
+        let detail = match err {
+            CapabilityError::Busy => "预设库正在被其他操作使用，请稍后重试。",
+            _ => text::error(err),
+        };
+        self.preset_status.notice = Some(Notice::error(title, detail.into()));
     }
 
     fn reading(&self, capability: CapabilityId) -> Option<&Result<Setting, CapabilityError>> {
@@ -359,7 +453,7 @@ impl SettingsPanel {
     }
 
     fn can_apply(&self, capability: CapabilityId) -> bool {
-        self.busy.is_none()
+        !self.device_busy()
             && self.permissions.read
             && self
                 .write_grant(capability)
@@ -410,7 +504,7 @@ impl SettingsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy.is_some() {
+        if !self.can_start(&command) {
             return;
         }
         self.confirm_action(
@@ -486,6 +580,9 @@ impl SettingsPanel {
     }
 
     fn read_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.device_busy() || !self.permissions.read {
+            return;
+        }
         if self
             .controls
             .as_ref()
@@ -502,6 +599,35 @@ impl SettingsPanel {
         } else {
             self.begin(Command::Read, window, cx);
         }
+    }
+
+    fn permission_hint(
+        &self,
+        id: &'static str,
+        detail: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                Label::new(detail)
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .child(
+                Button::new("permissions-shortcut")
+                    .small()
+                    .outline()
+                    .label("前往操作授权")
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.tab = Tab::Permissions;
+                        cx.notify();
+                    })),
+            )
     }
 
     fn permissions(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -551,7 +677,7 @@ impl SettingsPanel {
                                 if allowed { "撤销" } else { "授权" },
                                 name
                             ))
-                            .disabled(self.busy.is_some())
+                            .disabled(self.device_busy())
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.permission_toggle(class, !allowed, window, cx);
                             })),
@@ -563,12 +689,11 @@ impl SettingsPanel {
 }
 
 impl Render for SettingsPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let background = cx.theme().background;
         let foreground = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
-        let danger = cx.theme().danger;
         let active = self.tab;
         let mut body = div()
             .flex()
@@ -577,13 +702,17 @@ impl Render for SettingsPanel {
             .py_4()
             .px_6()
             .w_full()
-            .max_w(px(1024.))
+            .max_w(px(if active == Tab::Equalizer {
+                1320.
+            } else {
+                1024.
+            }))
             .mx_auto();
         body = match active {
             Tab::Adjust => body
                 .child(self.render_quick_eq(cx))
                 .child(self.render_scalars(cx)),
-            Tab::Equalizer => body.child(self.render_equalizer(cx)),
+            Tab::Equalizer => body.child(self.render_equalizer(window.viewport_size().width, cx)),
             Tab::Permissions => body.child(self.permissions(cx)),
         };
         div()
@@ -605,7 +734,7 @@ impl Render for SettingsPanel {
                             .label("设备")
                             .accessibility_label("返回设备清单")
                             .ghost()
-                            .disabled(self.busy.is_some())
+                            .disabled(self.device_busy() || self.preset_busy())
                             .on_click(cx.listener(|view, _, window, cx| view.back(window, cx))),
                     )
                     .child(
@@ -619,7 +748,7 @@ impl Render for SettingsPanel {
                         Button::new("read-device-settings")
                             .icon(IconName::RefreshCw)
                             .label("读取设备设置")
-                            .disabled(self.busy.is_some() || !self.permissions.read)
+                            .disabled(self.device_busy() || !self.permissions.read)
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.read_settings(window, cx);
                             })),
@@ -654,41 +783,65 @@ impl Render for SettingsPanel {
                         }),
                     ),
             )
-            .when_some(self.busy, |root, pending| {
-                root.child(
-                    div()
-                        .px_6()
-                        .py_2()
-                        .border_b_1()
-                        .border_color(border)
-                        .child(Label::new(pending).text_sm().text_color(muted)),
-                )
-            })
-            .when_some(self.notice.as_ref(), |root, notice| {
+            .when(self.device_busy() || self.preset_busy(), |root| {
                 root.child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap_1()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_3()
+                        .flex_shrink_0()
                         .px_6()
                         .py_2()
                         .border_b_1()
                         .border_color(border)
-                        .child(
-                            Label::new(notice.title)
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if notice.error { danger } else { foreground }),
-                        )
-                        .when(!notice.detail.is_empty(), |d| {
-                            d.child(
-                                Label::new(notice.detail.clone())
-                                    .text_sm()
-                                    .text_color(muted),
-                            )
-                        }),
+                        .children(
+                            [self.device_status.pending, self.preset_status.pending]
+                                .into_iter()
+                                .enumerate()
+                                .filter_map(|(index, pending)| {
+                                    pending.map(|pending| {
+                                        Label::new(pending)
+                                            .id(("settings-pending", index))
+                                            .text_sm()
+                                            .text_color(muted)
+                                    })
+                                }),
+                        ),
                 )
             })
+            .children(
+                [
+                    (
+                        Channel::Device,
+                        "device-notice",
+                        "关闭设备操作提示",
+                        &self.device_status,
+                    ),
+                    (
+                        Channel::Presets,
+                        "preset-notice",
+                        "关闭预设提示",
+                        &self.preset_status,
+                    ),
+                ]
+                .into_iter()
+                .filter_map(|(channel, id, label, status)| {
+                    Some(
+                        status.notice.as_ref()?.render(
+                            id,
+                            Button::new("dismiss")
+                                .accessibility_label(label)
+                                .tooltip("关闭提示")
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.status_mut(channel).notice = None;
+                                    cx.notify();
+                                })),
+                            cx,
+                        ),
+                    )
+                }),
+            )
             .child(
                 div()
                     .id(match active {
@@ -719,5 +872,97 @@ fn permission_text(class: GrantClass) -> (&'static str, &'static str) {
             "板载存储正在验收。点击「应用到设备」会写入整条曲线并请求板载存储。",
         ),
         GrantClass::SampleMic => ("采集麦克风", ""),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ApplyResult, CapabilityError, Command, SettingsPanel, Tab, apply_failure};
+
+    #[test]
+    fn invalid_or_unconfirmed_apply_requires_new_readings() {
+        use CapabilityError::*;
+        for result in [
+            Ok(ApplyResult::Unconfirmed),
+            Err(CleanupPending),
+            Err(TargetInvalid),
+        ] {
+            assert!(
+                apply_failure(result).unwrap().invalidates_readings,
+                "{result:?}"
+            );
+        }
+        assert!(apply_failure(Ok(ApplyResult::Applied)).is_none());
+        assert!(apply_failure(Ok(ApplyResult::AlreadySet)).is_none());
+    }
+
+    #[test]
+    fn external_change_preserves_drafts_and_points_to_rereading() {
+        let failure = apply_failure(Err(CapabilityError::ExternalChange)).unwrap();
+        assert!(!failure.invalidates_readings);
+        assert!(failure.notice.detail.contains("读取设备设置"));
+    }
+
+    #[test]
+    fn apply_errors_without_invalidation_preserve_readings_and_drafts() {
+        use CapabilityError::*;
+        for error in [
+            InvalidDescriptor,
+            ConstraintViolation,
+            PermissionDenied,
+            TargetAmbiguous,
+            UnsupportedFirmware,
+            UnsafeWrite,
+            Busy,
+            UnsupportedCapability,
+            UnsupportedOperation,
+            ReadbackMismatch,
+            EnumerationFailed,
+            InvalidResponse,
+            ResponseTooLarge,
+            GrantUnavailable,
+            UnsupportedPlatform,
+            WorkerFailed,
+            WorkerIo,
+            WorkerExited,
+            TimedOut,
+            SettingsStorage,
+            InvalidPreset,
+            DuplicatePreset,
+            PresetNotFound,
+            PresetSource,
+        ] {
+            let failure = apply_failure(Err(error)).unwrap();
+            assert!(!failure.invalidates_readings, "{error:?}");
+            assert!(!failure.notice.detail.is_empty(), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn device_and_preset_work_do_not_block_one_another() {
+        let mut panel = SettingsPanel {
+            plugin_id: String::new(),
+            name: String::new(),
+            tab: Tab::Adjust,
+            device_status: Default::default(),
+            preset_status: Default::default(),
+            permissions: Default::default(),
+            eq_sample_rate_hz: None,
+            controls: None,
+            scalars: Default::default(),
+            equalizer: Default::default(),
+        };
+        panel.device_status.pending = Some(Command::Read.pending());
+        assert!(!panel.can_start(&Command::Read));
+        assert!(panel.can_start(&Command::RefreshPresets));
+
+        panel.preset_status.pending = Some(Command::RefreshPresets.pending());
+        assert!(!panel.can_start(&Command::RefreshPresets));
+        assert!(!panel.can_start(&Command::LoadPresets));
+        assert!(!panel.can_start(&Command::Read));
+
+        panel.device_status.pending = None;
+        assert!(panel.can_start(&Command::Read));
+        assert!(!panel.can_start(&Command::RefreshPresets));
     }
 }

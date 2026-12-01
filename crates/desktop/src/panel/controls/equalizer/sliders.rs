@@ -1,7 +1,8 @@
 use gpui_kit::{
     component::{
-        ActiveTheme, Disableable, Selectable, Sizable,
+        ActiveTheme, Selectable, Sizable,
         button::*,
+        input::InputState,
         label::Label,
         slider::{Slider, SliderEvent, SliderScale, SliderState, SliderValue},
     },
@@ -11,10 +12,105 @@ use gpui_kit::{
 
 use super::{BAND_FIELDS, Draft, Field, SettingsPanel};
 
+pub(super) struct SliderField {
+    input: Entity<InputState>,
+    slider: Entity<SliderState>,
+    _subscriptions: [Subscription; 2],
+}
+
+impl SliderField {
+    pub(super) fn new(
+        field: Field,
+        input: &Entity<InputState>,
+        default: i32,
+        window: &mut Window,
+        cx: &mut Context<SettingsPanel>,
+    ) -> Self {
+        let (min, max) = field.limits();
+        let value = field.parse(&input.read(cx).value()).unwrap_or(default);
+        let factor = slider_factor(field);
+        let slider = cx.new(|_| {
+            SliderState::new()
+                .min(min as f32 / factor)
+                .max(max as f32 / factor)
+                .step(field.step() as f32)
+                .default_value(value as f32 / factor)
+                .scale(if matches!(field, Field::Frequency) {
+                    SliderScale::Logarithmic
+                } else {
+                    SliderScale::Linear
+                })
+        });
+        let linked_input = input.clone();
+        let track_slider = cx.subscribe_in(&slider, window, move |_, _, event, window, cx| {
+            if let SliderEvent::Change(SliderValue::Single(value)) = event {
+                let units = slider_units(field, *value);
+                linked_input.update(cx, |state, cx| {
+                    state.set_value(field.format(units), window, cx);
+                });
+            }
+        });
+        let linked_slider = slider.clone();
+        let track_input = cx.observe_in(input, window, move |_, input, window, cx| {
+            if let Some(units) = field.parse(&input.read(cx).value()) {
+                let value = SliderValue::Single(units as f32 / factor);
+                if linked_slider.read(cx).value() != value {
+                    // A programmatic set moves the thumb without emitting a Change event.
+                    linked_slider.update(cx, |state, cx| state.set_value(value, window, cx));
+                }
+            }
+        });
+        Self {
+            input: input.clone(),
+            slider,
+            _subscriptions: [track_slider, track_input],
+        }
+    }
+
+    pub(super) fn render(&self, field: Field, band: Option<usize>, cx: &App) -> impl IntoElement {
+        div()
+            .id(("eq-slider-row", field.index()))
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(Label::new(field.name()).w_24().text_sm().flex_shrink_0())
+            .child(
+                Slider::new(&self.slider)
+                    .accessibility_label(format!("{}滑块", field.label(band)))
+                    .flex_1(),
+            )
+            .child(
+                div()
+                    .w_20()
+                    .flex_shrink_0()
+                    .child(field.render(band, &self.input, cx)),
+            )
+    }
+}
+
+fn slider_factor(field: Field) -> f32 {
+    10_f32.powi(field.places() as i32)
+}
+
+fn slider_units(field: Field, value: f32) -> i32 {
+    let (min, max) = field.limits();
+    ((value * slider_factor(field)).round() as i32).clamp(min, max)
+}
+
+fn compact_frequency(hz: i32) -> String {
+    if hz < 1_000 {
+        return format!("{hz} Hz");
+    }
+    let tenths = (hz + 50) / 100;
+    match tenths % 10 {
+        0 => format!("{} kHz", tenths / 10),
+        digit => format!("{}.{digit} kHz", tenths / 10),
+    }
+}
+
 pub(super) struct BandSliders {
     pub(super) band: usize,
-    sliders: [Entity<SliderState>; 3],
-    _subscriptions: Vec<Subscription>,
+    sliders: [SliderField; 3],
 }
 
 impl BandSliders {
@@ -24,118 +120,148 @@ impl BandSliders {
         window: &mut Window,
         cx: &mut Context<SettingsPanel>,
     ) -> Self {
-        let mut subscriptions = Vec::new();
+        let base = &draft.base.bands[band];
+        let defaults = [
+            i32::from(base.frequency_hz),
+            i32::from(base.gain_cdb),
+            i32::from(base.q_centi),
+        ];
         let sliders = std::array::from_fn(|column| {
-            let input = &draft.bands[band][column];
-            let field = BAND_FIELDS[column];
-            let (min, max) = field.limits();
-            let base = &draft.base.bands[band];
-            let default = match field {
-                Field::Frequency => i32::from(base.frequency_hz),
-                Field::Gain => i32::from(base.gain_cdb),
-                Field::Q => i32::from(base.q_centi),
-                Field::Preamp => 0,
-            };
-            let value = field.parse(&input.read(cx).value()).unwrap_or(default);
-            let factor = 10_f32.powi(field.places() as i32);
-            let slider = cx.new(|_| {
-                SliderState::new()
-                    .min(min as f32 / factor)
-                    .max(max as f32 / factor)
-                    .step(field.step() as f32)
-                    .default_value(value as f32 / factor)
-                    .scale(if matches!(field, Field::Frequency) {
-                        SliderScale::Logarithmic
-                    } else {
-                        SliderScale::Linear
-                    })
-            });
-            let input = input.clone();
-            subscriptions.push(cx.subscribe_in(
-                &slider,
+            SliderField::new(
+                BAND_FIELDS[column],
+                &draft.bands[band][column],
+                defaults[column],
                 window,
-                move |view, _, event, window, cx| {
-                    if view.busy.is_none()
-                        && let SliderEvent::Change(SliderValue::Single(value)) = event
-                    {
-                        let value = (*value * factor).round() as i32;
-                        input.update(cx, |state, cx| {
-                            state.set_value(field.format(value.clamp(min, max)), window, cx);
-                        });
-                    }
-                },
-            ));
-            slider
+                cx,
+            )
         });
-        Self {
-            band,
-            sliders,
-            _subscriptions: subscriptions,
-        }
+        Self { band, sliders }
     }
 
-    pub(super) fn render(
+    pub(super) fn overview(
         &self,
-        disabled: bool,
+        draft: &Draft,
+        unstable: &[bool; 10],
+        viewport_width: Pixels,
         cx: &mut Context<SettingsPanel>,
     ) -> impl IntoElement {
-        let mut sliders =
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .children((0..10).map(|band| {
-                            Button::new(("eq-band", band))
-                                .small()
-                                .label(format!("{:02}", band + 1))
-                                .accessibility_label(format!("编辑频段 {}", band + 1))
-                                .selected(band == self.band)
-                                .toggled(band == self.band)
-                                .disabled(disabled)
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.equalizer.sliders = view
-                                        .equalizer
-                                        .draft
-                                        .as_ref()
-                                        .map(|draft| Self::new(draft, band, window, cx));
-                                    cx.notify();
-                                }))
-                        })),
-                );
-        let muted = cx.theme().muted_foreground;
-        for (field, slider) in BAND_FIELDS.into_iter().zip(&self.sliders) {
-            let SliderValue::Single(value) = slider.read(cx).value() else {
-                continue;
-            };
-            let factor = 10_f32.powi(field.places() as i32);
-            let value = field.format((value * factor).round() as i32);
-            sliders = sliders.child(
-                div()
-                    .id(("eq-band-slider-row", field.index()))
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(Label::new(field.name()).w_24().text_sm())
-                    .child(
-                        Slider::new(slider)
-                            .accessibility_label(field.label(Some(self.band)))
-                            .disabled(disabled)
-                            .flex_1(),
-                    )
-                    .child(
-                        Label::new(value)
-                            .w_16()
-                            .text_right()
-                            .text_sm()
-                            .text_color(muted),
-                    ),
-            );
-        }
-        sliders
+        let danger = cx.theme().danger;
+        div()
+            .grid()
+            .grid_cols(if viewport_width >= px(840.) { 10 } else { 5 })
+            .gap_1p5()
+            .children(draft.bands.iter().zip(unstable).enumerate().map(
+                |(index, (inputs, unsafe_band))| {
+                    let unsafe_band = *unsafe_band;
+                    let frequency = Field::Frequency.parse(&inputs[0].read(cx).value());
+                    let gain = Field::Gain.parse(&inputs[1].read(cx).value());
+                    let frequency_note = frequency.map_or_else(|| "—".into(), compact_frequency);
+                    let gain_note = gain.map_or_else(
+                        || "—".into(),
+                        |value| {
+                            let value_text = Field::Gain.format(value);
+                            if value > 0 {
+                                format!("+{value_text} dB")
+                            } else {
+                                format!("{value_text} dB")
+                            }
+                        },
+                    );
+                    let spoken_frequency =
+                        frequency.map_or_else(|| "频率待填写".into(), |hz| format!("{hz} Hz"));
+                    let spoken_gain = if gain.is_some() {
+                        gain_note.as_str()
+                    } else {
+                        "增益待填写"
+                    };
+                    Button::new(("eq-band", index))
+                        .small()
+                        .outline()
+                        .h(px(61.))
+                        .min_w_0()
+                        .when(unsafe_band, |button| button.border_color(danger))
+                        .accessibility_label(format!(
+                            "编辑频段 {}，{spoken_frequency}，{spoken_gain}{}",
+                            index + 1,
+                            if unsafe_band {
+                                "，系数不稳定"
+                            } else {
+                                ""
+                            }
+                        ))
+                        .selected(index == self.band)
+                        .toggled(index == self.band)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_0p5()
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(format!("{:02}", index + 1)),
+                                )
+                                .child(frequency_note)
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child(gain_note)),
+                        )
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if view
+                                .equalizer
+                                .sliders
+                                .as_ref()
+                                .is_some_and(|s| s.band == index)
+                            {
+                                return;
+                            }
+                            view.equalizer.sliders = view
+                                .equalizer
+                                .draft
+                                .as_ref()
+                                .map(|draft| Self::new(draft, index, window, cx));
+                            cx.notify();
+                        }))
+                },
+            ))
+    }
+
+    pub(super) fn render(&self, cx: &App) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                Label::new(format!("频段 {:02} 精调", self.band + 1))
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD),
+            )
+            .children(
+                BAND_FIELDS
+                    .into_iter()
+                    .zip(&self.sliders)
+                    .map(|(field, slider)| slider.render(field, Some(self.band), cx)),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Field, compact_frequency, slider_units};
+
+    #[test]
+    fn slider_updates_match_the_precision_and_limits_of_the_draft_inputs() {
+        assert_eq!(slider_units(Field::Preamp, -5.9999995), -6);
+        assert_eq!(slider_units(Field::Preamp, 8.4), 8);
+        assert_eq!(slider_units(Field::Gain, 6.2499995), 625);
+        assert_eq!(slider_units(Field::Q, 0.19999999), 20);
+    }
+
+    #[test]
+    fn overview_frequencies_fit_in_compact_band_buttons() {
+        assert_eq!(compact_frequency(250), "250 Hz");
+        assert_eq!(compact_frequency(4000), "4 kHz");
+        assert_eq!(compact_frequency(6336), "6.3 kHz");
+        assert_eq!(compact_frequency(20_000), "20 kHz");
     }
 }
