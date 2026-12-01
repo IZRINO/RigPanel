@@ -1,0 +1,220 @@
+name: Windows installer
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Verify and package (Windows x64)
+    if: github.event_name != 'push' || !github.event.deleted
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1-x86_64-pc-windows-msvc
+      CARGO_INCREMENTAL: "0"
+    outputs:
+      release-tag: ${{ steps.version.outputs.release-tag }}
+      installer-name: ${{ steps.version.outputs.installer-name }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component rustfmt --component clippy
+
+      - name: Check version against release tag
+        id: version
+        run: |
+          $metadata = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed.' }
+          $version = ($metadata.packages | Where-Object { $_.name -eq 'rigpanel-desktop' }).version
+          if (-not $version) { throw 'Could not determine the RigPanel version.' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -clike 'v*') {
+            if ($env:GITHUB_REF_NAME -cne "v$version") {
+              throw "Release tag '$env:GITHUB_REF_NAME' must match 'v$version'."
+            }
+            "release-tag=$env:GITHUB_REF_NAME" >> $env:GITHUB_OUTPUT
+          }
+          "installer-name=RigPanel-$version-windows-x64-setup.exe" >> $env:GITHUB_OUTPUT
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Lint all targets
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test workspace
+        run: cargo test --workspace --locked
+
+      - name: Install Inno Setup 7.1.1 x64 in portable mode
+        run: |
+          # Commercial licensing terms and CI use: https://jrsoftware.org/inno-setup/purchase
+          $toolDir = Join-Path $env:RUNNER_TEMP 'inno-setup-7.1.1-x64'
+          $download = "$toolDir.exe"
+          $url = 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe'
+          # Published SHA-256: https://github.com/jrsoftware/issrc/releases/expanded_assets/is-7_1_1
+          $expectedHash = '8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0'
+          Invoke-WebRequest -Uri $url -OutFile $download
+          if ((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ne $expectedHash) {
+            throw 'Inno Setup installer SHA-256 mismatch.'
+          }
+          $setup = Start-Process -FilePath $download -ArgumentList @(
+            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', '/PORTABLE=1', "/DIR=`"$toolDir`""
+          ) -WindowStyle Hidden -PassThru -Wait
+          if ($setup.ExitCode -ne 0) { throw "Inno Setup installation failed (exit $($setup.ExitCode))." }
+          $iscc = Join-Path $toolDir 'ISCC.exe'
+          $chinese = Join-Path $toolDir 'Languages\ChineseSimplified.isl'
+          if (-not (Test-Path -LiteralPath $iscc -PathType Leaf)) { throw 'ISCC.exe is missing.' }
+          if (-not (Test-Path -LiteralPath $chinese -PathType Leaf)) { throw 'Simplified Chinese messages are missing.' }
+          "ISCC_PATH=$iscc" >> $env:GITHUB_ENV
+
+      - name: Build installer and verify SHA-256
+        env:
+          INSTALLER_NAME: ${{ steps.version.outputs.installer-name }}
+        run: |
+          ./scripts/build-installer.ps1
+          $installer = Get-Item -LiteralPath "target/installer/$env:INSTALLER_NAME"
+          $checksums = Get-Content -LiteralPath 'target/installer/SHA256SUMS.txt' -Raw
+          $hash = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($installer.Length -eq 0 -or $checksums.TrimEnd() -cne "$hash  $env:INSTALLER_NAME") {
+            throw 'The installer is empty or its SHA-256 does not match SHA256SUMS.txt.'
+          }
+
+      - name: Smoke-test release installer
+        timeout-minutes: 5
+        env:
+          INSTALLER_NAME: ${{ steps.version.outputs.installer-name }}
+        run: |
+          # Only use a fresh hosted VM; Inno resolves shortcut folders through the Windows shell.
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'A disposable hosted runner is required.' }
+          $os = [Environment]::OSVersion.Version
+          if ($os -lt [version]'10.0.22000') { throw "Windows $os is below the installer minimum." }
+          $installer = (Get-Item -LiteralPath "target/installer/$env:INSTALLER_NAME").FullName
+          $tempRoot = (Get-Item -LiteralPath $env:RUNNER_TEMP).FullName.TrimEnd('\')
+          $smokeDir = Join-Path $tempRoot "rigpanel-smoke-$([guid]::NewGuid().ToString('N'))"
+          if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($smokeDir)) -ne $tempRoot -or
+              (Test-Path -LiteralPath $smokeDir)) { throw 'Unsafe smoke-test directory.' }
+          $appDir = Join-Path $smokeDir 'app'
+          $links = foreach ($folder in @('DesktopDirectory', 'Programs')) {
+            $knownFolder = [Environment]::GetFolderPath($folder, 'DoNotVerify')
+            if (-not $knownFolder) { throw "Missing user shell folder: $folder." }
+            $link = Join-Path $knownFolder 'RigPanel.lnk'
+            if (Test-Path -LiteralPath $link) { throw "Refusing to overwrite an existing $folder shortcut." }
+            $link
+          }
+
+          function Get-UserPathSnapshot {
+            $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
+            if (-not $key) { return }
+            try {
+              if ($key.GetValueNames() -contains 'Path') {
+                [pscustomobject]@{
+                  Kind = $key.GetValueKind('Path')
+                  Value = $key.GetValue('Path', $null, 'DoNotExpandEnvironmentNames')
+                } | ConvertTo-Json -Compress
+              }
+            } finally { $key.Dispose() }
+          }
+          $originalPath = Get-UserPathSnapshot
+          function Assert-UserPathUnchanged {
+            if ((Get-UserPathSnapshot) -cne $originalPath) { throw 'The installer changed the user PATH.' }
+          }
+
+          function Invoke-InnoSmokeProcess([string]$exe, [string]$operation, [string[]]$options) {
+            $log = Join-Path $smokeDir "$operation.log"
+            $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$log`"") + $options
+            # -Wait includes the launcher and its children, including the copied uninstaller.
+            $process = Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory $smokeDir -WindowStyle Hidden -PassThru -Wait
+            Write-Host "RigPanel $operation exit code: $($process.ExitCode)"
+            if ($process.ExitCode -ne 0) { throw "RigPanel $operation failed." }
+          }
+
+          [IO.Directory]::CreateDirectory($smokeDir) | Out-Null
+          try {
+            Invoke-InnoSmokeProcess $installer 'install' @("/DIR=`"$appDir`"", '/TASKS=desktopicon')
+            Assert-UserPathUnchanged
+            $log = Join-Path $smokeDir 'install.log'
+            if (-not (Select-String -LiteralPath $log -SimpleMatch 'Administrative install mode: No' -Quiet) -or
+                -not (Select-String -LiteralPath $log -SimpleMatch '64-bit install mode: Yes' -Quiet)) {
+              throw 'The installer did not use per-user 64-bit install mode.'
+            }
+            foreach ($exe in @('rigpanel-desktop.exe', 'rigpanel-cli.exe')) {
+              $installed = Get-FileHash -LiteralPath (Join-Path $appDir $exe) -Algorithm SHA256
+              $original = Get-FileHash -LiteralPath "target/release/$exe" -Algorithm SHA256
+              if ($installed.Hash -ne $original.Hash) { throw "Unexpected installed payload: $exe." }
+            }
+            $shell = New-Object -ComObject WScript.Shell
+            foreach ($link in $links) {
+              if (-not (Test-Path -LiteralPath $link -PathType Leaf)) { throw 'An expected shortcut is missing.' }
+              $shortcut = $shell.CreateShortcut($link)
+              if ($shortcut.TargetPath -ne (Join-Path $appDir 'rigpanel-desktop.exe') -or
+                  $shortcut.WorkingDirectory -ne $appDir) { throw 'Unexpected RigPanel shortcut target or working directory.' }
+            }
+            & (Join-Path $appDir 'rigpanel-cli.exe') --help
+            Write-Host "RigPanel CLI --help exit code: $LASTEXITCODE"
+            if ($LASTEXITCODE -ne 0) { throw 'The installed CLI could not run.' }
+          } finally {
+            try {
+              $uninstallers = @(Get-ChildItem -LiteralPath $appDir -Filter 'unins*.exe' -File -ErrorAction SilentlyContinue)
+              if ($uninstallers.Count -ne 1) { throw 'Expected exactly one RigPanel uninstaller.' }
+              Invoke-InnoSmokeProcess $uninstallers[0].FullName 'uninstall' @()
+              Assert-UserPathUnchanged
+              if (Test-Path -LiteralPath $appDir) { throw 'Uninstall left the installation directory behind.' }
+              foreach ($link in $links) {
+                if (Test-Path -LiteralPath $link) { throw 'Uninstall left a RigPanel shortcut behind.' }
+              }
+            } finally {
+              $resolved = Get-Item -LiteralPath $smokeDir
+              if (-not $resolved.PSIsContainer -or $resolved.Parent.FullName.TrimEnd('\') -ne $tempRoot -or
+                  $resolved.Name -notmatch '^rigpanel-smoke-[0-9a-f]{32}$' -or
+                  ($resolved.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw 'Refusing to clean an unexpected directory.'
+              }
+              Remove-Item -LiteralPath $resolved.FullName -Recurse
+            }
+          }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: rigpanel-installer-windows-x64
+          path: |
+            target/installer/${{ steps.version.outputs.installer-name }}
+            target/installer/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  publish:
+    name: Publish tagged release
+    if: needs.build.outputs.release-tag != ''
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: release-assets
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build.outputs.release-tag }}
+          INSTALLER_NAME: ${{ needs.build.outputs.installer-name }}
+        run: |
+          $assets = @("release-assets/$env:INSTALLER_NAME", 'release-assets/SHA256SUMS.txt')
+          $flags = @('--repo', $env:GITHUB_REPOSITORY, '--verify-tag', '--generate-notes', '--title', "RigPanel $env:RELEASE_TAG")
+          if (($env:RELEASE_TAG -split '\+', 2)[0].Contains('-')) {
+            $flags += '--prerelease'
+          }
+          gh release create $env:RELEASE_TAG @assets @flags

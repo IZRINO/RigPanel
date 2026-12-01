@@ -29,6 +29,8 @@ cargo run --locked -p rigpanel-cli -- remove nicehck.pureaural
 
 「安装」为当前用户授权使用**随应用提供的插件**。授权保存在 `%LOCALAPPDATA%\RigPanel\grants`。设置引擎按阶段启动受监督的短命工作进程，基础音频由 Windows 和设备独立提供。
 
+构建 Windows 11 x64 安装包：安装 [Inno Setup 7.1.1](https://github.com/jrsoftware/issrc/releases/tag/is-7_1_1) 后在仓库根目录运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1`，产物和 SHA-256 校验文件位于 `target\installer`。
+
 ### H6 Air 原定一期验收（已暂停）
 
 目标是在**没有索尼软件、厂商驱动和 APO** 的 Windows 11 上，支持 H6 Air 的原厂预设 EQ、自定义 EQ、动态范围、麦克风控制，以及配置文件和应用联动。空间音频及个性化声场可选。当前测试机已有厂商音频栈，尚未验证干净系统上的能力，**不能承诺已解决全机断声**。

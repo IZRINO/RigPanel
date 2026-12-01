@@ -1,0 +1,311 @@
+﻿#ifndef AppVersion
+  #error "Pass /DAppVersion=<workspace version> or run scripts/build-installer.ps1."
+#endif
+#define FileVersion AppVersion
+#define SuffixStart Pos("-", FileVersion)
+#if SuffixStart == 0
+  #define SuffixStart Pos("+", FileVersion)
+#endif
+#if SuffixStart > 0
+  #define FileVersion Copy(FileVersion, 1, SuffixStart - 1)
+#endif
+
+[Setup]
+AppId={{EAF39CBD-C49B-484C-BA4F-386D3A21F88F}
+AppName=RigPanel
+AppVersion={#AppVersion}
+VersionInfoVersion={#FileVersion}
+VersionInfoProductTextVersion={#AppVersion}
+VersionInfoDescription=RigPanel
+PrivilegesRequired=lowest
+DefaultDirName={localappdata}\Programs\RigPanel
+DisableProgramGroupPage=yes
+SetupArchitecture=x64
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0.22000
+WizardStyle=modern dynamic windows11
+SetupIconFile=..\crates\desktop\assets\rigpanel.ico
+UninstallDisplayIcon={app}\rigpanel-desktop.exe
+LanguageDetectionMethod=none
+ShowLanguageDialog=yes
+OutputDir=..\target\installer
+OutputBaseFilename=RigPanel-{#AppVersion}-windows-x64-setup
+Compression=lzma2/ultra64
+SolidCompression=yes
+CloseApplications=yes
+RestartApplications=no
+ChangesEnvironment=yes
+
+[Languages]
+Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:DesktopShortcut}"; GroupDescription: "{cm:AdditionalIcons}"
+Name: "addpath"; Description: "{cm:AddUserPath}"; Flags: unchecked
+
+[CustomMessages]
+chinesesimplified.DesktopShortcut=创建桌面快捷方式
+english.DesktopShortcut=Create a desktop shortcut
+chinesesimplified.AddUserPath=将 rigpanel-cli 添加到当前用户的 PATH
+english.AddUserPath=Add rigpanel-cli to the current user's PATH
+chinesesimplified.PathUpdateFailed=无法安全更新当前用户的 PATH，未应用此更改。
+english.PathUpdateFailed=The current user's PATH could not be updated safely. The change was not applied.
+chinesesimplified.RemoveLocalData=是否同时删除 RigPanel 的本地设备授权与自定义均衡器预设？
+english.RemoveLocalData=Also delete RigPanel's local device permissions and custom equalizer presets?
+chinesesimplified.LocalDataRemovalFailed=未能删除全部本地设备授权与自定义均衡器预设，部分数据可能仍保留在本地。
+english.LocalDataRemovalFailed=Some local device permissions or custom equalizer presets could not be deleted and may still be on this computer.
+
+[Files]
+Source: "..\target\release\rigpanel-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\rigpanel-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{userprograms}\RigPanel"; Filename: "{app}\rigpanel-desktop.exe"; WorkingDir: "{app}"
+Name: "{userdesktop}\RigPanel"; Filename: "{app}\rigpanel-desktop.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+
+[Code]
+const
+  UserEnvironment = 'Environment';
+  PathName = 'Path';
+  InstallerState = 'Software\RigPanelInstaller';
+  OwnedPathName = 'OwnedPath';
+  RawHkcu = $FFFFFFFF80000001;
+  MissingValue = 0;
+  StringValue = 1;
+  ExpandStringValue = 2;
+  // RRF_NOEXPAND | RRF_RT_REG_EXPAND_SZ | RRF_RT_REG_SZ.
+  RawStringFlags = $10000006;
+
+function RegGetValueW(Key: NativeUInt; SubKey, ValueName: String; Flags: Cardinal;
+  var ValueType: Cardinal; Data: NativeUInt; var DataSize: Cardinal): Integer;
+  external 'RegGetValueW@advapi32.dll stdcall';
+function ExpandEnvironmentStringsW(Source, Destination: String; Size: Cardinal): Cardinal;
+  external 'ExpandEnvironmentStringsW@kernel32.dll stdcall';
+function GetFileAttributesW(Name: String): Cardinal;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+
+function ReadUserPath(var Value: String; var Kind: Cardinal): Boolean;
+var
+  Size: Cardinal;
+  Status: Integer;
+begin
+  Value := '';
+  Size := 0;
+  Status := RegGetValueW(RawHkcu, UserEnvironment, PathName, RawStringFlags, Kind, 0, Size);
+  if Status = 2 then begin { ERROR_FILE_NOT_FOUND }
+    Kind := MissingValue;
+    Result := True;
+  end else
+    Result := (Status = 0) and RegQueryStringValue(HKCU, UserEnvironment, PathName, Value);
+end;
+
+function WriteUserPath(const Before, After: String; Kind: Cardinal; DeleteValue: Boolean): Boolean;
+var
+  Current: String;
+  CurrentKind: Cardinal;
+begin
+  Result := False;
+  // Do not write a stale copy if another editor changed PATH in the meantime.
+  if not ReadUserPath(Current, CurrentKind) then
+    Exit;
+  if (CurrentKind <> Kind) or (not SameStr(Current, Before)) then
+    Exit;
+  if DeleteValue then
+    Result := RegDeleteValue(HKCU, UserEnvironment, PathName)
+  else if Kind = StringValue then
+    Result := RegWriteStringValue(HKCU, UserEnvironment, PathName, After)
+  else
+    Result := RegWriteExpandStringValue(HKCU, UserEnvironment, PathName, After);
+end;
+
+function NormalizedEntry(const Value: String; ExpandVariables: Boolean): String;
+var
+  Expanded: String;
+  Size: Cardinal;
+begin
+  Result := RemoveQuotes(Trim(Value));
+  if ExpandVariables and (Pos('%', Result) > 0) then begin
+    Size := ExpandEnvironmentStringsW(Result, '', 0);
+    if (Size > 0) and (Size <= 32767) then begin
+      SetLength(Expanded, Size);
+      if ExpandEnvironmentStringsW(Result, Expanded, Size) = Size then
+        Result := Copy(Expanded, 1, Size - 1);
+    end;
+  end;
+  Result := PathNormalizeSlashes(Result);
+  while (Length(Result) > 3) and (Copy(Result, Length(Result), 1) = '\') do
+    SetLength(Result, Length(Result) - 1);
+end;
+
+function ClearPathOwnership: Boolean;
+begin
+  Result := RegDeleteValue(HKCU, InstallerState, OwnedPathName);
+  if Result then
+    RegDeleteKeyIfEmpty(HKCU, InstallerState);
+end;
+
+function AddUserPath: Boolean;
+var
+  Entry, Before, After, Ownership, PreviousOwnership: String;
+  Existing: TArrayOfString;
+  Kind: Cardinal;
+  I: Integer;
+  HadOwnership: Boolean;
+begin
+  Result := False;
+  if not ReadUserPath(Before, Kind) then
+    Exit;
+  Entry := NormalizedEntry(ExpandConstant('{app}'), False);
+  if (Pos(';', Entry) > 0) or ((Kind <> StringValue) and (Pos('%', Entry) > 0)) then
+    Exit;
+  Existing := StringSplitEx(Before, [';'], '"', stAll);
+  for I := 0 to GetArrayLength(Existing) - 1 do
+    if SameText(NormalizedEntry(Existing[I], Kind = ExpandStringValue), Entry) then begin
+      // It may be the user's own entry; never claim it just because it matches.
+      Result := True;
+      Exit;
+    end;
+  if Before = '' then
+    After := Entry
+  else
+    After := Before + ';' + Entry;
+  Existing := StringSplitEx(After, [';'], '"', stAll);
+  if (Length(After) >= 32767) or
+     (not SameStr(Existing[GetArrayLength(Existing) - 1], Entry)) then
+    Exit;
+  if Kind = MissingValue then
+    Ownership := 'absent|' + Entry
+  else
+    Ownership := 'present|' + Entry;
+  // Keep the ownership marker per user, even if users choose the same install directory.
+  HadOwnership := RegQueryStringValue(HKCU, InstallerState, OwnedPathName, PreviousOwnership);
+  if not RegWriteStringValue(HKCU, InstallerState, OwnedPathName, Ownership) then
+    Exit;
+  Result := WriteUserPath(Before, After, Kind, False);
+  if not Result then begin
+    if HadOwnership then
+      RegWriteStringValue(HKCU, InstallerState, OwnedPathName, PreviousOwnership)
+    else
+      ClearPathOwnership;
+  end;
+end;
+
+function RemoveOwnedPath: Boolean;
+var
+  Entry, Before, After, Ownership: String;
+  Entries: TArrayOfString;
+  Kind: Cardinal;
+  I, J: Integer;
+begin
+  Result := False;
+  if not RegValueExists(HKCU, InstallerState, OwnedPathName) then begin
+    Result := True;
+    Exit;
+  end;
+  if not RegQueryStringValue(HKCU, InstallerState, OwnedPathName, Ownership) then
+    Exit;
+  Entry := NormalizedEntry(ExpandConstant('{app}'), False);
+  if not (SameStr(Ownership, 'absent|' + Entry) or SameStr(Ownership, 'present|' + Entry)) then
+    Exit;
+  if not ReadUserPath(Before, Kind) then
+    Exit;
+  Entries := StringSplitEx(Before, [';'], '"', stAll);
+  for I := GetArrayLength(Entries) - 1 downto 0 do begin
+    if not SameStr(Entries[I], Entry) then
+      Continue;
+    // Drop only one exact token; retain all other entries byte-for-byte, including empty ones.
+    for J := I to GetArrayLength(Entries) - 2 do
+      Entries[J] := Entries[J + 1];
+    SetArrayLength(Entries, GetArrayLength(Entries) - 1);
+    After := StringJoin(';', Entries);
+    if not WriteUserPath(Before, After, Kind,
+      (GetArrayLength(Entries) = 0) and (Kind = ExpandStringValue) and
+      SameStr(Ownership, 'absent|' + Entry)) then
+      Exit;
+    Break;
+  end;
+  Result := ClearPathOwnership;
+end;
+
+procedure ReportWarning(const MessageName: String; Silent: Boolean);
+begin
+  Log(CustomMessage(MessageName));
+  if not Silent then
+    SuppressibleMsgBox(CustomMessage(MessageName), mbInformation, MB_OK, IDOK);
+end;
+
+procedure CurStepChanged(Step: TSetupStep);
+var
+  Success: Boolean;
+begin
+  if Step = ssPostInstall then begin
+    if WizardIsTaskSelected('addpath') then
+      Success := AddUserPath
+    else
+      Success := RemoveOwnedPath;
+    if not Success then
+      ReportWarning('PathUpdateFailed', WizardSilent);
+  end;
+end;
+
+function IsPlainDirectory(const Directory: String): Boolean;
+begin
+  // FILE_ATTRIBUTE_DIRECTORY set, FILE_ATTRIBUTE_REPARSE_POINT clear.
+  Result := (GetFileAttributesW(Directory) and $410) = $10;
+end;
+
+function RemoveLocalDeviceData(const Root: String): Boolean;
+var
+  Grants, Presets, DevicePresets, CustomFile: String;
+begin
+  Result := False;
+  if not IsPlainDirectory(Root) then
+    Exit;
+  Result := True;
+  Grants := Root + '\grants';
+  if DirExists(Grants) then begin
+    if IsPlainDirectory(Grants) then begin
+      if not DelTree(Grants + '\*.enabled', False, True, False) then
+        Result := False;
+      RemoveDir(Grants);
+    end else
+      Result := False;
+  end;
+  Presets := Root + '\presets';
+  if DirExists(Presets) then begin
+    if not IsPlainDirectory(Presets) then begin
+      Result := False;
+      Exit;
+    end;
+    DevicePresets := Presets + '\nicehck.pureaural';
+    if DirExists(DevicePresets) then begin
+      if IsPlainDirectory(DevicePresets) then begin
+        CustomFile := DevicePresets + '\custom.json';
+        if FileExists(CustomFile) and (not DeleteFile(CustomFile)) then
+          Result := False;
+        RemoveDir(DevicePresets);
+      end else
+        Result := False;
+    end;
+    RemoveDir(Presets);
+  end;
+  RemoveDir(Root);
+end;
+
+procedure CurUninstallStepChanged(Step: TUninstallStep);
+var
+  DataRoot: String;
+begin
+  if Step = usUninstall then begin
+    if not RemoveOwnedPath then
+      ReportWarning('PathUpdateFailed', UninstallSilent);
+  end else if (Step = usPostUninstall) and (not UninstallSilent) then begin
+    DataRoot := ExpandConstant('{localappdata}\RigPanel');
+    if DirExists(DataRoot) and
+       (MsgBox(CustomMessage('RemoveLocalData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES) then
+      if not RemoveLocalDeviceData(DataRoot) then
+        ReportWarning('LocalDataRemovalFailed', False);
+  end;
+end;
