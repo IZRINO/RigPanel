@@ -141,6 +141,19 @@ function Key-Ctrl([string]$Keys) {
         Start-Sleep -Milliseconds 150
     }
     if ([RigPanelWindow]::GetForegroundWindow() -ne $handle) {
+        $window = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
+        if ($window.Current.ProcessId -ne $process.Id -or
+            $window.Current.NativeWindowHandle -ne $handle.ToInt32()) {
+            throw 'UI Automation did not resolve the smoke window'
+        }
+        try {
+            $window.SetFocus()
+        } catch [System.InvalidOperationException] {
+            Write-Verbose 'UI Automation could not focus the smoke window'
+        }
+        Start-Sleep -Milliseconds 150
+    }
+    if ([RigPanelWindow]::GetForegroundWindow() -ne $handle) {
         throw 'RigPanel smoke window lost foreground; no keys were sent'
     }
     [System.Windows.Forms.SendKeys]::SendWait($Keys)

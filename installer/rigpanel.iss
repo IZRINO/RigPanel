@@ -77,6 +77,8 @@ const
   ExpandStringValue = 2;
   // RRF_NOEXPAND | RRF_RT_REG_EXPAND_SZ | RRF_RT_REG_SZ.
   RawStringFlags = $10000006;
+  DirectoryAttribute = $10;
+  ReparsePointAttribute = $400;
 
 function RegGetValueW(Key: NativeUInt; SubKey, ValueName: String; Flags: Cardinal;
   var ValueType: Cardinal; Data: NativeUInt; var DataSize: Cardinal): Integer;
@@ -252,45 +254,75 @@ end;
 
 function IsPlainDirectory(const Directory: String): Boolean;
 begin
-  // FILE_ATTRIBUTE_DIRECTORY set, FILE_ATTRIBUTE_REPARSE_POINT clear.
-  Result := (GetFileAttributesW(Directory) and $410) = $10;
+  Result := (GetFileAttributesW(Directory) and
+    (DirectoryAttribute or ReparsePointAttribute)) = DirectoryAttribute;
+end;
+
+function RemoveLocalFiles(const Directory: String; const Patterns: TArrayOfString): Boolean;
+var
+  I: Integer;
+  Entry: TFindRec;
+begin
+  Result := True;
+  if not DirExists(Directory) then
+    Exit;
+  Result := IsPlainDirectory(Directory);
+  if not Result then
+    Exit;
+  for I := 0 to GetArrayLength(Patterns) - 1 do
+    if FindFirst(Directory + '\' + Patterns[I], Entry) then begin
+      try
+        repeat
+          if (Entry.Attributes and DirectoryAttribute) = 0 then begin
+            if (Entry.Attributes and ReparsePointAttribute) <> 0 then
+              Result := False
+            else if not DeleteFile(Directory + '\' + Entry.Name) then
+              Result := False;
+          end;
+        until not FindNext(Entry);
+      finally
+        FindClose(Entry);
+      end;
+    end;
+  // Unknown files or subdirectories may intentionally keep this directory nonempty.
+  RemoveDir(Directory);
+end;
+
+function RemoveLocalPresets(const Directory: String): Boolean;
+var
+  Entry: TFindRec;
+begin
+  Result := True;
+  if not DirExists(Directory) then
+    Exit;
+  Result := IsPlainDirectory(Directory);
+  if not Result then
+    Exit;
+  if FindFirst(Directory + '\*', Entry) then begin
+    try
+      repeat
+        if (Entry.Name <> '.') and (Entry.Name <> '..') and
+           ((Entry.Attributes and DirectoryAttribute) <> 0) then
+          if not RemoveLocalFiles(Directory + '\' + Entry.Name, ['custom.json', 'official.json', 'write.lock']) then
+            Result := False;
+      until not FindNext(Entry);
+    finally
+      FindClose(Entry);
+    end;
+  end;
+  RemoveDir(Directory);
 end;
 
 function RemoveLocalDeviceData(const Root: String): Boolean;
-var
-  Grants, Presets, DevicePresets, CustomFile: String;
 begin
   Result := False;
   if not IsPlainDirectory(Root) then
     Exit;
-  Result := True;
-  Grants := Root + '\grants';
-  if DirExists(Grants) then begin
-    if IsPlainDirectory(Grants) then begin
-      if not DelTree(Grants + '\*.enabled', False, True, False) then
-        Result := False;
-      RemoveDir(Grants);
-    end else
-      Result := False;
-  end;
-  Presets := Root + '\presets';
-  if DirExists(Presets) then begin
-    if not IsPlainDirectory(Presets) then begin
-      Result := False;
-      Exit;
-    end;
-    DevicePresets := Presets + '\nicehck.pureaural';
-    if DirExists(DevicePresets) then begin
-      if IsPlainDirectory(DevicePresets) then begin
-        CustomFile := DevicePresets + '\custom.json';
-        if FileExists(CustomFile) and (not DeleteFile(CustomFile)) then
-          Result := False;
-        RemoveDir(DevicePresets);
-      end else
-        Result := False;
-    end;
-    RemoveDir(Presets);
-  end;
+  Result := RemoveLocalFiles(Root + '\grants', ['*.enabled']);
+  if not RemoveLocalFiles(Root + '\locks', ['*.lock']) then
+    Result := False;
+  if not RemoveLocalPresets(Root + '\presets') then
+    Result := False;
   RemoveDir(Root);
 end;
 
