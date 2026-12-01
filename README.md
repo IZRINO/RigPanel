@@ -1,3 +1,5 @@
+![RigPanel 品牌横幅](docs/assets/banner.png)
+
 # RigPanel
 
 RigPanel 是面向 Windows 11 的游戏外设控制平台，使用 Rust 和 GPUI Kit。当前开发目标为 **NICEHCK PureAural**。Sony INZONE H6 Air 开发暂停，华硕天选磁轴键盘与 ATK 鼠标仍在后续范围。[GPUI Kit](https://github.com/longbridge/gpui-kit) · [PureAural 开发记录](docs/pureaural-development.md)

@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="800" viewBox="112 112 800 800" role="img" aria-labelledby="title">
+  <title id="title">RigPanel</title>
+  <defs>
+    <mask id="knob-clearance" x="484" y="270" width="56" height="470" maskUnits="userSpaceOnUse">
+      <rect x="484" y="270" width="56" height="470" fill="#fff"/>
+      <circle cx="512" cy="512" r="71" fill="#000"/>
+    </mask>
+  </defs>
+  <g fill="#14171c">
+    <rect x="320" y="270" width="56" height="116"/>
+    <rect x="276" y="396" width="144" height="54"/>
+    <rect x="320" y="460" width="56" height="280"/>
+    <rect x="484" y="270" width="56" height="470" mask="url(#knob-clearance)"/>
+    <circle cx="512" cy="512" r="61"/>
+    <rect x="648" y="270" width="56" height="214"/>
+    <rect x="604" y="494" width="144" height="54"/>
+    <rect x="648" y="558" width="56" height="182"/>
+  </g>
+  <circle cx="806" cy="284" r="33" fill="#2f7cf6"/>
+</svg>

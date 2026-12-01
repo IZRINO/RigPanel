@@ -5221,6 +5221,7 @@ dependencies = [
 name = "rigpanel-desktop"
 version = "0.1.0"
 dependencies = [
+ "embed-resource",
  "gpui-kit",
  "rigpanel-platform",
  "rigpanel-presentation",
