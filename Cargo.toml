@@ -1,5 +1,6 @@
 [workspace]
 members = ["crates/*", "plugins/*"]
+exclude = ["plugins/examples"]
 default-members = ["crates/desktop"]
 resolver = "3"
 

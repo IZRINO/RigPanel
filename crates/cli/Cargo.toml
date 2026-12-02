@@ -5,8 +5,15 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+hex = "0.4"
 rigpanel-platform = { path = "../platform" }
+rigpanel-plugin-api = { path = "../plugin-api" }
+rigpanel-plugin-host = { path = "../plugin-host" }
+rigpanel-plugin-luau = { path = "../plugin-luau" }
 rigpanel-presentation = { path = "../presentation" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [dev-dependencies]
 tempfile = "3"
+zip = { version = "4.6", default-features = false }

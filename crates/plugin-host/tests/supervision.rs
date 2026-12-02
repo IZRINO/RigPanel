@@ -1,21 +1,31 @@
 #[cfg(windows)]
 mod suite {
     use rigpanel_plugin_host::{
-        BuiltinPlugin, HostError, control, discover, health_check, inspect, worker_entry_with,
-        worker_entry_with_control,
+        BuiltinPlugin, ExternalTarget, HostError, MAX_OFFLINE_REQUEST_BYTES, MAX_REPLY_BYTES,
+        MAX_REQUEST_BYTES, control, control_external, discover, health_check, inspect,
+        inspect_external, offline, worker_entry_with, worker_entry_with_control,
+        worker_entry_with_routes,
     };
     use std::{
         fs,
         io::{self, Read, Write},
         os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
         path::PathBuf,
-        process::{Command, ExitCode, Stdio},
-        thread,
+        process::{Command, ExitCode, Output, Stdio},
+        ptr, thread,
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
     use windows_sys::Win32::{
         Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
-        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+        System::{
+            JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+                JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JobObjectExtendedLimitInformation, SetInformationJobObject,
+            },
+            Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+        },
     };
 
     const PLUGIN: BuiltinPlugin = BuiltinPlugin::new(1).unwrap();
@@ -23,8 +33,35 @@ mod suite {
     const CASE: &str = "RIGPANEL_TEST_HOST_CASE";
     const MARKER: &str = "RIGPANEL_TEST_HOST_MARKER";
     const PLAIN: Duration = Duration::from_secs(5);
+    const ID: &str = "example.dac";
+    const HASH: &str = "072c49bf23f38412c450cb125e861ebb68cea367f76325ed19f707bc66a6857b";
 
     fn worker(case: &str) -> ExitCode {
+        if matches!(case, "routes" | "direct-external") {
+            return worker_entry_with_routes(
+                || Ok("discovered".into()),
+                |_| Ok("inspected".into()),
+                |_, _| Ok("controlled".into()),
+                |target| {
+                    assert_eq!((target.plugin_id(), target.expected_sha256()), (ID, HASH));
+                    Ok("external inspection".into())
+                },
+                |target, body| {
+                    assert_eq!((target.plugin_id(), target.expected_sha256()), (ID, HASH));
+                    Ok(body.into())
+                },
+                Some(|body: &[u8]| {
+                    if case == "direct-external" {
+                        assert_eq!(body, b"fixture");
+                        return Ok("external test callback ran".into());
+                    }
+                    assert_eq!(body.len(), MAX_OFFLINE_REQUEST_BYTES);
+                    assert!(body.iter().all(|&byte| byte == 0xff));
+                    Ok("offline".into())
+                }),
+            )
+            .unwrap();
+        }
         if let Some(reply) = match case {
             "control-wrong-reply-version" => Some(&b"RGP1\x04\x02\0\0\0"[..]),
             "control-wrong-reply-op" => Some(&b"RGP2\x03\x02\0\0\0"[..]),
@@ -33,7 +70,7 @@ mod suite {
             "control-short-reply" => Some(&b"RGP2\x04\x02\0\x01\0"[..]),
             "control-invalid-reply-utf8" => Some(&b"RGP2\x04\x02\0\x01\0\xff"[..]),
             "control-trailing-reply" => Some(&b"RGP2\x04\x02\0\0\0x"[..]),
-            "control-too-large-reply" => Some(&b"RGP2\x04\x02\0\x01\x10"[..]),
+            "control-too-large-reply" => Some(&b"RGP2\x04\x02\0\x01\x80"[..]),
             _ => None,
         } {
             io::stdin().read_to_end(&mut Vec::new()).unwrap();
@@ -57,7 +94,7 @@ mod suite {
                     assert_eq!(slot, SECOND);
                     match request {
                         "private" => Err("private validation detail".into()),
-                        "too-large" => Ok("é".repeat(2049)),
+                        "too-large" => Ok("é".repeat(MAX_REPLY_BYTES / 2 + 1)),
                         _ => Ok(request.into()),
                     }
                 },
@@ -102,7 +139,8 @@ mod suite {
                 }
                 "flood" => {
                     let mut output = request;
-                    output.extend_from_slice(&[0, 0, 16]); // claims exactly 4096 bytes
+                    output.push(0);
+                    output.extend_from_slice(&(MAX_REPLY_BYTES as u16).to_le_bytes());
                     output.resize(500_000, b'x');
                     let _ = io::stdout().write_all(&output);
                     return ExitCode::SUCCESS;
@@ -123,9 +161,9 @@ mod suite {
                 match case {
                     "panic" => panic!("simulated plugin panic"),
                     "private-error" => Err("secret-serial-number-not-for-ipc".into()),
-                    "boundary" => Ok("é".repeat(2048)), // exactly 4096 UTF-8 bytes
-                    "too-large" => Ok("x".repeat(4097)),
-                    "multibyte-too-large" => Ok("é".repeat(2048) + "x"),
+                    "boundary" => Ok("é".repeat(MAX_REPLY_BYTES / 2)),
+                    "too-large" => Ok("x".repeat(MAX_REPLY_BYTES + 1)),
+                    "multibyte-too-large" => Ok("é".repeat(MAX_REPLY_BYTES / 2) + "x"),
                     "child-limit" => {
                         let child = Command::new(std::env::current_exe().unwrap())
                             .arg("descendant")
@@ -157,6 +195,40 @@ mod suite {
 
     fn run_case(case: &str) {
         match case {
+            "routes" => {
+                let target = ExternalTarget::new(ID, HASH).unwrap();
+                assert_eq!(
+                    inspect_external(target, PLAIN).unwrap(),
+                    "external inspection"
+                );
+                let limit = MAX_REQUEST_BYTES - 1 - ID.len() - 64;
+                let body = "x".repeat(limit);
+                assert_eq!(control_external(target, &body, PLAIN).unwrap(), body);
+                assert!(matches!(
+                    control_external(target, &(body + "x"), PLAIN),
+                    Err(HostError::RequestTooLarge)
+                ));
+                assert_eq!(
+                    offline(&vec![0xff; MAX_OFFLINE_REQUEST_BYTES], PLAIN).unwrap(),
+                    "offline"
+                );
+                assert!(matches!(
+                    offline(&vec![0xff; MAX_OFFLINE_REQUEST_BYTES + 1], PLAIN),
+                    Err(HostError::RequestTooLarge)
+                ));
+                for bad_id in [
+                    "../outside",
+                    r"C:\outside",
+                    "vendor/other",
+                    "Vendor.DAC",
+                    "nul.txt",
+                ] {
+                    assert!(ExternalTarget::new(bad_id, HASH).is_err());
+                }
+                for bad_hash in ["", "bad", &"A".repeat(64), &"g".repeat(64)] {
+                    assert!(ExternalTarget::new(ID, bad_hash).is_err());
+                }
+            }
             "control-wrong-reply-version"
             | "control-wrong-reply-op"
             | "control-wrong-reply-slot"
@@ -172,10 +244,10 @@ mod suite {
                 Err(HostError::ResponseTooLarge)
             )),
             "control" => {
-                let boundary = "é".repeat(2048);
+                let boundary = "é".repeat(MAX_REQUEST_BYTES / 2);
                 assert_eq!(control(SECOND, &boundary, PLAIN).unwrap(), boundary);
                 assert!(matches!(
-                    control(SECOND, &("é".repeat(2048) + "x"), PLAIN),
+                    control(SECOND, &(boundary + "x"), PLAIN),
                     Err(HostError::RequestTooLarge)
                 ));
                 assert!(matches!(
@@ -190,7 +262,11 @@ mod suite {
             }
             "control-no-stdin" => {
                 let start = Instant::now();
-                let error = control(SECOND, &"x".repeat(4096), Duration::from_millis(650));
+                let error = control(
+                    SECOND,
+                    &"x".repeat(MAX_REQUEST_BYTES),
+                    Duration::from_millis(650),
+                );
                 assert!(matches!(error, Err(HostError::TimedOut)));
                 assert!(start.elapsed() < Duration::from_secs(4));
                 let marker = PathBuf::from(std::env::var_os(MARKER).unwrap());
@@ -244,7 +320,10 @@ mod suite {
                 inspect(PLUGIN, PLAIN),
                 Err(HostError::ResponseTooLarge)
             )),
-            "boundary" => assert_eq!(inspect(PLUGIN, PLAIN).unwrap(), "é".repeat(2048)),
+            "boundary" => assert_eq!(
+                inspect(PLUGIN, PLAIN).unwrap(),
+                "é".repeat(MAX_REPLY_BYTES / 2)
+            ),
             "child-limit" => assert_eq!(inspect(PLUGIN, PLAIN).unwrap(), "contained"),
             _ => panic!("unknown test case"),
         }
@@ -273,7 +352,7 @@ mod suite {
         }
     }
 
-    fn rejects_request(case: &str, frame: &[u8]) {
+    fn direct_worker(case: &str, frame: &[u8], job: Option<&OwnedHandle>) -> Output {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .arg("--rigpanel-worker")
             .env(CASE, case)
@@ -281,10 +360,90 @@ mod suite {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
+        if let Some(job) = job {
+            // SAFETY: both owning handles are live. No request has been sent.
+            assert_ne!(
+                unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) },
+                0,
+                "{}",
+                io::Error::last_os_error()
+            );
+        }
         child.stdin.take().unwrap().write_all(frame).unwrap();
-        let output = child.wait_with_output().unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    fn rejects_request(case: &str, frame: &[u8], job: Option<&OwnedHandle>) {
+        let output = direct_worker(case, frame, job);
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
+    }
+
+    fn job_with_process_limit(active_process_limit: u32) -> OwnedHandle {
+        // SAFETY: default security with an unnamed job handle owned by the test.
+        let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+        assert!(!job.is_null(), "{}", io::Error::last_os_error());
+        // SAFETY: CreateJobObjectW succeeded and returned ownership to us.
+        let job = unsafe { OwnedHandle::from_raw_handle(job) };
+        let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+            BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
+                LimitFlags: JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+                    | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                    | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
+                ActiveProcessLimit: active_process_limit,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // SAFETY: the structure and length correspond to the queried job information class.
+        assert_ne!(
+            unsafe {
+                SetInformationJobObject(
+                    job.as_raw_handle(),
+                    JobObjectExtendedLimitInformation,
+                    (&raw const limits).cast(),
+                    size_of_val(&limits) as u32,
+                )
+            },
+            0,
+            "{}",
+            io::Error::last_os_error()
+        );
+        job
+    }
+
+    fn external_request(prefix: &[u8; 6], body: &str) -> Vec<u8> {
+        let mut frame = prefix.to_vec();
+        let routing_size = 1 + ID.len() + HASH.len();
+        frame.extend_from_slice(&(u16::try_from(routing_size + body.len()).unwrap()).to_le_bytes());
+        frame.push(u8::try_from(ID.len()).unwrap());
+        frame.extend_from_slice(ID.as_bytes());
+        frame.extend_from_slice(HASH.as_bytes());
+        frame.extend_from_slice(body.as_bytes());
+        frame
+    }
+
+    fn rejects_external_without_single_worker_job() {
+        // Force the immediate Job to have the wrong process limit even when
+        // Cargo or CI has already put this test runner in an outer job.
+        let job = job_with_process_limit(2);
+        let inspect = external_request(b"RGP1\x05\0", "");
+        let control = external_request(b"RGP2\x06\0", "validated request fixture");
+        let offline = b"RGP0\x07\0\x07\0\0\0fixture";
+        for frame in [&inspect[..], &control, offline] {
+            let output = direct_worker("direct-external", frame, Some(&job));
+            assert!(
+                !output.status.success() && output.stdout.is_empty(),
+                "worker dispatched outside a single-worker Job"
+            );
+        }
+
+        let output = direct_worker("direct-external", b"RGP1\x03\x01", Some(&job));
+        assert!(
+            output.status.success(),
+            "built-in inspection must still dispatch"
+        );
+        assert_eq!(&output.stdout[..6], b"RGP1\x03\x01");
     }
 
     pub fn main() -> ExitCode {
@@ -324,6 +483,7 @@ mod suite {
             "control-invalid-reply-utf8",
             "control-trailing-reply",
             "control-too-large-reply",
+            "routes",
         ] {
             let marker = Marker::unique(scenario);
             let result = Command::new(std::env::current_exe().unwrap())
@@ -340,16 +500,27 @@ mod suite {
         for frame in [
             &b"RGP2\x04\x00\0\0"[..],       // zero slot
             &b"RGP2\x03\x02\0\0"[..],       // wrong operation
-            &b"RGP2\x04\x02\x01\x10"[..],   // declared body too large
+            &b"RGP2\x04\x02\x01\x80"[..],   // declared body too large
             &b"RGP2\x04\x02\x01\0"[..],     // truncated body
             &b"RGP2\x04\x02\x01\0\xff"[..], // invalid UTF-8
             &b"RGP2\x04\x02\0\0x"[..],      // trailing data
             &b"RGP1\x03\x02x"[..],          // legacy trailing data
         ] {
-            rejects_request("control", frame);
+            rejects_request("control", frame, None);
         }
-        rejects_request("normal", b"RGP2\x04\x02\0\0");
+        rejects_request("normal", b"RGP2\x04\x02\0\0", None);
+        let job = job_with_process_limit(1);
+        for frame in [
+            &b"RGP1\x05\0\x01\0\0"[..],     // empty external identity
+            &b"RGP2\x06\0\x01\x80"[..],     // external request too large
+            &b"RGP0\x07\0\x01\0\x50\0"[..], // offline request too large
+        ] {
+            rejects_request("routes", frame, Some(&job));
+        }
+        rejects_request("control", b"RGP0\x07\0\0\0\0\0", Some(&job)); // route not enabled
         println!("passed: malformed requests");
+        rejects_external_without_single_worker_job();
+        println!("passed: external worker Job required");
         let marker = Marker::unique("host-exit");
         let mut host = Command::new(std::env::current_exe().unwrap())
             .arg("client-case")

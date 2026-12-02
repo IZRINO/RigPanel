@@ -1,39 +1,57 @@
 # Windows worker 宿主
 
-`discover` 在插件授权前运行平台枚举。`inspect` 和 `control` 分派到目录中的槽位，由平台核验操作授权。`health_check` 验证 IPC。接口为同步调用，桌面在后台使用。此 crate 负责管道与工作进程生命周期。
+`discover` 枚举平台设备并静态读取插件清单。`inspect` 和 `control` 使用内置槽位，`inspect_external` 和 `control_external` 使用插件 ID 与内容指纹。平台核验操作授权，`health_check` 验证 IPC。接口为同步调用，桌面在后台使用。此 crate 管理管道与工作进程生命周期。
 
-可执行文件进入 `main` 时先调用 `worker_entry_with_control(discover, inspect, control)`，得到 `Some(exit_code)` 就直接退出。仅使用 v1 的入口可沿用 `worker_entry_with(discover, inspect)`。平台负责分配稳定的非零槽号、核对用户启用状态及拒绝未知槽位。
+可执行文件进入 `main` 时先调用 `worker_entry_with_routes`，得到 `Some(exit_code)` 就直接退出。只支持内置路由的入口可以使用 `worker_entry_with_control` 或 `worker_entry_with`。平台为内置插件分配稳定的非零槽号。离线插件检查由 CLI 单独启用。
 
-## IPC v1
+## 公共帧格式
 
-宿主只启动 `current_exe()`，唯一参数为 `--rigpanel-worker`。不经过 shell，没有网络端口、共享临时文件、从 PATH 搜索的插件或任意命令参数。每次调用使用新的进程和管道，无跨调用残留状态。
+宿主直接启动 `current_exe()`，唯一参数为 `--rigpanel-worker`。每次调用使用新的进程，请求与回复仅通过该进程的 stdin、stdout 管道传递。请求发送完毕即关闭 stdin，worker 验证正文边界及 EOF 后才派发。
 
 | 方向 | 精确内容 |
 | --- | --- |
-| 请求（stdin） | ASCII `RGP1` + 操作 `u8` + 槽号 `u8`，共 6 字节，随后关闭 |
-| 响应（stdout） | 原样回显上述 6 字节 + 状态 `u8` + 正文长度 `u16`（小端）+ UTF-8 正文，随后成功退出 |
+| 请求（stdin） | 4 字节 ASCII 版本标识 + 操作 `u8` + 槽号 `u8`，再按路由附加长度和正文 |
+| 回复（stdout） | 原样回显请求前 6 字节 + 状态 `u8` + 正文长度 `u16`（小端）+ UTF-8 正文，随后成功退出 |
 
-操作：`1` 为平台发现（槽号必须为 0）；`2` 为健康握手，`3` 为插件检查（槽号必须非零）。状态：`0` 成功，`1` 回调失败，`2` 结果太大。错误和健康握手均不带正文；其他成功正文最多 **4096 字节**，不能按字符数计算。未来不兼容的格式使用新版本标识，不复用旧槽号。
+回复状态 `0` 表示交付了回调结果，`1` 表示回调失败，`2` 表示回复超限。健康握手与非零状态的正文长度为零。所有回复正文及带正文的 `RGP1` / `RGP2` 请求各限 **32 KiB（32768 字节）**。外部路由的 ID 和指纹也计入请求正文。所有长度均按字节计算。
 
-stdout 专用于协议，不可打印日志。版本、操作或槽号不匹配、额外或截断的字节、未知状态、非法 UTF-8、超量和异常退出都不能作为成功结果。错误正文不透传，stderr 不接入 UI。不要往成功正文放序列号、端点路径或其他不需要的标识。
+stdout 专用于协议。宿主核对版本、操作、槽号、状态、长度、UTF-8 和结束边界，收到 EOF 且确认 worker 成功退出后才交付回复。外部检查和设置的类型化 `CapabilityError` 可以用状态 `0` 的 JSON 正文返回。脚本错误映射为标准枚举，stderr 由宿主丢弃。成功正文只携带展示或会话校验所需的证据。
+
+## IPC v1
+
+| 操作 | 请求（字段依次排列） |
+| --- | --- |
+| `1` 平台发现 | ASCII `RGP1` + `1` (`u8`) + `0` (`u8`) |
+| `2` 健康握手 | ASCII `RGP1` + `2` (`u8`) + 有效内置槽号 (`u8`) |
+| `3` 内置检查 | ASCII `RGP1` + `3` (`u8`) + 有效内置槽号 (`u8`) |
+| `5` 外部检查 | ASCII `RGP1` + `5` (`u8`) + `0` (`u8`) + 长度 (`u16` 小端) + 外部路由字段 |
+
+操作 `1` 到 `3` 的请求恰好 6 字节。操作 `5` 的正文恰好为外部路由字段。该字段依次为 ID 字节数 (`u8`)、经过校验的 ASCII `plugin_id`、由 64 个小写十六进制 ASCII 字符组成的 `expected_sha256`。
 
 平台发现正文使用带版本的 JSON，按清单顺序给出各型号在线数量和可选连接代次。代次要求完整的本地物理设备集合，每个型号最多附带 16 台的证据。证据缺失或超出正文预算时，省略代次并保留在线数量。连接代次仅用于同一会话的读数缓存核对。
 
 ## IPC v2
 
-| 方向 | 精确内容 |
+| 操作 | 请求（字段依次排列） |
 | --- | --- |
-| 请求（stdin） | ASCII `RGP2` + `4` (`u8`) + 非零槽 (`u8`) + 长度 (`u16` 小端) + UTF-8 正文，随后关闭 |
-| 响应（stdout） | 回显前 6 字节 + 状态 (`u8`) + 长度 (`u16` 小端) + UTF-8 正文，随后成功退出 |
+| `4` 内置控制 | ASCII `RGP2` + `4` (`u8`) + 有效内置槽号 (`u8`) + 长度 (`u16` 小端) + UTF-8 控制正文 |
+| `6` 外部控制 | ASCII `RGP2` + `6` (`u8`) + `0` (`u8`) + 长度 (`u16` 小端) + 外部路由字段 + UTF-8 控制正文 |
 
-请求和回复正文分别最多 4096 字节。回复沿用 v1 状态。`control` 回调在有界正文中处理紧凑 JSON，使用标准类型携带绑定、批量读数或单项设置。平台使用类型化正文区分设置结果与宿主传输失败。工作进程已退出且输出到达 EOF 后，宿主才交付有效回复。v1 与 v2 识别各自的操作号。
+操作 `6` 的长度覆盖外部路由字段和控制正文。控制正文使用紧凑 JSON，携带绑定、批量读取请求或单项设置。设备路由只传插件 ID 和指纹，worker 以固定插件目录为查找范围。平台在派发前验证当前包和操作授权，worker 静态重读并比对 `expected_sha256`，随后核验同一版本及指纹的授权。提交前再检查包和授权。包或授权缺失及版本或指纹不符均返回 `PermissionDenied`。授权范围与设备策略见[写操作生命周期](../../docs/architecture.md#写操作生命周期)。
+
+外部授权文件位于当前用户的 `%LOCALAPPDATA%\RigPanel\grants`，文件名为 `<id>.external.<scope>.grant`。宿主按字节核对完整记录，依次为 `RigPanel-Luau-Grant-1`、插件 ID、授权版本 `grant_version`、内容指纹及授权范围，每项以 LF 结尾。
+
+## IPC v0 离线开发
+
+请求依次为 ASCII `RGP0`、操作 `7` (`u8`)、槽号 `0` (`u8`)、正文长度 (`u32` 小端)、最多 **5 MiB** 的二进制正文。CLI 正文依次为模式 (`u8`，`0` 检查，`1` 测试)、格式 (`u8`，`0` 单文件，`1` Zip)、包长度 (`u32` 小端)、包字节与仅测试模式使用的 JSON 夹具字节。CLI 的包与夹具分别限 **4 MiB** 和 **512 KiB**。该路由使用假 HID 传输，沿用 **32 KiB** 回复上限。
+
+平台对设备调用使用 **4 秒**宿主期限。CLI 的离线上传和执行共用 **8 秒**宿主期限。外部设备操作在 worker 内限 **3400 ms**，包含清单重核验、打开句柄和 Luau 执行。离线 worker 的解析和所有夹具回调也共用一份 **3400 ms** 预算。
 
 ## 回收和限制
 
-- 先创建无名、不可继承的 [Windows Job Object](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)，再启动可信的 worker；**分配 Job 成功后才发送请求**。若父进程恰好在分配前消失，尚未获得请求的 worker 从 stdin 读到 EOF 后退出。外部 Job 不允许嵌套时，本次操作失败，不降级为裸进程。
-- Job [限制](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_limit_information)设为最多一个活动进程、最后一个 Job 句柄关闭即终止、无未处理异常弹框。平台回调应直接使用系统接口，不派生 PowerShell 或厂商工具。这里防的是故障，不是恶意代码：worker 与用户同权，Job 不是安全沙箱。
-- 宿主独占每个 stdout 读句柄，用 [`PeekNamedPipe`](https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-peeknamedpipe) 计数，只读取已经排队的字节，从不等待未来的正文、EOF 或独立读线程。等待进程用有截止时间的短等待，空闲时没有轮询或常驻 worker。
-- 超时或协议失败时，仅终止自己启动的进程。退出确认另设最多 1 秒；坏内核驱动的挂起 I/O 可能不能立即撤销，[Windows 不保证强制终止同步完成](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-terminateprocess)，这时返回 `CleanupPending`，不谎报已退出。系统的进程创建函数本身是同步的，这不是硬实时承诺。
-- IPC 字节上限不是插件堆内存配额。不要把这个宿主开放给第三方可执行文件。签名、权限约束、兼容清单和资源预算须在支持外部插件之前另外设计。
+- 宿主创建无名且不可继承的 Windows Job Object，保留唯一的 Job 句柄，分配成功后才发送请求。分配前宿主消失会使 worker 读到 EOF 并退出。Job 分配失败时终止该调用。[Windows Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
+- 外部检查、外部控制和离线 worker 读取前 6 字节后查询当前进程的直接 Job。只有 `ActiveProcessLimit = 1` 且 `LimitFlags` 恰为 `ACTIVE_PROCESS`、`KILL_ON_JOB_CLOSE` 和 `DIE_ON_UNHANDLED_EXCEPTION` 时才接收正文。核验证明的是当前 Job 的限制配置。Job 负责约束进程并回收故障，当前用户权限下的脚本访问由 Luau 沙箱和 Rust 宿主 API 限定。[Job 限制](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_limit_information) · [QueryInformationJobObject](https://learn.microsoft.com/en-us/windows/win32/api/jobapi2/nf-jobapi2-queryinformationjobobject)
+- 宿主独占 stdout 读句柄，用 `PeekNamedPipe` 计数，只读取已排队的字节。等待进程使用有截止时间的短等待，每次调用结束即回收 worker。[PeekNamedPipe](https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-peeknamedpipe)
+- 超时或协议失败时，仅终止自己启动的进程，另等最多 1 秒确认退出。若挂起的内核 I/O 延迟退出，返回 `CleanupPending`。Windows 进程创建仍为同步系统调用。[TerminateProcess](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-terminateprocess)
 
-Windows 验证：`cargo test --locked -p rigpanel-plugin-host`。测试使用相同的可执行文件扮演真实平台和测试 worker，验证超时后 PID 消失、后续握手仍可用、父进程强退时回收，并注入 panic、坏帧、串槽和超量回复；不需要连接设备或改变音频设置。
+运行 `cargo test --locked -p rigpanel-plugin-host` 验证 Windows 监督与协议边界。测试覆盖超时回收、后续健康握手、父进程退出、Job 限制核验以及畸形、串槽和超限帧，全部使用合成请求。

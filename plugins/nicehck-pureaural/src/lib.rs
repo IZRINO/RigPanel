@@ -4,7 +4,7 @@ mod ttgk;
 
 use rigpanel_devices::{HidCollection, HidQueryError, query_hid};
 use rigpanel_plugin_api::{
-    AtomicUnit, BundledPlugin, CapabilityDescriptor, CapabilityError, CapabilityId,
+    AtomicUnit, BundledControl, BundledPlugin, CapabilityDescriptor, CapabilityError, CapabilityId,
     CapabilityManifest, Connection, DeviceCategory, EvidenceRef, FIRMWARE_VERSION, GrantClass,
     Inspection, MAX_DISPLAY_DEVICES, MatchRule, Observation, ObservedState, Operation, PowerSource,
     ReadbackRule, Reason, TargetRole, Unit, UsbId, ValueSpec,
@@ -13,6 +13,7 @@ use std::time::Duration;
 
 mod control;
 pub use control::open_control;
+pub mod shareable;
 pub const EQ_SAMPLE_RATE_HZ: u32 = ttgk::SAMPLE_RATE_HZ;
 
 const VERSION: CapabilityId = CapabilityId::DeviceFirmwareVersion;
@@ -39,6 +40,17 @@ const READ_ADJUST: &[(Operation, GrantClass)] = &[
 const READ_ONBOARD: &[(Operation, GrantClass)] = &[
     (Operation::Read, GrantClass::Inspect),
     (Operation::Write, GrantClass::Onboard),
+];
+
+// Fixed meaning of the existing v2 grant filenames.
+const V2_SCOPES: &[(CapabilityId, GrantClass)] = &[
+    (CapabilityId::AudioDeviceVolume, GrantClass::Adjust),
+    (CapabilityId::AudioOutputGain, GrantClass::Adjust),
+    (CapabilityId::AudioAmplifierMode, GrantClass::Adjust),
+    (CapabilityId::AudioDigitalFilter, GrantClass::Adjust),
+    (CapabilityId::AudioMicGain, GrantClass::Adjust),
+    (CapabilityId::AudioChannelBalance, GrantClass::Adjust),
+    (CapabilityId::AudioPeq, GrantClass::Onboard),
 ];
 
 const fn control_descriptor(
@@ -127,7 +139,14 @@ pub const PLUGIN: BundledPlugin = BundledPlugin::new(
     },
     VERSION,
     inspect_firmware_version,
-);
+)
+.with_controls(BundledControl {
+    grant_version: 2,
+    scopes: V2_SCOPES,
+    eq_sample_rate_hz: Some(EQ_SAMPLE_RATE_HZ),
+    open: |target, timeout| Ok(Box::new(open_control(target, timeout)?)),
+    external_hid: Some(shareable::POLICY),
+});
 
 fn inspect_firmware_version() -> Result<Inspection, CapabilityError> {
     let replies = query_hid(

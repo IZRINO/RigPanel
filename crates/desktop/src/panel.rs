@@ -1,10 +1,15 @@
-use std::{cell::Cell, collections::HashMap, process::ExitCode, rc::Rc};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    process::ExitCode,
+    rc::Rc,
+};
 
 use gpui_kit::component::{
     Disableable, Icon, IconName, Sizable, Theme, ThemeMode, button::*, label::Label,
 };
 use gpui_kit::{prelude::*, *};
-use rigpanel_platform::{Dashboard, Inspection, ModelRow, PlatformError};
+use rigpanel_platform::{CapabilityId, Dashboard, Inspection, ModelRow, PlatformError};
 use rigpanel_presentation as text;
 
 use crate::theme::{self, BODY, CAPTION, PAGE_TITLE, Palette, RADIUS_MD, SECTION_TITLE};
@@ -87,8 +92,15 @@ fn run(
 
 enum Command {
     Refresh,
-    SetInstalled { id: String, installed: bool },
-    Inspect { id: String },
+    SetInstalled {
+        id: String,
+        installed: bool,
+        expected_sha256: Option<String>,
+    },
+    Inspect {
+        id: String,
+        expected_sha256: Option<String>,
+    },
 }
 
 impl Command {
@@ -108,8 +120,16 @@ impl Command {
     fn execute(self) -> Update {
         match self {
             Self::Refresh => Update::Snapshot(rigpanel_platform::refresh(), None),
-            Self::SetInstalled { id, installed } => {
-                match rigpanel_platform::set_installed(&id, installed) {
+            Self::SetInstalled {
+                id,
+                installed,
+                expected_sha256,
+            } => {
+                match rigpanel_platform::set_installed_version(
+                    &id,
+                    installed,
+                    expected_sha256.as_deref(),
+                ) {
                     Ok(()) => Update::Snapshot(
                         rigpanel_platform::refresh(),
                         Some(if installed {
@@ -128,8 +148,11 @@ impl Command {
                     )),
                 }
             }
-            Self::Inspect { id } => {
-                let result = rigpanel_platform::inspect(&id)
+            Self::Inspect {
+                id,
+                expected_sha256,
+            } => {
+                let result = rigpanel_platform::inspect_version(&id, expected_sha256.as_deref())
                     .and_then(|report| Ok((text::inspection(&report)?, report)));
                 Update::Inspection {
                     id,
@@ -275,6 +298,7 @@ fn same_connection(before: &ModelRow, after: &ModelRow) -> bool {
         && before.connected
         && after.connected
         && before.connected_count == after.connected_count
+        && before.content_sha256 == after.content_sha256
         && before.connection_epoch.is_some()
         && before.connection_epoch == after.connection_epoch
 }
@@ -306,6 +330,7 @@ struct Panel {
     busy: Option<&'static str>,
     notice: Option<Notice>,
     telemetry: HashMap<String, CardTelemetry>,
+    prompted_controls: HashSet<(String, Option<String>)>,
     focus: FocusHandle,
     settings: Option<Entity<SettingsPanel>>,
     _settings_events: Option<Subscription>,
@@ -313,7 +338,72 @@ struct Panel {
     synthetic: bool,
 }
 
+fn plugin_confirmation(id: &str, hash: &str, capabilities: &[CapabilityId]) -> String {
+    let capabilities = capabilities
+        .iter()
+        .map(|id| format!("{} ({})", text::capability(*id), id.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Both identifiers are validated ASCII. Wrap them without hiding any bytes.
+    let lines = |identifier: &str| {
+        identifier
+            .as_bytes()
+            .chunks(32)
+            .map(|line| std::str::from_utf8(line).expect("validated ASCII identifier"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    format!(
+        "插件 ID\n{}\nSHA-256\n{}\n\n声明能力\n{capabilities}",
+        lines(id),
+        lines(hash),
+    )
+}
+
 impl Panel {
+    fn enable_device(
+        &mut self,
+        id: &str,
+        expected_sha256: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let command = Command::SetInstalled {
+            id: id.into(),
+            installed: true,
+            expected_sha256: expected_sha256.map(str::to_owned),
+        };
+        let Some(hash) = expected_sha256 else {
+            self.begin(command, cx);
+            return;
+        };
+        let Some(row) = self
+            .dashboard
+            .as_ref()
+            .and_then(|dashboard| model(dashboard, id))
+        else {
+            return;
+        };
+        if row.content_sha256.as_deref() != Some(hash) {
+            return;
+        }
+        let package = plugin_confirmation(id, hash, &row.declared_capabilities);
+        let detail = format!("{package}\n\n本次仅授权检查此设备的状态。");
+        let response = window.prompt(
+            PromptLevel::Warning,
+            "确认启用外部插件",
+            Some(&detail),
+            &[PromptButton::cancel("取消"), PromptButton::new("启用")],
+            cx,
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            if response.await == Ok(1) {
+                let _ = view.update_in(cx, |view, _, cx| view.begin(command, cx));
+            }
+        })
+        .detach();
+    }
+
     fn empty(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -322,6 +412,7 @@ impl Panel {
             busy: None,
             notice: None,
             telemetry: HashMap::new(),
+            prompted_controls: HashSet::new(),
             focus,
             settings: None,
             _settings_events: None,
@@ -395,6 +486,7 @@ impl Panel {
                     .is_some_and(|(a, b)| same_connection(a, b));
                 let changed = previous.zip(current).is_some_and(|(a, b)| {
                     a.connected_count != b.connected_count
+                        || a.content_sha256 != b.content_sha256
                         || (a.connection_epoch.is_some()
                             && b.connection_epoch.is_some()
                             && a.connection_epoch != b.connection_epoch)
@@ -435,13 +527,19 @@ impl Panel {
         });
     }
 
-    fn open_settings(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_settings(
+        &mut self,
+        id: &str,
+        expected_sha256: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy.is_some() {
             return;
         }
         #[cfg(test)]
         if self.synthetic {
-            self.show_settings(id, window, cx);
+            self.show_settings(id, expected_sha256.as_deref(), window, cx);
             return;
         }
         self.busy = Some("正在确认设备连接…");
@@ -456,7 +554,7 @@ impl Panel {
                 let available = snapshot.is_ok();
                 view.receive(Update::Snapshot(snapshot, None));
                 if available {
-                    view.show_settings(&id, window, cx);
+                    view.show_settings(&id, expected_sha256.as_deref(), window, cx);
                 }
                 cx.notify();
             });
@@ -465,16 +563,24 @@ impl Panel {
         cx.notify();
     }
 
-    fn show_settings(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_settings(
+        &mut self,
+        id: &str,
+        expected_sha256: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(device) = self
             .dashboard
             .as_ref()
             .and_then(|dashboard| model(dashboard, id))
-            .filter(|row| row.installed && row.controls_available)
+            .filter(|row| {
+                row.controls_available && row.content_sha256.as_deref() == expected_sha256
+            })
         else {
             self.notice = Some(Notice::error(
                 "无法打开设备设置",
-                "请确认设备已启用后再试。".into(),
+                "请从当前设备卡片重新打开。".into(),
             ));
             return;
         };
@@ -483,12 +589,17 @@ impl Panel {
             .get(id)
             .and_then(CardTelemetry::inspected_firmware)
             .cloned();
+        let prompt_on_entry = !device.control_permissions.read
+            && device.connected_count == 1
+            && self
+                .prompted_controls
+                .insert((id.to_owned(), device.content_sha256.clone()));
         let settings = cx.new(|cx| {
             #[cfg(test)]
             if self.synthetic {
-                return SettingsPanel::smoke(device, firmware, window, cx);
+                return SettingsPanel::smoke(device, firmware, prompt_on_entry, window, cx);
             }
-            SettingsPanel::new(device, firmware, window, cx)
+            SettingsPanel::new(device, firmware, prompt_on_entry, window, cx)
         });
         let id = id.to_owned();
         self._settings_events = Some(cx.subscribe_in(

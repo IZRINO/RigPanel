@@ -62,7 +62,7 @@ impl DeviceControl for PureAuralControl {
         }
         self.firmware
             .as_ref()
-            .is_some_and(|version| version.as_str() == "0.5")
+            .is_some_and(supported_firmware)
             .then_some(())
             .ok_or(CapabilityError::UnsupportedFirmware)
     }
@@ -86,7 +86,10 @@ impl DeviceControl for PureAuralControl {
                 None,
             ),
             CapabilityId::AudioOutputGain => (
-                Setting::OutputGain(decode_output_gain(self.read_byte(ttgk::OUTPUT_GAIN)?)?),
+                Setting::OutputGain(
+                    decode_output_gain(&self.query(ttgk::OUTPUT_GAIN)?)
+                        .ok_or(CapabilityError::InvalidResponse)?,
+                ),
                 None,
             ),
             CapabilityId::AudioAmplifierMode => (
@@ -308,12 +311,16 @@ fn confirm_scalar_read(
     }
 }
 
-fn decode_output_gain(value: u8) -> Result<OutputGain, CapabilityError> {
-    match value {
-        0 => Ok(OutputGain::Low),
-        1 => Ok(OutputGain::Medium),
-        2 => Ok(OutputGain::High),
-        _ => Err(CapabilityError::InvalidResponse),
+pub fn supported_firmware(version: &FirmwareVersion) -> bool {
+    version.as_str() == "0.5"
+}
+
+pub(super) fn decode_output_gain(report: &[u8]) -> Option<OutputGain> {
+    match ttgk::read_byte(report, ttgk::OUTPUT_GAIN)? {
+        0 => Some(OutputGain::Low),
+        1 => Some(OutputGain::Medium),
+        2 => Some(OutputGain::High),
+        _ => None,
     }
 }
 

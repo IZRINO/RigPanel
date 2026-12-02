@@ -8,15 +8,14 @@ use rigpanel_platform::{
     FirmwareVersion, GrantClass, ModelRow, Operation, SessionBinding, Setting,
 };
 use rigpanel_presentation as text;
+use std::time::{Duration, Instant};
 
-use crate::theme::{
-    BODY, CAPTION, PAGE_TITLE, Palette, RADIUS_CARD, RADIUS_MD, RADIUS_XS, SECTION_TITLE,
-    mono_font, ui_font,
-};
+use crate::theme::{BODY, CAPTION, PAGE_TITLE, Palette, RADIUS_MD, RADIUS_XS, mono_font, ui_font};
 
 use super::{
     Notice,
     cards::{CardTelemetry, connection_label},
+    plugin_confirmation,
 };
 
 mod equalizer;
@@ -45,15 +44,13 @@ pub(super) fn bind_keys(cx: &mut App) {
 enum Tab {
     Adjust,
     Equalizer,
-    Permissions,
 }
 
 pub(super) struct BackToDevices;
 
 enum Command {
     Read,
-    SetPermission {
-        class: GrantClass,
+    SetControlPermission {
         allow: bool,
     },
     Apply {
@@ -84,6 +81,7 @@ enum Channel {
 struct OperationStatus {
     pending: Option<&'static str>,
     notice: Option<Notice>,
+    saving_presets: bool,
 }
 
 impl Command {
@@ -97,7 +95,7 @@ impl Command {
 
     fn channel(&self) -> Channel {
         match self {
-            Self::Read | Self::SetPermission { .. } | Self::Apply { .. } => Channel::Device,
+            Self::Read | Self::SetControlPermission { .. } | Self::Apply { .. } => Channel::Device,
             Self::LoadPresets
             | Self::RefreshPresets
             | Self::SavePreset { .. }
@@ -108,23 +106,23 @@ impl Command {
     fn pending(&self) -> &'static str {
         match self {
             Self::Read => "正在读取设备设置…",
-            Self::SetPermission { .. } => "正在更新权限…",
-            Self::Apply { .. } => "正在写入设备…",
+            Self::SetControlPermission { allow: true } => "正在授权设备…",
+            Self::SetControlPermission { allow: false } => "正在撤销设备控制权限…",
+            Self::Apply { .. } => "正在同步设备…",
             Self::LoadPresets => "正在读取本地预设…",
-            Self::RefreshPresets => "正在刷新官方预设…",
+            Self::RefreshPresets => "正在获取官方预设…",
             Self::SavePreset { .. } => "正在保存自定义预设…",
             Self::DeletePreset { .. } => "正在删除自定义预设…",
         }
     }
 
-    fn execute(self, id: &str) -> Update {
+    fn execute(self, id: &str, expected_sha256: Option<&str>) -> Update {
         use rigpanel_platform as platform;
         match self {
-            Self::Read => Update::Read(platform::controls(id)),
-            Self::SetPermission { class, allow } => Update::Permission {
-                class,
+            Self::Read => Update::Read(platform::controls_version(id, expected_sha256)),
+            Self::SetControlPermission { allow } => Update::Permission {
                 allow,
-                result: platform::set_control_permission(id, class, allow),
+                result: platform::set_device_control_permission(id, expected_sha256, allow),
             },
             Self::Apply {
                 binding,
@@ -181,7 +179,6 @@ enum PresetChange {
 enum Update {
     Read(Result<Controls, CapabilityError>),
     Permission {
-        class: GrantClass,
         allow: bool,
         result: Result<(), CapabilityError>,
     },
@@ -193,65 +190,6 @@ enum Update {
         changed: PresetChange,
         result: Result<Vec<EqPreset>, CapabilityError>,
     },
-}
-
-struct ScalarWriteBatch {
-    changes: Vec<(Setting, Setting)>,
-    processed: usize,
-    written: usize,
-    stopped: bool,
-}
-
-enum BatchOutcome {
-    Continue,
-    Finished {
-        written: usize,
-        already_set: usize,
-    },
-    Stopped {
-        written: usize,
-        already_set: usize,
-        failed: usize,
-    },
-}
-
-impl ScalarWriteBatch {
-    fn new(changes: Vec<(Setting, Setting)>) -> Option<Self> {
-        (changes.len() >= 2).then_some(Self {
-            changes,
-            processed: 0,
-            written: 0,
-            stopped: false,
-        })
-    }
-
-    fn current(&self) -> Option<&(Setting, Setting)> {
-        self.changes.get(self.processed).filter(|_| !self.stopped)
-    }
-
-    fn resolve(&mut self, result: Result<ApplyResult, CapabilityError>) -> BatchOutcome {
-        if matches!(result, Ok(ApplyResult::Applied | ApplyResult::AlreadySet)) {
-            self.processed += 1;
-            if result == Ok(ApplyResult::Applied) {
-                self.written += 1;
-            }
-            if self.current().is_some() {
-                BatchOutcome::Continue
-            } else {
-                BatchOutcome::Finished {
-                    written: self.written,
-                    already_set: self.processed - self.written,
-                }
-            }
-        } else {
-            self.stopped = true;
-            BatchOutcome::Stopped {
-                written: self.written,
-                already_set: self.processed - self.written,
-                failed: self.processed + 1,
-            }
-        }
-    }
 }
 
 struct ApplyFailure {
@@ -281,18 +219,23 @@ fn apply_failure(result: Result<ApplyResult, CapabilityError>) -> Option<ApplyFa
             ),
         ),
         Err(CapabilityError::ExternalChange) => (
-            false,
+            true,
             Notice::error(
                 "设备设置已在别处更改",
                 "请重新读取设备设置，确认当前值后再写入。".into(),
             ),
         ),
         Err(err) => (
-            false,
+            matches!(
+                err,
+                CapabilityError::PermissionDenied
+                    | CapabilityError::GrantUnavailable
+                    | CapabilityError::TargetAmbiguous
+            ),
             Notice::error(
                 "未能写入设备",
                 match err {
-                    CapabilityError::PermissionDenied => "权限已变化，请检查「权限与安全」。",
+                    CapabilityError::PermissionDenied => "设备控制权限已变化，请重新授权。",
                     CapabilityError::ConstraintViolation => "请检查参数是否在设备支持的范围内。",
                     _ => text::error(err),
                 }
@@ -306,22 +249,63 @@ fn apply_failure(result: Result<ApplyResult, CapabilityError>) -> Option<ApplyFa
     })
 }
 
+// A release or completed input can supersede an earlier value for the same
+// capability. Only the device channel can turn a staged change into a write.
+const EDIT_PAUSE: Duration = Duration::from_millis(250);
+
+#[derive(Default)]
+struct StagedEdits(Vec<(Instant, Setting)>);
+
+impl StagedEdits {
+    fn contains(&self, capability: CapabilityId) -> bool {
+        self.0
+            .iter()
+            .any(|(_, setting)| setting.capability() == capability)
+    }
+
+    fn remove(&mut self, capability: CapabilityId) {
+        self.0
+            .retain(|(_, setting)| setting.capability() != capability);
+    }
+
+    fn put(&mut self, setting: Setting, deadline: Instant) {
+        self.remove(setting.capability());
+        self.0.push((deadline, setting));
+    }
+
+    fn take_ready(&mut self, now: Instant) -> Option<Setting> {
+        let index = self.0.iter().position(|(deadline, _)| *deadline <= now)?;
+        Some(self.0.remove(index).1)
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.0.iter().map(|(deadline, _)| *deadline).min()
+    }
+}
+
 pub(super) struct SettingsPanel {
     plugin_id: String,
+    content_sha256: Option<String>,
     name: String,
+    declared_capabilities: Vec<CapabilityId>,
     focus: FocusHandle,
     connection: &'static str,
     connected: bool,
+    single_target: bool,
     connection_unverified: bool,
     inspected_firmware: Option<FirmwareVersion>,
     tab: Tab,
     device_status: OperationStatus,
     preset_status: OperationStatus,
     permissions: ControlPermissions,
+    adjust_available: bool,
+    onboard_available: bool,
     eq_sample_rate_hz: Option<u32>,
     controls: Option<Controls>,
-    recover_drafts: bool,
-    batch: Option<ScalarWriteBatch>,
+    needs_read: bool,
+    staged: StagedEdits,
+    edit_timer: Option<Task<()>>,
+    consent_open: bool,
     scalars: ScalarDrafts,
     equalizer: EqualizerEditor,
     #[cfg(test)]
@@ -334,21 +318,25 @@ impl SettingsPanel {
     pub(super) fn new(
         device: &ModelRow,
         firmware: Option<FirmwareVersion>,
+        prompt_on_entry: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut view = Self::initial_view(device, firmware, cx);
-        view.activate(window, cx);
+        view.activate(prompt_on_entry, window, cx);
         view
     }
 
     fn initial_view(device: &ModelRow, firmware: Option<FirmwareVersion>, cx: &App) -> Self {
         Self {
             plugin_id: device.plugin_id.clone(),
+            content_sha256: device.content_sha256.clone(),
             name: device.name.clone(),
+            declared_capabilities: device.declared_capabilities.clone(),
             focus: cx.focus_handle(),
             connection: connection_label(device),
             connected: device.connected,
+            single_target: device.connected_count == 1,
             connection_unverified: false,
             inspected_firmware: firmware
                 .filter(|_| device.connected && device.connected_count == 1 && device.installed),
@@ -356,10 +344,14 @@ impl SettingsPanel {
             device_status: OperationStatus::default(),
             preset_status: OperationStatus::default(),
             permissions: device.control_permissions,
+            adjust_available: device.adjust_available,
+            onboard_available: device.onboard_available,
             eq_sample_rate_hz: device.eq_sample_rate_hz,
             controls: None,
-            recover_drafts: false,
-            batch: None,
+            needs_read: false,
+            staged: StagedEdits::default(),
+            edit_timer: None,
+            consent_open: false,
             scalars: ScalarDrafts::default(),
             equalizer: EqualizerEditor::default(),
             #[cfg(test)]
@@ -367,16 +359,29 @@ impl SettingsPanel {
         }
     }
 
-    fn activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn activate(&mut self, prompt_on_entry: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
-        self.begin(Command::LoadPresets, window, cx);
-        if self.permissions.read && self.connected {
+        if self.has_equalizer() {
+            self.begin(Command::LoadPresets, window, cx);
+        }
+        if self.permissions.read && self.single_target {
             self.begin(Command::Read, window, cx);
+        } else if prompt_on_entry && self.single_target {
+            cx.defer_in(window, |view, window, cx| view.ask_control(window, cx));
         }
     }
 
+    fn has_equalizer(&self) -> bool {
+        self.content_sha256.is_none() && self.eq_sample_rate_hz.is_some()
+    }
+
+    fn has_control_permission(&self) -> bool {
+        self.permissions
+            .covers(self.adjust_available, self.onboard_available)
+    }
+
     pub(super) fn card_telemetry(&self) -> Option<CardTelemetry> {
-        if !self.permissions.read || !self.connected || self.recover_drafts {
+        if !self.permissions.read || !self.connected || self.needs_read {
             return None;
         }
         let controls = self.controls.as_ref()?;
@@ -397,7 +402,7 @@ impl SettingsPanel {
 
     fn connection_firmware(&self) -> Option<&FirmwareVersion> {
         if self.permissions.read
-            && !self.recover_drafts
+            && !self.needs_read
             && let Some(firmware) = self
                 .controls
                 .as_ref()
@@ -432,9 +437,21 @@ impl SettingsPanel {
             return;
         }
         let channel = command.channel();
-        self.status_mut(channel).pending = Some(command.pending());
-        self.status_mut(channel).notice = None;
+        if matches!(
+            command,
+            Command::Read | Command::SetControlPermission { .. }
+        ) {
+            self.discard_staged();
+        }
+        let status = self.status_mut(channel);
+        status.pending = Some(command.pending());
+        status.notice = None;
+        status.saving_presets = matches!(
+            command,
+            Command::SavePreset { .. } | Command::DeletePreset { .. }
+        );
         let plugin_id = self.plugin_id.clone();
+        let expected_sha256 = self.content_sha256.clone();
         #[cfg(test)]
         let fixture = self.fixture.clone();
         let work = cx.background_executor().spawn(async move {
@@ -442,12 +459,14 @@ impl SettingsPanel {
             if let Some(fixture) = fixture {
                 return fixture.execute(command);
             }
-            command.execute(&plugin_id)
+            command.execute(&plugin_id, expected_sha256.as_deref())
         });
         cx.spawn_in(window, async move |view, cx| {
             let update = work.await;
             let _ = view.update_in(cx, |view, window, cx| {
-                view.status_mut(channel).pending = None;
+                let status = view.status_mut(channel);
+                status.pending = None;
+                status.saving_presets = false;
                 view.update_settings(update, window, cx);
                 cx.notify();
             });
@@ -459,70 +478,65 @@ impl SettingsPanel {
     fn update_settings(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
         match update {
             Update::Read(result) => self.receive_readings(result, window, cx),
-            Update::Permission {
-                class,
-                allow,
-                result,
-            } => match result {
-                Ok(()) => {
-                    match class {
-                        GrantClass::Inspect => self.permissions.read = allow,
-                        GrantClass::Adjust => self.permissions.adjust = allow,
-                        GrantClass::Onboard => self.permissions.onboard = allow,
-                        GrantClass::SampleMic => return,
-                    }
-                    if class == GrantClass::Inspect {
-                        if allow {
-                            self.begin(Command::Read, window, cx);
-                        } else {
-                            self.controls = None;
-                            self.recover_drafts = true;
-                        }
-                    }
-                    if !self.device_busy() {
-                        self.device_status.notice = Some(Notice::info(
-                            if allow {
-                                "授权已开启"
-                            } else {
-                                "授权已撤销"
-                            },
-                            permission_text(class).0.into(),
-                        ));
-                    }
+            Update::Permission { allow, result } => match result {
+                Ok(()) if allow => {
+                    self.permissions = ControlPermissions {
+                        read: true,
+                        adjust: self.adjust_available,
+                        onboard: self.onboard_available,
+                    };
+                    self.begin(Command::Read, window, cx);
                 }
-                Err(err) => self.error("未能更改权限", err),
+                Ok(()) => {
+                    self.permissions = ControlPermissions::default();
+                    self.invalidate_readings();
+                    self.inspected_firmware = None;
+                    self.device_status.notice =
+                        Some(Notice::info("已撤销设备控制权限", String::new()));
+                }
+                Err(err) if allow => self.error("未能授权设备", err),
+                Err(err) => {
+                    // A storage error can occur during cleanup after the deny
+                    // record is already in place. Don't use an old snapshot.
+                    self.invalidate_readings();
+                    self.inspected_firmware = None;
+                    self.error("未能确认已撤销控制权限", err);
+                }
             },
             Update::Applied { setting, result } => {
                 self.receive_write(setting, result, window, cx);
             }
-            Update::Presets { changed, result } => match result {
-                Ok(presets) => {
-                    self.equalizer.presets = presets;
-                    self.preset_status.notice = match changed {
-                        PresetChange::Load => None,
-                        PresetChange::Refresh => {
-                            Some(Notice::info("官方预设已刷新", String::new()))
-                        }
-                        PresetChange::Save(name) => {
-                            self.equalizer.saved(name);
-                            Some(Notice::info("自定义预设已保存到本机", String::new()))
-                        }
-                        PresetChange::Delete(name) => {
-                            self.equalizer.deleted(&name);
-                            Some(Notice::info("自定义预设已删除", String::new()))
-                        }
-                    };
+            Update::Presets { changed, result } => {
+                let first_load = matches!(changed, PresetChange::Load);
+                match result {
+                    Ok(presets) => {
+                        self.equalizer.presets = presets;
+                        self.preset_status.notice = match changed {
+                            PresetChange::Load | PresetChange::Refresh => None,
+                            PresetChange::Save(name) => {
+                                self.equalizer.saved(name);
+                                Some(Notice::info("自定义预设已保存到本机", String::new()))
+                            }
+                            PresetChange::Delete(name) => {
+                                self.equalizer.deleted(&name);
+                                Some(Notice::info("自定义预设已删除", String::new()))
+                            }
+                        };
+                    }
+                    Err(err) => {
+                        let title = match changed {
+                            PresetChange::Load => "未能读取本地预设",
+                            PresetChange::Refresh => "未能获取官方预设",
+                            PresetChange::Save(_) => "未能保存自定义预设",
+                            PresetChange::Delete(_) => "未能删除自定义预设",
+                        };
+                        self.preset_error(title, err);
+                    }
                 }
-                Err(err) => {
-                    let title = match changed {
-                        PresetChange::Load => "未能读取本地预设",
-                        PresetChange::Refresh => "未能刷新官方预设",
-                        PresetChange::Save(_) => "未能保存自定义预设",
-                        PresetChange::Delete(_) => "未能删除自定义预设",
-                    };
-                    self.preset_error(title, err);
+                if first_load {
+                    self.begin(Command::RefreshPresets, window, cx);
                 }
-            },
+            }
         }
     }
 
@@ -533,98 +547,39 @@ impl SettingsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let step = self.batch.as_mut().map(|batch| batch.resolve(result));
         if let Some(failure) = apply_failure(result) {
-            if failure.invalidates_readings
-                || matches!(
-                    result,
-                    Err(CapabilityError::PermissionDenied
-                        | CapabilityError::GrantUnavailable
-                        | CapabilityError::TargetAmbiguous)
-                )
-            {
-                self.controls = None;
+            self.discard_staged();
+            if failure.invalidates_readings {
+                self.invalidate_readings();
                 self.inspected_firmware = None;
-                self.recover_drafts = true;
-            } else if result == Err(CapabilityError::ExternalChange) {
-                self.record_reading(setting.capability(), Err(CapabilityError::ExternalChange));
-                self.recover_drafts = true;
+            } else {
+                self.scalars.reset_unapplied(window, cx);
+                if let Some(Ok(Setting::Peq(curve))) = self.reading(CapabilityId::AudioPeq) {
+                    self.equalizer.use_device(curve.clone(), window, cx);
+                }
             }
             if matches!(
                 result,
                 Err(CapabilityError::TargetInvalid | CapabilityError::TargetAmbiguous)
             ) {
                 self.connection_unverified = true;
+                self.single_target = false;
             }
-
-            self.device_status.notice = Some(match step {
-                Some(BatchOutcome::Stopped {
-                    written,
-                    already_set,
-                    failed,
-                }) => {
-                    let name = scalars::scalar_name(setting.capability());
-                    let detail = failure.notice.detail;
-                    let matched = matched_settings(already_set);
-                    Notice::error(
-                        "批量写入已停止",
-                        format!(
-                            "已写入 {written} 项，第 {failed} 项（{name}）失败：{}。{detail}{matched} 未写入的修改已保留。",
-                            failure.notice.title,
-                        ),
-                    )
-                }
-                _ => failure.notice,
-            });
-            self.batch = None;
+            if result == Err(CapabilityError::PermissionDenied) {
+                self.permissions = ControlPermissions::default();
+            }
+            self.device_status.notice = Some(failure.notice);
             return;
         }
 
-        let eq = if let Setting::Peq(curve) = &setting {
+        if let Setting::Peq(curve) = &setting {
             self.equalizer.applied(curve, cx);
-            true
         } else {
             self.scalars.confirm_applied(&setting);
-            false
-        };
-        self.record_reading(setting.capability(), Ok(setting));
-        match step {
-            Some(BatchOutcome::Continue) => self.write_next_scalar(window, cx),
-            Some(BatchOutcome::Finished {
-                written,
-                already_set,
-            }) => {
-                self.batch = None;
-                let matched = matched_settings(already_set);
-                self.device_status.notice = Some(if written == 0 {
-                    Notice::info("设备设置已一致", matched.trim_start().into())
-                } else {
-                    Notice::info("已写入设备", format!("已写入 {written} 项设置。{matched}"))
-                });
-            }
-            _ => {
-                let notice = if result == Ok(ApplyResult::AlreadySet) {
-                    Notice::info(
-                        if eq {
-                            "设备均衡器已一致"
-                        } else {
-                            "设备设置已一致"
-                        },
-                        "设备当前值已匹配，未重复写入。".into(),
-                    )
-                } else {
-                    Notice::info(
-                        if eq {
-                            "均衡器已写入设备"
-                        } else {
-                            "已写入设备"
-                        },
-                        String::new(),
-                    )
-                };
-                self.device_status.notice = Some(notice);
-            }
         }
+        self.record_reading(setting.capability(), Ok(setting));
+        self.scalars.reset_unstaged(&self.staged, window, cx);
+        self.dispatch_staged(window, cx);
     }
 
     fn record_reading(
@@ -657,20 +612,21 @@ impl SettingsPanel {
                 {
                     self.inspected_firmware = None;
                 }
-                self.scalars
-                    .refresh_from(&controls, self.recover_drafts, cx);
-                if self.equalizer.draft.is_none()
-                    && let Some((_, Ok(Setting::Peq(curve)))) = controls
-                        .readings
-                        .iter()
-                        .find(|(id, _)| *id == CapabilityId::AudioPeq)
+                self.scalars.refresh_from(&controls, window, cx);
+                if let Some((_, Ok(Setting::Peq(curve)))) = controls
+                    .readings
+                    .iter()
+                    .find(|(id, _)| *id == CapabilityId::AudioPeq)
                 {
                     self.equalizer.use_device(curve.clone(), window, cx);
+                } else {
+                    self.equalizer.clear_device();
                 }
                 self.controls = Some(controls);
                 self.connected = true;
+                self.single_target = true;
                 self.connection_unverified = false;
-                self.recover_drafts = false;
+                self.needs_read = false;
                 self.device_status.notice = None;
             }
             Ok(controls) => {
@@ -681,17 +637,25 @@ impl SettingsPanel {
         }
     }
 
-    fn read_error(&mut self, err: CapabilityError) {
+    fn invalidate_readings(&mut self) {
+        self.discard_staged();
         self.controls = None;
-        self.recover_drafts = true;
+        self.needs_read = true;
+        self.scalars = ScalarDrafts::default();
+        self.equalizer.clear_device();
+    }
+
+    fn read_error(&mut self, err: CapabilityError) {
+        self.invalidate_readings();
         if matches!(
             err,
             CapabilityError::TargetInvalid | CapabilityError::TargetAmbiguous
         ) {
             self.connection_unverified = true;
+            self.single_target = false;
         }
         if err == CapabilityError::PermissionDenied {
-            self.permissions.read = false;
+            self.permissions = ControlPermissions::default();
         }
         if matches!(
             err,
@@ -735,7 +699,7 @@ impl SettingsPanel {
 
     fn can_apply(&self, capability: CapabilityId) -> bool {
         !self.device_busy()
-            && !self.recover_drafts
+            && !self.needs_read
             && self.permissions.read
             && self
                 .write_grant(capability)
@@ -760,10 +724,18 @@ impl SettingsPanel {
     }
 
     fn apply(&mut self, desired: Setting, window: &Window, cx: &mut Context<Self>) {
+        self.staged.remove(desired.capability());
+        if !self.transmit(desired, window, cx) {
+            self.dispatch_staged(window, cx);
+        }
+    }
+
+    fn transmit(&mut self, desired: Setting, window: &Window, cx: &mut Context<Self>) -> bool {
         let capability = desired.capability();
         if self.can_apply(capability)
             && let Some(controls) = &self.controls
             && let Some(Ok(expected)) = self.reading(capability)
+            && expected != &desired
         {
             self.begin(
                 Command::Apply {
@@ -774,39 +746,95 @@ impl SettingsPanel {
                 window,
                 cx,
             );
+            true
+        } else {
+            false
         }
     }
 
-    fn apply_scalars(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let changes = self.scalars.changes(cx);
-        if changes.iter().any(|(expected, _)| {
-            !self.can_apply(expected.capability())
-                || !matches!(self.reading(expected.capability()), Some(Ok(actual)) if actual == expected)
-        }) {
+    fn stage_change(
+        &mut self,
+        capability: CapabilityId,
+        desired: Option<Setting>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.can_apply(capability) {
+            self.staged.remove(capability);
+            if let Some(desired) = desired
+                && desired.capability() == capability
+                && !matches!(self.reading(capability), Some(Ok(current)) if current == &desired)
+            {
+                self.staged.put(desired, Instant::now() + EDIT_PAUSE);
+            }
+            self.schedule_staged(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn cancel_staged_change(
+        &mut self,
+        capability: CapabilityId,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.staged.remove(capability);
+        self.schedule_staged(window, cx);
+        cx.notify();
+    }
+
+    fn stage_eq_change(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.stage_change(
+            CapabilityId::AudioPeq,
+            self.live_eq_curve(cx).map(Setting::Peq),
+            window,
+            cx,
+        );
+    }
+
+    fn schedule_staged(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.edit_timer = None;
+        if !self.device_busy()
+            && let Some(deadline) = self.staged.deadline()
+        {
+            let timer = cx
+                .background_executor()
+                .timer(deadline.saturating_duration_since(Instant::now()));
+            self.edit_timer = Some(cx.spawn_in(window, async move |view, cx| {
+                timer.await;
+                let _ = view.update_in(cx, |view, window, cx| {
+                    // This callback is completing; later changes can replace
+                    // the next timer without canceling the running callback.
+                    if let Some(task) = view.edit_timer.take() {
+                        task.detach();
+                    }
+                    view.dispatch_staged(window, cx);
+                    cx.notify();
+                });
+            }));
+        }
+    }
+
+    fn discard_staged(&mut self) {
+        self.edit_timer = None;
+        self.staged = StagedEdits::default();
+    }
+
+    fn dispatch_staged(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.device_busy() {
             return;
         }
-        if let Some(batch) = ScalarWriteBatch::new(changes) {
-            self.batch = Some(batch);
-            self.write_next_scalar(window, cx);
+        while let Some(setting) = self.staged.take_ready(Instant::now()) {
+            if let Setting::Peq(curve) = &setting
+                && self.live_eq_curve(cx).as_ref() != Some(curve)
+            {
+                continue;
+            }
+            if self.transmit(setting, window, cx) {
+                return;
+            }
         }
-    }
-
-    fn write_next_scalar(&mut self, window: &Window, cx: &mut Context<Self>) {
-        // The channel remains reserved between writes. Each write still uses
-        // the independently verified path for this binding and expected value.
-        if let Some((expected, desired)) = self.batch.as_ref().and_then(ScalarWriteBatch::current)
-            && let Some(controls) = &self.controls
-        {
-            self.begin(
-                Command::Apply {
-                    binding: controls.binding.clone(),
-                    expected: expected.clone(),
-                    desired: desired.clone(),
-                },
-                window,
-                cx,
-            );
-        }
+        self.schedule_staged(window, cx);
     }
 
     fn confirm(
@@ -857,69 +885,81 @@ impl SettingsPanel {
         .detach();
     }
 
-    fn permission_toggle(
-        &mut self,
-        class: GrantClass,
-        allow: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let command = Command::SetPermission { class, allow };
-        if allow {
-            let (title, detail) = permission_text(class);
-            self.confirm(title, detail, "授权", command, window, cx);
-        } else {
-            self.begin(command, window, cx);
+    fn ask_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_control_permission()
+            || !self.single_target
+            || self.device_busy()
+            || self.consent_open
+        {
+            return;
         }
+        let scope = if self.onboard_available {
+            "允许读取和调节此型号的设置，包括将均衡器设置保存到设备。修改后会自动应用。"
+        } else if self.adjust_available {
+            "允许读取和调节此型号的设置。修改后会自动应用。"
+        } else {
+            "允许读取此型号的设备设置。"
+        };
+        let mut detail = format!("{}\n\n{scope}", self.name);
+        if let Some(hash) = &self.content_sha256 {
+            detail.push_str("\n\n");
+            detail.push_str(&plugin_confirmation(
+                &self.plugin_id,
+                hash,
+                &self.declared_capabilities,
+            ));
+        }
+        self.consent_open = true;
+        let response = window.prompt(
+            PromptLevel::Warning,
+            "允许操控设备？",
+            Some(&detail),
+            &[PromptButton::cancel("取消"), PromptButton::new("允许")],
+            cx,
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            let allowed = response.await == Ok(1);
+            let _ = view.update_in(cx, |view, window, cx| {
+                view.consent_open = false;
+                if allowed {
+                    view.begin(Command::SetControlPermission { allow: true }, window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
-    fn back(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.device_busy() || self.preset_busy() {
+    fn finishing_settings(&self) -> bool {
+        self.device_busy() || self.staged.deadline().is_some() || self.consent_open
+    }
+
+    fn back(&self, cx: &mut Context<Self>) {
+        if self.finishing_settings() || self.preset_status.saving_presets {
             return;
         }
-        let dirty = self.equalizer.changed(cx) || self.scalars.has_changes(cx);
-        if !dirty {
-            cx.emit(BackToDevices);
-            return;
-        }
-        self.confirm_action(
-            "放弃草稿并返回？",
-            "还有尚未写入设备或保存到本机的修改。",
-            "放弃并返回",
-            window,
-            cx,
-            |_, _, cx| cx.emit(BackToDevices),
-        );
+        cx.emit(BackToDevices);
     }
 
     fn read_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.device_busy() || !self.permissions.read {
-            return;
-        }
-        if self.scalars.has_changes(cx) && !self.recover_drafts {
-            self.confirm(
-                "重新读取设备设置？",
-                "这会丢弃常规设置中尚未写入的修改。",
-                "重新读取",
-                Command::Read,
-                window,
-                cx,
-            );
-        } else {
+        if !self.finishing_settings() && self.permissions.read {
             self.begin(Command::Read, window, cx);
         }
     }
 
-    fn permission_hint(
-        &self,
-        id: &'static str,
-        class: GrantClass,
-        detail: &'static str,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn permission_hint(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let detail = if !self.connected {
+            "设备离线"
+        } else if !self.single_target {
+            "未能确认唯一设备"
+        } else if self.permissions.read {
+            "尚未允许完整操控"
+        } else {
+            "尚未授权设备"
+        };
         let palette = Palette::new(cx);
         div()
-            .id(id)
+            .id("settings-control-permission")
             .bg(palette.raised)
             .rounded(RADIUS_MD)
             .border_1()
@@ -945,105 +985,21 @@ impl SettingsPanel {
                     )
                     .child(
                         Label::new(detail)
-                            .id(format!("permission-hint-message-{id}"))
                             .text_size(BODY)
                             .text_color(palette.ink)
                             .whitespace_normal(),
                     ),
             )
-            .child(
-                div().flex().items_center().gap_2().children([
-                    Button::new(format!("permission-hint-details-{id}"))
-                        .small()
-                        .ghost()
-                        .label("查看权限详情")
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.tab = Tab::Permissions;
-                            cx.notify();
-                        })),
-                    Button::new(format!("permission-hint-grant-{id}"))
+            .when(self.single_target, |banner| {
+                banner.child(
+                    Button::new("allow-device-control")
                         .small()
                         .primary()
-                        .label("开启控制权限")
-                        .disabled(self.device_busy())
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.permission_toggle(class, true, window, cx);
-                        })),
-                ]),
-            )
-    }
-
-    fn permissions(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = Palette::new(cx);
-        let mut permissions = div()
-            .id("device-permission-panel")
-            .flex()
-            .flex_col()
-            .bg(palette.surface)
-            .border_1()
-            .border_color(palette.border)
-            .rounded(RADIUS_CARD)
-            .child(
-                div().px_4().pt_4().pb_3().child(
-                    Label::new("权限与安全")
-                        .text_size(SECTION_TITLE)
-                        .font_weight(FontWeight::SEMIBOLD),
-                ),
-            );
-        let rows = [
-            (GrantClass::Inspect, self.permissions.read),
-            (GrantClass::Adjust, self.permissions.adjust),
-            (GrantClass::Onboard, self.permissions.onboard),
-        ];
-        for (index, (class, allowed)) in rows.into_iter().enumerate() {
-            let (name, description) = permission_text(class);
-            permissions = permissions.child(
-                div()
-                    .id(("permission-row", index))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .px_4()
-                    .py_3()
-                    .border_t_1()
-                    .border_color(palette.border)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                Label::new(name)
-                                    .text_size(BODY)
-                                    .font_weight(FontWeight::MEDIUM),
-                            )
-                            .child(
-                                Label::new(description)
-                                    .text_size(CAPTION)
-                                    .text_color(palette.muted)
-                                    .whitespace_normal(),
-                            ),
-                    )
-                    .child(
-                        Button::new(("permission", index))
-                            .small()
-                            .label(if allowed { "撤销" } else { "开启" })
-                            .accessibility_label(format!(
-                                "{}{}",
-                                if allowed { "撤销" } else { "开启" },
-                                name
-                            ))
-                            .disabled(self.device_busy())
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.permission_toggle(class, !allowed, window, cx);
-                            })),
-                    ),
-            );
-        }
-        permissions
+                        .label("允许操控设备")
+                        .disabled(self.finishing_settings())
+                        .on_click(cx.listener(|view, _, window, cx| view.ask_control(window, cx))),
+                )
+            })
     }
 
     fn connection_summary(&self, cx: &App) -> impl IntoElement {
@@ -1122,35 +1078,20 @@ impl Render for SettingsPanel {
             .mx_auto();
         body = match active {
             Tab::Adjust => {
-                if !self.permissions.read {
-                    body = body.child(self.permission_hint(
-                        "settings-grant-read",
-                        GrantClass::Inspect,
-                        "开启读取权限后可以查看设备当前设置。",
-                        cx,
-                    ));
-                } else if !self.permissions.adjust {
-                    body = body.child(self.permission_hint(
-                        "settings-grant-adjust",
-                        GrantClass::Adjust,
-                        "开启调节权限后可以写入常规设置。",
-                        cx,
-                    ));
+                if !self.has_control_permission() {
+                    body = body.child(self.permission_hint(cx));
                 }
                 body.child(self.render_scalars(cx))
-                    .child(self.render_quick_eq(cx))
+                    .when(self.has_equalizer(), |body| {
+                        body.child(self.render_quick_eq(window.viewport_size().width, cx))
+                    })
             }
-            Tab::Equalizer => body.child(self.render_equalizer(window.viewport_size().width, cx)),
-            Tab::Permissions => body.child(self.permissions(cx)),
+            Tab::Equalizer => body
+                .when(!self.has_control_permission(), |body| {
+                    body.child(self.permission_hint(cx))
+                })
+                .child(self.render_equalizer(window.viewport_size().width, cx)),
         };
-        let batch_progress = self.batch.as_ref().map(|batch| {
-            format!(
-                "正在写入第 {} / {} 项",
-                batch.processed + 1,
-                batch.changes.len()
-            )
-        });
-        let device_pending = batch_progress.as_deref().or(self.device_status.pending);
         div()
             .id("settings-page")
             .track_focus(&self.focus)
@@ -1161,7 +1102,7 @@ impl Render for SettingsPanel {
             }))
             .on_action(cx.listener(|view, _: &ExitSettings, window, cx| {
                 if !view.equalizer.close_form(cx) {
-                    view.back(window, cx);
+                    view.back(cx);
                 } else {
                     view.focus.focus(window, cx);
                 }
@@ -1193,8 +1134,10 @@ impl Render for SettingsPanel {
                             .accessibility_label("返回我的设备")
                             .tooltip("返回我的设备（Esc）")
                             .ghost()
-                            .disabled(self.device_busy() || self.preset_busy())
-                            .on_click(cx.listener(|view, _, window, cx| view.back(window, cx))),
+                            .disabled(
+                                self.finishing_settings() || self.preset_status.saving_presets,
+                            )
+                            .on_click(cx.listener(|view, _, _, cx| view.back(cx))),
                     )
                     .child(
                         div()
@@ -1220,7 +1163,7 @@ impl Render for SettingsPanel {
                             .label("重新读取")
                             .accessibility_label("重新读取设备设置")
                             .tooltip("重新读取设备设置（F5 / Ctrl+R）")
-                            .disabled(self.device_busy() || !self.permissions.read)
+                            .disabled(self.finishing_settings() || !self.permissions.read)
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.read_settings(window, cx);
                             })),
@@ -1240,9 +1183,9 @@ impl Render for SettingsPanel {
                         [
                             ("tab-adjust", Tab::Adjust, "常规设置"),
                             ("tab-equalizer", Tab::Equalizer, "均衡器"),
-                            ("tab-permissions", Tab::Permissions, "权限与安全"),
                         ]
                         .into_iter()
+                        .filter(|(_, tab, _)| *tab != Tab::Equalizer || self.has_equalizer())
                         .map(|(id, tab, label)| {
                             Button::new(id)
                                 .label(label)
@@ -1254,6 +1197,27 @@ impl Render for SettingsPanel {
                                     cx.notify();
                                 }))
                         }),
+                    )
+                    .when(
+                        self.permissions.read
+                            || self.permissions.adjust
+                            || self.permissions.onboard,
+                        |bar| {
+                            bar.child(div().flex_1()).child(
+                                Button::new("revoke-device-control")
+                                    .ghost()
+                                    .small()
+                                    .label("撤销控制权限")
+                                    .disabled(self.finishing_settings())
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.begin(
+                                            Command::SetControlPermission { allow: false },
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        },
                     ),
             )
             .when(self.device_busy() || self.preset_busy(), |root| {
@@ -1269,7 +1233,7 @@ impl Render for SettingsPanel {
                         .border_b_1()
                         .border_color(palette.border)
                         .children(
-                            [device_pending, self.preset_status.pending]
+                            [self.device_status.pending, self.preset_status.pending]
                                 .into_iter()
                                 .enumerate()
                                 .filter_map(|(index, pending)| {
@@ -1320,7 +1284,6 @@ impl Render for SettingsPanel {
                     .id(match active {
                         Tab::Adjust => "device-adjust-scroll",
                         Tab::Equalizer => "device-eq-scroll",
-                        Tab::Permissions => "device-permissions-scroll",
                     })
                     .flex_1()
                     .min_h_0()
@@ -1330,108 +1293,40 @@ impl Render for SettingsPanel {
     }
 }
 
-fn permission_text(class: GrantClass) -> (&'static str, &'static str) {
-    match class {
-        GrantClass::Inspect => (
-            "读取设备设置",
-            "允许查看此型号设备的当前设置，并确认写入是否成功。",
-        ),
-        GrantClass::Adjust => (
-            "调节设备设置",
-            "只有点击「写入设备」才会修改音量、增益等常规设置。",
-        ),
-        GrantClass::Onboard => (
-            "将均衡器写入设备",
-            "点击「写入设备」会写入整条曲线，并请求设备保存设置。",
-        ),
-        GrantClass::SampleMic => ("采集麦克风", ""),
-    }
-}
-
-fn matched_settings(count: usize) -> String {
-    if count > 0 {
-        format!(" {count} 项已与设备一致，未重复写入。")
-    } else {
-        String::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        ApplyResult, BatchOutcome, CapabilityError, Command, OperationStatus, ScalarWriteBatch,
-        Setting, apply_failure,
+        ApplyResult, CapabilityError, CapabilityId, Command, Duration, Instant, OperationStatus,
+        Setting, StagedEdits, apply_failure,
     };
 
     #[test]
-    fn batch_stops_at_first_unverified_setting_and_never_issues_the_next_write() {
-        let changes = [
-            (Setting::DeviceVolume(21), Setting::DeviceVolume(25)),
-            (Setting::MicGain(-1), Setting::MicGain(2)),
-            (Setting::ChannelBalance(0), Setting::ChannelBalance(4)),
-        ];
-        assert!(ScalarWriteBatch::new(changes[..1].to_vec()).is_none());
-        for result in [
-            Ok(ApplyResult::Unconfirmed),
-            Err(CapabilityError::TargetInvalid),
-            Err(CapabilityError::ExternalChange),
-            Err(CapabilityError::PermissionDenied),
-            Err(CapabilityError::CleanupPending),
-        ] {
-            let mut batch = ScalarWriteBatch::new(changes.to_vec()).unwrap();
-            assert_eq!(batch.current(), Some(&changes[0]));
-            assert!(matches!(
-                batch.resolve(Ok(ApplyResult::Applied)),
-                BatchOutcome::Continue
-            ));
-            assert_eq!(batch.current(), Some(&changes[1]));
-            assert!(matches!(
-                batch.resolve(result),
-                BatchOutcome::Stopped {
-                    written: 1,
-                    already_set: 0,
-                    failed: 2
-                }
-            ));
-            assert_eq!(batch.current(), None);
-        }
+    fn consecutive_edits_submit_only_the_last_value_without_delaying_other_settings() {
+        let mut edits = StagedEdits::default();
+        let now = Instant::now();
+        let first = now + Duration::from_millis(250);
+        let last = now + Duration::from_millis(400);
+        edits.put(Setting::DeviceVolume(21), first);
+        edits.put(Setting::MicGain(3), first);
+        edits.put(Setting::DeviceVolume(25), last);
+
+        assert!(edits.contains(CapabilityId::AudioDeviceVolume));
+        assert_eq!(edits.deadline(), Some(first));
+        assert_eq!(edits.take_ready(now), None);
+        assert_eq!(edits.take_ready(first), Some(Setting::MicGain(3)));
+        assert_eq!(edits.take_ready(first), None);
+        assert_eq!(edits.take_ready(last), Some(Setting::DeviceVolume(25)));
+        assert_eq!(edits.deadline(), None);
     }
 
     #[test]
-    fn a_batch_advances_past_matching_values_without_counting_them_as_written() {
-        let changes = [
-            (Setting::MicGain(0), Setting::MicGain(3)),
-            (Setting::DeviceVolume(30), Setting::DeviceVolume(32)),
-        ];
-        let mut batch = ScalarWriteBatch::new(changes.to_vec()).unwrap();
-        assert_eq!(batch.current(), Some(&changes[0]));
-        assert!(matches!(
-            batch.resolve(Ok(ApplyResult::AlreadySet)),
-            BatchOutcome::Continue
-        ));
-        assert_eq!(batch.current(), Some(&changes[1]));
-        assert!(matches!(
-            batch.resolve(Ok(ApplyResult::Applied)),
-            BatchOutcome::Finished {
-                written: 1,
-                already_set: 1,
-            }
-        ));
-        assert_eq!(batch.current(), None);
-
-        let mut batch = ScalarWriteBatch::new(changes.to_vec()).unwrap();
-        assert!(matches!(
-            batch.resolve(Ok(ApplyResult::AlreadySet)),
-            BatchOutcome::Continue
-        ));
-        assert!(matches!(
-            batch.resolve(Err(CapabilityError::ExternalChange)),
-            BatchOutcome::Stopped {
-                written: 0,
-                already_set: 1,
-                failed: 2,
-            }
-        ));
+    fn an_interrupted_edit_can_cancel_a_staged_value() {
+        let mut edits = StagedEdits::default();
+        let now = Instant::now();
+        edits.put(Setting::DeviceVolume(21), now);
+        edits.remove(CapabilityId::AudioDeviceVolume);
+        assert!(!edits.contains(CapabilityId::AudioDeviceVolume));
+        assert_eq!(edits.take_ready(now), None);
     }
 
     #[test]
@@ -1441,6 +1336,9 @@ mod tests {
             Ok(ApplyResult::Unconfirmed),
             Err(CleanupPending),
             Err(TargetInvalid),
+            Err(TargetAmbiguous),
+            Err(PermissionDenied),
+            Err(GrantUnavailable),
         ] {
             assert!(
                 apply_failure(result).unwrap().invalidates_readings,
@@ -1452,20 +1350,18 @@ mod tests {
     }
 
     #[test]
-    fn external_change_preserves_drafts_and_points_to_rereading() {
+    fn external_change_points_to_rereading() {
         let failure = apply_failure(Err(CapabilityError::ExternalChange)).unwrap();
-        assert!(!failure.invalidates_readings);
+        assert!(failure.invalidates_readings);
         assert!(failure.notice.detail.contains("读取设备设置"));
     }
 
     #[test]
-    fn apply_errors_without_invalidation_preserve_readings_and_drafts() {
+    fn explicit_apply_errors_report_why_the_device_could_not_be_updated() {
         use CapabilityError::*;
         for error in [
             InvalidDescriptor,
             ConstraintViolation,
-            PermissionDenied,
-            TargetAmbiguous,
             UnsupportedFirmware,
             UnsafeWrite,
             Busy,
@@ -1475,7 +1371,6 @@ mod tests {
             EnumerationFailed,
             InvalidResponse,
             ResponseTooLarge,
-            GrantUnavailable,
             UnsupportedPlatform,
             WorkerFailed,
             WorkerIo,

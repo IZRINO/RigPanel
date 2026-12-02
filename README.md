@@ -4,9 +4,9 @@
 
 RigPanel 是面向 Windows 11 的游戏外设控制平台，使用 Rust 和 GPUI Kit。当前开发目标为 **NICEHCK PureAural**。Sony INZONE H6 Air 开发暂停，华硕天选磁轴键盘与 ATK 鼠标仍在后续范围。[GPUI Kit](https://github.com/longbridge/gpui-kit) · [PureAural 开发记录](docs/pureaural-development.md)
 
-连接 PureAural 后，点击「安装插件」，再打开「设备设置」。面板提供设备音量、输出增益、功放工作模式、数字滤波、麦克风增益、左右平衡、音乐与游戏预设，以及十段参数均衡器。点击「刷新官方预设」可获取 8 套原厂曲线。自定义曲线可在本机创建、改名、保存和删除。
+连接 PureAural 后打开设备设置。首次确认「允许操控设备」即可授予该设备支持的设置读取、调节和板载均衡器权限；已有读取权限时，进入设置会自动读回。面板提供音量、输出增益、功放工作模式、数字滤波、麦克风增益、左右平衡和十段参数均衡器。音乐、游戏各 4 套原厂预设在后台获取，优先显示缓存。自定义曲线可在本机创建、改名、保存和删除。
 
-设备读取、标量调节和板载 EQ 分别授权，应用设置需主动点击。当前样机固件 `0.5` 已验收全部七项读取。设置写入、断电保留和基础音频连续性仍待硬件验收。H6 Air 随附 USB 音频盒仍可查询端点清单。
+选择档位或预设会提交修改；拖动滑块时先预览，松手后提交，高级均衡器的有效输入也可停顿片刻或按 Enter 提交。确认设备读回后才算生效。样机固件 `0.5` 已验收全部七项读取；设置写入的完整验收、断电保留和基础音频连续性仍待实机验证。H6 Air 随附 USB 音频盒仍可查询端点清单。
 
 ### 运行
 
@@ -27,7 +27,9 @@ cargo run --locked -p rigpanel-cli -- settings nicehck.pureaural
 cargo run --locked -p rigpanel-cli -- remove nicehck.pureaural
 ```
 
-「安装」为当前用户授权使用**随应用提供的插件**。授权保存在 `%LOCALAPPDATA%\RigPanel\grants`。设置引擎按阶段启动受监督的短命工作进程，基础音频由 Windows 和设备独立提供。
+CLI 的 `install` 授予固定检查权限，`grant-read` 单独授予设置读取。桌面「撤销控制权限」终止设置读写，保留已经授予的固定检查许可。授权保存在 `%LOCALAPPDATA%\RigPanel\grants`。设置引擎按阶段启动受监督的短命工作进程，基础音频由 Windows 和设备独立提供。
+
+外部 Luau 插件放在 `%LOCALAPPDATA%\RigPanel\plugins`，选装时核对内容指纹。目前仅为 PureAural 的固件版本、设备音量和输出增益提供外部插件的真机校验策略。示例插件与离线检查命令见[插件开发说明](docs/plugin-development.md#可分享-luau-插件)。
 
 构建 Windows 11 x64 安装包：安装 [Inno Setup 7.1.1](https://github.com/jrsoftware/issrc/releases/tag/is-7_1_1) 后在仓库根目录运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1`，产物和 SHA-256 校验文件位于 `target\installer`。
 

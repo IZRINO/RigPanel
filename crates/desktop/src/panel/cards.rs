@@ -30,13 +30,26 @@ enum BodyAction {
 }
 
 impl BodyAction {
-    fn run(self, id: &str, panel: &mut Panel, window: &mut Window, cx: &mut Context<Panel>) {
+    fn run(
+        self,
+        id: &str,
+        expected_sha256: Option<String>,
+        panel: &mut Panel,
+        window: &mut Window,
+        cx: &mut Context<Panel>,
+    ) {
         if panel.busy.is_some() {
             return;
         }
         match self {
-            Self::Settings => panel.open_settings(id, window, cx),
-            Self::Inspect => panel.begin(Command::Inspect { id: id.into() }, cx),
+            Self::Settings => panel.open_settings(id, expected_sha256, window, cx),
+            Self::Inspect => panel.begin(
+                Command::Inspect {
+                    id: id.into(),
+                    expected_sha256,
+                },
+                cx,
+            ),
         }
     }
 
@@ -55,9 +68,9 @@ pub(super) fn card(
     cx: &mut Context<Panel>,
 ) -> impl IntoElement + use<> {
     let p = Palette::new(cx);
-    let action = if row.installed && row.controls_available {
+    let action = if row.controls_available {
         Some(BodyAction::Settings)
-    } else if row.installed && row.connected {
+    } else if row.installed && row.connected && row.inspect_available {
         Some(BodyAction::Inspect)
     } else {
         None
@@ -78,6 +91,8 @@ pub(super) fn card(
         .when_some(action.filter(|_| !busy), |body, action| {
             let body_id = row.plugin_id.clone();
             let key_id = row.plugin_id.clone();
+            let body_hash = row.content_sha256.clone();
+            let key_hash = row.content_sha256.clone();
             body.role(Role::Button)
                 .aria_label(action.label(&row.name))
                 .aria_keyshortcuts("Enter Space")
@@ -87,7 +102,7 @@ pub(super) fn card(
                 .hover(move |style| style.bg(p.hover).border_color(p.border_strong))
                 .focus_visible(move |style| style.border_2().border_color(p.accent).p(px(15.)))
                 .on_click(cx.listener(move |panel, _, window, cx| {
-                    action.run(&body_id, panel, window, cx);
+                    action.run(&body_id, body_hash.clone(), panel, window, cx);
                 }))
                 .on_key_down(cx.listener(move |panel, event: &KeyDownEvent, window, cx| {
                     if !event.is_held
@@ -95,7 +110,7 @@ pub(super) fn card(
                         && matches!(event.keystroke.key.as_str(), "enter" | "space")
                     {
                         cx.stop_propagation();
-                        action.run(&key_id, panel, window, cx);
+                        action.run(&key_id, key_hash.clone(), panel, window, cx);
                     }
                 }))
         })
@@ -157,6 +172,9 @@ fn header(row: &ModelRow, p: Palette, cx: &App) -> impl IntoElement + use<> {
                         .rounded(RADIUS_XS)
                         .bg(p.raised)
                         .child(caption(connection_label(row), p.muted))
+                        .when(row.content_sha256.is_some(), |pill| {
+                            pill.child(caption("外部插件", p.muted))
+                        })
                         .when(row.connected_count > 1, |pill| {
                             pill.child(
                                 caption(format!("×{}", row.connected_count), p.muted)
@@ -188,7 +206,8 @@ fn header(row: &ModelRow, p: Palette, cx: &App) -> impl IntoElement + use<> {
 fn actions(row: &ModelRow, busy: bool, cx: &Context<Panel>) -> impl IntoElement + use<> {
     let id = row.plugin_id.clone();
     let panel = cx.entity().downgrade();
-    let connected = row.connected;
+    let can_inspect = row.connected && row.inspect_available;
+    let hash = row.content_sha256.clone();
     Button::new("card-menu")
         .accessibility_id(format!("device-actions-{id}"))
         .accessibility_label(format!("{} 的更多操作", row.name))
@@ -201,18 +220,20 @@ fn actions(row: &ModelRow, busy: bool, cx: &Context<Panel>) -> impl IntoElement 
         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
             let inspect = panel.clone();
             let inspect_id = id.clone();
+            let expected_sha256 = hash.clone();
             let disable = panel.clone();
             let disable_id = id.clone();
             menu.item(
                 PopupMenuItem::new("检测状态")
                     .icon(IconName::Eye)
-                    .disabled(!connected)
+                    .disabled(!can_inspect)
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         let _ = inspect.update(cx, |panel, cx| {
                             panel.begin(
                                 Command::Inspect {
                                     id: inspect_id.clone(),
+                                    expected_sha256: expected_sha256.clone(),
                                 },
                                 cx,
                             );
@@ -229,6 +250,7 @@ fn actions(row: &ModelRow, busy: bool, cx: &Context<Panel>) -> impl IntoElement 
                                 Command::SetInstalled {
                                     id: disable_id.clone(),
                                     installed: false,
+                                    expected_sha256: None,
                                 },
                                 cx,
                             );
@@ -255,8 +277,17 @@ fn footer(
         .border_t_1()
         .border_color(p.border)
         .pt_2();
+    if row.content_sha256.is_some()
+        && !row.inspect_available
+        && !row.controls_available
+        && !row.installed
+    {
+        return bottom.child(caption("仅支持离线验证", p.muted));
+    }
     if !row.installed {
         let id = row.plugin_id.clone();
+        let expected_sha256 = row.content_sha256.clone();
+        let row_has_controls = row.controls_available;
         return bottom.child(
             div()
                 .flex()
@@ -279,19 +310,22 @@ fn footer(
                     Button::new("enable")
                         .accessibility_id(format!("enable-device-{id}"))
                         .primary()
-                        .label("启用设备")
+                        .label(if row_has_controls {
+                            "打开设置"
+                        } else {
+                            "启用设备"
+                        })
                         .disabled(busy || !row.connected)
                         .h(px(32.))
                         .text_size(BODY)
                         .flex_shrink_0()
-                        .on_click(cx.listener(move |panel, _, _, cx| {
-                            panel.begin(
-                                Command::SetInstalled {
-                                    id: id.clone(),
-                                    installed: true,
-                                },
-                                cx,
-                            );
+                        .on_click(cx.listener(move |panel, _, window, cx| {
+                            cx.stop_propagation();
+                            if row_has_controls {
+                                panel.open_settings(&id, expected_sha256.clone(), window, cx);
+                            } else {
+                                panel.enable_device(&id, expected_sha256.as_deref(), window, cx);
+                            }
                         })),
                 ),
         );
@@ -299,11 +333,12 @@ fn footer(
     match data {
         Some(data) => bottom.child(readouts(data, p, cx)),
         None => {
-            let hint = match (row.connected, row.controls_available) {
-                (true, true) => "打开设置",
-                (true, false) => "检测设备状态",
-                (false, true) => "打开本地设置",
-                (false, false) => "连接后可检测状态",
+            let hint = match (row.connected, row.controls_available, row.inspect_available) {
+                (true, true, _) => "打开设置",
+                (false, true, _) => "打开本地设置",
+                (true, false, true) => "检测设备状态",
+                (false, false, true) => "连接后可检测状态",
+                (_, false, false) => "仅支持离线验证",
             };
             bottom.child(caption(hint, p.muted))
         }

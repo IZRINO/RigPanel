@@ -1,4 +1,7 @@
-use crate::{CapabilityError, CapabilityId, CapabilityManifest, Selector, Unit, Value, ValueSpec};
+use crate::{
+    CapabilityError, CapabilityId, CapabilityManifest, ManifestView, Selector, Unit, Value,
+    ValueSpec,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +47,14 @@ impl Inspection {
     pub fn validate(
         &self,
         manifest: &CapabilityManifest,
+        expected: CapabilityId,
+    ) -> Result<(), CapabilityError> {
+        self.validate_view(manifest.view(), expected)
+    }
+
+    pub fn validate_view(
+        &self,
+        manifest: ManifestView<'_>,
         expected: CapabilityId,
     ) -> Result<(), CapabilityError> {
         let d = manifest.descriptor(expected)?;

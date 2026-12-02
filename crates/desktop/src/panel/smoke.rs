@@ -41,9 +41,14 @@ pub(super) fn model(
             DeviceCategory::AudioBox => CapabilityId::AudioEndpointInventory,
             _ => CapabilityId::DeviceFirmwareVersion,
         },
+        inspect_available: true,
+        content_sha256: None,
+        declared_capabilities: Vec::new(),
         installed,
         connected: connected_count != 0,
         controls_available,
+        adjust_available: controls_available,
+        onboard_available: controls_available,
         control_permissions: ControlPermissions {
             read: matches!(category, DeviceCategory::Mouse),
             ..Default::default()
@@ -79,17 +84,28 @@ impl Panel {
         panel.synthetic = true;
         use DeviceCategory::{AudioBox, DacAmp, Keyboard, Mouse};
         use PowerSource::{Battery, WiredOnly};
+        let mut keyboard = model(
+            concat!(
+                "fixture.keyboard.mmmmmmmmmmmmmmm",
+                "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm",
+                "mmmmmmmmmmmmmmmm"
+            ),
+            "测试磁轴键盘",
+            Keyboard,
+            WiredOnly,
+            1,
+            false,
+        );
+        keyboard.content_sha256 =
+            Some("a536c2f759e1bc84367a3d5b9dfe8434a8bc012c3b458a27cc8fd5d9f5e11976".into());
+        keyboard.declared_capabilities = vec![
+            CapabilityId::DeviceFirmwareVersion,
+            CapabilityId::AudioDeviceVolume,
+        ];
         let devices = vec![
             model("fixture.amp", "测试耳放", DacAmp, WiredOnly, 1, true),
             model("fixture.mouse", "测试无线鼠标", Mouse, Battery, 1, true),
-            model(
-                "fixture.keyboard",
-                "测试磁轴键盘",
-                Keyboard,
-                WiredOnly,
-                1,
-                false,
-            ),
+            keyboard,
             model(
                 "fixture.offline",
                 "离线测试音频盒",
@@ -129,13 +145,18 @@ impl Panel {
             .and_then(|d| d.devices.iter_mut().find(|row| row.plugin_id == id))
         {
             row.control_permissions = permissions;
+            row.installed |= permissions.read;
         }
     }
 
     pub(super) fn smoke_command(&mut self, command: Command, cx: &mut Context<Self>) {
         match command {
             Command::Refresh => {}
-            Command::SetInstalled { id, installed } => {
+            Command::SetInstalled {
+                id,
+                installed,
+                expected_sha256,
+            } => {
                 self.telemetry.remove(&id);
                 if let Some(row) = self
                     .dashboard
@@ -145,18 +166,22 @@ impl Panel {
                     .iter_mut()
                     .find(|row| row.plugin_id == id)
                 {
-                    row.installed = installed;
-                    self.notice = Some(Notice::info(
-                        if installed {
-                            "设备已启用"
-                        } else {
-                            "设备已停用"
-                        },
-                        String::new(),
-                    ));
+                    self.notice = Some(if installed && expected_sha256 != row.content_sha256 {
+                        Notice::error("未能启用设备", "烟测收到的内容指纹不符".into())
+                    } else {
+                        row.installed = installed;
+                        Notice::info(
+                            if installed {
+                                "设备已启用"
+                            } else {
+                                "设备已停用"
+                            },
+                            String::new(),
+                        )
+                    });
                 }
             }
-            Command::Inspect { id } => {
+            Command::Inspect { id, .. } => {
                 let result = self
                     .dashboard
                     .as_ref()

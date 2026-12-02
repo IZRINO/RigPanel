@@ -16,12 +16,16 @@ use windows_sys::Win32::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
             JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
         },
         Pipes::{PIPE_NOWAIT, PeekNamedPipe, SetNamedPipeHandleState},
         Threading::{CREATE_NO_WINDOW, WaitForSingleObject},
     },
 };
+
+const WORKER_LIMIT_FLAGS: u32 = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+    | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
 
 /// The job handle is unnamed and not inheritable; only this host owns it.
 fn single_worker_job() -> io::Result<OwnedHandle> {
@@ -35,9 +39,7 @@ fn single_worker_job() -> io::Result<OwnedHandle> {
     let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
         BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
             ActiveProcessLimit: 1,
-            LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-                | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
-                | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
+            LimitFlags: WORKER_LIMIT_FLAGS,
             ..Default::default()
         },
         ..Default::default()
@@ -55,6 +57,23 @@ fn single_worker_job() -> io::Result<OwnedHandle> {
         return Err(io::Error::last_os_error());
     }
     Ok(job)
+}
+
+pub(super) fn has_worker_job() -> bool {
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    // SAFETY: a null handle queries the current process's immediate Job.
+    // The output buffer is writable and matches the information class.
+    let ok = unsafe {
+        QueryInformationJobObject(
+            ptr::null_mut(),
+            JobObjectExtendedLimitInformation,
+            (&raw mut limits).cast(),
+            size_of_val(&limits) as u32,
+            ptr::null_mut(),
+        )
+    };
+    let basic = limits.BasicLimitInformation;
+    ok != 0 && basic.ActiveProcessLimit == 1 && basic.LimitFlags == WORKER_LIMIT_FLAGS
 }
 
 pub(super) fn run(
@@ -122,6 +141,8 @@ fn write_request(
     }
     while !request.is_empty() {
         remaining_time(start, timeout)?;
+        // Let the offline upload stream catch up without a 10 ms delay for
+        // every full pipe buffer. Device requests retain the slower polling.
         let n = input.write(request)?;
         if n != 0 {
             request = &request[n..];
@@ -130,7 +151,13 @@ fn write_request(
         if let Some(status) = child.try_wait()? {
             return Err(HostError::Exited(status.code()));
         }
-        wait_for_worker(child, remaining_time(start, timeout)?)?;
+        let remaining = remaining_time(start, timeout)?;
+        let wait = if request.len() > crate::MAX_REQUEST_BYTES {
+            remaining.min(Duration::from_millis(1))
+        } else {
+            remaining
+        };
+        wait_for_worker(child, wait)?;
     }
     // Dropping this handle delivers the EOF required before dispatch.
     Ok(())

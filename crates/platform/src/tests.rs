@@ -11,8 +11,8 @@ struct Fake {
 }
 
 impl Backend for Fake {
-    fn connected(&self) -> Result<Vec<ConnectedModel>, PlatformError> {
-        Ok(vec![
+    fn connected(&self) -> Result<Discovery, PlatformError> {
+        let models = vec![
             ConnectedModel {
                 count: self.count.get(),
                 epoch: None,
@@ -24,7 +24,12 @@ impl Backend for Fake {
                     .get()
                     .map(|stamp| ConnectionEpoch::fixture(stamp).0),
             },
-        ])
+        ];
+        Ok(Discovery {
+            version: DISCOVERY_VERSION,
+            external: vec![(0x3302, 0x4322, models[1].clone())],
+            models,
+        })
     }
 
     fn inspect(&self, key: BuiltinPlugin) -> Result<String, CapabilityError> {
@@ -44,6 +49,11 @@ impl Backend for Fake {
             )]),
         )
     }
+
+    fn inspect_external(&self, _: host::ExternalTarget<'_>) -> Result<String, CapabilityError> {
+        self.inspections.set(self.inspections.get() + 1);
+        Err(CapabilityError::TargetInvalid)
+    }
 }
 
 const ID: &str = "sony.inzone-h6-air";
@@ -52,6 +62,288 @@ const VERSION_REPLY: &str = concat!(
     r#"{"version":1,"report":{"total":1,"observations":[{"capability":"device.firmware_version","#,
     r#""selector":null,"result":{"known":{"firmware_version":"0.10"}}}]}}"#,
 );
+
+pub(super) const EXTERNAL_ID: &str = "test.pureaural";
+pub(super) const EXTERNAL_SOURCE: &str = r#"--[[rigpanel
+schema_version = 1
+grant_version = 7
+plugin_id = "test.pureaural"
+device = "Test PureAural"
+short_name = "Test DAC"
+category = "dac_amp"
+power_source = "wired_only"
+[match]
+vid = 0x3302
+pid = 0x4322
+connection = "usb_type_c"
+[hid]
+interface = 0
+usage_page = 0x000c
+usage = 1
+input_bytes = 64
+output_bytes = 64
+input_report_id = 0x4b
+output_report_id = 0x4b
+[[capabilities]]
+id = "device.firmware_version"
+type = "firmware_version"
+access = "read"
+readback = "exact"
+[[capabilities]]
+id = "audio.device.volume"
+type = "integer"
+unit = "percent"
+min = 0
+max = 100
+step = 1
+access = ["read", "adjust"]
+readback = "exact"
+]]
+while true do end
+"#;
+
+#[test]
+fn one_confirmed_action_enables_or_revokes_all_bundled_controls() {
+    let temp = tempfile::tempdir().unwrap();
+    let panel = Platform::new(temp.path().join("grants"), Fake::default());
+    assert_eq!(
+        panel.set_device_control_permission(PUREAURAL, None, true),
+        Err(CapabilityError::TargetInvalid)
+    );
+    panel.backend.pureaural_count.set(1);
+    panel.backend.pureaural_reply.replace(VERSION_REPLY.into());
+    let permissions = || {
+        let dashboard = panel.refresh().unwrap();
+        let row = dashboard
+            .devices
+            .iter()
+            .find(|row| row.plugin_id == PUREAURAL)
+            .unwrap();
+        assert!(row.installed && row.controls_available);
+        assert!(row.adjust_available && row.onboard_available);
+        row.control_permissions
+    };
+
+    panel
+        .set_device_control_permission(PUREAURAL, None, true)
+        .unwrap();
+    assert!(permissions().covers(true, true));
+
+    panel
+        .set_device_control_permission(PUREAURAL, None, false)
+        .unwrap();
+    assert_eq!(permissions(), ControlPermissions::default());
+    assert!(panel.inspect(PUREAURAL).is_ok());
+}
+
+#[test]
+fn new_control_permission_requires_one_matching_device_at_confirmation() {
+    for previously_installed in [false, true] {
+        for (count, error) in [
+            (2, CapabilityError::TargetAmbiguous),
+            (0, CapabilityError::TargetInvalid),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let panel = Platform::new(temp.path().join("grants"), Fake::default());
+            panel.backend.pureaural_count.set(1);
+            if previously_installed {
+                panel.set_installed(PUREAURAL, true).unwrap();
+            }
+
+            let row = || {
+                panel
+                    .refresh()
+                    .unwrap()
+                    .devices
+                    .into_iter()
+                    .find(|row| row.plugin_id == PUREAURAL)
+                    .unwrap()
+            };
+            assert_eq!(row().connected_count, 1);
+
+            // The attached devices change while the confirmation is open.
+            panel.backend.pureaural_count.set(count);
+            assert_eq!(
+                panel.set_device_control_permission(PUREAURAL, None, true),
+                Err(error),
+                "connected count {count}, previously installed {previously_installed}"
+            );
+
+            panel.backend.pureaural_count.set(1);
+            let state = row();
+            assert_eq!(state.installed, previously_installed);
+            assert_eq!(state.control_permissions, ControlPermissions::default());
+        }
+    }
+}
+
+#[test]
+fn shareable_device_permission_is_limited_to_the_displayed_package_and_live_scopes() {
+    let temp = tempfile::tempdir().unwrap();
+    let panel = Platform::new(temp.path().join("grants"), Fake::default());
+    panel.backend.pureaural_count.set(1);
+    fs::create_dir(&panel.plugins).unwrap();
+    let path = panel.plugins.join("test.rgp.luau");
+    fs::write(&path, EXTERNAL_SOURCE).unwrap();
+    let row = || {
+        panel
+            .refresh()
+            .unwrap()
+            .devices
+            .into_iter()
+            .find(|row| row.plugin_id == EXTERNAL_ID)
+            .unwrap()
+    };
+    let hash = row().content_sha256.unwrap();
+    let denied = Err(CapabilityError::PermissionDenied);
+    assert_eq!(
+        panel.set_device_control_permission(EXTERNAL_ID, None, true),
+        denied
+    );
+    panel
+        .set_device_control_permission(EXTERNAL_ID, Some(&hash), true)
+        .unwrap();
+    let allowed = row();
+    assert!(allowed.installed);
+    assert!(allowed.adjust_available && !allowed.onboard_available);
+    assert_eq!(
+        allowed.control_permissions,
+        ControlPermissions {
+            read: true,
+            adjust: true,
+            onboard: false,
+        }
+    );
+
+    fs::write(&path, format!("{EXTERNAL_SOURCE}-- edit\n")).unwrap();
+    let changed = row();
+    assert!(!changed.installed);
+    assert_eq!(changed.control_permissions, ControlPermissions::default());
+    assert_eq!(
+        panel.set_device_control_permission(EXTERNAL_ID, Some(&hash), true),
+        denied
+    );
+    let changed_hash = changed.content_sha256.unwrap();
+    panel
+        .set_device_control_permission(EXTERNAL_ID, Some(&changed_hash), true)
+        .unwrap();
+    assert!(row().control_permissions.covers(true, false));
+    panel
+        .set_device_control_permission(EXTERNAL_ID, Some(&changed_hash), false)
+        .unwrap();
+    let revoked = row();
+    assert!(revoked.installed);
+    assert_eq!(revoked.control_permissions, ControlPermissions::default());
+}
+
+#[test]
+fn discovery_reads_external_manifest_without_starting_the_adapter() {
+    let temp = tempfile::tempdir().unwrap();
+    let grants = temp.path().join("grants");
+    let plugins = temp.path().join("plugins");
+    fs::create_dir(&plugins).unwrap();
+    fs::write(plugins.join("offline.rgp.luau"), EXTERNAL_SOURCE).unwrap();
+    let panel = Platform::new(grants.clone(), Fake::default());
+    panel.backend.pureaural_count.set(1);
+    let dashboard = panel.refresh().unwrap();
+    let candidate = dashboard
+        .devices
+        .iter()
+        .find(|r| r.plugin_id == EXTERNAL_ID);
+    assert!(candidate.is_some_and(|r| r.connected && !r.installed && r.controls_available));
+    assert_eq!(
+        panel.inspect(EXTERNAL_ID),
+        Err(CapabilityError::PermissionDenied)
+    );
+    assert_eq!(panel.backend.inspections.get(), 0);
+    assert!(!grants.exists());
+}
+
+#[test]
+fn edited_external_package_denies_inspection_on_both_sides() {
+    let temp = tempfile::tempdir().unwrap();
+    let panel = Platform::new(temp.path().join("grants"), Fake::default());
+    panel.backend.pureaural_count.set(1);
+    fs::create_dir(&panel.plugins).unwrap();
+    let path = panel.plugins.join("offline.rgp.luau");
+    fs::write(&path, EXTERNAL_SOURCE).unwrap();
+    let original = Registry::scan(&panel.plugins);
+    let hash = original.find(EXTERNAL_ID).unwrap().fingerprint().unwrap();
+    panel
+        .set_installed_version(EXTERNAL_ID, true, Some(hash))
+        .unwrap();
+    // The installed package actually reaches the backend; this fake makes no HID calls.
+    assert_eq!(
+        panel.inspect(EXTERNAL_ID),
+        Err(CapabilityError::TargetInvalid)
+    );
+    assert_eq!(panel.backend.inspections.get(), 1);
+
+    fs::write(&path, EXTERNAL_SOURCE.replace("while true", "while truf")).unwrap();
+    let changed = Registry::scan(&panel.plugins);
+    let changed_hash = changed.find(EXTERNAL_ID).unwrap().fingerprint().unwrap();
+    assert_ne!(hash, changed_hash);
+    let denied = Err(CapabilityError::PermissionDenied);
+    assert_eq!(panel.inspect(EXTERNAL_ID), denied);
+    assert_eq!(panel.backend.inspections.get(), 1);
+    assert_eq!(
+        panel.set_installed_version(EXTERNAL_ID, true, Some(hash)),
+        Err(PlatformError::Worker(CapabilityError::PermissionDenied))
+    );
+    for fingerprint in [hash, changed_hash] {
+        let target = host::ExternalTarget::new(EXTERNAL_ID, fingerprint).unwrap();
+        assert_eq!(
+            external::inspect_in_worker(&panel.grants, &panel.plugins, target),
+            denied
+        );
+    }
+}
+
+#[test]
+fn absent_or_invalid_external_package_cannot_use_an_existing_grant() {
+    let temp = tempfile::tempdir().unwrap();
+    let panel = Platform::new(temp.path().join("grants"), Fake::default());
+    panel.backend.pureaural_count.set(1);
+    fs::create_dir(&panel.plugins).unwrap();
+    let path = panel.plugins.join("test.rgp.luau");
+    fs::write(&path, EXTERNAL_SOURCE).unwrap();
+    let registry = Registry::scan(&panel.plugins);
+    let hash = registry.find(EXTERNAL_ID).unwrap().fingerprint().unwrap();
+    panel
+        .set_installed_version(EXTERNAL_ID, true, Some(hash))
+        .unwrap();
+
+    let grant = panel
+        .grants
+        .join(format!("{EXTERNAL_ID}.external.inspect.grant"));
+    let original = fs::read_to_string(&grant).unwrap();
+    fs::write(&grant, original.replacen("\n7\n", "\n6\n", 1)).unwrap();
+    let target = host::ExternalTarget::new(EXTERNAL_ID, hash).unwrap();
+    let denied = Err(CapabilityError::PermissionDenied);
+    assert_eq!(panel.inspect(EXTERNAL_ID), denied);
+    assert_eq!(
+        external::inspect_in_worker(&panel.grants, &panel.plugins, target),
+        denied
+    );
+    assert_eq!(panel.backend.inspections.get(), 0);
+
+    fs::write(&grant, original).unwrap();
+    for source in [
+        Some(EXTERNAL_SOURCE.replacen("schema_version = 1", "schema_version = 2", 1)),
+        None,
+    ] {
+        match source {
+            Some(source) => fs::write(&path, source).unwrap(),
+            None => fs::remove_file(&path).unwrap(),
+        }
+        assert_eq!(panel.inspect(EXTERNAL_ID), denied);
+        assert_eq!(
+            external::inspect_in_worker(&panel.grants, &panel.plugins, target),
+            denied
+        );
+    }
+    assert_eq!(panel.backend.inspections.get(), 0);
+}
 
 #[test]
 fn dashboard_does_not_equate_unchanged_counts_with_the_same_device_connection() {
@@ -94,7 +386,7 @@ fn discovery_pipe_preserves_complete_evidence_and_rejects_partial_evidence() {
     };
     let wire = encode_discovery((0..CATALOG.len()).map(|_| presence()).collect()).unwrap();
     assert!(wire.len() < host::MAX_REPLY_BYTES);
-    let decoded = decode_discovery(&wire).unwrap();
+    let decoded = decode_discovery(&wire).unwrap().models;
     assert!(decoded.iter().all(|row| {
         let Some(evidence) = &row.epoch else {
             return false;
@@ -123,12 +415,23 @@ fn discovery_pipe_preserves_complete_evidence_and_rejects_partial_evidence() {
         Err(PlatformError::DiscoveryFormat)
     ));
 
-    let oversized_catalog = encode_discovery((0..24).map(|_| presence()).collect()).unwrap();
+    let external: Vec<_> = (0..64)
+        .map(|pid| rigpanel_devices::UsbId { vid: 0xffff, pid })
+        .collect();
+    let oversized_catalog = encode_discovery_with(
+        (0..(CATALOG.len() + external.len()))
+            .map(|_| presence())
+            .collect(),
+        &external,
+    )
+    .unwrap();
     let count_only = decode_discovery(&oversized_catalog).unwrap();
-    assert_eq!(count_only.len(), 24);
+    assert_eq!(count_only.external.len(), external.len());
     assert!(
         count_only
+            .external
             .iter()
+            .map(|(_, _, row)| row)
             .all(|row| { row.count == MAX_CONNECTION_EVIDENCE_DEVICES && row.epoch.is_none() })
     );
 }
@@ -356,7 +659,7 @@ fn bounded_inspect_body_round_trips_zero_unknown_and_unavailable_separately() {
             "{bad}"
         );
     }
-    let at_limit = "é".repeat(2048);
+    let at_limit = "é".repeat(host::MAX_REPLY_BYTES / 2);
     assert_eq!(
         inspect_wire::decode(plugin, at_limit.as_bytes()),
         Err(CapabilityError::InvalidResponse)

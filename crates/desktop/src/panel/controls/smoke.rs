@@ -7,7 +7,7 @@ use rigpanel_platform::{AmplifierMode, DigitalFilter, EqBand, OutputGain, Preset
 
 use super::{
     ApplyResult, CapabilityError, Command, ControlPermissions, Controls, EqCurve, EqPreset,
-    FirmwareVersion, GrantClass, ModelRow, PresetChange, Setting, SettingsPanel, Update,
+    FirmwareVersion, ModelRow, PresetChange, Setting, SettingsPanel, Update,
 };
 
 #[derive(Clone)]
@@ -17,6 +17,7 @@ struct State {
     permissions: ControlPermissions,
     values: Vec<Setting>,
     presets: Vec<EqPreset>,
+    official: Vec<EqPreset>,
 }
 
 impl SettingsPanel {
@@ -27,12 +28,13 @@ impl SettingsPanel {
     pub(in crate::panel) fn smoke(
         device: &ModelRow,
         firmware: Option<FirmwareVersion>,
+        prompt_on_entry: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut view = Self::initial_view(device, firmware, cx);
         view.fixture = Some(Fixture::new(view.permissions));
-        view.activate(window, cx);
+        view.activate(prompt_on_entry, window, cx);
         view
     }
 }
@@ -61,17 +63,35 @@ impl Fixture {
             Setting::ChannelBalance(0),
             Setting::Peq(curve.clone()),
         ];
-        let presets = vec![EqPreset {
-            name: "烟测曲线".into(),
-            description: "此曲线来自合成测试。".into(),
-            group: PresetGroup::Music,
-            curve,
-            source_index: None,
-        }];
+        let official = [
+            ("烟测曲线", PresetGroup::Music),
+            ("烟测音乐二", PresetGroup::Music),
+            ("烟测音乐三", PresetGroup::Music),
+            ("烟测音乐四", PresetGroup::Music),
+            ("烟测脚步", PresetGroup::Game),
+            ("烟测枪声", PresetGroup::Game),
+            ("烟测语音", PresetGroup::Game),
+            ("烟测氛围", PresetGroup::Game),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (name, group))| {
+            let mut curve = curve.clone();
+            curve.bands[0].gain_cdb = index as i16 * 100;
+            EqPreset {
+                name: name.into(),
+                description: "此曲线来自合成测试。".into(),
+                group,
+                curve,
+                source_index: Some(index as u8),
+            }
+        })
+        .collect();
         Self(Arc::new(Mutex::new(State {
             permissions,
             values,
-            presets,
+            presets: Vec::new(),
+            official,
         })))
     }
 
@@ -87,18 +107,15 @@ impl Fixture {
             } else {
                 Err(CapabilityError::PermissionDenied)
             }),
-            Command::SetPermission { class, allow } => {
-                let result = match class {
-                    GrantClass::Inspect => Ok(&mut state.permissions.read),
-                    GrantClass::Adjust => Ok(&mut state.permissions.adjust),
-                    GrantClass::Onboard => Ok(&mut state.permissions.onboard),
-                    GrantClass::SampleMic => Err(CapabilityError::UnsupportedOperation),
-                }
-                .map(|permission| *permission = allow);
+            Command::SetControlPermission { allow } => {
+                state.permissions = ControlPermissions {
+                    read: allow,
+                    adjust: allow,
+                    onboard: allow,
+                };
                 Update::Permission {
-                    class,
                     allow,
-                    result,
+                    result: Ok(()),
                 }
             }
             Command::Apply {
@@ -111,10 +128,15 @@ impl Fixture {
                 changed: PresetChange::Load,
                 result: Ok(state.presets.clone()),
             },
-            Command::RefreshPresets => Update::Presets {
-                changed: PresetChange::Refresh,
-                result: Ok(state.presets.clone()),
-            },
+            Command::RefreshPresets => {
+                state.presets.retain(|p| p.group == PresetGroup::Custom);
+                let official = state.official.clone();
+                state.presets.extend(official);
+                Update::Presets {
+                    changed: PresetChange::Refresh,
+                    result: Ok(state.presets.clone()),
+                }
+            }
             Command::SavePreset {
                 replacing,
                 name,
@@ -173,6 +195,10 @@ impl State {
             return Err(CapabilityError::ExternalChange);
         }
         *current = desired.clone();
+        if *desired == Setting::OutputGain(OutputGain::High) {
+            // Simulate that the change reached the device but its reply was lost.
+            return Ok(ApplyResult::Unconfirmed);
+        }
         Ok(ApplyResult::Applied)
     }
 

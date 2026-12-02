@@ -2,7 +2,8 @@ use crate::EqCurve;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Unit {
     Count,
     Permille,
@@ -135,16 +136,138 @@ pub enum ValueSpec {
 }
 
 impl ValueSpec {
+    pub const fn view(&self) -> ValueSpecView<'static> {
+        match *self {
+            Self::Bool => ValueSpecView::Bool,
+            Self::Integer {
+                unit,
+                min,
+                max,
+                step,
+            } => ValueSpecView::Integer {
+                unit,
+                min,
+                max,
+                step,
+            },
+            Self::Choice(items) => ValueSpecView::Choice(ChoiceValues::Bundled(items)),
+            Self::FirmwareVersion => ValueSpecView::FirmwareVersion,
+            Self::Peq => ValueSpecView::Peq,
+            Self::Record(fields) => ValueSpecView::Record(fields),
+            Self::List { item, max_items } => ValueSpecView::List { item, max_items },
+        }
+    }
+
+    pub fn validate_descriptor(&self) -> Result<(), CapabilityError> {
+        self.view().validate_descriptor()
+    }
+
+    pub fn validate(&self, value: &Value) -> Result<(), CapabilityError> {
+        self.view().validate(value)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ChoiceValues<'a> {
+    Bundled(&'static [&'static str]),
+    External(&'a [String]),
+}
+
+impl<'a> ChoiceValues<'a> {
+    pub fn items(self) -> impl Iterator<Item = &'a str> + Clone {
+        let (bundled, external) = match self {
+            Self::Bundled(items) => (items, &[][..]),
+            Self::External(items) => (&[][..], items),
+        };
+        bundled
+            .iter()
+            .copied()
+            .chain(external.iter().map(String::as_str))
+    }
+}
+
+/// Borrow a value schema without allocating or extending a manifest's lifetime.
+#[derive(Clone, Copy, Debug)]
+pub enum ValueSpecView<'a> {
+    Bool,
+    Integer {
+        unit: Unit,
+        min: i64,
+        max: i64,
+        step: i64,
+    },
+    Choice(ChoiceValues<'a>),
+    FirmwareVersion,
+    Peq,
+    Record(&'static [(&'static str, ValueSpec)]),
+    List {
+        item: &'static ValueSpec,
+        max_items: u16,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum OwnedValueSpec {
+    Static(ValueSpec),
+    Choice(Vec<String>),
+}
+
+impl OwnedValueSpec {
+    pub fn view(&self) -> ValueSpecView<'_> {
+        match self {
+            Self::Static(spec) => spec.view(),
+            Self::Choice(items) => ValueSpecView::Choice(ChoiceValues::External(items)),
+        }
+    }
+
+    pub fn validate_descriptor(&self) -> Result<(), CapabilityError> {
+        self.view().validate_descriptor()
+    }
+
+    pub fn validate(&self, value: &Value) -> Result<(), CapabilityError> {
+        self.view().validate(value)
+    }
+}
+
+impl From<ValueSpecView<'_>> for OwnedValueSpec {
+    fn from(spec: ValueSpecView<'_>) -> Self {
+        let spec = match spec {
+            ValueSpecView::Bool => ValueSpec::Bool,
+            ValueSpecView::Integer {
+                unit,
+                min,
+                max,
+                step,
+            } => ValueSpec::Integer {
+                unit,
+                min,
+                max,
+                step,
+            },
+            ValueSpecView::Choice(ChoiceValues::Bundled(items)) => ValueSpec::Choice(items),
+            ValueSpecView::Choice(ChoiceValues::External(items)) => {
+                return Self::Choice(items.to_vec());
+            }
+            ValueSpecView::FirmwareVersion => ValueSpec::FirmwareVersion,
+            ValueSpecView::Peq => ValueSpec::Peq,
+            ValueSpecView::Record(fields) => ValueSpec::Record(fields),
+            ValueSpecView::List { item, max_items } => ValueSpec::List { item, max_items },
+        };
+        Self::Static(spec)
+    }
+}
+
+impl ValueSpecView<'_> {
     pub fn validate_descriptor(&self) -> Result<(), CapabilityError> {
         let valid = match self {
             Self::Bool | Self::FirmwareVersion | Self::Peq => true,
             Self::Integer { min, max, step, .. } => min <= max && *step > 0,
-            Self::Choice(items) => {
-                !items.is_empty()
-                    && items
-                        .iter()
-                        .enumerate()
-                        .all(|(i, s)| !s.is_empty() && !items[..i].contains(s))
+            Self::Choice(values) => {
+                let items = values.items();
+                items.clone().next().is_some()
+                    && items.clone().enumerate().all(|(i, item)| {
+                        !item.is_empty() && !items.clone().take(i).any(|other| other == item)
+                    })
             }
             Self::Record(fields) => {
                 for (i, (name, spec)) in fields.iter().enumerate() {
@@ -175,19 +298,20 @@ impl ValueSpec {
             (Self::Integer { min, max, step, .. }, Value::Integer(n)) => {
                 n >= min && n <= max && (i128::from(*n) - i128::from(*min)) % i128::from(*step) == 0
             }
-            (Self::Choice(items), Value::Choice(s)) => items.contains(&s.as_str()),
+            (Self::Choice(items), Value::Choice(s)) => items.items().any(|item| item == s),
             (Self::FirmwareVersion, Value::FirmwareVersion(text)) => {
                 FirmwareVersion::is_valid(text)
             }
             (Self::Peq, Value::Peq(curve)) => curve.validate().is_ok(),
             (Self::List { item, max_items }, Value::List(values)) => {
-                values.len() <= usize::from(*max_items) && values.iter().all(|v| item.accepts(v))
+                values.len() <= usize::from(*max_items)
+                    && values.iter().all(|v| item.view().accepts(v))
             }
             (Self::Record(fields), Value::Record(values)) => {
                 fields.len() == values.len()
                     && fields
                         .iter()
-                        .all(|(k, spec)| values.get(*k).is_some_and(|v| spec.accepts(v)))
+                        .all(|(k, spec)| values.get(*k).is_some_and(|v| spec.view().accepts(v)))
             }
             _ => false,
         }

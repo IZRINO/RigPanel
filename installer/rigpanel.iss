@@ -318,7 +318,9 @@ begin
   Result := False;
   if not IsPlainDirectory(Root) then
     Exit;
-  Result := RemoveLocalFiles(Root + '\grants', ['*.enabled']);
+  Result := RemoveLocalFiles(Root + '\grants', ['*.enabled',
+    '*.external.inspect.grant', '*.external.read.grant',
+    '*.external.adjust.grant', '*.external.onboard.grant', '*.external.control.grant']);
   if not RemoveLocalFiles(Root + '\locks', ['*.lock']) then
     Result := False;
   if not RemoveLocalPresets(Root + '\presets') then

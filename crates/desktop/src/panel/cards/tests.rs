@@ -15,9 +15,14 @@ fn row(category: DeviceCategory, power_source: PowerSource) -> ModelRow {
         plugin_id: "fixture.device".into(),
         short_name: "Fixture".into(),
         inspect_capability: CapabilityId::DeviceFirmwareVersion,
+        inspect_available: true,
+        content_sha256: None,
+        declared_capabilities: Vec::new(),
         installed: true,
         connected: true,
         controls_available: true,
+        adjust_available: true,
+        onboard_available: false,
         control_permissions: ControlPermissions {
             read: true,
             ..Default::default()

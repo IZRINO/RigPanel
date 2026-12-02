@@ -27,6 +27,7 @@ pub fn capability(id: CapabilityId) -> &'static str {
         CapabilityId::AudioEndpointInventory => "播放与麦克风",
         CapabilityId::DeviceFirmwareVersion => "固件版本",
         CapabilityId::AudioDeviceVolume => "设备音量",
+        CapabilityId::AudioDeviceMute => "设备静音",
         CapabilityId::AudioOutputGain => "输出增益",
         CapabilityId::AudioAmplifierMode => "功放模式",
         CapabilityId::AudioDigitalFilter => "数字滤波器",
@@ -41,6 +42,7 @@ pub fn capability(id: CapabilityId) -> &'static str {
 pub fn setting(value: &Setting) -> String {
     match value {
         Setting::DeviceVolume(percent) => format!("{percent}%"),
+        Setting::DeviceMute(muted) => if *muted { "静音" } else { "未静音" }.into(),
         Setting::OutputGain(gain) => match gain {
             OutputGain::Low => "低",
             OutputGain::Medium => "中",

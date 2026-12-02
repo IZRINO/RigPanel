@@ -1,3 +1,5 @@
+use std::{cell::Cell, rc::Rc};
+
 use gpui_kit::{
     component::{
         Selectable, Sizable,
@@ -11,12 +13,14 @@ use gpui_kit::{
 };
 
 use crate::theme::{BODY, CAPTION, Palette, mono_font};
+use rigpanel_platform::CapabilityId;
 
 use super::{BAND_FIELDS, Draft, Field, SettingsPanel};
 
 pub(super) struct SliderField {
     input: Entity<InputState>,
     slider: Entity<SliderState>,
+    adjusting: Rc<Cell<bool>>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -44,14 +48,35 @@ impl SliderField {
                 })
         });
         let linked_input = input.clone();
-        let track_slider = cx.subscribe_in(&slider, window, move |_, _, event, window, cx| {
-            if let SliderEvent::Change(SliderValue::Single(value)) = event {
-                let units = slider_units(field, *value);
-                linked_input.update(cx, |state, cx| {
-                    state.set_value(field.format(units), window, cx);
-                });
-            }
-        });
+        let adjusting = Rc::new(Cell::new(false));
+        let gesture = adjusting.clone();
+        let track_slider =
+            cx.subscribe_in(
+                &slider,
+                window,
+                move |view, _, event, window, cx| match event {
+                    SliderEvent::Change(SliderValue::Single(value)) if view.can_edit_eq() => {
+                        if view.equalizer.follows_device() {
+                            view.cancel_staged_change(CapabilityId::AudioPeq, window, cx);
+                        }
+                        let units = slider_units(field, *value);
+                        if field.parse(&linked_input.read(cx).value()) != Some(units) {
+                            gesture.set(true);
+                            linked_input.update(cx, |state, cx| {
+                                state.set_value(field.format(units), window, cx);
+                            });
+                            cx.notify();
+                        }
+                    }
+                    SliderEvent::Release(_) if gesture.replace(false) => {
+                        if view.equalizer.follows_device() {
+                            view.stage_eq_change(window, cx);
+                        }
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            );
         let linked_slider = slider.clone();
         let track_input = cx.observe_in(input, window, move |_, input, window, cx| {
             if let Some(units) = field.parse(&input.read(cx).value()) {
@@ -65,11 +90,22 @@ impl SliderField {
         Self {
             input: input.clone(),
             slider,
+            adjusting,
             _subscriptions: [track_slider, track_input],
         }
     }
 
-    pub(super) fn render(&self, field: Field, band: Option<usize>, cx: &App) -> impl IntoElement {
+    pub(super) fn is_adjusting(&self) -> bool {
+        self.adjusting.get()
+    }
+
+    pub(super) fn render(
+        &self,
+        field: Field,
+        band: Option<usize>,
+        disabled: bool,
+        cx: &App,
+    ) -> impl IntoElement {
         div()
             .id(("eq-slider-row", field.index()))
             .flex()
@@ -84,14 +120,15 @@ impl SliderField {
             .child(
                 Slider::new(&self.slider)
                     .accessibility_label(format!("{}滑块", field.label(band)))
+                    .disabled(disabled)
                     .flex_1(),
             )
-            .child(
-                div()
-                    .w(px(80.))
-                    .flex_shrink_0()
-                    .child(field.render(band, &self.input, cx)),
-            )
+            .child(div().w(px(80.)).flex_shrink_0().child(field.render(
+                band,
+                &self.input,
+                disabled,
+                cx,
+            )))
     }
 }
 
@@ -143,6 +180,10 @@ impl BandSliders {
             )
         });
         Self { band, sliders }
+    }
+
+    pub(super) fn is_adjusting(&self) -> bool {
+        self.sliders.iter().any(SliderField::is_adjusting)
     }
 
     pub(super) fn overview(
@@ -238,7 +279,7 @@ impl BandSliders {
             ))
     }
 
-    pub(super) fn render(&self, cx: &App) -> impl IntoElement {
+    pub(super) fn render(&self, disabled: bool, cx: &App) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
@@ -252,7 +293,7 @@ impl BandSliders {
                 BAND_FIELDS
                     .into_iter()
                     .zip(&self.sliders)
-                    .map(|(field, slider)| slider.render(field, Some(self.band), cx)),
+                    .map(|(field, slider)| slider.render(field, Some(self.band), disabled, cx)),
             )
     }
 }

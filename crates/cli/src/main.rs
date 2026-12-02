@@ -1,16 +1,21 @@
+mod plugin;
+
 use rigpanel_platform::GrantClass;
 use rigpanel_presentation as text;
-use std::process::ExitCode;
+use std::{ffi::OsString, process::ExitCode};
 
 const HELP: &str = "RigPanel · Windows 11 外设诊断\n\
     scan                列出设备和本地插件（不安装）\n\
     install <插件 ID>    选装已连接设备的随附插件\n\
+    install <插件 ID> --sha256 <内容指纹>  选装已确认指纹的外部插件\n\
     inspect <插件 ID>    运行已选装插件的只读检查\n\
     grant-read <插件 ID> 授权读取设备设置\n\
     settings <插件 ID>   读取当前设备设置\n\
-    remove <插件 ID>     撤销授权，无须连接设备";
+    remove <插件 ID>     撤销授权，无须连接设备\n\
+    plugin check <路径>  离线检查 Luau 插件\n\
+    plugin test <路径> --fixture <JSON 路径>  离线验证插件编解码";
 
-fn run(args: &[String]) -> Result<(), String> {
+fn run(args: &[OsString]) -> Result<(), String> {
     match args {
         [] => println!("{HELP}"),
         [cmd] if cmd == "--help" || cmd == "-h" => println!("{HELP}"),
@@ -32,31 +37,74 @@ fn run(args: &[String]) -> Result<(), String> {
                         "未安装"
                     }
                 );
+                if let Some(hash) = &row.content_sha256 {
+                    let capabilities = row
+                        .declared_capabilities
+                        .iter()
+                        .map(|id| id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    println!(
+                        "  content_sha256: {hash} | 声明能力：{capabilities} | 检查：{}",
+                        if row.inspect_available {
+                            "可用"
+                        } else {
+                            "不可用"
+                        }
+                    );
+                }
             }
         }
-        [cmd, id] if cmd == "install" || cmd == "remove" => {
-            let install = cmd == "install";
-            rigpanel_platform::set_installed(id, install).map_err(text::platform_error)?;
-            println!(
-                "{}",
-                if install {
-                    "插件已安装"
-                } else {
-                    "已撤销插件授权"
-                }
-            );
+        [cmd, id] if cmd == "install" => {
+            let id = id.to_str().ok_or(HELP)?;
+            if !rigpanel_platform::is_bundled_plugin(id) {
+                return Err(
+                    "请从 scan 复制外部插件的内容指纹，使用 install <插件 ID> --sha256 <内容指纹>"
+                        .into(),
+                );
+            }
+            rigpanel_platform::set_installed(id, true).map_err(text::platform_error)?;
+            println!("插件已安装");
+        }
+        [cmd, id, flag, sha] if cmd == "install" && flag == "--sha256" => {
+            let (id, sha) = (id.to_str().ok_or(HELP)?, sha.to_str().ok_or(HELP)?);
+            if rigpanel_platform::is_bundled_plugin(id) {
+                return Err("随附插件使用 install <插件 ID>".into());
+            }
+            let target = rigpanel_plugin_host::ExternalTarget::new(id, sha)
+                .map_err(|_| "请检查插件 ID 和指纹，指纹须为 64 位小写十六进制")?;
+            rigpanel_platform::set_installed_version(
+                target.plugin_id(),
+                true,
+                Some(target.expected_sha256()),
+            )
+            .map_err(|error| match error {
+                rigpanel_platform::PlatformError::Worker(
+                    rigpanel_platform::CapabilityError::PermissionDenied,
+                ) => "插件指纹不匹配，请重新扫描并核对内容",
+                _ => text::platform_error(error),
+            })?;
+            println!("插件已安装");
+        }
+        [cmd, id] if cmd == "remove" => {
+            let id = id.to_str().ok_or(HELP)?;
+            rigpanel_platform::set_installed(id, false).map_err(text::platform_error)?;
+            println!("已撤销插件授权");
         }
         [cmd, id] if cmd == "inspect" => {
+            let id = id.to_str().ok_or(HELP)?;
             let result =
                 rigpanel_platform::inspect(id).and_then(|report| text::inspection(&report));
             println!("{}", result.map_err(text::error)?);
         }
         [cmd, id] if cmd == "grant-read" => {
+            let id = id.to_str().ok_or(HELP)?;
             rigpanel_platform::set_control_permission(id, GrantClass::Inspect, true)
                 .map_err(text::error)?;
             println!("已授权读取设备设置");
         }
         [cmd, id] if cmd == "settings" => {
+            let id = id.to_str().ok_or(HELP)?;
             let controls = rigpanel_platform::controls(id).map_err(text::error)?;
             let mut incomplete = false;
             for (id, reading) in controls.readings {
@@ -73,16 +121,17 @@ fn run(args: &[String]) -> Result<(), String> {
                 return Err("部分设备设置未能读取".into());
             }
         }
+        [cmd, args @ ..] if cmd == "plugin" => plugin::run(args)?,
         _ => return Err(HELP.into()),
     }
     Ok(())
 }
 
 fn main() -> ExitCode {
-    if let Some(status) = rigpanel_platform::worker_entry() {
+    if let Some(status) = rigpanel_platform::worker_entry_with_offline(plugin::worker) {
         return status;
     }
-    match run(&std::env::args().skip(1).collect::<Vec<_>>()) {
+    match run(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("{err}");

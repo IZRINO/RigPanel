@@ -1,4 +1,5 @@
-//! Supervises first-party device-control operations. This crate never opens an audio stream.
+//! Supervises bounded control-plane operations. This crate never opens a device.
+use rigpanel_plugin_api::valid_plugin_id;
 use std::{
     fmt, io,
     io::{Read, Write},
@@ -10,18 +11,79 @@ use std::{
 mod windows;
 
 const WORKER_ARG: &str = "--rigpanel-worker";
-/// Maximum number of UTF-8 bytes in a control request.
-pub const MAX_REQUEST_BYTES: usize = 4096;
+/// Maximum body size of any RGP1 or RGP2 request, including external routing fields.
+pub const MAX_REQUEST_BYTES: usize = 32 * 1024;
 /// Maximum number of UTF-8 bytes in any worker reply.
-pub const MAX_REPLY_BYTES: usize = 4096;
+pub const MAX_REPLY_BYTES: usize = 32 * 1024;
+/// Separate offline-only upload budget. It can never dispatch device operations.
+pub const MAX_OFFLINE_REQUEST_BYTES: usize = 5 * 1024 * 1024;
 const REQUEST_PREFIX: usize = 6;
-const CONTROL_HEADER: usize = REQUEST_PREFIX + 2;
+const SHA256_HEX_BYTES: usize = 64;
 #[cfg(windows)]
 const HEADER: usize = REQUEST_PREFIX + 3;
 
 /// Stable non-zero slot in the embedding platform's first-party catalogue.
 /// This is not a program name, filesystem path, or permission to load code.
 pub type BuiltinPlugin = std::num::NonZeroU8;
+
+/// External routing accepts a validated logical ID and content fingerprint only.
+#[derive(Clone, Copy, Debug)]
+pub struct ExternalTarget<'a> {
+    plugin_id: &'a str,
+    expected_sha256: &'a str,
+}
+
+impl<'a> ExternalTarget<'a> {
+    pub fn new(plugin_id: &'a str, expected_sha256: &'a str) -> Result<Self, HostError> {
+        if !valid_plugin_id(plugin_id)
+            || expected_sha256.len() != SHA256_HEX_BYTES
+            || !expected_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(HostError::InvalidResponse);
+        }
+        Ok(Self {
+            plugin_id,
+            expected_sha256,
+        })
+    }
+
+    pub fn plugin_id(self) -> &'a str {
+        self.plugin_id
+    }
+
+    pub fn expected_sha256(self) -> &'a str {
+        self.expected_sha256
+    }
+
+    fn encode(self, text: &str) -> Result<Vec<u8>, HostError> {
+        let routing_bytes = 1 + self.plugin_id.len() + SHA256_HEX_BYTES;
+        if text.len() > MAX_REQUEST_BYTES - routing_bytes {
+            return Err(HostError::RequestTooLarge);
+        }
+        let mut bytes = Vec::with_capacity(routing_bytes + text.len());
+        bytes.push(self.plugin_id.len() as u8);
+        bytes.extend_from_slice(self.plugin_id.as_bytes());
+        bytes.extend_from_slice(self.expected_sha256.as_bytes());
+        bytes.extend_from_slice(text.as_bytes());
+        Ok(bytes)
+    }
+
+    fn decode(bytes: &'a [u8]) -> Option<(Self, &'a str)> {
+        let (&id_bytes, bytes) = bytes.split_first()?;
+        let (id, rest) = bytes.split_at_checked(usize::from(id_bytes))?;
+        let (sha256, text) = rest.split_at_checked(SHA256_HEX_BYTES)?;
+        Some((
+            Self::new(
+                std::str::from_utf8(id).ok()?,
+                std::str::from_utf8(sha256).ok()?,
+            )
+            .ok()?,
+            std::str::from_utf8(text).ok()?,
+        ))
+    }
+}
 
 #[derive(Debug)]
 pub enum HostError {
@@ -73,6 +135,9 @@ enum Operation {
     Health(BuiltinPlugin),
     Inspect(BuiltinPlugin),
     Control(BuiltinPlugin),
+    InspectExternal,
+    ControlExternal,
+    Offline,
 }
 
 impl Operation {
@@ -82,6 +147,9 @@ impl Operation {
             Self::Health(slot) => [b'1', 2, slot.get()],
             Self::Inspect(slot) => [b'1', 3, slot.get()],
             Self::Control(slot) => [b'2', 4, slot.get()],
+            Self::InspectExternal => [b'1', 5, 0],
+            Self::ControlExternal => [b'2', 6, 0],
+            Self::Offline => [b'0', 7, 0],
         };
         [b'R', b'G', b'P', version, op, target]
     }
@@ -92,39 +160,45 @@ impl Operation {
             [b'R', b'G', b'P', b'1', 2, slot] => BuiltinPlugin::new(slot).map(Self::Health),
             [b'R', b'G', b'P', b'1', 3, slot] => BuiltinPlugin::new(slot).map(Self::Inspect),
             [b'R', b'G', b'P', b'2', 4, slot] => BuiltinPlugin::new(slot).map(Self::Control),
+            [b'R', b'G', b'P', b'1', 5, 0] => Some(Self::InspectExternal),
+            [b'R', b'G', b'P', b'2', 6, 0] => Some(Self::ControlExternal),
+            [b'R', b'G', b'P', b'0', 7, 0] => Some(Self::Offline),
             _ => None,
         }
     }
 
-    #[cfg(windows)]
-    fn request(self, body: &str) -> Vec<u8> {
-        let mut frame = Vec::with_capacity(if matches!(self, Self::Control(_)) {
-            CONTROL_HEADER + body.len()
-        } else {
-            REQUEST_PREFIX
-        });
-        frame.extend_from_slice(&self.prefix());
-        if matches!(self, Self::Control(_)) {
-            frame.extend_from_slice(&(body.len() as u16).to_le_bytes());
-            frame.extend_from_slice(body.as_bytes());
+    fn length_bytes(self) -> usize {
+        match self {
+            Self::Control(_) | Self::InspectExternal | Self::ControlExternal => 2,
+            Self::Offline => 4,
+            _ => 0,
         }
+    }
+
+    #[cfg(windows)]
+    fn request(self, body: &[u8]) -> Vec<u8> {
+        let length = self.length_bytes();
+        let mut frame = Vec::with_capacity(REQUEST_PREFIX + length + body.len());
+        frame.extend_from_slice(&self.prefix());
+        frame.extend_from_slice(&(body.len() as u32).to_le_bytes()[..length]);
+        frame.extend_from_slice(body);
         frame
     }
 }
 
 /// Synchronous IPC handshake only; it does not confirm hardware presence.
 pub fn health_check(plugin: BuiltinPlugin, timeout: Duration) -> Result<(), HostError> {
-    exchange(Operation::Health(plugin), "", timeout).map(drop)
+    exchange(Operation::Health(plugin), &[], timeout).map(drop)
 }
 
 /// Runs platform discovery, without activating a device plugin. Call off the UI thread.
 pub fn discover(timeout: Duration) -> Result<String, HostError> {
-    exchange(Operation::Discover, "", timeout)
+    exchange(Operation::Discover, &[], timeout)
 }
 
 /// Runs a built-in plugin's read-only inspection. Call off the UI thread.
 pub fn inspect(plugin: BuiltinPlugin, timeout: Duration) -> Result<String, HostError> {
-    exchange(Operation::Inspect(plugin), "", timeout)
+    exchange(Operation::Inspect(plugin), &[], timeout)
 }
 
 /// Runs one control operation on an explicitly registered built-in plugin.
@@ -133,10 +207,33 @@ pub fn control(plugin: BuiltinPlugin, body: &str, timeout: Duration) -> Result<S
     if body.len() > MAX_REQUEST_BYTES {
         return Err(HostError::RequestTooLarge);
     }
-    exchange(Operation::Control(plugin), body, timeout)
+    exchange(Operation::Control(plugin), body.as_bytes(), timeout)
 }
 
-fn exchange(op: Operation, body: &str, timeout: Duration) -> Result<String, HostError> {
+pub fn inspect_external(
+    target: ExternalTarget<'_>,
+    timeout: Duration,
+) -> Result<String, HostError> {
+    exchange(Operation::InspectExternal, &target.encode("")?, timeout)
+}
+
+pub fn control_external(
+    target: ExternalTarget<'_>,
+    body: &str,
+    timeout: Duration,
+) -> Result<String, HostError> {
+    exchange(Operation::ControlExternal, &target.encode(body)?, timeout)
+}
+
+/// Upload only inert package/fixture bytes to a CLI worker that opted into this route.
+pub fn offline(body: &[u8], timeout: Duration) -> Result<String, HostError> {
+    if body.len() > MAX_OFFLINE_REQUEST_BYTES {
+        return Err(HostError::RequestTooLarge);
+    }
+    exchange(Operation::Offline, body, timeout)
+}
+
+fn exchange(op: Operation, body: &[u8], timeout: Duration) -> Result<String, HostError> {
     #[cfg(windows)]
     {
         let frame = windows::run(op, &op.request(body), timeout)?;
@@ -185,26 +282,30 @@ fn reply_length(operation: Operation, frame: &[u8]) -> Result<Option<usize>, Hos
 }
 
 // Reject trailing bytes before dispatch and only allocate a bounded body.
-fn read_request(reader: &mut impl Read, allow_control: bool) -> Option<(Operation, String)> {
+fn read_request(
+    reader: &mut impl Read,
+    accepts: impl FnOnce(Operation) -> bool,
+) -> Option<(Operation, Vec<u8>)> {
     let mut prefix = [0; REQUEST_PREFIX];
     reader.read_exact(&mut prefix).ok()?;
     let operation = Operation::parse(&prefix)?;
-    let body = if matches!(operation, Operation::Control(_)) {
-        if !allow_control {
-            return None;
-        }
-        let mut size = [0; CONTROL_HEADER - REQUEST_PREFIX];
-        reader.read_exact(&mut size).ok()?;
-        let size = u16::from_le_bytes(size) as usize;
-        if size > MAX_REQUEST_BYTES {
-            return None;
-        }
-        let mut bytes = vec![0; size];
-        reader.read_exact(&mut bytes).ok()?;
-        String::from_utf8(bytes).ok()?
-    } else {
-        String::new()
+    if !accepts(operation) {
+        return None;
+    }
+    let mut size = [0; 4];
+    reader
+        .read_exact(&mut size[..operation.length_bytes()])
+        .ok()?;
+    let size = u32::from_le_bytes(size) as usize;
+    let limit = match operation {
+        Operation::Offline => MAX_OFFLINE_REQUEST_BYTES,
+        _ => MAX_REQUEST_BYTES,
     };
+    if size > limit {
+        return None;
+    }
+    let mut body = vec![0; size];
+    reader.read_exact(&mut body).ok()?;
     if reader.read(&mut [0]).ok()? != 0 {
         return None;
     }
@@ -226,6 +327,9 @@ pub fn worker_entry_with(
         discover,
         inspect,
         None::<fn(BuiltinPlugin, &str) -> Result<String, String>>,
+        None::<fn(ExternalTarget<'_>) -> Result<String, String>>,
+        None::<fn(ExternalTarget<'_>, &str) -> Result<String, String>>,
+        None::<fn(&[u8]) -> Result<String, HostError>>,
     )
 }
 
@@ -236,13 +340,55 @@ pub fn worker_entry_with_control(
     inspect: impl FnOnce(BuiltinPlugin) -> Result<String, String>,
     control: impl FnOnce(BuiltinPlugin, &str) -> Result<String, String>,
 ) -> Option<ExitCode> {
-    worker_entry_inner(discover, inspect, Some(control))
+    worker_entry_inner(
+        discover,
+        inspect,
+        Some(control),
+        None::<fn(ExternalTarget<'_>) -> Result<String, String>>,
+        None::<fn(ExternalTarget<'_>, &str) -> Result<String, String>>,
+        None::<fn(&[u8]) -> Result<String, HostError>>,
+    )
+}
+
+/// Opt in to external routing in a single-worker Windows Job. The embedding
+/// platform must revalidate the fingerprint, grants and binding evidence
+/// before allowing hardware access.
+pub fn worker_entry_with_routes(
+    discover: impl FnOnce() -> Result<String, String>,
+    inspect: impl FnOnce(BuiltinPlugin) -> Result<String, String>,
+    control: impl FnOnce(BuiltinPlugin, &str) -> Result<String, String>,
+    inspect_external: impl FnOnce(ExternalTarget<'_>) -> Result<String, String>,
+    control_external: impl FnOnce(ExternalTarget<'_>, &str) -> Result<String, String>,
+    offline: Option<impl FnOnce(&[u8]) -> Result<String, HostError>>,
+) -> Option<ExitCode> {
+    worker_entry_inner(
+        discover,
+        inspect,
+        Some(control),
+        Some(inspect_external),
+        Some(control_external),
+        offline,
+    )
+}
+
+fn has_worker_job() -> bool {
+    #[cfg(windows)]
+    {
+        windows::has_worker_job()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 fn worker_entry_inner(
     discover: impl FnOnce() -> Result<String, String>,
     inspect: impl FnOnce(BuiltinPlugin) -> Result<String, String>,
     control: Option<impl FnOnce(BuiltinPlugin, &str) -> Result<String, String>>,
+    inspect_external: Option<impl FnOnce(ExternalTarget<'_>) -> Result<String, String>>,
+    control_external: Option<impl FnOnce(ExternalTarget<'_>, &str) -> Result<String, String>>,
+    offline: Option<impl FnOnce(&[u8]) -> Result<String, HostError>>,
 ) -> Option<ExitCode> {
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() != Some(std::ffi::OsStr::new(WORKER_ARG)) {
@@ -252,12 +398,31 @@ fn worker_entry_inner(
         return Some(ExitCode::FAILURE);
     }
     let handle = || -> Option<()> {
-        let (operation, body) = read_request(&mut io::stdin().lock(), control.is_some())?;
+        let (operation, body) =
+            read_request(&mut io::stdin().lock(), |operation| match operation {
+                Operation::Control(_) => control.is_some(),
+                Operation::InspectExternal => inspect_external.is_some() && has_worker_job(),
+                Operation::ControlExternal => control_external.is_some() && has_worker_job(),
+                Operation::Offline => offline.is_some() && has_worker_job(),
+                _ => true,
+            })?;
         let result = match operation {
             Operation::Discover => discover(),
             Operation::Health(_) => Ok(String::new()),
             Operation::Inspect(plugin) => inspect(plugin),
-            Operation::Control(plugin) => control?(plugin, &body),
+            Operation::Control(plugin) => control?(plugin, std::str::from_utf8(&body).ok()?),
+            Operation::InspectExternal => {
+                let (target, text) = ExternalTarget::decode(&body)?;
+                if !text.is_empty() {
+                    return None;
+                }
+                inspect_external?(target)
+            }
+            Operation::ControlExternal => {
+                let (target, text) = ExternalTarget::decode(&body)?;
+                control_external?(target, text)
+            }
+            Operation::Offline => offline?(&body).map_err(|_| String::new()),
         };
         let (code, text) = match &result {
             Ok(text) if text.len() <= MAX_REPLY_BYTES => (0, text.as_bytes()),

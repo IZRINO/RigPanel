@@ -6,64 +6,24 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::Instant;
 
-const CONTROL_VERSION: u16 = 2;
-const DEVICE_BUDGET: Duration = Duration::from_millis(3400);
-
-type OpenDevice = fn(Option<[u64; 8]>, Duration) -> Result<Box<dyn DeviceControl>, CapabilityError>;
-type CheckEqBand = fn(&EqBand, u32) -> Result<(), CapabilityError>;
-
-struct Profile {
-    slot: u8,
-    plugin_id: &'static str,
-    scopes: &'static [(CapabilityId, GrantClass)],
-    eq_sample_rate_hz: u32,
-    check_eq_band: CheckEqBand,
-    open: OpenDevice,
-}
-
-const PUREAURAL: Profile = Profile {
-    slot: 2,
-    plugin_id: "nicehck.pureaural",
-    scopes: &[
-        (CapabilityId::AudioDeviceVolume, GrantClass::Adjust),
-        (CapabilityId::AudioOutputGain, GrantClass::Adjust),
-        (CapabilityId::AudioAmplifierMode, GrantClass::Adjust),
-        (CapabilityId::AudioDigitalFilter, GrantClass::Adjust),
-        (CapabilityId::AudioMicGain, GrantClass::Adjust),
-        (CapabilityId::AudioChannelBalance, GrantClass::Adjust),
-        (CapabilityId::AudioPeq, GrantClass::Onboard),
-    ],
-    eq_sample_rate_hz: rigpanel_nicehck_pureaural::EQ_SAMPLE_RATE_HZ,
-    check_eq_band: |band, rate| band.peaking_biquad_q2_30(rate).map(|_| ()),
-    open: |target, timeout| {
-        Ok(Box::new(rigpanel_nicehck_pureaural::open_control(
-            target, timeout,
-        )?))
-    },
-};
-
-fn profile((slot, plugin): &CatalogEntry) -> Option<&'static Profile> {
-    (*slot == BuiltinPlugin::new(PUREAURAL.slot).unwrap()
-        && plugin.manifest.plugin_id == PUREAURAL.plugin_id)
-        .then_some(&PUREAURAL)
-}
-
-pub(super) fn eq_sample_rate(entry: &CatalogEntry) -> Option<u32> {
-    profile(entry).map(|p| p.eq_sample_rate_hz)
-}
+pub(super) use rigpanel_plugin_luau::DEVICE_BUDGET;
 
 /// Checks the bundled model's PEQ encoding policy without touching the
 /// device, grants or local storage. The worker checks again before writing.
 pub fn check_eq_band_encoding(id: &str, band: &EqBand) -> Result<(), CapabilityError> {
     let (_, entry) = lookup(id).map_err(|_| CapabilityError::UnsupportedCapability)?;
-    let profile = profile(entry).ok_or(CapabilityError::UnsupportedCapability)?;
-    (profile.check_eq_band)(band, profile.eq_sample_rate_hz)
+    let rate = Entry::Bundled(entry)
+        .eq_sample_rate()
+        .ok_or(CapabilityError::UnsupportedCapability)?;
+    band.peaking_biquad_q2_30(rate).map(|_| ())
 }
 
 #[derive(Clone)]
 pub struct SessionBinding {
-    plugin_id: &'static str,
+    plugin_id: String,
+    content_sha256: Option<String>,
     target: [u64; 8],
     contexts: Vec<(CapabilityId, u64)>,
     active: Arc<AtomicBool>,
@@ -89,7 +49,8 @@ impl SessionBinding {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ControlPermissions {
     pub read: bool,
     pub adjust: bool,
@@ -97,6 +58,11 @@ pub struct ControlPermissions {
 }
 
 impl ControlPermissions {
+    /// Do these grants cover every settings operation this device exposes?
+    pub fn covers(self, adjust: bool, onboard: bool) -> bool {
+        self.read && (!adjust || self.adjust) && (!onboard || self.onboard)
+    }
+
     fn permits(self, scope: GrantClass) -> bool {
         match scope {
             GrantClass::Inspect => self.read,
@@ -105,6 +71,16 @@ impl ControlPermissions {
             GrantClass::SampleMic => false,
         }
     }
+
+    fn set(&mut self, class: GrantClass, allow: bool) -> Result<(), CapabilityError> {
+        match class {
+            GrantClass::Inspect => self.read = allow,
+            GrantClass::Adjust => self.adjust = allow,
+            GrantClass::Onboard => self.onboard = allow,
+            GrantClass::SampleMic => return Err(CapabilityError::UnsupportedOperation),
+        }
+        Ok(())
+    }
 }
 
 pub struct Controls {
@@ -112,9 +88,9 @@ pub struct Controls {
     pub readings: Vec<(CapabilityId, Result<Setting, CapabilityError>)>,
     pub firmware: Option<FirmwareVersion>,
     pub permissions: ControlPermissions,
-    pub descriptors: Vec<&'static CapabilityDescriptor>,
+    pub descriptors: Vec<OwnedCapabilityDescriptor>,
     pub writable: Vec<CapabilityId>,
-    pub eq_sample_rate_hz: u32,
+    pub eq_sample_rate_hz: Option<u32>,
 }
 
 #[cfg(feature = "test-fixtures")]
@@ -131,23 +107,26 @@ impl Controls {
             .map(|value| (value.capability(), Ok(value)))
             .collect::<Vec<_>>();
         let writable = readings.iter().map(|(id, _)| *id).collect();
-        let entry = CATALOG
-            .iter()
-            .find(|entry| profile(entry).is_some())
-            .expect("bundled settings fixture has a schema");
+        let entry = Entry::Bundled(
+            CATALOG
+                .iter()
+                .find(|entry| entry.1.controls.is_some())
+                .expect("bundled settings fixture has a schema"),
+        );
         let descriptors = readings
             .iter()
             .map(|(id, _)| {
                 entry
-                    .1
-                    .manifest
+                    .manifest()
                     .descriptor(*id)
                     .expect("fixture capability")
+                    .into()
             })
             .collect();
         Self {
             binding: SessionBinding {
-                plugin_id: "",
+                plugin_id: String::new(),
+                content_sha256: None,
                 target: [0; 8],
                 contexts: Vec::new(),
                 active: Arc::new(AtomicBool::new(false)),
@@ -157,7 +136,7 @@ impl Controls {
             permissions,
             descriptors,
             writable,
-            eq_sample_rate_hz: eq_sample_rate(entry).expect("bundled fixture has an EQ rate"),
+            eq_sample_rate_hz: entry.eq_sample_rate(),
         }
     }
 }
@@ -243,10 +222,21 @@ fn permission_path(
     plugin: &BundledPlugin,
     class: GrantClass,
 ) -> Result<PathBuf, CapabilityError> {
-    let suffix = scope_suffix(class)?;
+    bundled_permission_path(root, plugin, scope_suffix(class)?)
+}
+
+fn bundled_permission_path(
+    root: &Path,
+    plugin: &BundledPlugin,
+    suffix: &str,
+) -> Result<PathBuf, CapabilityError> {
+    let version = plugin
+        .controls
+        .ok_or(CapabilityError::UnsupportedCapability)?
+        .grant_version;
     Ok(root.join(format!(
-        "{}.controls.v{CONTROL_VERSION}.{suffix}.enabled",
-        plugin.manifest.plugin_id
+        "{}.controls.v{version}.{suffix}.enabled",
+        plugin.manifest.plugin_id,
     )))
 }
 
@@ -261,31 +251,123 @@ fn is_permitted(
 const CONTROL_CLASSES: [GrantClass; 3] =
     [GrantClass::Inspect, GrantClass::Adjust, GrantClass::Onboard];
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CombinedGrant {
+    version: u8,
+    plugin_id: String,
+    grant_version: u16,
+    content_sha256: Option<String>,
+    permissions: ControlPermissions,
+}
+
+impl CombinedGrant {
+    const VERSION: u8 = 1;
+    const MAX_BYTES: usize = 512;
+
+    fn path(root: &Path, entry: Entry<'_>) -> Result<PathBuf, CapabilityError> {
+        match entry {
+            Entry::Bundled((_, plugin)) => bundled_permission_path(root, plugin, "all"),
+            Entry::External(package) => {
+                external::combined_path(root, &package.manifest().plugin_id)
+                    .map_err(|_| CapabilityError::GrantUnavailable)
+            }
+        }
+    }
+
+    fn grant_version(entry: Entry<'_>) -> Result<u16, CapabilityError> {
+        match entry {
+            Entry::Bundled((_, plugin)) => plugin
+                .controls
+                .map(|control| control.grant_version)
+                .ok_or(CapabilityError::UnsupportedCapability),
+            Entry::External(package) => Ok(package.manifest().grant_version),
+        }
+    }
+
+    fn read(root: &Path, entry: Entry<'_>) -> Result<Option<ControlPermissions>, CapabilityError> {
+        let path = Self::path(root, entry)?;
+        let grant = match read_small_grant(&path, Self::MAX_BYTES) {
+            Ok(None) => return Ok(None),
+            Ok(Some(bytes)) => serde_json::from_slice::<Self>(&bytes).ok(),
+            Err(_) => None,
+        };
+        let grant_version = Self::grant_version(entry)?;
+        // An existing but invalid record must not re-enable legacy grants.
+        let permissions = grant
+            .filter(|grant| {
+                grant.version == Self::VERSION
+                    && grant.plugin_id == entry.manifest().plugin_id()
+                    && grant.grant_version == grant_version
+                    && grant.content_sha256.as_deref() == entry.fingerprint()
+            })
+            .map_or_else(ControlPermissions::default, |grant| grant.permissions);
+        Ok(Some(permissions))
+    }
+
+    fn save(
+        root: &Path,
+        entry: Entry<'_>,
+        permissions: ControlPermissions,
+    ) -> Result<(), CapabilityError> {
+        let grant = Self {
+            version: Self::VERSION,
+            plugin_id: entry.manifest().plugin_id().into(),
+            grant_version: Self::grant_version(entry)?,
+            content_sha256: entry.fingerprint().map(str::to_owned),
+            permissions,
+        };
+        let contents = serde_json::to_vec(&grant).map_err(|_| CapabilityError::GrantUnavailable)?;
+        persist_small_grant(root, Self::path(root, entry)?, &contents)
+            .map_err(|_| CapabilityError::GrantUnavailable)
+    }
+
+    fn remove(root: &Path, entry: Entry<'_>) -> Result<(), CapabilityError> {
+        remove_permission(Self::path(root, entry)?)
+    }
+}
+
 pub(super) fn permissions(
     root: &Path,
-    entry: &CatalogEntry,
+    entry: Entry<'_>,
     installed: bool,
 ) -> Result<(bool, ControlPermissions), CapabilityError> {
-    let supported = profile(entry).is_some();
+    let supported = entry.controls_available();
     if !supported || !installed {
         return Ok((supported, ControlPermissions::default()));
     }
-    let plugin = &entry.1;
+    if let Some(mut combined) = CombinedGrant::read(root, entry)? {
+        combined.adjust &= supports_scope(entry, GrantClass::Adjust);
+        combined.onboard &= supports_scope(entry, GrantClass::Onboard);
+        return Ok((supported, combined));
+    }
+    let permits = |class| match entry {
+        Entry::Bundled((_, plugin)) => is_permitted(root, plugin, class),
+        Entry::External(package) => Ok(supports_scope(entry, class)
+            && external::is_permitted(root, package, scope_suffix(class)?)),
+    };
     Ok((
         supported,
         ControlPermissions {
-            read: is_permitted(root, plugin, GrantClass::Inspect)?,
-            adjust: is_permitted(root, plugin, GrantClass::Adjust)?,
-            onboard: is_permitted(root, plugin, GrantClass::Onboard)?,
+            read: permits(GrantClass::Inspect)?,
+            adjust: permits(GrantClass::Adjust)?,
+            onboard: permits(GrantClass::Onboard)?,
         },
     ))
 }
 
-pub(super) fn lock(
-    root: &Path,
-    entry: &CatalogEntry,
-    from_worker: bool,
-) -> Result<File, CapabilityError> {
+pub(super) fn supports_scope(entry: Entry<'_>, class: GrantClass) -> bool {
+    entry.controls_available()
+        && match class {
+            GrantClass::Inspect => true,
+            GrantClass::Adjust | GrantClass::Onboard => entry
+                .setting_ids()
+                .any(|id| write_scope(entry, id) == Ok(class)),
+            GrantClass::SampleMic => false,
+        }
+}
+
+fn lock_named(root: &Path, name: &str, from_worker: bool) -> Result<File, CapabilityError> {
     let directory = root
         .parent()
         .ok_or(CapabilityError::GrantUnavailable)?
@@ -297,7 +379,7 @@ pub(super) fn lock(
         .write(true)
         .create(true)
         .truncate(false)
-        .open(directory.join(format!("{}.{}.lock", entry.1.manifest.plugin_id, domain)))
+        .open(directory.join(format!("{name}.{domain}.lock")))
         .map_err(|_| CapabilityError::GrantUnavailable)?;
     file.try_lock().map_err(|error| match error {
         TryLockError::WouldBlock => CapabilityError::Busy,
@@ -306,39 +388,119 @@ pub(super) fn lock(
     Ok(file)
 }
 
+pub(super) fn lock_external_grants(
+    root: &Path,
+    id: &str,
+    from_worker: bool,
+) -> Result<File, CapabilityError> {
+    if !rigpanel_plugin_api::valid_plugin_id(id) {
+        return Err(CapabilityError::PermissionDenied);
+    }
+    lock_named(root, &format!("{id}.external-grant"), from_worker)
+}
+
+pub(super) fn lock(
+    root: &Path,
+    entry: Entry<'_>,
+    from_worker: bool,
+) -> Result<(File, Option<File>), CapabilityError> {
+    let id = entry.manifest().plugin_id();
+    let usb = entry.manifest().usb();
+    let grant_lock = match entry {
+        Entry::External(_) => Some(lock_external_grants(root, id, from_worker)?),
+        Entry::Bundled(_) => None,
+    };
+    // All adapters for this USB model share the same physical-operation lock.
+    // Use the bundled lock name when one already exists for that model.
+    let device = match entry {
+        Entry::Bundled(_) => lock_named(root, id, from_worker)?,
+        Entry::External(_) => {
+            if let Some((_, plugin)) = CATALOG.iter().find(|(_, p)| p.manifest.matches.usb == usb) {
+                lock_named(root, plugin.manifest.plugin_id, from_worker)?
+            } else {
+                lock_named(
+                    root,
+                    &format!("usb-{:04x}-{:04x}", usb.vid, usb.pid),
+                    from_worker,
+                )?
+            }
+        }
+    };
+    Ok((device, grant_lock))
+}
+
 pub(super) fn lock_if_controlled(
     root: &Path,
-    entry: &CatalogEntry,
+    entry: Entry<'_>,
     from_worker: bool,
-) -> Result<Option<File>, CapabilityError> {
-    profile(entry)
-        .map(|_| lock(root, entry, from_worker))
+) -> Result<Option<(File, Option<File>)>, CapabilityError> {
+    entry
+        .controls_available()
+        .then(|| lock(root, entry, from_worker))
         .transpose()
 }
 
-pub(super) fn revoke_all(root: &Path, entry: &CatalogEntry) -> Result<(), PlatformError> {
-    if profile(entry).is_some() {
-        for class in CONTROL_CLASSES {
-            let path =
-                permission_path(root, &entry.1, class).map_err(|_| PlatformError::RemoveGrant)?;
-            match fs::remove_file(path) {
-                Ok(()) => (),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => (),
-                Err(_) => return Err(PlatformError::RemoveGrant),
-            }
+pub(super) fn revoke_all(root: &Path, entry: Entry<'_>) -> Result<(), PlatformError> {
+    match entry {
+        Entry::Bundled((_, plugin)) if plugin.controls.is_none() => Ok(()),
+        Entry::Bundled(_) => {
+            revoke_legacy(root, entry).map_err(|_| PlatformError::RemoveGrant)?;
+            CombinedGrant::remove(root, entry).map_err(|_| PlatformError::RemoveGrant)
         }
+        Entry::External(package) => external::revoke_control(root, &package.manifest().plugin_id),
     }
-    Ok(())
 }
 
-fn find(id: &str) -> Result<(&'static CatalogEntry, &'static Profile), CapabilityError> {
-    let (_, entry) = lookup(id).map_err(|_| CapabilityError::UnsupportedCapability)?;
-    let profile = profile(entry).ok_or(CapabilityError::UnsupportedCapability)?;
-    Ok((entry, profile))
+fn remove_permission(path: PathBuf) -> Result<(), CapabilityError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(CapabilityError::GrantUnavailable),
+    }
+}
+
+fn revoke_legacy(root: &Path, entry: Entry<'_>) -> Result<(), CapabilityError> {
+    match entry {
+        Entry::Bundled((_, plugin)) => {
+            let mut result = Ok(());
+            for class in CONTROL_CLASSES {
+                if let Err(error) = remove_permission(permission_path(root, plugin, class)?) {
+                    result = Err(error);
+                }
+            }
+            result
+        }
+        Entry::External(package) => {
+            external::revoke_legacy_control(root, &package.manifest().plugin_id)
+                .map_err(|_| CapabilityError::GrantUnavailable)
+        }
+    }
 }
 
 fn root() -> Result<PathBuf, CapabilityError> {
     grant_root().map_err(|_| CapabilityError::GrantUnavailable)
+}
+
+pub(super) fn control_entry<'a>(
+    root: &Path,
+    registry: &'a Registry,
+    id: &str,
+    expected: Option<&str>,
+) -> Result<Entry<'a>, CapabilityError> {
+    let Some(entry) = registry.find(id) else {
+        return Err(
+            if expected.is_some() || external::has_grant_record(root, id) {
+                CapabilityError::PermissionDenied
+            } else {
+                CapabilityError::UnsupportedCapability
+            },
+        );
+    };
+    let entry = entry.expected(expected)?;
+    if matches!(entry, Entry::Bundled(_)) && !entry.controls_available() {
+        return Err(CapabilityError::UnsupportedCapability);
+    }
+    Ok(entry)
 }
 
 pub fn set_control_permission(
@@ -346,21 +508,58 @@ pub fn set_control_permission(
     class: GrantClass,
     allow: bool,
 ) -> Result<(), CapabilityError> {
-    let (entry, _) = find(id)?;
+    set_control_permission_version(id, None, class, allow)
+}
+
+pub fn set_control_permission_version(
+    id: &str,
+    expected: Option<&str>,
+    class: GrantClass,
+    allow: bool,
+) -> Result<(), CapabilityError> {
     let root = root()?;
-    let _lock = lock(&root, entry, false)?;
-    let _worker_lock = lock(&root, entry, true)?;
-    let plugin = &entry.1;
-    let path = permission_path(&root, plugin, class)?;
-    if !allow {
-        return match fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(_) => Err(CapabilityError::GrantUnavailable),
-        };
+    let registry = Registry::for_id(&plugin_dir(&root), id);
+    let entry = control_entry(&root, &registry, id, expected)?;
+    if !entry.controls_available() {
+        return Err(CapabilityError::UnsupportedCapability);
     }
-    require_installed(&root, plugin)?;
-    if is_permitted(&root, plugin, class)? {
+    set_permission(&root, entry, class, allow)
+}
+
+fn set_permission(
+    root: &Path,
+    entry: Entry<'_>,
+    class: GrantClass,
+    allow: bool,
+) -> Result<(), CapabilityError> {
+    let suffix = scope_suffix(class)?;
+    let _host = lock_permissions(root, entry, false)?;
+    let _worker = lock_permissions(root, entry, true)?;
+    if allow {
+        require_installed(root, entry)?;
+    }
+    if let Some(mut combined) = CombinedGrant::read(root, entry)? {
+        if allow && !supports_scope(entry, class) {
+            return Err(CapabilityError::UnsupportedOperation);
+        }
+        combined.set(class, allow)?;
+        return CombinedGrant::save(root, entry, combined);
+    }
+    if let Entry::External(package) = entry {
+        if allow && !supports_scope(entry, class) {
+            return Err(CapabilityError::UnsupportedOperation);
+        }
+        return external::set_permission(root, package, suffix, allow)
+            .map_err(|_| CapabilityError::GrantUnavailable);
+    }
+    let Entry::Bundled((_, plugin)) = entry else {
+        unreachable!();
+    };
+    let path = permission_path(root, plugin, class)?;
+    if !allow {
+        return remove_permission(path);
+    }
+    if is_permitted(root, plugin, class)? {
         return Ok(());
     }
     File::create_new(path)
@@ -368,17 +567,86 @@ pub fn set_control_permission(
         .map_err(|_| CapabilityError::GrantUnavailable)
 }
 
-fn require_installed(root: &Path, plugin: &BundledPlugin) -> Result<(), CapabilityError> {
-    if !granted(&grant_path(root, &plugin.manifest))
-        .map_err(|_| CapabilityError::GrantUnavailable)?
-    {
-        return Err(CapabilityError::PermissionDenied);
+fn lock_permissions(
+    root: &Path,
+    entry: Entry<'_>,
+    from_worker: bool,
+) -> Result<File, CapabilityError> {
+    let id = entry.manifest().plugin_id();
+    match entry {
+        Entry::Bundled(_) => lock_named(root, id, from_worker),
+        Entry::External(_) => lock_external_grants(root, id, from_worker),
+    }
+}
+
+pub(super) fn set_device_control_permission(
+    root: &Path,
+    entry: Entry<'_>,
+    allow: bool,
+    ensure_unique_target: impl FnOnce() -> Result<(), CapabilityError>,
+) -> Result<(), CapabilityError> {
+    if !entry.controls_available() {
+        return Err(CapabilityError::UnsupportedCapability);
+    }
+    let _host = lock_permissions(root, entry, false)?;
+    let _worker = lock_permissions(root, entry, true)?;
+    if !allow {
+        // Deny every scope first; failure during legacy cleanup must not
+        // leave a partial device grant active.
+        CombinedGrant::save(root, entry, ControlPermissions::default())?;
+        revoke_legacy(root, entry)?;
+        return CombinedGrant::remove(root, entry);
+    }
+
+    let installed = is_installed(root, entry)?;
+    let adjust = supports_scope(entry, GrantClass::Adjust);
+    let onboard = supports_scope(entry, GrantClass::Onboard);
+    if installed && permissions(root, entry, true)?.1.covers(adjust, onboard) {
+        return Ok(());
+    }
+    ensure_unique_target()?;
+    if !installed {
+        revoke_all(root, entry).map_err(|_| CapabilityError::GrantUnavailable)?;
+    }
+    CombinedGrant::save(
+        root,
+        entry,
+        ControlPermissions {
+            read: true,
+            adjust,
+            onboard,
+        },
+    )?;
+    if !installed {
+        // Publish the separate inspection grant last so a failed first
+        // activation cannot leave any usable settings authority.
+        match entry {
+            Entry::Bundled((_, plugin)) => save_bundled_install(root, &plugin.manifest),
+            Entry::External(package) => external::enable_inspection(root, package),
+        }
+        .map_err(|_| CapabilityError::GrantUnavailable)?;
     }
     Ok(())
 }
 
-fn authorize(root: &Path, entry: &CatalogEntry, class: GrantClass) -> Result<(), CapabilityError> {
-    require_installed(root, &entry.1)?;
+fn is_installed(root: &Path, entry: Entry<'_>) -> Result<bool, CapabilityError> {
+    match entry {
+        Entry::Bundled((_, plugin)) => granted(&grant_path(root, &plugin.manifest))
+            .map_err(|_| CapabilityError::GrantUnavailable),
+        Entry::External(package) => Ok(external::installed(root, package)),
+    }
+}
+
+fn require_installed(root: &Path, entry: Entry<'_>) -> Result<(), CapabilityError> {
+    if is_installed(root, entry)? {
+        Ok(())
+    } else {
+        Err(CapabilityError::PermissionDenied)
+    }
+}
+
+fn authorize(root: &Path, entry: Entry<'_>, class: GrantClass) -> Result<(), CapabilityError> {
+    require_installed(root, entry)?;
     if !permissions(root, entry, true)?.1.permits(class) {
         return Err(CapabilityError::PermissionDenied);
     }
@@ -386,7 +654,7 @@ fn authorize(root: &Path, entry: &CatalogEntry, class: GrantClass) -> Result<(),
 }
 
 fn validate_setting(
-    entry: &CatalogEntry,
+    entry: Entry<'_>,
     capability: CapabilityId,
     setting: &Setting,
 ) -> Result<(), CapabilityError> {
@@ -394,46 +662,74 @@ fn validate_setting(
         return Err(CapabilityError::InvalidResponse);
     }
     entry
-        .1
-        .manifest
+        .manifest()
         .descriptor(capability)?
         .value
         .validate(&setting.to_value())
 }
 
-fn write_scope(
-    entry: &CatalogEntry,
-    profile: &Profile,
-    capability: CapabilityId,
-) -> Result<GrantClass, CapabilityError> {
-    let (_, class) = profile
-        .scopes
-        .iter()
-        .find(|(known, _)| *known == capability)
-        .ok_or(CapabilityError::UnsupportedCapability)?;
-    let manifest = &entry.1.manifest;
-    if manifest.required_grant(capability, Operation::Read)? != GrantClass::Inspect
-        || manifest.required_grant(capability, Operation::Write)? != *class
+fn write_scope(entry: Entry<'_>, capability: CapabilityId) -> Result<GrantClass, CapabilityError> {
+    read_scope(entry, capability)?;
+    let class = entry
+        .manifest()
+        .required_grant(capability, Operation::Write)?;
+    match entry {
+        Entry::Bundled((_, plugin)) => {
+            let controls = plugin
+                .controls
+                .ok_or(CapabilityError::UnsupportedCapability)?;
+            if !controls.scopes.contains(&(capability, class)) {
+                return Err(CapabilityError::InvalidDescriptor);
+            }
+        }
+        Entry::External(package)
+            if class != GrantClass::Adjust
+                || !can_read_firmware(entry)
+                || !registry::external_hid_policy(package)
+                    .is_some_and(|policy| (policy.supports_write)(capability)) =>
+        {
+            return Err(CapabilityError::UnsupportedOperation);
+        }
+        Entry::External(_) => {}
+    }
+    Ok(class)
+}
+
+fn read_scope(entry: Entry<'_>, capability: CapabilityId) -> Result<(), CapabilityError> {
+    if !entry.setting_ids().any(|id| id == capability) {
+        return Err(CapabilityError::UnsupportedCapability);
+    }
+    if entry
+        .manifest()
+        .required_grant(capability, Operation::Read)?
+        != GrantClass::Inspect
     {
         return Err(CapabilityError::InvalidDescriptor);
     }
-    Ok(*class)
+    Ok(())
 }
 
-fn can_read_firmware(entry: &CatalogEntry) -> bool {
+fn can_read_firmware(entry: Entry<'_>) -> bool {
     entry
-        .1
-        .manifest
+        .manifest()
         .required_grant(CapabilityId::DeviceFirmwareVersion, Operation::Read)
         == Ok(GrantClass::Inspect)
 }
 
-fn exchange(entry: &CatalogEntry, request: &Request) -> Exchange {
+fn exchange(entry: Entry<'_>, request: &Request) -> Exchange {
     exchange_with(request, |body| call_worker(entry, body))
 }
 
-fn call_worker(entry: &CatalogEntry, body: &str) -> Result<String, CapabilityError> {
-    host::control(entry.0, body, TIMEOUT).map_err(host_error)
+fn call_worker(entry: Entry<'_>, body: &str) -> Result<String, CapabilityError> {
+    match entry {
+        Entry::Bundled((slot, _)) => host::control(*slot, body, TIMEOUT).map_err(host_error),
+        Entry::External(package) => {
+            let target =
+                host::ExternalTarget::new(&package.manifest().plugin_id, package.content_sha256())
+                    .map_err(host_error)?;
+            host::control_external(target, body, TIMEOUT).map_err(host_error)
+        }
+    }
 }
 
 fn exchange_with(
@@ -445,36 +741,44 @@ fn exchange_with(
 }
 
 pub fn controls(id: &str) -> Result<Controls, CapabilityError> {
-    let (entry, profile) = find(id)?;
+    controls_version(id, None)
+}
+
+pub fn controls_version(
+    id: &str,
+    expected_sha256: Option<&str>,
+) -> Result<Controls, CapabilityError> {
     let root = root()?;
-    controls_in(&root, entry, profile, |body| call_worker(entry, body))
+    let registry = Registry::for_id(&plugin_dir(&root), id);
+    let entry = control_entry(&root, &registry, id, expected_sha256)?;
+    controls_in(&root, entry, |body| call_worker(entry, body))
 }
 
 fn controls_in(
     root: &Path,
-    entry: &'static CatalogEntry,
-    profile: &Profile,
+    entry: Entry<'_>,
     call: impl FnOnce(&str) -> Result<String, CapabilityError>,
 ) -> Result<Controls, CapabilityError> {
+    authorize(root, entry, GrantClass::Inspect)?;
     let _lock = lock(root, entry, false)?;
     authorize(root, entry, GrantClass::Inspect)?;
     let Reply::ReadAll(batch) = exchange_with(&Request::ReadAll, call)?? else {
         return Err(CapabilityError::InvalidResponse);
     };
-    if batch.readings.len() != profile.scopes.len()
-        || (batch.firmware.is_some() && !can_read_firmware(entry))
+    let ids: Vec<_> = entry.setting_ids().collect();
+    if batch.readings.len() != ids.len() || (batch.firmware.is_some() && !can_read_firmware(entry))
     {
         return Err(CapabilityError::InvalidResponse);
     }
-    let mut descriptors = Vec::with_capacity(profile.scopes.len());
-    let mut readings = Vec::with_capacity(profile.scopes.len());
+    let mut descriptors = Vec::with_capacity(ids.len());
+    let mut readings = Vec::with_capacity(ids.len());
     let mut writable = Vec::new();
     let mut contexts = Vec::new();
-    for (&(expected, _), (capability, reply)) in profile.scopes.iter().zip(batch.readings) {
+    for (expected, (capability, reply)) in ids.into_iter().zip(batch.readings) {
         if capability != expected {
             return Err(CapabilityError::InvalidResponse);
         }
-        descriptors.push(entry.1.manifest.descriptor(capability)?);
+        descriptors.push(entry.manifest().descriptor(capability)?.into());
         if let Err(error @ (CapabilityError::CleanupPending | CapabilityError::TargetInvalid)) =
             reply
         {
@@ -483,6 +787,7 @@ fn controls_in(
         let reading = reply.and_then(|readback| {
             validate_setting(entry, capability, &readback.value)?;
             if readback.writable {
+                write_scope(entry, capability)?;
                 writable.push(capability);
             }
             if let Some(context) = readback.context {
@@ -494,7 +799,8 @@ fn controls_in(
     }
     Ok(Controls {
         binding: SessionBinding {
-            plugin_id: entry.1.manifest.plugin_id,
+            plugin_id: entry.manifest().plugin_id().into(),
+            content_sha256: entry.fingerprint().map(str::to_owned),
             target: batch.target,
             contexts,
             active: Arc::new(AtomicBool::new(true)),
@@ -504,12 +810,12 @@ fn controls_in(
         permissions: permissions(root, entry, true)?.1,
         descriptors,
         writable,
-        eq_sample_rate_hz: profile.eq_sample_rate_hz,
+        eq_sample_rate_hz: entry.eq_sample_rate(),
     })
 }
 
 fn read(
-    entry: &CatalogEntry,
+    entry: Entry<'_>,
     target: [u64; 8],
     capability: CapabilityId,
 ) -> Result<Readback, CapabilityError> {
@@ -525,15 +831,38 @@ pub fn apply_setting(
     expected: Setting,
     desired: Setting,
 ) -> Result<ApplyResult, CapabilityError> {
-    let (entry, profile) = find(binding.plugin_id)?;
+    if binding.content_sha256.is_none() && !is_bundled_plugin(&binding.plugin_id) {
+        return Err(CapabilityError::UnsupportedCapability);
+    }
     let root = root()?;
+    apply_setting_in(&root, &plugin_dir(&root), binding, expected, desired)
+}
+
+fn apply_setting_in(
+    root: &Path,
+    plugins: &Path,
+    binding: &SessionBinding,
+    expected: Setting,
+    desired: Setting,
+) -> Result<ApplyResult, CapabilityError> {
+    let registry = Registry::for_id(plugins, &binding.plugin_id);
+    let entry = control_entry(
+        root,
+        &registry,
+        &binding.plugin_id,
+        binding.content_sha256.as_deref(),
+    )?;
+    if matches!(entry, Entry::External(_)) {
+        require_installed(root, entry)?;
+    }
     let capability = desired.capability();
     validate_setting(entry, capability, &expected)?;
     validate_setting(entry, capability, &desired)?;
-    let scope = write_scope(entry, profile, capability)?;
-    let _lock = lock(&root, entry, false)?;
+    let scope = write_scope(entry, capability)?;
+    authorize(root, entry, scope)?;
+    let _lock = lock(root, entry, false)?;
     binding.check_active()?;
-    authorize(&root, entry, scope)?;
+    authorize(root, entry, scope)?;
     let result = read(entry, binding.target, capability).and_then(|fresh| {
         if fresh.context != binding.read_context(capability) {
             return Err(CapabilityError::ExternalChange);
@@ -584,48 +913,90 @@ fn apply_from_snapshot(
     }
 }
 
-pub(super) fn worker(
+pub(super) fn worker(root: &Path, entry: Entry<'_>, text: &str) -> Result<String, CapabilityError> {
+    let deadline = Instant::now() + DEVICE_BUDGET;
+    let request = decode(text)?;
+    encode(&handle(
+        root,
+        entry,
+        request,
+        |target| entry.open(target, deadline),
+        |_| Ok(()),
+    ))
+}
+
+pub(super) fn worker_external(
     root: &Path,
-    entry: &CatalogEntry,
+    plugins: &Path,
+    target: host::ExternalTarget<'_>,
     text: &str,
 ) -> Result<String, CapabilityError> {
-    worker_with(root, entry, text, |profile, target| {
-        (profile.open)(target, DEVICE_BUDGET)
+    worker_external_with(root, plugins, target, text, |entry, target, deadline| {
+        entry.open(target, deadline)
     })
 }
 
-fn worker_with(
+fn worker_external_with(
     root: &Path,
-    entry: &CatalogEntry,
+    plugins: &Path,
+    target: host::ExternalTarget<'_>,
     text: &str,
-    open: impl FnOnce(&Profile, Option<[u64; 8]>) -> Result<Box<dyn DeviceControl>, CapabilityError>,
+    open: impl FnOnce(
+        Entry<'_>,
+        Option<[u64; 8]>,
+        Instant,
+    ) -> Result<Box<dyn DeviceControl>, CapabilityError>,
 ) -> Result<String, CapabilityError> {
-    let request = decode(text)?;
-    encode(&handle(root, entry, request, open))
+    let deadline = Instant::now() + DEVICE_BUDGET;
+    let handle_request = || {
+        let registry = Registry::scan(plugins);
+        let entry = Entry::External(registry.verify(target)?);
+        authorize(root, entry, GrantClass::Inspect)?;
+        let request = decode(text)?;
+        handle(
+            root,
+            entry,
+            request,
+            |target| open(entry, target, deadline),
+            |class| {
+                let live_registry = Registry::scan(plugins);
+                let entry = Entry::External(live_registry.verify(target)?);
+                authorize(root, entry, class)?;
+                if Instant::now() >= deadline {
+                    return Err(CapabilityError::TimedOut);
+                }
+                Ok(())
+            },
+        )
+    };
+    encode(&handle_request())
 }
 
-fn handle(
+fn handle<'a>(
     root: &Path,
-    entry: &CatalogEntry,
+    entry: Entry<'_>,
     request: Request,
-    open: impl FnOnce(&Profile, Option<[u64; 8]>) -> Result<Box<dyn DeviceControl>, CapabilityError>,
+    open: impl FnOnce(Option<[u64; 8]>) -> Result<Box<dyn DeviceControl + 'a>, CapabilityError>,
+    preflight: impl FnOnce(GrantClass) -> Result<(), CapabilityError>,
 ) -> Result<Reply, CapabilityError> {
-    let profile = profile(entry).ok_or(CapabilityError::UnsupportedCapability)?;
     authorize(root, entry, GrantClass::Inspect)?;
     let _lock = lock(root, entry, true)?;
     authorize(root, entry, GrantClass::Inspect)?;
     match request {
         Request::Bind => {
-            let device = open(profile, None)?;
+            let device = open(None)?;
             Ok(Reply::Binding(device.binding()))
         }
         Request::ReadAll => {
-            let mut device = open(profile, None)?;
-            read_all(entry, profile, &mut *device).map(Reply::ReadAll)
+            let mut device = open(None)?;
+            read_all(entry, &mut *device).map(Reply::ReadAll)
         }
         Request::Read { target, capability } => {
-            write_scope(entry, profile, capability)?;
-            let mut device = open(profile, Some(target))?;
+            let class = write_scope(entry, capability)?;
+            if matches!(entry, Entry::External(_)) {
+                authorize(root, entry, class)?;
+            }
+            let mut device = open(Some(target))?;
             let value = device.read(capability)?;
             readback(entry, capability, &mut *device, value, |device, value| {
                 device.prepare_write(value)
@@ -639,12 +1010,13 @@ fn handle(
             context,
         } => {
             let capability = desired.capability();
-            let class = write_scope(entry, profile, capability)?;
+            let class = write_scope(entry, capability)?;
             validate_setting(entry, capability, &before)?;
             validate_setting(entry, capability, &desired)?;
             authorize(root, entry, class)?;
-            let mut device = open(profile, Some(target))?;
+            let mut device = open(Some(target))?;
             let result = commit(&mut *device, &before, &desired, context, || {
+                preflight(class)?;
                 authorize(root, entry, class)
             })?;
             Ok(Reply::Committed(result))
@@ -653,14 +1025,13 @@ fn handle(
 }
 
 fn read_all(
-    entry: &CatalogEntry,
-    profile: &Profile,
+    entry: Entry<'_>,
     device: &mut dyn DeviceControl,
 ) -> Result<BatchReadback, CapabilityError> {
     let target = device.binding();
-    let mut readings = Vec::with_capacity(profile.scopes.len());
-    for &(capability, _) in profile.scopes {
-        let reply = write_scope(entry, profile, capability).and_then(|_| {
+    let mut readings = Vec::new();
+    for capability in entry.setting_ids() {
+        let reply = read_scope(entry, capability).and_then(|_| {
             let value = device.read_in_batch(capability)?;
             readback(entry, capability, device, value, |device, value| {
                 device.check_write_encoding(value)
@@ -674,7 +1045,15 @@ fn read_all(
         readings.push((capability, reply));
     }
     // Let value reads use the session budget before probing write support.
-    match device.check_write_support() {
+    let needs_support = matches!(entry, Entry::Bundled(_))
+        || readings
+            .iter()
+            .any(|(_, r)| r.as_ref().is_ok_and(|r| r.writable));
+    match if needs_support {
+        device.check_write_support()
+    } else {
+        Ok(())
+    } {
         Ok(()) => (),
         Err(error @ (CapabilityError::CleanupPending | CapabilityError::TargetInvalid)) => {
             return Err(error);
@@ -701,7 +1080,7 @@ fn read_all(
 }
 
 fn readback(
-    entry: &CatalogEntry,
+    entry: Entry<'_>,
     capability: CapabilityId,
     device: &mut dyn DeviceControl,
     value: Setting,
@@ -709,7 +1088,7 @@ fn readback(
 ) -> Result<Readback, CapabilityError> {
     validate_setting(entry, capability, &value)?;
     let context = device.read_context(capability);
-    let writable = check_encoding(device, &value).is_ok();
+    let writable = write_scope(entry, capability).is_ok() && check_encoding(device, &value).is_ok();
     Ok(Readback {
         value,
         writable,

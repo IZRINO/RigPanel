@@ -1,6 +1,6 @@
 # 插件开发说明
 
-本文约定随附设备插件如何接入主软件。当前实现涵盖 H6 Air USB 盒端点、PureAural 固件和 PureAural 单项设置。其余设备域、Profile 和联动是规划。[架构](architecture.md) · [PureAural 开发记录](pureaural-development.md) · [H6 Air 原验收表](phase-one.md) · [H6 Air 硬件证据](research/h6-air.md)
+本文介绍随附及可分享 Luau 设备插件的接口。当前随附插件涵盖 H6 Air USB 盒端点、PureAural 固件和 PureAural 单项设置。其余设备域、Profile 和联动是规划。[架构](architecture.md) · [PureAural 开发记录](pureaural-development.md) · [H6 Air 原验收表](phase-one.md) · [H6 Air 硬件证据](research/h6-air.md)
 
 ## 三条原则
 
@@ -44,7 +44,7 @@ enum Observation { Known(Value), Unknown(Reason), Unavailable(Reason) }
 - [`CapabilityManifest`](../crates/plugin-api/src/lib.rs) 列出静态描述。[共用校验器](../crates/plugin-api/src/schema.rs)先查描述，再按原值检查布尔、整数步进、枚举、有界列表和完整记录；不做类型转换或修正。`validate_patch` 对未声明的能力、未声明的写操作直接拒绝；即使通过数据校验也不产生授权。`CanonicalCommand` 目前没有执行入口。
 - H6 Air 声明的唯一能力是 `audio.endpoint_inventory`：单只物理盒的播放与采集端点计数，精确整数，只准 `Read + Inspect`。`Known` 的零是确实枚举到零；枚举不完整是 `Unknown`，不是零。模型另有 `Unavailable`；若没发现匹配盒，当前插件直接返回目标失效，不虚构一行。每次检查不含可用作写目标的选择子或物理标识。
 - PureAural 的 `device.firmware_version` 同样只授予 `Read + Inspect`。工作进程在已核验归属的 HID 集合上执行查询，返回版本或标准失败原因。固件值保留各段数字，例如 `0.10`。[PureAural 开发记录](pureaural-development.md)
-- [`RGP1` 检查正文编解码](../crates/platform/src/inspect_wire.rs)仅用于同一可执行文件的宿主与 worker。编码为 `{"version":1,"report":{"total":…,"observations":[…]}}`，标准值带类型标签、记录键有确定顺序。两端检查能力和值，接收时先验 **4096 字节**上限；仅接受本编码器产生的紧凑表示（允许 JSON 外层空白），未知字段、重复键、错能力、无效值或非规范结构均拒绝。最多列前 16 只且保留总数。帧仍是 6 字节无正文请求；错误仍无正文，插件内部错误不会透传。
+- `RGP1` 检查正文编解码仅用于同一可执行文件的宿主与 worker。编码为 `{"version":1,"report":{"total":…,"observations":[…]}}`，标准值带类型标签、记录键有确定顺序。两端检查能力和值，接收时先验 **32 KiB** 上限。仅接受本编码器产生的紧凑表示（允许 JSON 外层空白），未知字段、重复键、错能力、无效值或非规范结构均拒绝。最多列前 16 只且保留总数。随附插件使用 6 字节的无正文检查请求。外部检查请求携带插件 ID 和内容指纹，失败用标准错误码报告。[检查正文](../crates/platform/src/inspect_wire.rs) · [worker 协议](../crates/plugin-host/README.md)
 - PureAural 的设置使用 `RGP2`。`DeviceControl` 在当次验证过的句柄上读取、预编码和提交一个 `Setting`。`SessionBinding` 由平台明确建立，只在当前宿主内存保留。必要时适配器可提供从读回取得的比较标记。例如 PureAural 会确认设备预设编号在预检、提交和读回时一致，编号不会进入主程序预设库或界面。读取、调节与板载写入使用独立 `v2` 文件。
 
 ### 能力域
@@ -144,7 +144,7 @@ GPUI 对布尔值画开关，对 `choice` 的稳定枚举 ID 画选项，对定�
 ## 新增设备 / 新增写能力 SOP
 
 1. **先存证据。** 在 `docs/research/<型号>.md` 记录精确 SKU、固件、连接模式、型号级 VID/PID、接口拓扑、读回来源、已证/未知和复验条件。有线、2.4G 和不同固件分别判断。公开夹具用合成标识和获准记录的字段关系；不提交实例串、序列号、端点 GUID、设备日志、录音、账户路径、凭据或厂商专有数据。无证据标“待硬件实测验证”，不注册可写能力。
-2. **先对齐语义。** 优先复用已有标准能力；新含义先在核心定义单位、范围、操作、失败和恢复语义，提供共用展示/校验，再做适配。不能用 `vendor.raw`、脚本、二进制配置包绕过模型。确定可逆单元，预检它的请求和回复都能在新协议的 4096 字节 UTF-8 正文及每次 4 秒预算内完成；否则拒绝该操作。细则见[架构](architecture.md#工作进程与单能力调用)。
+2. **先对齐语义。** 优先复用已有标准能力。新含义先在核心定义单位、范围、操作、失败和恢复语义，提供共用展示和校验，再做适配。设备操作走标准模型。选定可逆单元后，检查请求和回复符合 32 KiB UTF-8 正文及每次 4 秒预算。[架构](architecture.md#工作进程与单能力调用)
 3. **接入随附目录。** 每款设备在 `plugins/` 下单建 Rust crate、`src/lib.rs` 及离线测试，在 `crates/platform/Cargo.toml` 加编译期依赖，在 `CATALOG` 绑定唯一插件 ID 和永久非零 `NonZeroU8` 槽号。例如现有目录为 `plugins/inzone-h6-air/`，ID 为 `sony.inzone-h6-air`，槽号为 1。停用的槽号不复用，0 不分给设备。候选匹配不产生授权，不为型号改 GPUI、CLI 或宿主监督分支。
 4. **显式升级授权。** 新能力、由读变写、增加采集/板载副作用、扩大目标、约束或操作权限，只要使旧同意覆盖更广，都要提高 `grant_version` 并重新让用户选择操作。旧授权不继承新范围；纯文案修改不扩大授权。撤销即禁止下一次调用、补偿也不能越权。
 5. **先失败测试，后实现。** 从核心公开操作经假传输记录“对哪个目标写了几次”，不要只比 UI 文案。根据下表加离线夹具，再实现最小适配，运行[测试指南](testing.md)的离线验证。
@@ -155,7 +155,48 @@ GPUI 对布尔值画开关，对 `choice` 的稳定枚举 ID 画选项，对定�
 | 同厂错 PID、相似名称、只有子接口、固件/接收器拓扑不符 | 不匹配或只给有依据的只读能力；不试写。 |
 | 两个同型号目标、扫描顺序对调、拔出再插回、睡眠后代次变化 | 只命中所选实例；旧绑定报失效，另一台写入次数为零。 |
 | 旧 `grant_version`、只读权限、读取快照后撤权或目标消失 | 在第一笔写前拒绝；无默认目标调用，不自动换绑。 |
-| 约束上下界、非整步、未知枚举、编解码往返、多字节 UTF-8 的 4096/4097 字节边界 | 可表示值双向一致；超界在副作用前拒绝；畸形/超量回复不能算成功。 |
+| 约束上下界、非整步、未知枚举、编解码往返、多字节 UTF-8 的 32768/32769 字节边界 | 可表示值双向一致，超界在副作用前拒绝，畸形和超量回复视为失败。 |
 | CLI 与桌面同时写、只拿到上一次 `scan` 的型号或行号 | 已开始的写入不被另一笔打断，竞争者报忙；只有型号/行号时不派发写请求。 |
 | worker 崩溃、4 秒超时、清理未确认、写后丢回复 | 仅回收本次 worker，结果未知时不重放；不影响其他设备的只读检查。 |
 | 读回不符、复合配置中途失败、外部修改、回滚再失败 | 停止后续项；只对可归因的已改项逆序补偿并核验。不可确认就列出未恢复项，不报告“已恢复”。 |
+
+## 可分享 Luau 插件
+
+将 `.rgp.luau` 或 `.rgp` 放到 `%LOCALAPPDATA%\RigPanel\plugins\`，再刷新清单。发现阶段只解析静态清单，按 VID/PID 匹配并显示插件 ID、内容指纹和能力。CLI 通过 `scan` 查看指纹，用 `install <插件 ID> --sha256 <内容指纹>` 选装已确认该版本的外部插件。随附插件继续使用 `install <插件 ID>`。每个插件的各项权限须明确授予。与随附插件同 ID 的包及重复声明同一 ID 的包都会被拒绝。
+
+- `.rgp.luau` 从 `--[[rigpanel` 和换行开始，到独立的 `]]` 行结束清单，剩余 UTF-8 内容是 Luau 源码。`capabilities = [{ … }, …]` 可让编辑器把清单识别为一段长注释。清单解析器也支持 TOML 的 `[[capabilities]]` 写法。
+- `.rgp` 是单卷 ZIP。根目录须有 `manifest.toml` 与 `plugin.luau`，可附 `assets/device.webp` 或 `assets/device.png` 以及 `presets/<名称>.json`。原始包和解压后总计各限 4 MiB，清单限 64 KiB。压缩包限制在 128 个条目以内，禁止目录穿越、绝对路径、重名、链接和未定义的条目。加载器直接将条目读入内存。
+- 两种形态用同一 TOML 清单。`schema_version` 当前为 `1`，`grant_version` 为正整数。`plugin_id` 最长 80 字节，只允许小写 ASCII 字母、数字、点、下划线、连字符，并排除首尾点和 Windows 保留文件名。`[match]` 定义 `vid`、`pid` 和 `connection`，`[hid]` 定义接口号、usage page、usage、输入输出报告长度及报告 ID。清单可提供 `eq_sample_rate_hz`。
+- 每个能力使用既有 ID，声明 `type`、`access` 和 `readback`。支持 `bool`、`integer`、`choice`、`firmware_version`、`peq`。整数需给出 `unit`、`min`、`max`、`step`，单选需给出 `values`。`access` 可写 `read`、`adjust`、`onboard`，后两项同时声明读取能力，也可用 `["read", "adjust"]` 或 `["read", "onboard"]` 表示。写能力要求 `readback = "exact"`。清单受核心定义的值域、单位和权限类别约束。
+
+指纹使用 SHA-256。宿主以定界字段纳入换行规范化的清单、主脚本、按路径排序的附加内容、格式和原始包字节，输出 64 个小写十六进制字符。授权绑定插件 ID、`grant_version` 和指纹。任何文件字节变化都要求重新授权，包括更改 ZIP 元数据。宿主派发前核对授权，worker 按 ID 从固定目录重新加载并核对指纹及授权。
+
+### 模块契约与在线范围
+
+脚本返回一张模块表。`read(hid, cap_id)` 返回原始类型的标准值，可附读回上下文。`encode(cap_id, value, context)` 返回一组待提交的 `buffer`。固件检查可提供 `inspect(hid)`，省略时通过 `read` 读取 `device.firmware_version`。导出可选的 `check_write_support(hid)` 前须声明读取该固件能力。回调返回兼容固件的版本或 `nil`，遇到不兼容固件应调用 `rigpanel.err("unsupported_firmware")`。缺省 `write` 由宿主按序发出预检报文。实现 `write` 时须按相同顺序完整发送预检的报文。
+
+`hid.query(request, match_fn)` 按清单中的报告 ID 和长度收发，`match_fn` 只检查候选输入报文。发送缓冲区的第一个字节是报告 ID，短输出报告由 Windows 传输层补零。`hid.send` 仅在已预检的提交中可用。`rigpanel.hid` 提供当前回调的同一传输入口。`rigpanel.err` 使用固定错误码，`rigpanel.dsp.peaking_biquad_q2_30` 使用核心的五系数量化算法。Luau VM 使用 16 MiB 内存上限和最长 3400 ms 的执行截止时间，运行在 Windows Job Object 监督的短命进程内。脚本可用的标准库为 `bit32`、`buffer`、`math`、`string`、`table`、`utf8`，文件、网络、环境变量、进程和外部 `require` 均不可用。[Luau 类型声明](rigpanel.d.luau)
+
+当前在线可信策略覆盖 PureAural `3302:4322` 的已核实 HID 集合和固件版本、设备音量、输出增益三个能力，写入只准固件 `0.5`。宿主独立验证查询、回复、目标和预编码写入报文。其他目标或能力可以静态声明和离线测试，需新增 Rust 侧的协议证据与校验才能连接实物。示例用于离线开发验收。[PureAural 协议证据](research/nicehck-pureaural.md#hid-请求与设备读回)
+
+### 离线开发命令
+
+```powershell
+cargo run --locked -p rigpanel-cli -- plugin check plugins/examples/pureaural-demo.rgp.luau
+cargo run --locked -p rigpanel-cli -- plugin test plugins/examples/pureaural-demo.rgp.luau --fixture plugins/examples/pureaural-demo.fixture.json
+```
+
+`check` 校验清单、Luau 语法和模块导出，输出插件 ID、指纹及能力列表。`test` 使用假 HID 传输逐项验证读取、编码、写入和读回，并报告每项结果。检查失败时退出码非零。两条命令向受监督的离线 worker 提交有界文件字节，调用期限最多 8 秒，包含传输时间。
+
+夹具是最多 512 KiB 的 JSON，顶层含 `version: 1` 和 `cases`。每个声明能力准备一个用例。`capability` 是能力 ID，`before` 是带标准 `Value` 类型标签的预期初值，如 `{"integer": 20}` 或 `{"choice": "low"}`。为可写能力提供一个不同于初值的 `write`，以及写后查询与回复。可在 `reject` 列出越界、错类型或无法安全编码的值。`exchanges` 按顺序列出 `{"query":{"request":"…","replies":["…"]}}` 和 `{"send":{"request":"…"}}`。十六进制串包含报告 ID，输入回复应是完整报告。一次查询可提供多个候选输入，一个发送必须与预期字节完全一致。额外、漏掉或不匹配的交换都会失败。[示例源码](../plugins/examples/pureaural-demo.rgp.luau) · [示例夹具](../plugins/examples/pureaural-demo.fixture.json)
+
+固件用例验证 `read` 后，还会在独立的假会话中调用 `inspect`。两次都须读到 `before` 指定的版本，并完全消耗各自的预期交换。`inspect` 默认复用 `exchanges`。如果它使用不同的查询，可为该固件用例单独提供 `inspect_exchanges`，格式相同。
+
+在 VS Code 的工作区设置中加入以下配置，补全 `rigpanel`、`HidHandle` 与插件返回表类型。[Luau Language Server](https://github.com/JohnnyMorganz/luau-lsp#for-general-users)
+
+```json
+{
+  "luau-lsp.platform.type": "standard",
+  "luau-lsp.types.definitionFiles": { "@rigpanel": "docs/rigpanel.d.luau" }
+}
+```

@@ -1,5 +1,5 @@
 //! Canonical settings exchanged between the engine and audio adapters.
-use crate::{CapabilityError, CapabilityId, FirmwareVersion, Value};
+use crate::{CapabilityError, CapabilityId, FirmwareVersion, Unit, Value};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +136,7 @@ impl EqCurve {
 #[serde(rename_all = "snake_case")]
 pub enum Setting {
     DeviceVolume(u8),
+    DeviceMute(bool),
     OutputGain(OutputGain),
     AmplifierMode(AmplifierMode),
     DigitalFilter(DigitalFilter),
@@ -148,6 +149,7 @@ impl Setting {
     pub fn capability(&self) -> CapabilityId {
         match self {
             Self::DeviceVolume(_) => CapabilityId::AudioDeviceVolume,
+            Self::DeviceMute(_) => CapabilityId::AudioDeviceMute,
             Self::OutputGain(_) => CapabilityId::AudioOutputGain,
             Self::AmplifierMode(_) => CapabilityId::AudioAmplifierMode,
             Self::DigitalFilter(_) => CapabilityId::AudioDigitalFilter,
@@ -161,6 +163,7 @@ impl Setting {
         use {AmplifierMode::*, DigitalFilter::*, OutputGain::*};
         let choice = match self {
             Self::DeviceVolume(volume) => return Value::Integer(i64::from(*volume)),
+            Self::DeviceMute(mute) => return Value::Bool(*mute),
             Self::MicGain(db) | Self::ChannelBalance(db) => return Value::Integer(i64::from(*db)),
             Self::Peq(curve) => return Value::Peq(curve.clone()),
             Self::OutputGain(Low) => "low",
@@ -175,6 +178,85 @@ impl Setting {
             Self::DigitalFilter(NonOversampling) => "non_oversampling",
         };
         Value::Choice(choice.into())
+    }
+
+    pub fn from_value(capability: CapabilityId, value: &Value) -> Result<Self, CapabilityError> {
+        use CapabilityId::*;
+        let in_range = |n| {
+            capability
+                .integer_setting_limits()
+                .is_some_and(|(_, min, max)| (min..=max).contains(n))
+        };
+        match (capability, value) {
+            (AudioDeviceVolume, Value::Integer(percent)) if in_range(percent) => {
+                Ok(Self::DeviceVolume(
+                    u8::try_from(*percent).map_err(|_| CapabilityError::ConstraintViolation)?,
+                ))
+            }
+            (AudioDeviceMute, Value::Bool(mute)) => Ok(Self::DeviceMute(*mute)),
+            (AudioMicGain, Value::Integer(db)) if in_range(db) => Ok(Self::MicGain(
+                i8::try_from(*db).map_err(|_| CapabilityError::ConstraintViolation)?,
+            )),
+            (AudioChannelBalance, Value::Integer(balance)) if in_range(balance) => {
+                Ok(Self::ChannelBalance(
+                    i8::try_from(*balance).map_err(|_| CapabilityError::ConstraintViolation)?,
+                ))
+            }
+            (AudioOutputGain, Value::Choice(gain)) => Ok(Self::OutputGain(match gain.as_str() {
+                "low" => OutputGain::Low,
+                "medium" => OutputGain::Medium,
+                "high" => OutputGain::High,
+                _ => return Err(CapabilityError::ConstraintViolation),
+            })),
+            (AudioAmplifierMode, Value::Choice(mode)) => {
+                Ok(Self::AmplifierMode(match mode.as_str() {
+                    "class_h" => AmplifierMode::ClassH,
+                    "class_ab" => AmplifierMode::ClassAb,
+                    _ => return Err(CapabilityError::ConstraintViolation),
+                }))
+            }
+            (AudioDigitalFilter, Value::Choice(filter)) => {
+                Ok(Self::DigitalFilter(match filter.as_str() {
+                    "fast_ll" => DigitalFilter::FastLl,
+                    "fast_pc" => DigitalFilter::FastPc,
+                    "slow_ll" => DigitalFilter::SlowLl,
+                    "slow_pc" => DigitalFilter::SlowPc,
+                    "non_oversampling" => DigitalFilter::NonOversampling,
+                    _ => return Err(CapabilityError::ConstraintViolation),
+                }))
+            }
+            (AudioPeq, Value::Peq(curve)) => {
+                curve.validate()?;
+                Ok(Self::Peq(curve.clone()))
+            }
+            _ if !capability.is_device_setting() => Err(CapabilityError::UnsupportedCapability),
+            _ => Err(CapabilityError::ConstraintViolation),
+        }
+    }
+}
+
+impl CapabilityId {
+    pub const fn is_device_setting(self) -> bool {
+        matches!(
+            self,
+            Self::AudioDeviceVolume
+                | Self::AudioDeviceMute
+                | Self::AudioOutputGain
+                | Self::AudioAmplifierMode
+                | Self::AudioDigitalFilter
+                | Self::AudioMicGain
+                | Self::AudioChannelBalance
+                | Self::AudioPeq
+        )
+    }
+
+    pub(crate) const fn integer_setting_limits(self) -> Option<(Unit, i64, i64)> {
+        match self {
+            Self::AudioDeviceVolume => Some((Unit::Percent, 0, 100)),
+            Self::AudioMicGain => Some((Unit::Decibel, -12, 12)),
+            Self::AudioChannelBalance => Some((Unit::Percent, -50, 50)),
+            _ => None,
+        }
     }
 }
 

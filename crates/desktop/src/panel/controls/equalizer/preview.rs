@@ -117,7 +117,7 @@ impl Preview {
                     ),
             )
             .child(
-                Label::new("参考值仅影响预览，不会修改草稿或设备。")
+                Label::new("参考值仅影响频响预览。")
                     .text_size(CAPTION)
                     .text_color(muted),
             )
@@ -153,7 +153,7 @@ impl SettingsPanel {
         let sample_rate = self
             .controls
             .as_ref()
-            .map(|controls| controls.eq_sample_rate_hz)
+            .and_then(|controls| controls.eq_sample_rate_hz)
             .or(self.eq_sample_rate_hz)
             .filter(|rate| *rate > 40_000);
         let rate = sample_rate.unwrap_or(48_000);
@@ -220,7 +220,7 @@ impl SettingsPanel {
             )
             .when(draft.is_none(), |d| {
                 d.child(
-                    Label::new("修正草稿数值后可查看整条草稿曲线。")
+                    Label::new("修正参数后可查看整条编辑曲线。")
                         .text_size(BODY)
                         .text_color(muted),
                 )
@@ -518,7 +518,7 @@ fn graph(
         .role(accesskit::Role::Group)
         .aria_label("频响图")
         .aria_description(
-            "横轴为 20 至 20 000 Hz 的对数刻度，纵轴为 dB。点击草稿圆点，或切到滑块后用频段按钮选择。",
+            "横轴为 20 至 20 000 Hz 的对数刻度，纵轴为 dB。点击曲线圆点，或切到滑块后用频段按钮选择。",
         )
         .flex()
         .flex_col()
@@ -538,9 +538,9 @@ fn graph(
                 .child(legend_entry(
                     "eq-legend-draft",
                     if draft.is_some() {
-                        "草稿曲线"
+                        "编辑曲线"
                     } else {
-                        "草稿曲线（暂无）"
+                        "编辑曲线（暂无）"
                     },
                     draft_key,
                 ))

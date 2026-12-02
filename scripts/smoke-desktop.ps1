@@ -25,6 +25,7 @@ public static class RigPanelWindow {
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr window, uint flags);
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr window);
 
     static IntPtr Coords(Point p) { return new IntPtr((p.Y << 16) | (p.X & 0xffff)); }
     static void Post(IntPtr w, uint msg, int key, IntPtr payload) {
@@ -97,41 +98,90 @@ public static class RigPanelWindow {
 }
 '@
 
-function Find-Node([string]$Name) {
+function Find-Node([string]$Name, [System.Windows.Automation.ControlType]$Type) {
     $tree = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
     $filter = [System.Windows.Automation.PropertyCondition]::new(
         [System.Windows.Automation.AutomationElement]::NameProperty, $Name)
+    if ($Type) {
+        $role = [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty, $Type)
+        $filter = [System.Windows.Automation.AndCondition]::new($filter, $role)
+    }
     $tree.FindAll([System.Windows.Automation.TreeScope]::Descendants, $filter) |
         Where-Object { !$_.Current.IsOffscreen -and !$_.Current.BoundingRectangle.IsEmpty }
 }
 
-function Wait-Node([string]$Name) {
+function Wait-Node([string]$Name, [System.Windows.Automation.ControlType]$Type, [switch]$Enabled) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     do {
-        $found = @(Find-Node $Name)
+        $found = @(Find-Node $Name $Type | Where-Object { !$Enabled -or $_.Current.IsEnabled })
         if ($found.Count -gt 0) { return $found[0] }
         Start-Sleep -Milliseconds 100
     } while ($timer.ElapsedMilliseconds -lt 5000 -and !$process.HasExited)
     throw "UI Automation did not find '$Name'"
 }
 
-function Click-Node([string]$Name) {
-    $r = (Wait-Node $Name).Current.BoundingRectangle
+function Wait-NodeGone([string]$Name) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while (!$process.HasExited -and $timer.ElapsedMilliseconds -lt 5000) {
+        if (@(Find-Node $Name).Count -eq 0) { return }
+        Start-Sleep -Milliseconds 50
+    }
+    throw "UI Automation still shows '$Name' or the smoke process exited"
+}
+
+function Click-Element([System.Windows.Automation.AutomationElement]$Item) {
+    $r = $Item.Current.BoundingRectangle
     [RigPanelWindow]::Click($handle, [int]($r.X + $r.Width/2), [int]($r.Y + $r.Height/2))
 }
 
-function Invoke-PromptButton([string]$Name, [string]$Screenshot) {
+function Click-Node([string]$Name) {
+    Click-Element (Wait-Node $Name -Enabled)
+}
+
+function Assert-PresetGroup([string[]]$Names, [string[]]$OtherNames, [bool]$Enabled) {
+    $button = [System.Windows.Automation.ControlType]::Button
+    foreach ($name in $Names) {
+        if ((Wait-Node $name $button).Current.IsEnabled -ne $Enabled) {
+            throw "Preset '$name' had the wrong authorization state"
+        }
+    }
+    foreach ($name in $OtherNames) {
+        if (@(Find-Node $name $button).Count -ne 0) {
+            throw "Preset '$name' is still shown in the wrong group"
+        }
+    }
+}
+
+function Invoke-PromptButton([string]$Name, [string]$Screenshot, [string[]]$ExpectedText) {
     $item = Wait-Node $Name
     $button = [IntPtr]$item.Current.NativeWindowHandle
     $window = [RigPanelWindow]::GetAncestor($button, 2)
     if ($window -eq [IntPtr]::Zero -or $window -eq $handle -or $item.Current.ProcessId -ne $process.Id) {
         throw 'Confirmation button does not belong to the smoke prompt'
     }
+    if ($ExpectedText) {
+        $dialog = [System.Windows.Automation.AutomationElement]::FromHandle($window)
+        $text = ($dialog.FindAll(
+            [System.Windows.Automation.TreeScope]::Descendants,
+            [System.Windows.Automation.Condition]::TrueCondition) |
+            Where-Object { !$_.Current.IsOffscreen -and !$_.Current.BoundingRectangle.IsEmpty } |
+            ForEach-Object { $_.Current.Name }) -join "`n"
+        $text = $text.Replace("`r`n", "`n")
+        foreach ($expected in $ExpectedText) {
+            if (!$text.Contains($expected)) { throw "Consent prompt did not display '$expected'" }
+        }
+    }
     if ($Screenshot) {
         Save-Shot $Screenshot $window
     }
     $r = $item.Current.BoundingRectangle
     [RigPanelWindow]::Click($button, [int]($r.X + $r.Width/2), [int]($r.Y + $r.Height/2))
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while ([RigPanelWindow]::IsWindow($window) -and $timer.ElapsedMilliseconds -lt 5000) {
+        Start-Sleep -Milliseconds 50
+    }
+    if ([RigPanelWindow]::IsWindow($window)) { throw "Prompt did not close after clicking '$Name'" }
 }
 
 function Key-Ctrl([string]$Keys) {
@@ -234,45 +284,125 @@ try {
     if ($a.Top -ne $b.Top -or $c.X -le $b.X -or $c.Top -ge $a.Bottom) { throw 'Expected three columns' }
     Save-Shot 'home-wide'
 
+    $consentText = @(
+        '确认启用外部插件'
+        "插件 ID`nfixture.keyboard.mmmmmmmmmmmmmmm`n$('m' * 32)`n$('m' * 16)`nSHA-256"
+        "SHA-256`na536c2f759e1bc84367a3d5b9dfe8434`na8bc012c3b458a27cc8fd5d9f5e11976`n`n声明能力"
+        '固件版本 (device.firmware_version)'
+        '设备音量 (audio.device.volume)'
+        '本次仅授权检查此设备的状态。'
+    )
+    $externalActions = '测试磁轴键盘 的更多操作'
+    [void](Wait-Node '外部插件')
+    Click-Node '启用设备'
+    Invoke-PromptButton '取消' 'external-plugin-consent' $consentText
+    [void](Wait-Node '启用设备')
+    if (@(Find-Node $externalActions).Count -ne 0 -or @(Find-Node '设备已启用').Count -ne 0) {
+        throw 'Cancel enabled the external plugin'
+    }
+    Click-Node '启用设备'
+    Invoke-PromptButton '启用' -ExpectedText $consentText
+    [void](Wait-Node '设备已启用')
+    [void](Wait-Node $externalActions)
+    Click-Node '关闭设备列表提示'
+    # Dismissing the notice moves the device cards up. Use the new bounds.
+    Wait-NodeGone '关闭设备列表提示'
+    Write-Output 'External plugin consent displayed the fingerprint and capabilities, and verified cancel/enable.'
+
     Click-Node '已连接测试音频盒 的更多操作'
-    Click-Node '检测状态'
+    Click-Element (Wait-Node '检测状态' ([System.Windows.Automation.ControlType]::MenuItem) -Enabled)
     [void](Wait-Node '检测结果')
     [void](Wait-Node '麦克风')
     Click-Node '关闭设备列表提示'
+    Wait-NodeGone '关闭设备列表提示'
+
+    $button = [System.Windows.Automation.ControlType]::Button
+    $text = [System.Windows.Automation.ControlType]::Text
+    $slider = [System.Windows.Automation.ControlType]::Slider
+    $music = @('烟测曲线', '烟测音乐二', '烟测音乐三', '烟测音乐四')
+    $game = @('烟测脚步', '烟测枪声', '烟测语音', '烟测氛围')
 
     Click-Node $amp
+    Invoke-PromptButton '取消' 'settings-permission-confirm' @('允许操控设备？')
     [void](Wait-Node '常规设置')
-    if (@(Find-Node '开启控制权限').Count -ne 1) { throw 'Expected one inline permission action' }
+    [void](Wait-Node '尚未读取设备设置')
+    [void](Wait-Node '允许操控设备' $button -Enabled)
+    Assert-PresetGroup $music $game $false
+    Click-Node '游戏'
+    Assert-PresetGroup $game $music $false
+    Click-Element (Wait-Node '烟测脚步' $button)
+    Click-Node '音乐'
+    Assert-PresetGroup $music $game $false
+    if (@(Find-Node '设备音量' $slider).Count -ne 0) {
+        throw 'Cancel exposed a device volume control'
+    }
+    if (@(Find-Node '允许' $button).Count -ne 0) {
+        throw 'Device control consent was shown again after cancellation'
+    }
     Save-Shot 'settings-permission'
-    Click-Node '开启控制权限'
-    Invoke-PromptButton '授权' 'settings-permission-confirm'
-    [void](Wait-Node '设备音量')
-    Click-Node '开启控制权限'
-    Invoke-PromptButton '授权'
-    Click-Node '输出增益：中'
-    Click-Node '功放模式：CLASS-AB'
-    [void](Wait-Node '全部写入设备')
-    Save-Shot 'settings-batch'
-    Click-Node '全部还原'
-    Start-Sleep -Milliseconds 180
-    if (@(Find-Node '全部写入设备').Count -ne 0) { throw 'Restore all did not clear the batch bar' }
-    Click-Node '输出增益：中'
-    Click-Node '功放模式：CLASS-AB'
-    Click-Node '全部写入设备'
-    [void](Wait-Node '已写入 2 项设置。')
-    [void](Wait-Node '0.5')
-    [RigPanelWindow]::Key($handle, 0x74) # F5
-    Start-Sleep -Milliseconds 180
-    if (@(Find-Node '已写入 2 项设置。').Count -ne 0) { throw 'F5 did not re-read device settings' }
-    Click-Node '输出增益：高'
-    Key-Ctrl '^r'
-    Invoke-PromptButton '取消'
-    [RigPanelWindow]::Key($handle, 0x1b)
-    [void](Wait-Node '放弃并返回')
-    Invoke-PromptButton '取消'
-    Click-Node '还原输出增益'
-
+    Click-Node '返回我的设备'
+    [void](Wait-Node '我的设备')
+    Click-Node $amp
+    [void](Wait-Node '允许操控设备' $button -Enabled)
+    if (@(Find-Node '允许' $button).Count -ne 0) {
+        throw 'Returning to the same device prompted again after cancellation'
+    }
     Click-Node '均衡器'
+    Click-Node '新建本地曲线'
+    [void](Wait-Node '本地曲线' $text)
+    $localSlider = Wait-Node '全局增益 (dB)滑块' $slider -Enabled
+    $r = $localSlider.Current.BoundingRectangle
+    [RigPanelWindow]::Click($handle, [int]($r.X + $r.Width * 0.66), [int]($r.Y + $r.Height/2))
+    Key-Ctrl '^s'
+    [void](Wait-Node '另存为自定义预设')
+    Key-Ctrl 'smoke-local'
+    Click-Node '保存到本机'
+    [void](Wait-Node '自定义预设已保存到本机')
+
+    Click-Node '允许操控设备'
+    Invoke-PromptButton '允许' -ExpectedText @('允许操控设备？')
+    [void](Wait-Node '设备当前预设：烟测曲线' $text)
+    [void](Wait-Node '本地曲线' $text)
+    Click-Node '放弃本地编辑'
+    Click-Node '音乐'
+    Click-Node '常规设置'
+    [void](Wait-Node '42%' $text)
+    Click-Node '输出增益：中'
+    [void](Wait-Node '中' $text)
+    Click-Node '功放模式：CLASS-AB'
+    [void](Wait-Node 'CLASS-AB' $text)
+    $r = (Wait-Node '设备音量' $slider -Enabled).Current.BoundingRectangle
+    [RigPanelWindow]::Click($handle, [int]($r.X + $r.Width * 0.73), [int]($r.Y + $r.Height/2))
+    [void](Wait-Node '73%' $text)
+    [void](Wait-Node '0.5')
+    Save-Shot 'settings-confirmed'
+
+    Click-Node '输出增益：高'
+    [void](Wait-Node '无法确认是否已写入')
+    [void](Wait-Node '设备值尚不可用')
+    if (@(Find-Node '功放模式：CLASS-H' $button | Where-Object { $_.Current.IsEnabled }).Count -ne 0) {
+        throw 'A second device write remained available after an unconfirmed write'
+    }
+    $blocked = Wait-Node '烟测音乐二' $button
+    if ($blocked.Current.IsEnabled) { throw 'Preset write remained enabled after an unconfirmed write' }
+    Click-Element $blocked
+    Save-Shot 'settings-unconfirmed'
+    Click-Node '重新读取设备设置'
+    [void](Wait-Node '高' $text)
+    [void](Wait-Node '73%' $text)
+    Click-Node '输出增益：低'
+    [void](Wait-Node '低' $text)
+
+    [RigPanelWindow]::Scroll($handle, -8)
+    [void](Wait-Node '设备当前预设：烟测曲线' $text)
+    Assert-PresetGroup $music $game $true
+    Click-Node '游戏'
+    Assert-PresetGroup $game $music $true
+    [void](Wait-Node '设备当前预设：烟测曲线' $text)
+    Click-Node '音乐'
+    Click-Node '烟测音乐二'
+    [void](Wait-Node '设备当前预设：烟测音乐二' $text)
+    Click-Node '打开均衡器'
     $r = (Wait-Node '均衡器频响曲线').Current.BoundingRectangle
     $inset = $r.Height / 22
     $x = $r.X + $inset + [Math]::Log10(16000 / 20) / 3 * ($r.Width - 2*$inset)
@@ -290,10 +420,16 @@ try {
     Save-Shot 'equalizer-narrow'
     [RigPanelWindow]::Key($handle, 0x1b)
     [void](Wait-Node '我的设备')
-    [void](Wait-Node '42%')
+    [void](Wait-Node '73%')
     [void](Wait-Node 'CLASS-AB')
-    [void](Wait-Node '烟测曲线')
+    [void](Wait-Node '烟测音乐二')
     Save-Shot 'home-return'
+
+    Click-Node $amp
+    [void](Wait-Node '设备音量' $slider -Enabled)
+    Click-Node '撤销控制权限'
+    [void](Wait-Node '已撤销设备控制权限')
+    [void](Wait-Node '允许操控设备' $button -Enabled)
 
     $completed = $true
 } finally {
