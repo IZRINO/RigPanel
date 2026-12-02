@@ -122,18 +122,6 @@ public static class RigPanelWindow {
         } finally { SetThreadDpiAwarenessContext(old); }
     }
 
-    public static void ScrollAt(IntPtr w, int x, int y, int notches) {
-        var old = SetThreadDpiAwarenessContext(new IntPtr(-4));
-        try {
-            var client = new Point { X = x, Y = y };
-            Rect rect;
-            if (!ScreenToClient(w, ref client) || !GetClientRect(w, out rect) ||
-                client.X < 0 || client.Y < 0 || client.X >= rect.Right || client.Y >= rect.Bottom)
-                throw new InvalidOperationException("Scroll would fall outside the smoke window");
-            Post(w, 0x20a, (120 * notches) << 16, Coords(new Point { X = x, Y = y }));
-        } finally { SetThreadDpiAwarenessContext(old); }
-    }
-
     public static void Key(IntPtr w, int code) {
         Post(w, 0x100, code, new IntPtr(1));
         Post(w, 0x101, code, new IntPtr(unchecked((int)0xc0000001)));
@@ -293,7 +281,7 @@ function Wait-Condition([scriptblock]$Test, [string]$Failure) {
     throw $Failure
 }
 
-function Invoke-NodeKey([System.Windows.Automation.AutomationElement]$Node, [int]$Key) {
+function Focus-SmokeNode([System.Windows.Automation.AutomationElement]$Node) {
     $name = $Node.Current.Name
     if (!$Node.Current.IsKeyboardFocusable -or $Node.Current.ProcessId -ne $process.Id -or
         ![RigPanelWindow]::IsOwned($handle, $process.Id)) {
@@ -301,6 +289,10 @@ function Invoke-NodeKey([System.Windows.Automation.AutomationElement]$Node, [int
     }
     $Node.SetFocus()
     Wait-Condition { $Node.Current.HasKeyboardFocus } "Could not focus '$name'"
+}
+
+function Invoke-NodeKey([System.Windows.Automation.AutomationElement]$Node, [int]$Key) {
+    Focus-SmokeNode $Node
     [RigPanelWindow]::Key($handle, $Key)
 }
 
@@ -566,22 +558,21 @@ try {
     Save-Shot 'app-settings-about'
     Invoke-NodeKey (Scroll-ToSettingsNode '第三方许可' $button) 0x0d
     [void](Scroll-ToSettingsNode '主要依赖')
-    $license = Scroll-ToSettingsNode '完整第三方许可声明' ([System.Windows.Automation.ControlType]::Edit)
+    $license = Scroll-ToSettingsNode '完整第三方许可声明'
     $value = $license.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current
     if (!$value.IsReadOnly -or !$value.Value.StartsWith('# Third-party notices', [StringComparison]::Ordinal)) {
         throw 'About did not expose the embedded read-only notices'
     }
+    Focus-SmokeNode $license
     $licenseText = $license.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern)
-    $bounds = $license.Current.BoundingRectangle
-    $x = [int]($bounds.Left + 12)
-    $y = [int]($bounds.Top + [Math]::Min(25, $bounds.Height / 2))
-    $point = [System.Windows.Point]::new($x, $y)
-    $before = $licenseText.RangeFromPoint($point)
-    [RigPanelWindow]::ScrollAt($handle, $x, $y, -5)
+    $before = @($licenseText.GetSelection())[0]
+    if (!$before) { throw 'The notice text did not expose its keyboard caret' }
+    [RigPanelWindow]::Key($handle, 0x22) # Page Down
     $start = [System.Windows.Automation.Text.TextPatternRangeEndpoint]::Start
     Wait-Condition {
-        $licenseText.RangeFromPoint($point).CompareEndpoints($start, $before, $start) -gt 0
-    } 'The full notice text did not scroll'
+        $after = @($licenseText.GetSelection())[0]
+        $after -and $after.CompareEndpoints($start, $before, $start) -gt 0
+    } 'Page Down did not move through the full notices'
     Save-Shot 'app-settings-notices-scrolled'
     [RigPanelWindow]::Key($handle, 0x1b)
     [void](Wait-Node '我的设备')
