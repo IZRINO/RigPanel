@@ -17,6 +17,7 @@ use gpui_kit::{
 use crate::{
     app_settings::{
         AppSettings, AppSettingsStore, Change, CloseAction, LoadedSettings, StartupStatus,
+        ThemePreference,
     },
     theme::{self, BODY, CAPTION, PAGE_TITLE, Palette, RADIUS_MD, RADIUS_SM, SECTION_TITLE},
 };
@@ -26,6 +27,12 @@ use super::{Notice, Panel, battery, content_width};
 const REPOSITORY: &str = "https://github.com/IZRINO/RigPanel";
 const SUMMARY: &str = include_str!("../../../../THIRD_PARTY_SUMMARY.tsv");
 const NOTICES: &str = include_str!("../../../../THIRD_PARTY_NOTICES.md");
+const THEME_CHOICES: [(ThemePreference, &str, &str); 3] = [
+    (ThemePreference::System, "app-theme-system", "跟随系统"),
+    (ThemePreference::Light, "app-theme-light", "浅色"),
+    (ThemePreference::Dark, "app-theme-dark", "深色"),
+];
+
 static MARK: LazyLock<Arc<Image>> = LazyLock::new(|| {
     Arc::new(Image::from_bytes(
         ImageFormat::Ico,
@@ -88,7 +95,7 @@ impl Panel {
         cx.notify();
     }
 
-    fn change_app_setting(&mut self, change: Change, cx: &mut Context<Self>) {
+    fn change_app_setting(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
         if self.app_settings_saving() {
             return;
         }
@@ -96,16 +103,20 @@ impl Panel {
             return;
         };
         let store = preferences.store.clone();
+        let startup = preferences.loaded.startup;
         preferences.saving = true;
         preferences.notice = None;
         self.set_lifecycle_settings_saving(true);
         let work = cx
             .background_executor()
-            .spawn(async move { store.apply(change) });
-        cx.spawn(async move |view, cx| {
-            let result = work.await;
-            let _ = view.update(cx, |view, cx| {
+            .spawn(async move { store.apply(change, startup) });
+        cx.spawn_in(window, async move |view, cx| {
+            let mut result = work.await;
+            let _ = view.update_in(cx, |view, window, cx| {
                 let before = view.app_settings();
+                if result.error.is_some() {
+                    result.loaded.settings.theme = before.theme;
+                }
                 let confirmed = result.loaded.settings;
                 let preferences = view.preferences.as_mut().expect("preferences installed");
                 preferences.saving = false;
@@ -117,6 +128,9 @@ impl Panel {
                 view.set_lifecycle_settings(confirmed);
                 if before.show_battery_in_taskbar != confirmed.show_battery_in_taskbar {
                     view.sync_tray_battery(cx);
+                }
+                if before.theme != confirmed.theme {
+                    view.apply_preferred_theme(window, cx);
                 }
                 view.set_lifecycle_settings_saving(false);
                 cx.notify();
@@ -202,8 +216,47 @@ impl Panel {
                             .flex()
                             .flex_col()
                             .gap_6()
+                            .child(self.appearance(p, cx))
                             .child(self.system_settings(p, cx))
                             .child(self.about(p, cx)),
+                    ),
+            )
+    }
+
+    fn appearance(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let preference = self.app_settings().theme;
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(heading("外观", SECTION_TITLE))
+            .child(
+                section_surface(p)
+                    .id("app-appearance")
+                    .role(Role::Group)
+                    .aria_label("主题")
+                    .px_4()
+                    .py_3()
+                    .gap_3()
+                    .child(Label::new("主题").font_weight(FontWeight::SEMIBOLD))
+                    .child(
+                        RadioGroup::horizontal("app-theme")
+                            .selected_index(
+                                THEME_CHOICES
+                                    .iter()
+                                    .position(|(theme, ..)| *theme == preference),
+                            )
+                            .disabled(self.app_settings_saving())
+                            .children(THEME_CHOICES.map(|(_, id, label)| {
+                                Radio::new(id).accessibility_id(id).label(label)
+                            }))
+                            .on_change(cx.listener(|view, &index: &usize, window, cx| {
+                                view.change_app_setting(
+                                    Change::Theme(THEME_CHOICES[index].0),
+                                    window,
+                                    cx,
+                                );
+                            })),
                     ),
             )
     }
@@ -286,8 +339,8 @@ impl Panel {
                             .accessibility_label("开机自启动")
                             .checked(status.on().unwrap_or(settings.launch_on_startup))
                             .disabled(preferences.saving)
-                            .on_change(cx.listener(|view, &on, _, cx| {
-                                view.change_app_setting(Change::LaunchOnStartup(on), cx);
+                            .on_change(cx.listener(|view, &on, window, cx| {
+                                view.change_app_setting(Change::LaunchOnStartup(on), window, cx);
                             })),
                         p,
                     ))
@@ -300,8 +353,12 @@ impl Panel {
                             .disabled(
                                 preferences.saving || status == StartupStatus::DifferentCommand,
                             )
-                            .on_change(cx.listener(|view, &on, _, cx| {
-                                view.change_app_setting(Change::StartMinimizedToTray(on), cx);
+                            .on_change(cx.listener(|view, &on, window, cx| {
+                                view.change_app_setting(
+                                    Change::StartMinimizedToTray(on),
+                                    window,
+                                    cx,
+                                );
                             })),
                         p,
                     ))
@@ -312,8 +369,12 @@ impl Panel {
                             .accessibility_label("任务栏显示设备电量")
                             .checked(settings.show_battery_in_taskbar)
                             .disabled(preferences.saving)
-                            .on_change(cx.listener(|view, &on, _, cx| {
-                                view.change_app_setting(Change::ShowBatteryInTaskbar(on), cx);
+                            .on_change(cx.listener(|view, &on, window, cx| {
+                                view.change_app_setting(
+                                    Change::ShowBatteryInTaskbar(on),
+                                    window,
+                                    cx,
+                                );
                             })),
                         p,
                     ))
@@ -333,13 +394,17 @@ impl Panel {
                                     .disabled(preferences.saving)
                                     .child(Radio::new("close-to-tray").label("隐藏到任务栏托盘"))
                                     .child(Radio::new("close-exit").label("退出程序"))
-                                    .on_change(cx.listener(|view, &index, _, cx| {
+                                    .on_change(cx.listener(|view, &index, window, cx| {
                                         let action = if index == 0 {
                                             CloseAction::MinimizeToTray
                                         } else {
                                             CloseAction::Exit
                                         };
-                                        view.change_app_setting(Change::CloseAction(action), cx);
+                                        view.change_app_setting(
+                                            Change::CloseAction(action),
+                                            window,
+                                            cx,
+                                        );
                                     })),
                             ),
                     ),

@@ -45,6 +45,12 @@ use super::{DeviceSet, parent, scan_usb};
 use crate::hid::unique_collection;
 use crate::{DiscoveryError, HidCollection, HidQueryError, HidQueryResults, Inventory, UsbId};
 
+mod metadata;
+pub(crate) use metadata::list_hid_collections;
+
+#[cfg(test)]
+mod probe;
+
 const SINGLE_DEVICE_BUDGET: Duration = Duration::from_millis(650);
 const MAX_INTERFACE_PATH_BYTES: u32 = 65_536;
 const MAX_QUEUED_INPUT_REPORTS: usize = 32;
@@ -336,6 +342,24 @@ fn interface_path(
 }
 
 fn has_interface_id(node: u32, expected: &[u16]) -> Result<bool, HidQueryError> {
+    with_node_hardware_ids(node, |data| {
+        data.split(|&word| word == 0)
+            .take_while(|id| !id.is_empty())
+            .any(|id| {
+                id.len() == expected.len()
+                    && id.iter().zip(expected).all(|(&found, &expected)| {
+                        char::from_u32(found.into()).is_some_and(|found| {
+                            found.eq_ignore_ascii_case(&(expected as u8 as char))
+                        })
+                    })
+            })
+    })
+}
+
+fn with_node_hardware_ids<T>(
+    node: u32,
+    use_ids: impl FnOnce(&[u16]) -> T,
+) -> Result<T, HidQueryError> {
     let mut words = [0u16; 256];
     let mut bytes = size_of_val(&words) as u32;
     let mut kind = 0;
@@ -360,16 +384,7 @@ fn has_interface_id(node: u32, expected: &[u16]) -> Result<bool, HidQueryError> 
     if !data.ends_with(&[0, 0]) {
         return Err(HidQueryError::NoMatchingCollection);
     }
-    Ok(data
-        .split(|&word| word == 0)
-        .take_while(|id| !id.is_empty())
-        .any(|id| {
-            id.len() == expected.len()
-                && id.iter().zip(expected).all(|(&found, &expected)| {
-                    char::from_u32(found.into())
-                        .is_some_and(|found| found.eq_ignore_ascii_case(&(expected as u8 as char)))
-                })
-        }))
+    Ok(use_ids(data))
 }
 
 pub(super) fn arrival(node: u32) -> Result<u64, HidQueryError> {
@@ -821,6 +836,8 @@ struct Handle(HANDLE);
 
 impl Handle {
     fn open(path: &[u16], desired_access: u32, flags: u32) -> Result<Self, HidQueryError> {
+        #[cfg(test)]
+        probe::opened(desired_access);
         // SAFETY: path is a null-terminated name from SetupAPI. Local access is
         // shared with the OS/other clients and opens only an existing path.
         let handle = unsafe {
@@ -877,6 +894,8 @@ fn transfer(
         ..Default::default()
     };
     let pending = &raw mut state;
+    #[cfg(test)]
+    probe::report(operation);
     if start(pending) == 0 {
         let code = last_error();
         if code != ERROR_IO_PENDING {

@@ -5,6 +5,9 @@ use rigpanel_platform::{
     Reason, Setting,
 };
 
+mod offline_trace;
+pub use offline_trace::offline_hid_trace_line;
+
 pub fn connection(row: &ModelRow) -> String {
     let label = connection_label(row.connection);
     if row.connected_count > 1 {

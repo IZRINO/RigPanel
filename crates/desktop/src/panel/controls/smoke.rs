@@ -6,8 +6,8 @@ use gpui_kit::{Context, Window};
 use rigpanel_platform::{AmplifierMode, DigitalFilter, EqBand, OutputGain, PresetGroup};
 
 use super::{
-    ApplyResult, CapabilityError, Command, ControlPermissions, Controls, EqCurve, EqPreset,
-    FirmwareVersion, ModelRow, PresetChange, Setting, SettingsPanel, Update,
+    ApplyResult, CapabilityError, Command, ControlPermissions, Controls, DebugOutput, EqCurve,
+    EqPreset, FirmwareVersion, ModelRow, PresetChange, Setting, SettingsPanel, Update,
 };
 
 #[derive(Clone)]
@@ -29,10 +29,11 @@ impl SettingsPanel {
         device: &ModelRow,
         firmware: Option<FirmwareVersion>,
         prompt_on_entry: bool,
+        debug_output: gpui_kit::Entity<DebugOutput>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut view = Self::initial_view(device, firmware, cx);
+        let mut view = Self::initial_view(device, firmware, debug_output, cx);
         view.fixture = Some(Fixture::new(view.permissions));
         view.activate(prompt_on_entry, window, cx);
         view

@@ -153,6 +153,24 @@ public static class RigPanelWindow {
         Post(w, 0x101, code, new IntPtr(unchecked((int)0xc0000001)));
     }
 
+    static Color CanvasPixel(IntPtr w, Rect frame, Bitmap bitmap) {
+        Rect client;
+        var origin = new Point();
+        if (!GetClientRect(w, out client) || !ClientToScreen(w, ref origin))
+            throw new InvalidOperationException("Could not locate the application canvas");
+        return bitmap.GetPixel(origin.X - frame.Left + client.Right / 2,
+            origin.Y - frame.Top + (int)(GetDpiForWindow(w) * 12 / 96));
+    }
+
+    public static Color ReadCanvasPixel(IntPtr w, string file) {
+        var old = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try {
+            Rect frame;
+            if (!GetWindowRect(w, out frame)) throw new InvalidOperationException("GetWindowRect failed");
+            using (var bitmap = new Bitmap(file)) return CanvasPixel(w, frame, bitmap);
+        } finally { SetThreadDpiAwarenessContext(old); }
+    }
+
     public static string Capture(IntPtr w, string file, string theme) {
         var old = SetThreadDpiAwarenessContext(new IntPtr(-4));
         try {
@@ -170,12 +188,7 @@ public static class RigPanelWindow {
                 if (colors.Count < 8) throw new InvalidOperationException("Screenshot is blank");
                 bitmap.Save(file, ImageFormat.Png);
                 if (theme != "system") {
-                    Rect client;
-                    var origin = new Point();
-                    if (!GetClientRect(w, out client) || !ClientToScreen(w, ref origin))
-                        throw new InvalidOperationException("Could not locate the application canvas");
-                    var brightness = bitmap.GetPixel(origin.X - r.Left + client.Right / 2,
-                        origin.Y - r.Top + (int)(GetDpiForWindow(w) * 12 / 96)).GetBrightness();
+                    var brightness = CanvasPixel(w, r, bitmap).GetBrightness();
                     if (theme == "dark" && brightness > 0.25)
                         throw new InvalidOperationException("Dark smoke displayed a light canvas");
                     if (theme == "light" && brightness < 0.75)
@@ -262,10 +275,16 @@ function Wait-SmokeId([string]$Id, [switch]$Enabled) {
 }
 
 function Wait-PluginResult([string]$Title) {
-    Wait-Condition {
-        $result = @(Find-SmokeId 'plugin-result-title')
-        $result.Count -eq 1 -and ([string]$result[0].Current.Name).Trim() -ceq $Title
-    } "Plugin operation did not report '$Title'" 16000
+    try {
+        Wait-Condition {
+            $result = @(Find-SmokeId 'plugin-result-title')
+            $result.Count -eq 1 -and ([string]$result[0].Current.Name).Trim() -ceq $Title
+        } "Plugin operation did not report '$Title'" 16000
+    } catch {
+        $actual = @(Find-SmokeId 'plugin-result-title'; Find-SmokeId 'plugin-result-detail') |
+            ForEach-Object { $_.Current.Name }
+        throw "Plugin operation did not report '$Title'. Current result: $($actual -join ' / ')"
+    }
 }
 
 function Wait-NodeGone([string]$Name) {
@@ -356,9 +375,9 @@ function Key-Ctrl([string]$Keys) {
     [System.Windows.Forms.SendKeys]::SendWait($Keys)
 }
 
-function Save-Shot([string]$Name, [IntPtr]$Window = $handle) {
+function Save-Shot([string]$Name, [IntPtr]$Window = $handle, [string]$ExpectedTheme = $Theme) {
     Start-Sleep -Milliseconds 220
-    $canvasTheme = if ($Window -eq $handle) { $Theme } else { 'system' }
+    $canvasTheme = if ($Window -eq $handle) { $ExpectedTheme } else { 'system' }
     Write-Output ("{0}: {1}" -f $Name, [RigPanelWindow]::Capture(
         $Window, (Join-Path $OutputDir "$Name.png"), $canvasTheme))
 }
@@ -424,6 +443,25 @@ function Assert-SettingsControls([bool]$Startup, [bool]$Minimized, [bool]$Batter
     }
 }
 
+function Assert-ThemeChoices([string]$Preference) {
+    foreach ($choice in @(
+        @{ Value = 'system'; Name = '跟随系统' }
+        @{ Value = 'light'; Name = '浅色' }
+        @{ Value = 'dark'; Name = '深色' }
+    )) {
+        $node = Wait-SmokeId "app-theme-$($choice.Value)" -Enabled
+        if ($node.Current.Name -cne $choice.Name -or
+            $node.Current.ControlType -ne [System.Windows.Automation.ControlType]::RadioButton -or
+            !$node.Current.IsKeyboardFocusable) {
+            throw "Theme choice '$($choice.Value)' did not expose its label, radio role and keyboard focus"
+        }
+        $pattern = $node.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+        if ($pattern.Current.IsSelected -ne ($choice.Value -ceq $Preference)) {
+            throw "Theme choice '$($choice.Value)' did not expose the exclusive selection '$Preference'"
+        }
+    }
+}
+
 function Read-SmokeRunValue([string]$Name = 'RigPanel') {
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($runKey)
     if (!$key) { return $null }
@@ -434,7 +472,10 @@ function Read-SmokeRunValue([string]$Name = 'RigPanel') {
     }
 }
 
-function Assert-SavedSettings([bool]$Startup, [bool]$Minimized, [bool]$Battery, [string]$CloseAction) {
+function Assert-SavedSettings(
+    [bool]$Startup, [bool]$Minimized, [bool]$Battery, [string]$CloseAction,
+    [string]$ThemePreference = 'system'
+) {
     Wait-Condition {
         if (![IO.File]::Exists($settingsFile)) { return $false }
         $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
@@ -448,10 +489,11 @@ function Assert-SavedSettings([bool]$Startup, [bool]$Minimized, [bool]$Battery, 
             $saved.launch_on_startup -is [bool] -and $saved.launch_on_startup -eq $Startup -and
             $saved.start_minimized_to_tray -is [bool] -and $saved.start_minimized_to_tray -eq $Minimized -and
             $saved.show_battery_in_taskbar -is [bool] -and $saved.show_battery_in_taskbar -eq $Battery -and
-            $saved.close_action -ceq $CloseAction
-    } "Settings did not persist Startup=$Startup, Minimized=$Minimized, Battery=$Battery, CloseAction=$CloseAction"
+            $saved.close_action -ceq $CloseAction -and $saved.theme -ceq $ThemePreference
+    } "Settings did not persist Startup=$Startup, Minimized=$Minimized, Battery=$Battery, CloseAction=$CloseAction, Theme=$ThemePreference"
     [void](Wait-Node '应用设置已保存')
     Assert-SettingsControls $Startup $Minimized $Battery ($CloseAction -eq 'exit')
+    Assert-ThemeChoices $ThemePreference
     $expected = if ($Startup -and $Minimized) { "$quotedExe --minimized" } elseif ($Startup) { $quotedExe }
     if ((Read-SmokeRunValue) -cne $expected -or (Read-SmokeRunValue 'KeepForSmoke') -cne 'unchanged') {
         throw 'Disposable Run values do not match the confirmed settings'
@@ -469,6 +511,7 @@ function Start-Smoke([switch]$Minimized) {
     $launch.EnvironmentVariables['RIGPANEL_SMOKE_WORKER'] = $worker
     $launch.EnvironmentVariables['RIGPANEL_SMOKE_IMPORT_PATH_FILE'] = $importPathFile
     $launch.EnvironmentVariables['RIGPANEL_SMOKE_FIXTURE_PATH_FILE'] = $fixturePathFile
+    $launch.EnvironmentVariables['RIGPANEL_SMOKE_DEBUG_CLIPBOARD_FILE'] = $debugClipboardFile
     $launch.EnvironmentVariables['LOCALAPPDATA'] = $data
     $launch.EnvironmentVariables.Remove('RIGPANEL_SMOKE_MINIMIZED')
     if ($Minimized) { $launch.EnvironmentVariables['RIGPANEL_SMOKE_MINIMIZED'] = '1' }
@@ -627,15 +670,93 @@ function Scroll-ToPluginNode([string]$Target, [switch]$AutomationId) {
     throw "Could not scroll '$Target' into the window content"
 }
 
+function Assert-PluginDebugText([string]$Id, [string]$Expected, [switch]$Absent) {
+    Wait-Condition {
+        $element = @(Find-SmokeId $Id)
+        $element.Count -eq 1 -and ($element[0].Current.Name.Contains($Expected) -ne $Absent.IsPresent)
+    } "Debug output '$Id' had unexpected content for '$Expected'"
+}
+
+function Assert-PluginLogBudget([string]$Step, [bool]$CountLimit) {
+    $id = "plugin-debug-raw-$Step"
+    Assert-PluginDebugText $id '日志已截断'
+    $logs = @((Wait-SmokeId $id).Current.Name -split "`r?`n" | ForEach-Object {
+        if ($_ -cmatch '^\[(trace|debug|info|warn|error)\] (.*)$') {
+            [ordered]@{ level = $Matches[1]; message = $Matches[2] }
+        }
+    })
+    $json = ConvertTo-Json -Compress -Depth 3 -InputObject ([ordered]@{ entries = $logs; truncated = $true })
+    $size = [Text.Encoding]::UTF8.GetByteCount($json)
+    if ($logs.Count -gt 32 -or $size -gt 4096 -or
+        ($CountLimit -and $logs.Count -ne 32) -or
+        (!$CountLimit -and ($logs.Count -ge 32 -or $size -lt 3500))) {
+        throw "$Step log slot reported $($logs.Count) entries and $size JSON bytes"
+    }
+}
+
+function Set-PluginDebugExpanded([bool]$Expanded) {
+    $expected = if ($Expanded) { '收起调试输出' } else { '展开调试输出' }
+    $toggle = Wait-SmokeId 'plugin-debug-toggle' -Enabled
+    if ($toggle.Current.Name -cne $expected) {
+        Click-Element $toggle
+        Assert-PluginDebugText 'plugin-debug-toggle' $expected
+    }
+}
+
+function Read-DebugClipboard {
+    $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+    try {
+        $stream = [IO.File]::Open($debugClipboardFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+    } catch [IO.FileNotFoundException] { return '' }
+    $reader = [IO.StreamReader]::new($stream)
+    try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+}
+
+function Assert-LivePluginDebug([string]$Operation, [string]$ErrorCode = '无') {
+    [RigPanelWindow]::Scroll($handle, 20)
+    Click-Element (Wait-SmokeId 'open-plugin-management' -Enabled)
+    [void](Wait-SmokeId 'plugin-external')
+    Set-PluginDebugExpanded $true
+    Assert-PluginDebugText 'plugin-debug-summary' "来源：实机"
+    Assert-PluginDebugText 'plugin-debug-summary' "操作：$Operation"
+    Assert-PluginDebugText 'plugin-debug-summary' "错误码：$ErrorCode"
+    $summary = (Wait-SmokeId 'plugin-debug-summary').Current.Name
+    if (@($summary -split "`r?`n").Count -ne 6 -or
+        (Wait-SmokeId 'plugin-debug-copy-raw').Current.IsEnabled -or
+        @(Find-SmokeId 'plugin-debug-capture').Count -ne 0) {
+        throw 'Live diagnostics exposed fields or copy actions outside the whitelist'
+    }
+    Click-Element (Wait-SmokeId 'plugin-debug-copy-summary' -Enabled)
+    Wait-Condition {
+        (Read-DebugClipboard).Replace("`r`n", "`n") -ceq $summary.Replace("`r`n", "`n")
+    } 'Live clipboard summary differs from its whitelist'
+    Save-Shot 'plugins-debug-live'
+    Set-PluginDebugExpanded $false
+    [RigPanelWindow]::Key($handle, 0x1b)
+    [void](Wait-Node '我的设备')
+}
+
 function Test-PluginManagement {
     $plugins = Join-Path $data 'RigPanel\plugins'
     [void][IO.Directory]::CreateDirectory($plugins)
     $utf8 = [Text.UTF8Encoding]::new($false)
-    $example = Join-Path $root 'plugins\examples\pureaural-demo.rgp.luau'
-    $fixture = Join-Path $root 'plugins\examples\pureaural-demo.fixture.json'
+    $example = Join-Path $data 'diagnostic-example.rgp.luau'
+    $fixture = Join-Path $data 'diagnostic-fixture.json'
     $replacement = Join-Path $data 'pureaural-replacement.rgp.luau'
-    $exampleText = [IO.File]::ReadAllText($example, $utf8)
-    [IO.File]::WriteAllText($replacement, "$exampleText`n-- Synthetic new distribution`n", $utf8)
+    $exampleText = [IO.File]::ReadAllText((Join-Path $root 'plugins\examples\pureaural-demo.rgp.luau'), $utf8)
+    $exampleText = $exampleText.Replace('--!strict', @'
+--!strict
+rigpanel.log("info", "smoke-info")
+rigpanel.log("debug", "smoke-debug")
+rigpanel.log("trace", "smoke-trace" .. string.char(27) .. "[0m")
+for i = 1, 40 do rigpanel.log("debug", "budget-" .. i) end
+'@)
+    [IO.File]::WriteAllText($example, $exampleText, $utf8)
+    [IO.File]::Copy((Join-Path $root 'plugins\examples\pureaural-demo.fixture.json'), $fixture)
+    $nextText = $exampleText.Replace('schema_version = 1', "schema_version = 2`nversion = `"2.0.0`"")
+    $nextText = $nextText.Replace('smoke-info', 'smoke-replacement').Replace('"budget-" .. i',
+        '"budget-" .. i .. string.rep(string.char(92), 65)')
+    [IO.File]::WriteAllText($replacement, $nextText, $utf8)
     [IO.File]::WriteAllText((Join-Path $plugins 'broken.rgp.luau'), '-- missing manifest', $utf8)
     $conflict = $exampleText.Replace('example.pureaural-demo', 'smoke.duplicate')
     [IO.File]::WriteAllText((Join-Path $plugins 'conflict-a.rgp.luau'), $conflict, $utf8)
@@ -665,23 +786,119 @@ function Test-PluginManagement {
     Save-Shot 'plugins-import-narrow'
     [RigPanelWindow]::Resize($handle, 1100, 830)
     Click-Element (Wait-SmokeId 'plugin-import-cancel' -Enabled)
-    if (Get-ChildItem -LiteralPath $plugins -File | Where-Object {
+    if (Get-ChildItem -LiteralPath $plugins -Filter '*.rgp.luau' -File | Where-Object {
         (Get-FileHash -LiteralPath $_.FullName).Hash -eq (Get-FileHash -LiteralPath $example).Hash
     }) { throw 'Cancel imported a plugin' }
     Click-Element (Wait-SmokeId 'plugin-import' -Enabled)
     Click-Element (Wait-SmokeId 'plugin-import-confirm' -Enabled)
+    Wait-PluginResult '插件已导入'
     $rawHash = (Get-FileHash -LiteralPath $example).Hash
     Wait-Condition {
-        $null -ne (Get-ChildItem -LiteralPath $plugins -File | Where-Object {
+        $null -ne (Get-ChildItem -LiteralPath $plugins -Filter '*.rgp.luau' -File | Where-Object {
             (Get-FileHash -LiteralPath $_.FullName).Hash -eq $rawHash
         } | Select-Object -First 1)
     } 'Confirmed import did not preserve the previewed bytes'
+    if ((Wait-SmokeId 'plugin-rerun:example.pureaural-demo').Current.IsEnabled) {
+        throw 'Rerun was enabled before any fixture was chosen'
+    }
     Click-Element (Wait-SmokeId 'plugin-check:example.pureaural-demo' -Enabled)
     Wait-PluginResult '离线校验通过'
     Save-Shot 'plugins-offline-check'
+    Set-PluginDebugExpanded $true
+    Assert-PluginDebugText 'plugin-debug-capture' '本轮采集级别为 debug'
+    Assert-PluginDebugText 'plugin-debug-raw-check' '[info] smoke-info'
+    Assert-PluginDebugText 'plugin-debug-raw-check' 'smoke-debug' -Absent
+    Click-Element (Wait-SmokeId 'plugin-debug-filter-debug' -Enabled)
+    Assert-PluginDebugText 'plugin-debug-raw-check' '[debug] smoke-debug'
+    Click-Element (Wait-SmokeId 'plugin-debug-filter-trace' -Enabled)
+    Assert-PluginDebugText 'plugin-debug-rerun-hint' '本轮采集级别为 debug，重跑后可查看更低级别日志'
+    Assert-PluginDebugText 'plugin-debug-raw-check' 'smoke-trace' -Absent
+    Save-Shot 'plugins-debug-filter'
+    Click-Element (Wait-SmokeId 'plugin-debug-filter-info' -Enabled)
+    Set-PluginDebugExpanded $false
+    Wait-Condition {
+        $toggle = @(Find-SmokeId 'plugin-debug-toggle')
+        $toggle.Count -eq 1 -and $toggle[0].Current.Name -eq '展开调试输出' -and
+            @(Find-SmokeId 'plugin-debug-raw-check').Count -eq 0
+    } 'Collapsing left the debug details visible'
     Click-Element (Wait-SmokeId 'plugin-test:example.pureaural-demo' -Enabled)
     Wait-PluginResult '离线测试通过'
     Save-Shot 'plugins-offline-test'
+    Set-PluginDebugExpanded $true
+    Assert-PluginDebugText 'plugin-debug-capture' '本轮采集级别为 debug'
+    Assert-PluginDebugText 'plugin-debug-raw-test' '[info] smoke-info'
+    Assert-PluginDebugText 'plugin-debug-raw-test' 'smoke-debug' -Absent
+    Click-Element (Wait-SmokeId 'plugin-debug-filter-debug' -Enabled)
+    Assert-PluginDebugText 'plugin-debug-raw-test' '[debug] smoke-debug'
+    Click-Element (Wait-SmokeId 'plugin-debug-filter-info' -Enabled)
+    Set-PluginDebugExpanded $false
+
+    # Cancelling the fixture prompt must leave the saved choice undisturbed.
+    [IO.File]::WriteAllText($fixturePathFile, '', $utf8)
+    Click-Element (Wait-SmokeId 'plugin-test:example.pureaural-demo' -Enabled)
+    [void](Wait-SmokeId 'plugin-rerun:example.pureaural-demo' -Enabled)
+    Click-Element (Wait-SmokeId 'plugin-rerun:example.pureaural-demo' -Enabled)
+    Wait-PluginResult '重载并重跑通过'
+    Set-PluginDebugExpanded $true
+    Assert-PluginDebugText 'plugin-debug-step-check' '校验 · debug'
+    Assert-PluginDebugText 'plugin-debug-step-test' '测试 · debug'
+    Assert-PluginDebugText 'plugin-debug-raw-check' 'smoke-debug' -Absent
+    Assert-PluginDebugText 'plugin-debug-raw-test' 'smoke-debug' -Absent
+    Click-Element (Wait-SmokeId 'plugin-debug-filter-debug' -Enabled)
+    Assert-PluginDebugText 'plugin-debug-raw-check' '[debug] smoke-debug'
+    Assert-PluginDebugText 'plugin-debug-raw-test' '[debug] smoke-debug'
+    Assert-PluginLogBudget 'check' $true
+    Assert-PluginLogBudget 'test' $true
+    Click-Element (Wait-SmokeId 'plugin-debug-filter-trace' -Enabled)
+    Assert-PluginDebugText 'plugin-debug-rerun-hint' '本轮采集级别为 debug，重跑后可查看更低级别日志'
+    Set-PluginDebugExpanded $false
+    Click-Element (Wait-SmokeId 'dismiss-plugin-result' -Enabled)
+    Wait-Condition { @(Find-SmokeId 'plugin-result-title').Count -eq 0 } 'Previous rerun result was not dismissed'
+    Click-Element (Wait-SmokeId 'plugin-rerun:example.pureaural-demo' -Enabled)
+    Wait-PluginResult '重载并重跑通过'
+    Set-PluginDebugExpanded $true
+    Assert-PluginDebugText 'plugin-debug-step-check' '校验 · trace'
+    Assert-PluginDebugText 'plugin-debug-step-test' '测试 · trace'
+    Assert-PluginDebugText 'plugin-debug-raw-check' '[trace] smoke-trace'
+    Assert-PluginDebugText 'plugin-debug-raw-test' 'HID Trace'
+    Assert-PluginDebugText 'plugin-debug-raw-test' '[trace] smoke-trace'
+    if (@(Find-SmokeId 'plugin-debug-rerun-hint').Count) { throw 'Trace still shown as unavailable after rerun' }
+    Save-Shot 'plugins-debug-rerun'
+
+    Click-Element (Wait-SmokeId 'plugin-debug-copy-summary' -Enabled)
+    Wait-Condition {
+        (Read-DebugClipboard).Contains('来源：离线')
+    } 'Offline summary was not copied'
+    $summary = Read-DebugClipboard
+    if (@($summary -split "`r?`n" | Where-Object { $_ -ne '' } |
+            Where-Object { $_ -cnotmatch '^(来源|阶段|操作|错误码|事件计数|截断)：' }).Count -ne 0) {
+        throw 'The offline summary included content outside its whitelist'
+    }
+    Click-Element (Wait-SmokeId 'plugin-debug-copy-raw' -Enabled)
+    [void](Wait-SmokeId 'plugin-debug-copy-dialog')
+    Save-Shot 'plugins-debug-copy-dialog'
+    Invoke-NodeKey (Wait-SmokeId 'plugin-debug-copy-cancel' -Enabled) 0x20
+    Wait-Condition { @(Find-SmokeId 'plugin-debug-copy-dialog').Count -eq 0 } 'Copy dialog did not close on cancel'
+    if ((Read-DebugClipboard) -cne $summary) { throw 'Cancel copied raw diagnostics' }
+    Click-Element (Wait-SmokeId 'plugin-debug-copy-raw' -Enabled)
+    Invoke-NodeKey (Wait-SmokeId 'plugin-debug-copy-confirm' -Enabled) 0x20
+    Wait-Condition { @(Find-SmokeId 'plugin-debug-copy-dialog').Count -eq 0 } 'Copy dialog did not close on confirmation'
+    Wait-Condition {
+        $raw = Read-DebugClipboard
+        $raw.Contains('smoke-trace') -and $raw.Contains('HID Trace')
+    } 'Confirmed copy did not include captured raw diagnostics'
+    $raw = Read-DebugClipboard
+    if ($raw.Contains([string][char]27) -or $raw.Contains($fixture) -or $raw.Contains($data)) {
+        throw 'Copied details contained a raw escape or host path'
+    }
+
+    [RigPanelWindow]::Key($handle, 0x1b)
+    [void](Wait-Node '我的设备')
+    Click-Element (Wait-SmokeId 'open-plugin-management' -Enabled)
+    Assert-PluginDebugText 'plugin-debug-summary' '重载并重跑上次测试'
+    Click-Element (Wait-SmokeId 'plugin-debug-clear' -Enabled)
+    [void](Wait-SmokeId 'plugin-debug-empty')
+    Set-PluginDebugExpanded $false
 
     [IO.File]::WriteAllText($importPathFile, $replacement, $utf8)
     Click-Element (Wait-SmokeId 'plugin-import' -Enabled)
@@ -691,15 +908,54 @@ function Test-PluginManagement {
     }
     Save-Shot 'plugins-replacement-preview'
     Click-Element (Wait-SmokeId 'plugin-import-cancel' -Enabled)
-    $installed = Get-ChildItem -LiteralPath $plugins -File | Where-Object {
+    $installed = Get-ChildItem -LiteralPath $plugins -Filter '*.rgp.luau' -File | Where-Object {
         (Get-FileHash -LiteralPath $_.FullName).Hash -eq $rawHash
     }
     if (@($installed).Count -ne 1) { throw 'Replacement cancellation lost the original package' }
     Click-Element (Wait-SmokeId 'plugin-import' -Enabled)
     Click-Element (Wait-SmokeId 'plugin-import-confirm' -Enabled)
+    Wait-PluginResult '插件已替换'
     Wait-Condition {
         (Get-FileHash -LiteralPath $installed.FullName).Hash -eq (Get-FileHash -LiteralPath $replacement).Hash
     } 'Confirmed replacement did not preserve the new previewed bytes'
+    Click-Element (Wait-SmokeId 'plugin-rerun:example.pureaural-demo' -Enabled)
+    Wait-PluginResult '重载并重跑通过'
+    Assert-PluginDebugText 'plugin-result-detail' '版本 2.0.0'
+    Set-PluginDebugExpanded $true
+    Assert-PluginLogBudget 'check' $false
+    Assert-PluginLogBudget 'test' $false
+    Set-PluginDebugExpanded $false
+
+    [IO.File]::WriteAllText($fixturePathFile, '', $utf8)
+    Click-Element (Wait-SmokeId 'plugin-test:example.pureaural-demo' -Enabled)
+    Wait-Condition { @(Find-SmokeId 'plugin-result-title').Count -eq 0 } 'Fixture selection did not start'
+    Click-Element (Wait-SmokeId 'plugin-rerun:example.pureaural-demo' -Enabled)
+    Wait-PluginResult '重载并重跑通过'
+    [IO.File]::WriteAllText($fixturePathFile, $fixture, $utf8)
+
+    $missingFixture = "$fixture.moved"
+    [IO.File]::Move($fixture, $missingFixture)
+    Click-Element (Wait-SmokeId 'plugin-rerun:example.pureaural-demo' -Enabled)
+    Wait-PluginResult '重载并重跑未通过'
+    Assert-PluginDebugText 'plugin-result-detail' '请重新选择 JSON 夹具'
+    [IO.File]::Move($missingFixture, $fixture)
+    Click-Element (Wait-SmokeId 'plugin-rerun:example.pureaural-demo' -Enabled)
+    Wait-PluginResult '重载并重跑通过'
+    [IO.File]::WriteAllText($installed.FullName, '-- missing manifest', $utf8)
+    Click-Element (Wait-SmokeId 'plugin-rerun:example.pureaural-demo' -Enabled)
+    Wait-PluginResult '重载并重跑未通过'
+    Assert-PluginDebugText 'plugin-result-detail' '缺少插件清单'
+    Click-Element (Wait-SmokeId 'plugin-list-refresh' -Enabled)
+    [void](Scroll-ToPluginNode "plugin-rejection:$($installed.Name)" -AutomationId)
+    Invoke-NodeKey (Wait-SmokeId "plugin-delete-rejected:$($installed.Name)" -Enabled) 0x20
+    Click-Element (Wait-SmokeId 'plugin-delete-confirm' -Enabled)
+    Wait-PluginResult '插件已删除'
+    Click-Element (Wait-SmokeId 'plugin-import' -Enabled)
+    Click-Element (Wait-SmokeId 'plugin-import-confirm' -Enabled)
+    [void](Wait-SmokeId 'plugin-check:example.pureaural-demo' -Enabled)
+    if ((Wait-SmokeId 'plugin-rerun:example.pureaural-demo').Current.IsEnabled) {
+        throw 'Removing and re-importing the plugin retained an old fixture path'
+    }
 
     [IO.File]::WriteAllText($importPathFile, $packed, $utf8)
     Click-Element (Wait-SmokeId 'plugin-import' -Enabled)
@@ -746,7 +1002,7 @@ function Test-PluginManagement {
     Save-Shot 'plugins-equalizer-preview'
     [RigPanelWindow]::Key($handle, 0x1b)
     [void](Wait-Node '我的设备')
-    Write-Output 'Plugin management verified immutable previews, replacement, RGP0, PNG/WebP rendering, SVG fallback and a local-only EQ preview.'
+    Write-Output 'Plugin management verified RGP0, fixture replay, session diagnostics, both copies, immutable previews, replacement and packaged resources.'
 }
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -775,6 +1031,7 @@ $data = Join-Path $OutputDir "data-$runId"
 $settingsFile = Join-Path $data 'RigPanel\app-settings.json'
 $importPathFile = Join-Path $data 'plugin-import-path.txt'
 $fixturePathFile = Join-Path $data 'plugin-fixture-path.txt'
+$debugClipboardFile = Join-Path $data 'plugin-debug-clipboard.txt'
 $runKey = "Software\RigPanel\NativeSmoke\$runId"
 $children = [Collections.Generic.List[object]]::new()
 [void][IO.Directory]::CreateDirectory($data)
@@ -835,8 +1092,12 @@ try {
     [void](Wait-Node '应用设置')
     [void](Wait-Node '系统')
     Assert-SettingsControls $false $false $false $true
+    Assert-ThemeChoices 'system'
     if ($null -ne (Read-SmokeRunValue)) { throw 'The fresh profile registered startup' }
     Save-Shot 'app-settings-defaults'
+    if ($Theme -eq 'system') {
+        $startupCanvas = [RigPanelWindow]::ReadCanvasPixel($handle, (Join-Path $OutputDir 'app-settings-defaults.png'))
+    }
     Click-Element (Wait-Node '返回' $button -Enabled)
     [void](Wait-Node '我的设备')
     Click-Element (Wait-Node '打开应用设置' $button -Enabled)
@@ -854,6 +1115,32 @@ try {
     Assert-SavedSettings $true $true $true 'minimize_to_tray'
     Save-Shot 'app-settings-saved'
     Write-Output 'App settings verified with keyboard and UI Automation, versioned persistence, and isolated Run enable/update/remove.'
+
+    if ($Theme -eq 'system') {
+        $startupTheme = if ($startupCanvas.GetBrightness() -lt 0.5) { 'dark' } else { 'light' }
+        $restartTheme = if ($startupTheme -eq 'dark') { 'light' } else { 'dark' }
+        # Leave the canvas in the opposite palette before restoring the system choice.
+        foreach ($choice in @($startupTheme, $restartTheme)) {
+            Click-Element (Wait-SmokeId "app-theme-$choice" -Enabled)
+            Assert-SavedSettings $true $true $true 'minimize_to_tray' $choice
+            Save-Shot "app-theme-$choice" -ExpectedTheme $choice
+        }
+        Click-Element (Wait-SmokeId 'app-theme-system' -Enabled)
+        Assert-SavedSettings $true $true $true 'minimize_to_tray' 'system'
+        Save-Shot 'app-theme-system'
+        $restoredCanvas = [RigPanelWindow]::ReadCanvasPixel($handle, (Join-Path $OutputDir 'app-theme-system.png'))
+        if ($restoredCanvas.ToArgb() -ne $startupCanvas.ToArgb()) {
+            throw 'System theme did not restore the startup canvas color'
+        }
+        $restartCanvasTheme = $restartTheme
+    } else {
+        $restartTheme = if ($Theme -eq 'dark') { 'light' } else { 'dark' }
+        $restartCanvasTheme = $Theme
+    }
+    Invoke-NodeKey (Wait-SmokeId "app-theme-$restartTheme" -Enabled) 0x20 # Space
+    Assert-SavedSettings $true $true $true 'minimize_to_tray' $restartTheme
+    Save-Shot 'app-theme-before-restart' -ExpectedTheme $restartCanvasTheme
+    Write-Output "Theme verified with exclusive radio selection, Space activation, saved $restartTheme preference and $restartCanvasTheme canvas."
 
     [void](Scroll-ToSettingsNode '关于 RigPanel')
     $version = [regex]::Match(
@@ -923,6 +1210,10 @@ try {
     [void](Wait-Node '麦克风')
     Click-Node '关闭设备列表提示'
     Wait-NodeGone '关闭设备列表提示'
+    Assert-LivePluginDebug '检查设备'
+    Click-Element (Wait-Node '刷新' -Enabled)
+    [void](Wait-Node $amp -Enabled)
+    Assert-LivePluginDebug '检查设备'
 
     $slider = [System.Windows.Automation.ControlType]::Slider
     $music = @('烟测曲线', '烟测音乐二', '烟测音乐三', '烟测音乐四')
@@ -1031,6 +1322,13 @@ try {
     [void](Wait-Node '烟测音乐二')
     Save-Shot 'home-return'
 
+    Assert-LivePluginDebug '提交设置'
+    [RigPanelWindow]::Resize($handle, 1100, 830)
+    Click-Node $amp
+    Click-Element (Wait-Node '重新读取设备设置' $button -Enabled)
+    Click-Element (Wait-Node '返回我的设备' $button -Enabled)
+    [void](Wait-Node '我的设备')
+    Assert-LivePluginDebug '读取设置'
     Test-PluginManagement
     [RigPanelWindow]::Scroll($handle, 15)
     [RigPanelWindow]::Resize($handle, 540, 620)
@@ -1072,15 +1370,17 @@ try {
     $handle = Wait-VisibleSmokeWindow $process
     [void](Wait-Node '我的设备')
     [RigPanelWindow]::Resize($handle, 1250, 800)
+    Save-Shot 'app-theme-after-restart' -ExpectedTheme $restartCanvasTheme
     Click-Element (Wait-Node '打开应用设置' $button -Enabled)
     Assert-SettingsControls $true $true $true $false
+    Assert-ThemeChoices $restartTheme
     Click-Element (Wait-Node '退出程序' $radio -Enabled)
-    Assert-SavedSettings $true $true $true 'exit'
+    Assert-SavedSettings $true $true $true 'exit' $restartTheme
     Click-Element (Wait-Node '开机自启动' $button -Enabled)
-    Assert-SavedSettings $false $true $true 'exit'
+    Assert-SavedSettings $false $true $true 'exit' $restartTheme
     [RigPanelWindow]::CloseOwnedWindow($handle, $process.Id)
     Assert-SmokeExit $process 'window close with Exit selected' $trayHost
-    Write-Output 'Lifecycle verified quiet and normal duplicate launches, both tray callbacks, quiet startup, and process/icon cleanup.'
+    Write-Output 'Lifecycle verified quiet and normal duplicate launches, both tray callbacks, quiet startup, theme restoration, and process/icon cleanup.'
 } catch {
     if ($handle -and [RigPanelWindow]::IsWindow($handle)) {
         try { Save-Shot 'failure' } catch { Write-Warning $_ }

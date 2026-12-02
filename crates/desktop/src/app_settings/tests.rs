@@ -12,6 +12,7 @@ fn absent_and_damaged_preferences_start_with_safe_defaults() {
         start_minimized_to_tray: false,
         show_battery_in_taskbar: false,
         close_action: CloseAction::Exit,
+        theme: ThemePreference::System,
     };
     assert_eq!(read_settings(&path).unwrap(), defaults);
     for damaged in [
@@ -23,6 +24,70 @@ fn absent_and_damaged_preferences_start_with_safe_defaults() {
         assert!(read_settings(&path).is_err());
         assert_eq!(read_settings(&path).unwrap_or_default(), defaults);
         assert_eq!(fs::read_to_string(&path).unwrap(), damaged);
+    }
+}
+
+#[test]
+fn version_one_without_a_theme_keeps_its_settings_and_follows_system() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("app-settings.json");
+    let old = r#"{"version":1,"launch_on_startup":true,"start_minimized_to_tray":true,"show_battery_in_taskbar":true,"close_action":"minimize_to_tray"}"#;
+    fs::write(&path, old).unwrap();
+    assert_eq!(
+        read_settings(&path).unwrap(),
+        AppSettings {
+            launch_on_startup: true,
+            start_minimized_to_tray: true,
+            show_battery_in_taskbar: true,
+            close_action: CloseAction::MinimizeToTray,
+            theme: ThemePreference::System,
+        }
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), old);
+}
+
+struct NoRegistryAccess;
+
+impl Registry for NoRegistryAccess {
+    fn read(&self) -> io::Result<RawRunValue> {
+        panic!("saving a theme must not read the startup registry");
+    }
+
+    fn write(&self, _: Option<&RegValue<'_>>) -> io::Result<()> {
+        panic!("saving a theme must not write the startup registry");
+    }
+}
+
+#[test]
+fn each_theme_round_trips_as_version_one_without_accessing_the_registry() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("app-settings.json");
+    let store = test_store(path.clone(), Arc::new(NoRegistryAccess));
+    let initial = AppSettings {
+        launch_on_startup: true,
+        start_minimized_to_tray: true,
+        show_battery_in_taskbar: true,
+        close_action: CloseAction::MinimizeToTray,
+        theme: ThemePreference::System,
+    };
+    prepare_settings(&path, initial)
+        .unwrap()
+        .persist(&path)
+        .unwrap();
+    for (theme, name) in [
+        (ThemePreference::Light, "light"),
+        (ThemePreference::Dark, "dark"),
+        (ThemePreference::System, "system"),
+    ] {
+        let saved = store.apply(Change::Theme(theme), StartupStatus::Minimized);
+        assert!(saved.error.is_none());
+        assert_eq!(saved.loaded.startup, StartupStatus::Minimized);
+        let expected = AppSettings { theme, ..initial };
+        assert_eq!(saved.loaded.settings, expected);
+        assert_eq!(read_settings(&path).unwrap(), expected);
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(json["version"], 1);
+        assert_eq!(json["theme"], name);
     }
 }
 
@@ -68,7 +133,12 @@ fn startup_and_window_preferences_survive_reopening_the_settings_file() {
             .map(|raw| String::from_reg_value(&raw).unwrap())
     };
 
-    assert!(store.apply(Change::LaunchOnStartup(true)).error.is_none());
+    assert!(
+        store
+            .apply(Change::LaunchOnStartup(true), StartupStatus::Off)
+            .error
+            .is_none()
+    );
     assert_eq!(
         command().as_deref(),
         Some(r#""C:\Program Files\设备工具\RigPanel.exe""#),
@@ -76,7 +146,7 @@ fn startup_and_window_preferences_survive_reopening_the_settings_file() {
 
     assert!(
         store
-            .apply(Change::StartMinimizedToTray(true))
+            .apply(Change::StartMinimizedToTray(true), StartupStatus::Normal)
             .error
             .is_none()
     );
@@ -86,13 +156,16 @@ fn startup_and_window_preferences_survive_reopening_the_settings_file() {
     );
     assert!(
         store
-            .apply(Change::ShowBatteryInTaskbar(true))
+            .apply(Change::ShowBatteryInTaskbar(true), StartupStatus::Minimized)
             .error
             .is_none()
     );
     assert!(
         store
-            .apply(Change::CloseAction(CloseAction::MinimizeToTray))
+            .apply(
+                Change::CloseAction(CloseAction::MinimizeToTray),
+                StartupStatus::Minimized,
+            )
             .error
             .is_none()
     );
@@ -106,10 +179,11 @@ fn startup_and_window_preferences_survive_reopening_the_settings_file() {
             start_minimized_to_tray: true,
             show_battery_in_taskbar: true,
             close_action: CloseAction::MinimizeToTray,
+            theme: ThemePreference::System,
         },
     );
 
-    let disabled = new_store.apply(Change::LaunchOnStartup(false));
+    let disabled = new_store.apply(Change::LaunchOnStartup(false), saved.startup);
     assert!(disabled.error.is_none());
     assert_eq!(disabled.loaded.startup, StartupStatus::Off);
     assert!(disabled.loaded.settings.start_minimized_to_tray);
@@ -136,11 +210,14 @@ fn registry_failure_preserves_the_last_saved_preferences() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("app-settings.json");
     let store = test_store(path.clone(), Arc::new(UnwritableRegistry));
-    let previous = store.apply(Change::CloseAction(CloseAction::MinimizeToTray));
+    let previous = store.apply(
+        Change::CloseAction(CloseAction::MinimizeToTray),
+        StartupStatus::Off,
+    );
     assert!(previous.error.is_none());
     let before = fs::read(&path).unwrap();
 
-    let failed = store.apply(Change::LaunchOnStartup(true));
+    let failed = store.apply(Change::LaunchOnStartup(true), previous.loaded.startup);
     assert!(failed.error.is_some());
     assert_eq!(failed.loaded.startup, StartupStatus::Off);
     assert_eq!(failed.loaded.settings, previous.loaded.settings);
@@ -154,7 +231,7 @@ fn sharing_violation_on_final_replace_restores_the_previous_registry_value() {
     let path = directory.path().join("app-settings.json");
     let registry = Arc::new(InMemoryRegistry::default());
     let store = test_store(path.clone(), registry.clone());
-    let original = store.apply(Change::LaunchOnStartup(true));
+    let original = store.apply(Change::LaunchOnStartup(true), StartupStatus::Off);
     assert!(original.error.is_none());
     let previous_run = registry.read().unwrap();
     let before = fs::read(&path).unwrap();
@@ -166,7 +243,7 @@ fn sharing_violation_on_final_replace_restores_the_previous_registry_value() {
         .open(&path)
         .unwrap();
 
-    let failed = store.apply(Change::StartMinimizedToTray(true));
+    let failed = store.apply(Change::StartMinimizedToTray(true), original.loaded.startup);
     assert!(failed.error.unwrap().contains("已恢复原自启动项"));
     assert_eq!(failed.loaded.startup, StartupStatus::Normal);
     assert_eq!(failed.loaded.settings, original.loaded.settings);
@@ -176,7 +253,7 @@ fn sharing_violation_on_final_replace_restores_the_previous_registry_value() {
     drop(lock);
     assert!(
         store
-            .apply(Change::StartMinimizedToTray(true))
+            .apply(Change::StartMinimizedToTray(true), failed.loaded.startup)
             .error
             .is_none()
     );
@@ -203,13 +280,13 @@ fn current_user_adapter_keeps_other_values_in_the_isolated_test_key() {
     let path = directory.path().join("app-settings.json");
     let store = test_store(path, Arc::new(CurrentUserRun { key }));
 
-    let started = store.apply(Change::LaunchOnStartup(true));
+    let started = store.apply(Change::LaunchOnStartup(true), StartupStatus::Off);
     assert!(started.error.is_none());
     assert_eq!(
         test_key.get_value::<String, _>(RUN_VALUE).unwrap(),
         r#""C:\Program Files\设备工具\RigPanel.exe""#
     );
-    let disabled = store.apply(Change::LaunchOnStartup(false));
+    let disabled = store.apply(Change::LaunchOnStartup(false), started.loaded.startup);
     assert!(disabled.error.is_none());
     assert_eq!(
         test_key.get_raw_value(RUN_VALUE).unwrap_err().kind(),

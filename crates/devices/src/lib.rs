@@ -3,10 +3,16 @@
 mod hid;
 pub use hid::{HidCollection, HidQueryError, HidQueryResults, HidSession, open_hid, query_hid};
 
+mod hid_metadata;
+pub use hid_metadata::{
+    HidCollectionMetadata, HidDescriptorMetadata, HidListError, HidMetadataGroup, HidMetadataIssue,
+    HidReportMetadata, list_hid_collections,
+};
+
 #[cfg(windows)]
 mod windows;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UsbId {
     pub vid: u16,
     pub pid: u16,

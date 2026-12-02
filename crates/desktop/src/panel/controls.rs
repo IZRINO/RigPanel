@@ -15,7 +15,8 @@ use crate::theme::{BODY, CAPTION, PAGE_TITLE, Palette, RADIUS_MD, RADIUS_XS, mon
 use super::{
     Notice,
     cards::{CardTelemetry, connection_label},
-    plugin_confirmation,
+    debug_output::{DebugOutput, LiveFailure, LiveOperation, LiveOutcome},
+    finish_live_debug, plugin_confirmation, start_live_debug,
 };
 
 mod equalizer;
@@ -200,6 +201,33 @@ enum Update {
     },
 }
 
+impl Update {
+    fn live_result(&self) -> Option<LiveOutcome> {
+        match self {
+            Self::Read(result) => Some(
+                match result.as_ref() {
+                    Ok(controls) if !controls.permissions.read => {
+                        Err(CapabilityError::PermissionDenied)
+                    }
+                    Ok(controls) => controls
+                        .readings
+                        .iter()
+                        .find_map(|(_, result)| result.as_ref().err().copied())
+                        .map_or(Ok(()), Err),
+                    Err(error) => Err(*error),
+                }
+                .into(),
+            ),
+            Self::Applied { result, .. } => Some(match result {
+                Ok(ApplyResult::Applied | ApplyResult::AlreadySet) => LiveOutcome::Succeeded,
+                Ok(ApplyResult::Unconfirmed) => LiveOutcome::Failed(LiveFailure::Unconfirmed),
+                Err(error) => Err(*error).into(),
+            }),
+            _ => None,
+        }
+    }
+}
+
 struct ApplyFailure {
     invalidates_readings: bool,
     notice: Notice,
@@ -318,6 +346,7 @@ pub(super) struct SettingsPanel {
     consent_open: bool,
     scalars: ScalarDrafts,
     equalizer: EqualizerEditor,
+    debug_output: Entity<DebugOutput>,
     #[cfg(test)]
     fixture: Option<smoke::Fixture>,
 }
@@ -330,15 +359,21 @@ impl SettingsPanel {
         device: &ModelRow,
         firmware: Option<FirmwareVersion>,
         prompt_on_entry: bool,
+        debug_output: Entity<DebugOutput>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut view = Self::initial_view(device, firmware, cx);
+        let mut view = Self::initial_view(device, firmware, debug_output, cx);
         view.activate(prompt_on_entry, window, cx);
         view
     }
 
-    fn initial_view(device: &ModelRow, firmware: Option<FirmwareVersion>, cx: &App) -> Self {
+    fn initial_view(
+        device: &ModelRow,
+        firmware: Option<FirmwareVersion>,
+        debug_output: Entity<DebugOutput>,
+        cx: &App,
+    ) -> Self {
         Self {
             plugin_id: device.plugin_id.clone(),
             content_sha256: device.content_sha256.clone(),
@@ -371,6 +406,7 @@ impl SettingsPanel {
             consent_open: false,
             scalars: ScalarDrafts::default(),
             equalizer: EqualizerEditor::new(device.package_presets_declared),
+            debug_output,
             #[cfg(test)]
             fixture: None,
         }
@@ -451,9 +487,21 @@ impl SettingsPanel {
     }
 
     fn begin(&mut self, command: Command, window: &Window, cx: &mut Context<Self>) {
+        let live = matches!(&command, Command::Apply { .. }).then_some(LiveOperation::Apply);
+        self.dispatch(command, live, window, cx);
+    }
+
+    fn dispatch(
+        &mut self,
+        command: Command,
+        live: Option<LiveOperation>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.can_start(&command) {
             return;
         }
+        let ticket = live.map(|operation| start_live_debug(&self.debug_output, operation, cx));
         let channel = command.channel();
         if matches!(
             command,
@@ -485,6 +533,9 @@ impl SettingsPanel {
                 let status = view.status_mut(channel);
                 status.pending = None;
                 status.saving_presets = false;
+                if let (Some(ticket), Some(result)) = (ticket, update.live_result()) {
+                    finish_live_debug(&view.debug_output, ticket, result, cx);
+                }
                 view.update_settings(update, window, cx);
                 cx.notify();
             });
@@ -974,7 +1025,7 @@ impl SettingsPanel {
 
     fn read_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.finishing_settings() && self.permissions.read {
-            self.begin(Command::Read, window, cx);
+            self.dispatch(Command::Read, Some(LiveOperation::Read), window, cx);
         }
     }
 
@@ -1343,9 +1394,46 @@ impl Render for SettingsPanel {
 #[cfg(test)]
 mod tests {
     use super::{
-        ApplyResult, CapabilityError, CapabilityId, Command, Duration, Instant, OperationStatus,
-        Setting, StagedEdits, apply_failure,
+        ApplyResult, CapabilityError, CapabilityId, Command, Duration, Instant, LiveFailure,
+        LiveOutcome, OperationStatus, Setting, StagedEdits, Update, apply_failure,
     };
+    use rigpanel_platform::{ControlPermissions, Controls};
+
+    #[test]
+    fn live_summary_distinguishes_unconfirmed_write_from_mismatched_readback() {
+        let apply = |result| {
+            Update::Applied {
+                setting: Setting::DeviceVolume(21),
+                result,
+            }
+            .live_result()
+        };
+        assert_eq!(
+            apply(Ok(ApplyResult::Unconfirmed)),
+            Some(LiveOutcome::Failed(LiveFailure::Unconfirmed))
+        );
+        assert_eq!(
+            apply(Err(CapabilityError::ReadbackMismatch)),
+            Some(LiveOutcome::Failed(LiveFailure::Capability(
+                CapabilityError::ReadbackMismatch
+            )))
+        );
+    }
+
+    #[test]
+    fn live_summary_reports_permission_denied_even_with_successful_read_response() {
+        let controls = Controls::fixture(
+            ControlPermissions::default(),
+            vec![Setting::DeviceVolume(21)],
+            None,
+        );
+        assert_eq!(
+            Update::Read(Box::new(Ok(controls))).live_result(),
+            Some(LiveOutcome::Failed(LiveFailure::Capability(
+                CapabilityError::PermissionDenied
+            )))
+        );
+    }
 
     #[test]
     fn consecutive_edits_submit_only_the_last_value_without_delaying_other_settings() {

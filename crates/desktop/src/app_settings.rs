@@ -23,6 +23,8 @@ pub(crate) struct AppSettings {
     pub(crate) start_minimized_to_tray: bool,
     pub(crate) show_battery_in_taskbar: bool,
     pub(crate) close_action: CloseAction,
+    #[serde(default)]
+    pub(crate) theme: ThemePreference,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -31,6 +33,15 @@ pub(crate) enum CloseAction {
     #[default]
     Exit,
     MinimizeToTray,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
 }
 
 const VERSION: u8 = 1;
@@ -178,6 +189,7 @@ pub(crate) enum Change {
     StartMinimizedToTray(bool),
     ShowBatteryInTaskbar(bool),
     CloseAction(CloseAction),
+    Theme(ThemePreference),
 }
 
 pub(crate) struct SaveResult {
@@ -229,12 +241,16 @@ impl AppSettingsStore {
     }
 
     pub(crate) fn load(&self) -> LoadedSettings {
+        self.load_with_startup(None)
+    }
+
+    fn load_with_startup(&self, known_startup: Option<StartupStatus>) -> LoadedSettings {
         let file = self.path.as_deref().map(read_settings);
         let (settings, file_error) = match file {
             Some(Ok(settings)) => (settings, false),
             _ => (AppSettings::default(), true),
         };
-        let startup = match self.registry.read() {
+        let startup = known_startup.unwrap_or_else(|| match self.registry.read() {
             Ok(None) => StartupStatus::Off,
             Ok(Some(value)) => match self.executable() {
                 Ok(path) if value == run_value(&path, false) => StartupStatus::Normal,
@@ -243,7 +259,7 @@ impl AppSettingsStore {
                 Err(_) => StartupStatus::Unavailable,
             },
             Err(_) => StartupStatus::Unavailable,
-        };
+        });
         LoadedSettings {
             settings,
             startup,
@@ -251,10 +267,12 @@ impl AppSettingsStore {
         }
     }
 
-    pub(crate) fn apply(&self, change: Change) -> SaveResult {
+    pub(crate) fn apply(&self, change: Change, current_startup: StartupStatus) -> SaveResult {
         let error = self.commit(change).err();
+        // Theme changes never consult the Run key, even when reloading the saved file.
+        let known_startup = matches!(change, Change::Theme(_)).then_some(current_startup);
         SaveResult {
-            loaded: self.load(),
+            loaded: self.load_with_startup(known_startup),
             error,
         }
     }
@@ -306,6 +324,7 @@ impl AppSettingsStore {
             }
             Change::ShowBatteryInTaskbar(on) => settings.show_battery_in_taskbar = on,
             Change::CloseAction(action) => settings.close_action = action,
+            Change::Theme(theme) => settings.theme = theme,
         }
 
         let pending = prepare_settings(path, settings)

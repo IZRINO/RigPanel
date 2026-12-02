@@ -138,9 +138,9 @@ impl Render for PluginManagement {
                             Some(Screen::Permissions(plugin, change)) => self
                                 .permission_preview(plugin, *change, p, cx)
                                 .into_any_element(),
-                            Some(Screen::Delete(file)) => {
-                                self.delete_preview(file, p, cx).into_any_element()
-                            }
+                            Some(Screen::Delete(file, id)) => self
+                                .delete_preview(file, id.clone(), p, cx)
+                                .into_any_element(),
                             Some(Screen::Template(form)) => {
                                 self.template_form(form, p, cx).into_any_element()
                             }
@@ -205,6 +205,7 @@ impl PluginManagement {
             .flex()
             .flex_col()
             .gap_6()
+            .child(self.debug_output.clone())
             .child(
                 div()
                     .flex()
@@ -298,6 +299,9 @@ impl PluginManagement {
         };
         let check_plugin = plugin.clone();
         let test_plugin = plugin.clone();
+        let rerun_plugin = plugin.clone();
+        let delete_id = id.clone();
+        let remembered = self.fixture_paths.read(cx).get(id).is_some();
         let file = plugin.file.clone();
         div()
             .id(format!("plugin-loaded:{id}"))
@@ -372,6 +376,19 @@ impl PluginManagement {
                                 view.test(test_plugin.clone(), window, cx)
                             })),
                     )
+                    .child(
+                        button(format!("plugin-rerun:{id}"), "重载并重跑上次测试")
+                            .small()
+                            .disabled(disabled || !remembered)
+                            .tooltip(if remembered {
+                                "校验当前包并使用上次选择的夹具测试"
+                            } else {
+                                "请先选择夹具运行一次离线测试"
+                            })
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.rerun(rerun_plugin.clone(), window, cx)
+                            })),
+                    )
                     .when(!available.is_empty() && available != authorized, |row| {
                         row.child(
                             button(format!("plugin-authorize:{id}"), "授权")
@@ -402,7 +419,11 @@ impl PluginManagement {
                             .ghost()
                             .disabled(disabled)
                             .on_click(cx.listener(move |view, _, window, cx| {
-                                view.show(Screen::Delete(file.clone()), window, cx)
+                                view.show(
+                                    Screen::Delete(file.clone(), Some(delete_id.clone())),
+                                    window,
+                                    cx,
+                                )
                             })),
                     ),
             )
@@ -416,6 +437,7 @@ impl PluginManagement {
     ) -> impl IntoElement {
         let name = plugin.file.name().to_string_lossy().into_owned();
         let file = plugin.file.clone();
+        let delete_id = plugin.info.as_ref().map(|info| info.plugin_id.clone());
         div()
             .id(format!("plugin-rejected:{name}"))
             .accessibility_id(format!("plugin-rejected:{name}"))
@@ -469,7 +491,11 @@ impl PluginManagement {
                             .ghost()
                             .disabled(self.busy.is_some())
                             .on_click(cx.listener(move |view, _, window, cx| {
-                                view.show(Screen::Delete(file.clone()), window, cx);
+                                view.show(
+                                    Screen::Delete(file.clone(), delete_id.clone()),
+                                    window,
+                                    cx,
+                                );
                             })),
                     ),
                 )
@@ -590,6 +616,7 @@ impl PluginManagement {
     fn delete_preview(
         &self,
         file: &PluginFile,
+        id: Option<String>,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -615,7 +642,7 @@ impl PluginManagement {
                             .danger()
                             .disabled(self.busy.is_some())
                             .on_click(cx.listener(move |view, _, window, cx| {
-                                view.delete(file.clone(), window, cx)
+                                view.delete(file.clone(), id.clone(), window, cx)
                             })),
                     ),
             )
@@ -923,6 +950,7 @@ fn label(id: impl Into<SharedString>, value: impl Into<SharedString>) -> Statefu
         .accessibility_id(id)
         .role(Role::Label)
         .aria_label(value.clone())
+        .aria_value(value.clone())
         .whitespace_normal()
         .line_height(px(19.))
         .child(value)

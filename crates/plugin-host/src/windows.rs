@@ -1,4 +1,6 @@
-use crate::{HEADER, HostError, MAX_REPLY_BYTES, Operation, WORKER_ARG, reply_length};
+use crate::{
+    HEADER, HostError, MAX_REPLY_BYTES, OfflineCancellation, Operation, WORKER_ARG, reply_length,
+};
 use std::{
     io::{self, Read, Write},
     os::windows::{
@@ -82,11 +84,14 @@ pub(super) fn run(
     request: &[u8],
     timeout: Duration,
     executable: Option<&Path>,
+    cancellation: Option<&OfflineCancellation>,
 ) -> Result<Vec<u8>, HostError> {
-    if timeout.is_zero() {
-        return Err(HostError::TimedOut);
-    }
-    let start = Instant::now();
+    let budget = WaitBudget {
+        start: Instant::now(),
+        timeout,
+        cancellation,
+    };
+    budget.remaining()?;
     let job = single_worker_job()?;
     let executable =
         executable.map_or_else(std::env::current_exe, |path| Ok(PathBuf::from(path)))?;
@@ -104,8 +109,8 @@ pub(super) fn run(
             return Err(io::Error::last_os_error().into());
         }
         let input = child.stdin.take().expect("piped stdin");
-        write_request(input, &mut child, request, start, timeout)?;
-        read_reply(&mut child, operation, start, timeout)
+        write_request(input, &mut child, request, &budget)?;
+        read_reply(&mut child, operation, &budget)
     })();
 
     if result.is_err() {
@@ -126,8 +131,7 @@ fn write_request(
     mut input: ChildStdin,
     child: &mut Child,
     mut request: &[u8],
-    start: Instant,
-    timeout: Duration,
+    budget: &WaitBudget<'_>,
 ) -> Result<(), HostError> {
     // SAFETY: this handle is the supervisor's write end of the byte pipe.
     // PIPE_NOWAIT permits a zero-byte or partial write when its buffer is
@@ -144,7 +148,7 @@ fn write_request(
         return Err(io::Error::last_os_error().into());
     }
     while !request.is_empty() {
-        remaining_time(start, timeout)?;
+        budget.remaining()?;
         // Let the offline upload stream catch up without a 10 ms delay for
         // every full pipe buffer. Device requests retain the slower polling.
         let n = input.write(request)?;
@@ -155,7 +159,7 @@ fn write_request(
         if let Some(status) = child.try_wait()? {
             return Err(HostError::Exited(status.code()));
         }
-        let remaining = remaining_time(start, timeout)?;
+        let remaining = budget.remaining()?;
         let wait = if request.len() > crate::MAX_REQUEST_BYTES {
             remaining.min(Duration::from_millis(1))
         } else {
@@ -170,13 +174,12 @@ fn write_request(
 fn read_reply(
     child: &mut Child,
     operation: Operation,
-    start: Instant,
-    timeout: Duration,
+    budget: &WaitBudget<'_>,
 ) -> Result<Vec<u8>, HostError> {
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut frame = Vec::new();
     loop {
-        remaining_time(start, timeout)?;
+        budget.remaining()?;
 
         // Check exit *before* checking available bytes, to avoid losing the last write.
         let status = child.try_wait()?;
@@ -222,7 +225,7 @@ fn read_reply(
         if eof && status.is_some() {
             return Ok(frame);
         }
-        let remaining = remaining_time(start, timeout)?;
+        let remaining = budget.remaining()?;
         if status.is_some() {
             std::thread::sleep(remaining.min(Duration::from_millis(10)));
         } else {
@@ -231,12 +234,26 @@ fn read_reply(
     }
 }
 
-fn remaining_time(start: Instant, timeout: Duration) -> Result<Duration, HostError> {
-    let remaining = timeout.saturating_sub(start.elapsed());
-    if remaining.is_zero() {
-        return Err(HostError::TimedOut);
+struct WaitBudget<'a> {
+    start: Instant,
+    timeout: Duration,
+    cancellation: Option<&'a OfflineCancellation>,
+}
+
+impl WaitBudget<'_> {
+    fn remaining(&self) -> Result<Duration, HostError> {
+        if self
+            .cancellation
+            .is_some_and(OfflineCancellation::is_cancelled)
+        {
+            return Err(HostError::Cancelled);
+        }
+        let remaining = self.timeout.saturating_sub(self.start.elapsed());
+        if remaining.is_zero() {
+            return Err(HostError::TimedOut);
+        }
+        Ok(remaining)
     }
-    Ok(remaining)
 }
 
 fn wait_for_worker(child: &Child, remaining: Duration) -> Result<(), HostError> {

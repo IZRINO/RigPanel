@@ -1,6 +1,6 @@
 # 插件调试与开发体验设计
 
-第一批 CLI 与沙箱诊断已实现。`plugin check` 预检包内资源并检查 Luau 模块，`plugin test` 使用离线夹具验证协议行为。桌面插件管理与 CLI 共用 RGP0，桌面仍显示校验结果、夹具阶段和标准错误码。第二批热重跑与桌面诊断待实施。外部插件的实机访问仍限已核验协议策略，社区直通与插件专属设置属于里程碑 3。[现行开发命令](plugin-development.md#离线开发命令) · [架构与工作进程](architecture.md#工作进程与能力调用) · [插件管理路线图](plugin-management-design.md#插件调试路线图)
+第一批 CLI 与沙箱诊断、第二批热重跑与桌面诊断均已实现。`plugin check` 预检包内资源并检查 Luau 模块，`plugin test` 使用离线夹具验证协议行为。桌面插件管理与 CLI 共用 RGP0。外部插件的实机访问仍限已核验协议策略，社区直通与插件专属设置属于里程碑 3。[现行开发命令](plugin-development.md#离线开发命令) · [架构与工作进程](architecture.md#工作进程与能力调用) · [插件管理路线图](plugin-management-design.md#插件调试路线图)
 
 ## 问题
 

@@ -2,9 +2,9 @@
 mod suite {
     use rigpanel_plugin_host::{
         BuiltinPlugin, ExternalTarget, HostError, MAX_OFFLINE_REQUEST_BYTES, MAX_REPLY_BYTES,
-        MAX_REQUEST_BYTES, control, control_external, discover, health_check, inspect,
-        inspect_external, offline, worker_entry_with, worker_entry_with_control,
-        worker_entry_with_routes,
+        MAX_REQUEST_BYTES, OfflineCancellation, control, control_external, discover, health_check,
+        inspect, inspect_external, offline, offline_cancellable, worker_entry_with,
+        worker_entry_with_control, worker_entry_with_routes,
     };
     use std::{
         fs,
@@ -43,6 +43,7 @@ mod suite {
                 | "direct-external"
                 | "offline-result-too-large"
                 | "offline-timeout"
+                | "offline-cancel"
                 | "offline-exit"
         ) {
             return worker_entry_with_routes(
@@ -63,7 +64,7 @@ mod suite {
                         Ok("external test callback ran".into())
                     }
                     "offline-result-too-large" => Err(HostError::ResponseTooLarge),
-                    "offline-timeout" => {
+                    "offline-timeout" | "offline-cancel" => {
                         fs::write(
                             std::env::var_os(MARKER).unwrap(),
                             std::process::id().to_string(),
@@ -225,6 +226,37 @@ mod suite {
                 let marker = PathBuf::from(std::env::var_os(MARKER).unwrap());
                 let pid: u32 = fs::read_to_string(&marker).unwrap().parse().unwrap();
                 assert!(process_ended(pid), "offline worker survived timeout");
+            }
+            "offline-cancel" => {
+                let marker = PathBuf::from(std::env::var_os(MARKER).unwrap());
+                let already_cancelled = OfflineCancellation::default();
+                already_cancelled.cancel();
+                assert!(matches!(
+                    offline_cancellable(b"", PLAIN, &already_cancelled),
+                    Err(HostError::Cancelled)
+                ));
+                assert!(!marker.exists(), "a cancelled round reached the worker");
+
+                let cancellation = OfflineCancellation::default();
+                thread::scope(|scope| {
+                    let client = scope.spawn(|| offline_cancellable(b"", PLAIN, &cancellation));
+                    let start = Instant::now();
+                    let pid = loop {
+                        if let Ok(pid) = fs::read_to_string(&marker)
+                            && let Ok(pid) = pid.parse()
+                        {
+                            break pid;
+                        }
+                        assert!(
+                            start.elapsed() < PLAIN,
+                            "worker did not enter the offline route"
+                        );
+                        thread::sleep(Duration::from_millis(10));
+                    };
+                    cancellation.cancel();
+                    assert!(matches!(client.join().unwrap(), Err(HostError::Cancelled)));
+                    assert!(process_ended(pid), "cancelled worker is still running");
+                });
             }
             "offline-exit" => assert!(matches!(
                 offline(b"", PLAIN),
@@ -520,6 +552,7 @@ mod suite {
             "control-too-large-reply",
             "offline-result-too-large",
             "offline-timeout",
+            "offline-cancel",
             "offline-exit",
             "routes",
         ] {

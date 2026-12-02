@@ -1,9 +1,12 @@
 //! Exercise RGP0 through the Windows host and the actual platform worker route.
 #[cfg(windows)]
 mod suite {
+    use rigpanel_platform::plugin_management::{
+        LogLevel, OfflineOptions, OfflineResult, OfflineSnapshot,
+    };
     use rigpanel_plugin_host::{self as host, HostError};
     use serde_json::{Value, json};
-    use std::{process::ExitCode, time::Duration};
+    use std::{fs, process::ExitCode, time::Duration};
 
     const DEADLINE: Duration = Duration::from_secs(8);
     const DEMO: &[u8] = include_bytes!("../../../plugins/examples/pureaural-demo.rgp.luau");
@@ -223,6 +226,30 @@ return {{
         );
     }
 
+    fn check_and_test_keep_both_files_frozen() {
+        let scratch = tempfile::tempdir().unwrap();
+        let package = scratch.path().join("demo.rgp.luau");
+        let fixture = scratch.path().join("demo.json");
+        fs::write(&package, DEMO).unwrap();
+        fs::write(&fixture, FIXTURE).unwrap();
+        let snapshot = OfflineSnapshot::read(&package, Some(&fixture)).unwrap();
+        assert!(matches!(
+            snapshot.check(LogLevel::Debug, None).unwrap().result,
+            OfflineResult::Checked(_)
+        ));
+        fs::write(&package, b"no manifest").unwrap();
+        fs::write(&fixture, b"invalid JSON").unwrap();
+        let OfflineResult::Tested(tested) = snapshot
+            .test(OfflineOptions::default(), None)
+            .unwrap()
+            .result
+        else {
+            panic!("test read the edited files instead of the frozen inputs");
+        };
+        assert_eq!(tested.cases.len(), 3);
+        assert!(tested.cases.iter().all(|case| case.outcome.is_ok()));
+    }
+
     pub fn main() -> ExitCode {
         if let Some(code) = rigpanel_platform::worker_entry() {
             return code;
@@ -235,6 +262,8 @@ return {{
         println!("passed: RGP0 maximum package and fixture upload");
         max_shape_result_survives_large_reports_and_escaping();
         println!("passed: RGP0 max-shaped result and bounded diagnostics");
+        check_and_test_keep_both_files_frozen();
+        println!("passed: RGP0 check and test keep the package and fixture frozen");
         ExitCode::SUCCESS
     }
 }

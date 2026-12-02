@@ -1,7 +1,7 @@
 //! Developer commands over the shared offline worker route.
 use rigpanel_platform::plugin_management::{
-    self, Diagnostics, ExchangeKind, Frame, LogLevel, ManagementError, MatchOutcome,
-    OfflineCaseResult, OfflineOptions, OfflineResult, TraceEvent, TraceKind,
+    self, Diagnostics, LogLevel, ManagementError, OfflineCaseResult, OfflineOptions, OfflineReport,
+    OfflineResult,
 };
 use std::{
     ffi::OsString,
@@ -9,10 +9,22 @@ use std::{
     path::Path,
 };
 
+#[cfg(windows)]
+mod watch;
+
 const USAGE: &str = "用法：plugin check <路径> [--log-level <级别>] 或 \
-    plugin test <路径> --fixture <JSON 路径> [--trace] [--log-level <级别>]";
+    plugin test <路径> --fixture <JSON 路径> [--trace] [--log-level <级别>] 或 \
+    plugin watch <路径> [--fixture <JSON 路径>] [--no-trace] [--log-level <级别>]";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Check,
+    Test,
+    Watch,
+}
 
 struct Command<'a> {
+    mode: Mode,
     package: &'a Path,
     fixture: Option<&'a Path>,
     options: OfflineOptions,
@@ -22,18 +34,20 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, String> {
     let [command, package, flags @ ..] = args else {
         return Err(USAGE.into());
     };
-    let is_test = match command.to_str() {
-        Some("check") => false,
-        Some("test") => true,
+    let mode = match command.to_str() {
+        Some("check") => Mode::Check,
+        Some("test") => Mode::Test,
+        Some("watch") => Mode::Watch,
         _ => return Err(USAGE.into()),
     };
     let mut fixture = None;
     let mut log_level: Option<LogLevel> = None;
     let mut trace = false;
+    let mut no_trace = false;
     let mut flags = flags.iter();
     while let Some(flag) = flags.next() {
         match flag.to_str() {
-            Some("--fixture") if is_test => {
+            Some("--fixture") if mode != Mode::Check => {
                 if fixture.is_some() {
                     return Err("--fixture 只能指定一次".into());
                 }
@@ -53,7 +67,7 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, String> {
                 );
             }
             Some("--trace") => {
-                if !is_test {
+                if mode != Mode::Test {
                     return Err("--trace 仅用于 plugin test".into());
                 }
                 if trace {
@@ -61,53 +75,94 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, String> {
                 }
                 trace = true;
             }
+            Some("--no-trace") if mode == Mode::Watch => {
+                if no_trace {
+                    return Err("--no-trace 只能指定一次".into());
+                }
+                no_trace = true;
+            }
             _ => return Err(USAGE.into()),
         }
     }
-    if is_test && fixture.is_none() {
+    if mode == Mode::Test && fixture.is_none() {
         return Err("plugin test 需要 --fixture <JSON 路径>".into());
     }
+    if mode == Mode::Watch {
+        trace = fixture.is_some() && !no_trace;
+    }
     Ok(Command {
+        mode,
         package: Path::new(package),
         fixture,
         options: OfflineOptions {
-            log_level: log_level.unwrap_or(OfflineOptions::default().log_level),
+            log_level: log_level.unwrap_or(match mode {
+                Mode::Watch => LogLevel::Debug,
+                _ => OfflineOptions::default().log_level,
+            }),
             trace,
         },
     })
 }
 
 pub(super) fn run(args: &[OsString]) -> Result<(), String> {
+    let command = parse(args)?;
+    if command.mode == Mode::Watch {
+        #[cfg(windows)]
+        return watch::run(command);
+        #[cfg(not(windows))]
+        return Err("插件文件监听仅支持 Windows".into());
+    }
     let Command {
         package,
         fixture,
         options,
-    } = parse(args)?;
+        ..
+    } = command;
     let report = match fixture {
         None => plugin_management::check_path_with_options(package, options),
         Some(fixture) => plugin_management::test_path_with_options(package, fixture, options),
     }
-    .map_err(|error| match error {
+    .map_err(management_error)?;
+    show_report(report, options.trace)
+}
+
+pub(super) fn report_watch_error(error: String) {
+    #[cfg(windows)]
+    watch::report_error(error);
+    #[cfg(not(windows))]
+    {
+        let _ = writeln!(io::stderr().lock(), "{error}");
+    }
+}
+
+fn management_error(error: ManagementError) -> String {
+    match error {
         ManagementError::Operation(_) | ManagementError::OfflineResponse => {
             format!("{error}（诊断详情不可用）")
         }
         _ => error.to_string(),
-    })?;
-    // Losing the diagnostic stream must not change the operation's result.
-    let _ = show_diagnostics(&mut io::stderr().lock(), &report.diagnostics, options.trace);
-    match report.result {
+    }
+}
+
+fn show_report(report: OfflineReport, trace: bool) -> Result<(), String> {
+    // Losing an output stream must not change the operation's result.
+    let _ = show_diagnostics(&mut io::stderr().lock(), &report.diagnostics, trace);
+    let mut summary = Vec::new();
+    let result = match report.result {
         OfflineResult::Checked(result) => {
-            println!(
+            writeln!(
+                summary,
                 "plugin_id: {}\ncontent_sha256: {}\n能力：",
                 result.plugin_id, result.content_sha256
-            );
+            )
+            .unwrap();
             for id in result.capabilities {
-                println!("  {}", id.as_str());
+                writeln!(summary, "  {}", id.as_str()).unwrap();
             }
             Ok(())
         }
         OfflineResult::Tested(result) => {
-            println!("plugin_id: {}", result.plugin_id);
+            writeln!(summary, "plugin_id: {}", result.plugin_id).unwrap();
             let mut all_passed = true;
             for OfflineCaseResult {
                 capability,
@@ -116,17 +171,30 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
             {
                 let id = capability.as_str();
                 match outcome {
-                    Ok(()) => println!("{id}：通过"),
+                    Ok(()) => writeln!(summary, "{id}：通过").unwrap(),
                     Err(failure) => {
                         all_passed = false;
-                        println!("{id}：失败（{}，{}）", failure.phase.label(), failure.error);
+                        writeln!(
+                            summary,
+                            "{id}：失败（{}，{}）",
+                            failure.phase.label(),
+                            failure.error
+                        )
+                        .unwrap();
                     }
                 }
             }
             all_passed.then_some(()).ok_or("插件夹具未通过".into())
         }
         OfflineResult::Failed(error) => Err(error.to_string()),
+    };
+    if !summary.is_empty() {
+        // Complete lines allow Windows watch to cancel a blocked write without
+        // leaving a partial line buffered for another write at process exit.
+        let mut stdout = io::stdout().lock();
+        let _ = stdout.write_all(&summary).and_then(|()| stdout.flush());
     }
+    result
 }
 
 fn show_diagnostics(
@@ -173,7 +241,11 @@ fn show_diagnostics(
     if trace_requested {
         writeln!(stderr, "HID Trace")?;
         for event in &diagnostics.trace.entries {
-            show_trace_event(stderr, event)?;
+            writeln!(
+                stderr,
+                "  {}",
+                rigpanel_presentation::offline_hid_trace_line(event)
+            )?;
         }
         if diagnostics.trace.truncated {
             writeln!(stderr, "HID Trace 已截断")?;
@@ -183,75 +255,4 @@ fn show_diagnostics(
         writeln!(stderr, "诊断已截断")?;
     }
     Ok(())
-}
-
-fn show_trace_event(stderr: &mut impl Write, event: &TraceEvent) -> io::Result<()> {
-    let operation_name = |operation: &ExchangeKind| match operation {
-        ExchangeKind::Query => "query",
-        ExchangeKind::Send => "send",
-    };
-    let details = match &event.kind {
-        TraceKind::Output {
-            operation,
-            frame,
-            expected,
-            submitted,
-        } => {
-            let mut text = format!("{} {}", operation_name(operation), frame_text(frame));
-            if let Some(expected) = expected {
-                text.push_str(&format!(" expected={}", operation_name(expected)));
-            }
-            if !submitted {
-                text.push_str("（未提交）");
-            }
-            text
-        }
-        TraceKind::Candidate { frame, outcome } => {
-            let outcome = match outcome {
-                MatchOutcome::Skipped => "skipped",
-                MatchOutcome::Error => "error",
-                MatchOutcome::Rejected => "false (rejected)",
-                MatchOutcome::Hit => "true (hit)",
-            };
-            format!("input {} matches={outcome}", frame_text(frame))
-        }
-        TraceKind::Difference {
-            offset,
-            actual_len,
-            expected_len,
-            window_start,
-            actual_hex,
-            expected_hex,
-        } => format!(
-            "diff offset={offset} window_start={window_start} \
-             actual({actual_len})={actual_hex} expected({expected_len})={expected_hex}"
-        ),
-        TraceKind::ExchangeTypeMismatch { actual, expected } => format!(
-            "交换类型不符 actual={} expected={}",
-            operation_name(actual),
-            operation_name(expected),
-        ),
-        TraceKind::ExtraCall { operation } => format!("额外的 {} 调用", operation_name(operation)),
-        TraceKind::Unconsumed { count } => format!("未耗尽交换 count={count}"),
-        TraceKind::Timeout => "模拟查询超时".into(),
-    };
-    let capability = event.capability.map_or("-", |id| id.as_str());
-    let phase = event.phase.as_deref().unwrap_or("-");
-    let candidate = event
-        .candidate
-        .map_or_else(String::new, |index| format!(" candidate={index}"));
-    writeln!(
-        stderr,
-        "  #{} +{}us {capability}/{phase} exchange={}{candidate} {details}",
-        event.sequence, event.elapsed_us, event.exchange
-    )
-}
-
-fn frame_text(frame: &Frame) -> String {
-    let suffix = if frame.truncated {
-        "（前缀截断）"
-    } else {
-        ""
-    };
-    format!("len={} {}{suffix}", frame.len, frame.hex)
 }

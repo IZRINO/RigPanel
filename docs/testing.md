@@ -9,6 +9,8 @@ cargo fmt --all -- --check
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --locked -p rigpanel-desktop -p rigpanel-cli
+cargo build --release --locked -p rigpanel-desktop -p rigpanel-cli
+git diff --check
 ```
 
 测试覆盖物理设备和 HID 集合归属、一次授予和撤销控制权限、旧单项授权兼容、RGP0 / RGP1 / RGP2、有变化的写前快照、失败后停写、PEQ 量化、预设校验和本地存储。宿主使用自带的测试进程注入故障。`#[ignore]` 的外部接口和实物用例按下面的命令单独运行。
@@ -21,28 +23,49 @@ cargo test --locked -p rigpanel-platform changing_external
 cargo test --locked -p rigpanel-platform edited_external_package
 cargo test --locked -p rigpanel-platform --test offline_worker
 cargo test --locked -p rigpanel-cli --test plugin
+cargo test --locked -p rigpanel-cli --test watch
 cargo run --locked -p rigpanel-cli -- plugin check plugins/examples/pureaural-demo.rgp.luau --log-level debug
 cargo run --locked -p rigpanel-cli -- plugin test plugins/examples/pureaural-demo.rgp.luau --fixture plugins/examples/pureaural-demo.fixture.json --trace
+cargo run --locked -p rigpanel-cli -- plugin watch plugins/examples/pureaural-demo.rgp.luau --fixture plugins/examples/pureaural-demo.fixture.json
 ```
 
 自动化覆盖静态发现非法语法和死循环、执行超时、Luau 内存和访问限制、Zip 目录穿越与解压上限、授权后内容变化，以及假 HID 编解码。`check` 输出 `content_sha256` 和声明能力。`test` 在独立的假 HID 会话中核对固件 `read` 和 `inspect`，并验证音量和输出增益的预编码、预期写报文及读回。两条开发命令使用离线 worker。准备自己的夹具时，发送缓冲区从报告 ID 开始，预期输入为包含报告 ID 的完整报告，报文按交换顺序逐条匹配。[插件格式与夹具](plugin-development.md#离线开发命令)
 
 `check` 在创建 Luau VM 前预检声明的设备图和 PEQ 预设。检查或测试时，日志和可用的源码详情走 stderr，诊断默认从 `info` 采集。`test --trace` 在 stderr 显示假 HID 时间轴，可观察跳过、拒绝、命中、错误以及首个报文差异。stdout 保留原摘要，两条命令成功退出 `0`，失败退出 `1`。Windows 的 `offline_worker` 测试覆盖 RGP0 v2 帧边界和诊断预算。原始诊断仅供本地开发，实机验收见下文。
 
+监听集成测试使用隔离临时文件，覆盖初次运行、两类文件的变更、原子保存、防抖、失败后恢复、报文诊断和停止。`offline_worker` 通过修改磁盘文件验证两步使用同一份快照，Worker 监督测试用所启动的 PID 核对取消回收。
+
+## HID 集合只读复验
+
+```powershell
+cargo test --locked -p rigpanel-cli --test hid
+cargo test --locked -p rigpanel-cli --bin rigpanel-cli hid::tests
+cargo test --locked -p rigpanel-devices --lib connected_hid_metadata_uses_only_zero_access_description_handles -- --ignored --nocapture
+cargo run --locked -p rigpanel-cli -- hid list
+cargo run --locked -p rigpanel-cli -- hid list --toml
+```
+
+合成样本覆盖 USB 父链和接口证据、单向、多个报告 ID、仅含常量字段的 ID、描述符读取失败及元数据分组。连接实物的复验单独运行，用探针核对打开句柄的访问掩码全部为 `0`、报文读写调用数为 `0`。公开记录仅含型号和集合级字段。`--toml` 没有证据完整的片段时仍成功退出。
+
 ## Windows 桌面合成烟测
 
-在交互式 Windows 桌面中从仓库根目录运行。默认跟随系统外观。可在测试进程中指定 `-Theme dark` 或 `-Theme light`，复验两种配色。
+在交互式 Windows 桌面中从仓库根目录运行。默认使用隔离测试配置的主题偏好。`-Theme dark` 和 `-Theme light` 强制测试进程使用指定配色。
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.ps1 -Theme dark
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.ps1 -Theme light
 ```
 
 脚本用 Windows UI Automation 查找原生窗口中的可见节点，检查一、二、三列卡片网格及合成设备的电池、未启用和离线状态。详情流程核对一次授权、自动读取、八套预设、改值与读回、未确认时停写及重新读取、离线曲线另存和撤销授权。也核对卡片菜单检测、返回后的工况摘要及频响图点击选段。
 
 应用设置流程检查键盘导航、开关和单选项的即时保存、关于信息及完整声明翻页。脚本用隔离的 `HKCU\Software\RigPanel\NativeSmoke\<id>` 核对自启动命令的启用、参数更新和撤销，再检查关闭到托盘、重复与静默启动、托盘打开和退出。合成设备操作只存在于测试进程内，测试进程使用独立的 `LOCALAPPDATA`。真实登录自启和电量实物读取需要独立验收。
 
+主题验收核对「跟随系统」「浅色」「深色」的单选状态、保存后的画布配色和重启恢复。强制配色运行分别保存相反的主题偏好，核对 JSON 仍为 `version = 1`、原有设置及隔离自启动项保持原值，并确认强制配色在保存和重启后继续生效。
+
 插件管理流程核对外部、异常和随附三类条目，取消和确认导入及同 ID 替换，并实际运行示例的 RGP0 校验和夹具测试。烟测以隔离路径代替原生选取操作，后续预览、确认和发布使用正式逻辑。合成包验证透明 PNG、WebP 的实际渲染像素、损坏图回退线稿，以及标为「插件附带」的曲线预览和应用按钮的权限门槛。`Esc` 返回「我的设备」。
+
+调试输出流程使用合成日志和设备结果，分别核对采集与筛选等级、组合重跑两步各自的日志预算、折叠、清空、跨页保留和实机白名单摘要。两种复制写入隔离的测试文件，检查摘要字段、离线原文确认和转义。夹具选择、取消、文件缺失、同 ID 替换、损坏包删除后重新导入都在临时目录验收。
 
 通过时脚本会输出 `Native smoke passed` 和截图目录。默认目录为系统临时文件夹下的新 `rigpanel-ui-*`，也可用 `-OutputDir` 指定。查看 `home-*.png`、`app-settings-*.png`、`settings-*.png`、`equalizer-*.png` 和 `plugins-*.png`，检查文字裁切、对齐、纵轴留白及图片回退。PureAural 实物读写、断电恢复、播放和采集各有独立验收步骤。
 

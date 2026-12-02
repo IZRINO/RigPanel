@@ -329,6 +329,32 @@ fn installed_example_checks_and_runs_its_three_fixture_cases() {
 }
 
 #[test]
+fn reload_accepts_the_current_version_or_reports_why_the_selected_file_is_invalid() {
+    let scratch = tempfile::tempdir().unwrap();
+    let manager = Manager::new(scratch.path().join("grants"));
+    manager
+        .commit_import(&pick(&manager, DEMO, "old.rgp.luau"))
+        .unwrap();
+    let old = managed(&manager);
+    let newer = std::str::from_utf8(DEMO).unwrap().replace(
+        "schema_version = 1",
+        "schema_version = 2\nversion = \"2.0.0\"",
+    );
+    manager
+        .commit_import(&pick(&manager, newer.as_bytes(), "new.rgp.luau"))
+        .unwrap();
+    let fixture = Path::new(DEMO_FIXTURE);
+    let (version, _) = manager.reload_snapshot(&old, fixture).unwrap();
+    assert_eq!(version.as_deref(), Some("2.0.0"));
+
+    fs::write(&old.file.path, b"-- missing manifest").unwrap();
+    assert!(matches!(
+        manager.reload_snapshot(&old, fixture),
+        Err(ManagementError::Package(LoadError::MissingManifest))
+    ));
+}
+
+#[test]
 fn preview_and_listing_never_evaluate_the_luau_module() {
     let scratch = tempfile::tempdir().unwrap();
     let manager = Manager::new(scratch.path().join("grants"));

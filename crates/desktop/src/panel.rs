@@ -9,11 +9,14 @@ use gpui_kit::component::{
     Disableable, Icon, IconName, Sizable, Theme, ThemeMode, button::*, label::Label,
 };
 use gpui_kit::{prelude::*, *};
-use rigpanel_platform::{CapabilityId, Dashboard, Inspection, ModelRow, PlatformError};
+use rigpanel_platform::{
+    CapabilityError, CapabilityId, Dashboard, Inspection, ModelRow, Observation, PlatformError,
+    Reason,
+};
 use rigpanel_presentation as text;
 
 use crate::{
-    app_settings::{AppSettings, AppSettingsStore},
+    app_settings::{AppSettings, AppSettingsStore, ThemePreference},
     lifecycle::{Lifecycle, PrimaryInstance},
     theme::{self, BODY, CAPTION, PAGE_TITLE, Palette, RADIUS_MD, SECTION_TITLE},
 };
@@ -22,6 +25,7 @@ pub(crate) mod app_preferences;
 pub(crate) mod battery;
 mod cards;
 mod controls;
+mod debug_output;
 mod illustrations;
 mod plugin_management;
 #[cfg(test)]
@@ -30,7 +34,8 @@ mod smoke;
 use app_preferences::Preferences;
 use cards::CardTelemetry;
 use controls::{BackToDevices, ControlReadPermissionChanged, SettingsPanel};
-use plugin_management::{PluginManagement, PluginManagementEvent};
+use debug_output::{DebugOutput, DebugTicket, LiveOperation, LiveOutcome};
+use plugin_management::{FixturePaths, PluginManagement, PluginManagementEvent};
 
 actions!(rigpanel, [RefreshDevices]);
 
@@ -61,8 +66,9 @@ fn run(
     let window_lifecycle = lifecycle.clone();
     app.run(move |cx| {
         gpui_kit::init(cx);
+        // Installing the custom palettes also syncs the current system appearance.
         theme::install(cx);
-        if let Some(mode) = forced_theme {
+        if let Some(mode) = forced_theme.or_else(|| manual_theme(settings.theme)) {
             Theme::change(mode, None, cx);
         }
         cx.bind_keys([
@@ -90,14 +96,7 @@ fn run(
         };
         if let Err(err) = gpui_kit::open_window(options, cx, move |window, cx| {
             window_lifecycle.attach_window(window, cx, starts_hidden);
-            if forced_theme.is_none() {
-                window
-                    .observe_window_appearance(|window, cx| {
-                        Theme::sync_system_appearance(Some(window), cx);
-                    })
-                    .detach();
-            }
-            cx.new(move |cx| {
+            let panel = cx.new(|cx| {
                 let mut panel = make_panel(window, cx);
                 if window_lifecycle.tray_unavailable() {
                     panel.notice = Some(Notice::error(
@@ -107,9 +106,23 @@ fn run(
                     ));
                 }
                 panel.lifecycle = Some(window_lifecycle);
+                panel.forced_theme = forced_theme;
                 panel.sync_tray_battery(cx);
                 panel
-            })
+            });
+            if forced_theme.is_none() {
+                let panel = panel.downgrade();
+                window
+                    .observe_window_appearance(move |window, cx| {
+                        if let Some(panel) = panel.upgrade()
+                            && panel.read(cx).app_settings().theme == ThemePreference::System
+                        {
+                            Theme::sync_system_appearance(Some(window), cx);
+                        }
+                    })
+                    .detach();
+            }
+            panel
         }) {
             eprintln!("未能打开 RigPanel 窗口：{err}");
             failed_on_start.set(true);
@@ -128,6 +141,14 @@ fn run(
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+fn manual_theme(preference: ThemePreference) -> Option<ThemeMode> {
+    match preference {
+        ThemePreference::System => None,
+        ThemePreference::Light => Some(ThemeMode::Light),
+        ThemePreference::Dark => Some(ThemeMode::Dark),
     }
 }
 
@@ -379,12 +400,15 @@ struct Panel {
     _settings_events: Option<[Subscription; 2]>,
     lifecycle: Option<Lifecycle>,
     preferences: Option<Preferences>,
+    forced_theme: Option<ThemeMode>,
     app_settings_open: bool,
     app_settings_focus: FocusHandle,
     license_details: Option<Entity<app_preferences::LicenseText>>,
     plugin_management: Option<Entity<PluginManagement>>,
     _plugin_management_events: Option<Subscription>,
     plugin_refresh_pending: bool,
+    debug_output: Entity<DebugOutput>,
+    fixture_paths: Entity<FixturePaths>,
     #[cfg(test)]
     synthetic: bool,
 }
@@ -409,6 +433,57 @@ fn plugin_confirmation(id: &str, hash: &str, capabilities: &[CapabilityId]) -> S
         lines(id),
         lines(hash),
     )
+}
+
+fn start_live_debug(
+    output: &Entity<DebugOutput>,
+    operation: LiveOperation,
+    cx: &mut App,
+) -> DebugTicket {
+    output.update(cx, |output, cx| {
+        let ticket = output.start_live(operation);
+        cx.notify();
+        ticket
+    })
+}
+
+fn finish_live_debug(
+    output: &Entity<DebugOutput>,
+    ticket: DebugTicket,
+    outcome: LiveOutcome,
+    cx: &mut App,
+) {
+    output.update(cx, |output, cx| {
+        if output.finish_live(ticket, outcome) {
+            cx.notify();
+        }
+    });
+}
+
+fn inspection_debug_result(
+    result: &Result<(String, Inspection), CapabilityError>,
+    available: bool,
+) -> Result<(), CapabilityError> {
+    let (_, report) = result.as_ref().map_err(|&error| error)?;
+    if !available {
+        return Err(CapabilityError::TargetInvalid);
+    }
+    report.observations.iter().try_for_each(|state| {
+        let reason = match state.result {
+            Observation::Known(_) => return Ok(()),
+            Observation::Unknown(reason) | Observation::Unavailable(reason) => reason,
+        };
+        Err(match reason {
+            Reason::IncompleteInventory => CapabilityError::EnumerationFailed,
+            Reason::Disconnected | Reason::ControlCollectionUnverified => {
+                CapabilityError::TargetInvalid
+            }
+            Reason::ControlCollectionAmbiguous => CapabilityError::TargetAmbiguous,
+            Reason::InvalidReadback => CapabilityError::InvalidResponse,
+            Reason::NoResponse => CapabilityError::TimedOut,
+            Reason::ReadFailed => CapabilityError::WorkerFailed,
+        })
+    })
 }
 
 impl Panel {
@@ -495,12 +570,15 @@ impl Panel {
             _settings_events: None,
             lifecycle: None,
             preferences: None,
+            forced_theme: None,
             app_settings_open: false,
             app_settings_focus: cx.focus_handle(),
             license_details: None,
             plugin_management: None,
             _plugin_management_events: None,
             plugin_refresh_pending: false,
+            debug_output: cx.new(|_| DebugOutput::default()),
+            fixture_paths: cx.new(|_| FixturePaths::default()),
             #[cfg(test)]
             synthetic: false,
         }
@@ -514,7 +592,14 @@ impl Panel {
     }
 
     fn open_plugin_management(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let page = cx.new(|cx| PluginManagement::new(window, cx));
+        let page = cx.new(|cx| {
+            PluginManagement::new(
+                self.debug_output.clone(),
+                self.fixture_paths.clone(),
+                window,
+                cx,
+            )
+        });
         self._plugin_management_events = Some(cx.subscribe_in(
             &page,
             window,
@@ -554,13 +639,24 @@ impl Panel {
             .map_or_else(AppSettings::default, Preferences::settings)
     }
 
+    fn apply_preferred_theme(&self, window: &mut Window, cx: &mut App) {
+        if self.forced_theme.is_none() {
+            match manual_theme(self.app_settings().theme) {
+                Some(mode) => Theme::change(mode, Some(window), cx),
+                None => Theme::sync_system_appearance(Some(window), cx),
+            }
+        }
+    }
+
     fn begin(&mut self, command: Command, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
         }
+        let inspection = matches!(&command, Command::Inspect { .. })
+            .then(|| start_live_debug(&self.debug_output, LiveOperation::Inspect, cx));
         #[cfg(test)]
         if self.synthetic {
-            self.smoke_command(command, cx);
+            self.smoke_command(command, inspection, cx);
             return;
         }
         if let Command::SetInstalled { id, .. } = &command {
@@ -574,7 +670,7 @@ impl Panel {
             let update = work.await;
             let _ = view.update(cx, |view, cx| {
                 view.busy = None;
-                view.receive(update, cx);
+                view.receive_operation(update, inspection, cx);
                 view.refresh_plugin_catalog_when_idle(cx);
                 cx.notify();
             });
@@ -584,6 +680,15 @@ impl Panel {
     }
 
     fn receive(&mut self, update: Update, cx: &mut Context<Self>) {
+        self.receive_operation(update, None, cx);
+    }
+
+    fn receive_operation(
+        &mut self,
+        update: Update,
+        inspection: Option<DebugTicket>,
+        cx: &mut Context<Self>,
+    ) {
         match update {
             Update::Snapshot(Ok(dashboard), done) => {
                 retain_connected(&mut self.telemetry, self.dashboard.as_ref(), &dashboard);
@@ -625,6 +730,14 @@ impl Panel {
                 });
                 let still_available =
                     !changed && current.is_some_and(|row| row.connected && row.installed);
+                if let Some(ticket) = inspection {
+                    finish_live_debug(
+                        &self.debug_output,
+                        ticket,
+                        inspection_debug_result(&result, verified || still_available).into(),
+                        cx,
+                    );
+                }
                 self.receive(Update::Snapshot(dashboard, None), cx);
                 self.record_inspection(id, result, verified, still_available);
             }
@@ -730,9 +843,23 @@ impl Panel {
         let settings = cx.new(|cx| {
             #[cfg(test)]
             if self.synthetic && !device.package_presets_declared {
-                return SettingsPanel::smoke(device, firmware, prompt_on_entry, window, cx);
+                return SettingsPanel::smoke(
+                    device,
+                    firmware,
+                    prompt_on_entry,
+                    self.debug_output.clone(),
+                    window,
+                    cx,
+                );
             }
-            SettingsPanel::new(device, firmware, prompt_on_entry, window, cx)
+            SettingsPanel::new(
+                device,
+                firmware,
+                prompt_on_entry,
+                self.debug_output.clone(),
+                window,
+                cx,
+            )
         });
         let id = id.to_owned();
         let permission_id = id.clone();
@@ -967,6 +1094,43 @@ impl Render for Panel {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inspection_summary_preserves_unconfirmed_and_unknown_results() {
+        use super::{CapabilityError, CapabilityId, Inspection, Observation, Reason};
+        use rigpanel_platform::ObservedState;
+
+        assert_eq!(
+            super::inspection_debug_result(
+                &Ok((
+                    "ignored".into(),
+                    Inspection {
+                        total: 1,
+                        observations: Vec::new(),
+                    }
+                )),
+                false
+            ),
+            Err(CapabilityError::TargetInvalid)
+        );
+        assert_eq!(
+            super::inspection_debug_result(
+                &Ok((
+                    "ignored".into(),
+                    Inspection {
+                        total: 1,
+                        observations: vec![ObservedState {
+                            capability: CapabilityId::DeviceFirmwareVersion,
+                            selector: None,
+                            result: Observation::Unknown(Reason::NoResponse),
+                        }],
+                    }
+                )),
+                true
+            ),
+            Err(CapabilityError::TimedOut)
+        );
+    }
+
     use std::collections::HashMap;
 
     use rigpanel_platform::{

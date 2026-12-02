@@ -45,6 +45,13 @@ impl ExternalMatch {
             pid: self.pid,
         }
     }
+
+    pub fn validate(self) -> Result<(), CapabilityError> {
+        if self.vid == 0 {
+            return Err(CapabilityError::InvalidDescriptor);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -74,7 +81,7 @@ impl From<HidCollectionSpec> for HidCollection {
 }
 
 impl HidCollectionSpec {
-    fn validate(self) -> Result<(), CapabilityError> {
+    pub fn validate(self) -> Result<(), CapabilityError> {
         if self.usage_page == 0
             || self.usage == 0
             || !(1..=MAX_HID_REPORT_BYTES).contains(&self.input_bytes)
@@ -127,13 +134,13 @@ impl ExternalManifest {
             || !valid_plugin_id(&self.plugin_id)
             || !valid_label(&self.device)
             || !valid_label(&self.short_name)
-            || self.matches.vid == 0
             || self.eq_sample_rate_hz == Some(0)
             || self.capabilities.is_empty()
             || self.capabilities.len() > 9
         {
             return Err(CapabilityError::InvalidDescriptor);
         }
+        self.matches.validate()?;
         self.hid.validate()?;
         for (index, capability) in self.capabilities.iter().enumerate() {
             if self.capabilities[..index]

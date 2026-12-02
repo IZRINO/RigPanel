@@ -201,20 +201,37 @@ GPUI 对布尔值画开关，对 `choice` 的稳定枚举 ID 画选项，对定�
 ```text
 rigpanel-cli plugin check <插件路径> [--log-level <级别>]
 rigpanel-cli plugin test <插件路径> --fixture <夹具路径> [--trace] [--log-level <级别>]
+rigpanel-cli plugin watch <插件路径> [--fixture <夹具路径>] [--no-trace] [--log-level <级别>]
 ```
 
 ```powershell
 cargo run --locked -p rigpanel-cli -- plugin check plugins/examples/pureaural-demo.rgp.luau
 cargo run --locked -p rigpanel-cli -- plugin test plugins/examples/pureaural-demo.rgp.luau --fixture plugins/examples/pureaural-demo.fixture.json --trace --log-level debug
+cargo run --locked -p rigpanel-cli -- plugin watch plugins/examples/pureaural-demo.rgp.luau --fixture plugins/examples/pureaural-demo.fixture.json
 ```
 
 `check` 校验清单、已声明的资源、Luau 语法和模块导出，stdout 输出插件 ID、指纹及能力列表。`test` 使用假 HID 逐项验证读取、编码、写入和读回，stdout 输出插件 ID 和每项结果。两条命令成功返回 `0`，失败返回 `1`，调用受监督的离线 worker 最多 8 秒，包含传输时间。
 
 日志、失败摘要和可用的 Luau 源码行及调用栈走 stderr。源码位置使用逻辑文件名，单文件包显示 `plugin.rgp.luau`，ZIP 显示 `plugin.luau`。日志等级默认 `info`，`--log-level` 设置采集的最低等级。`test --trace` 单独启用假 HID 时间轴，显示报文、匹配结果和首个差异字节，报告 ID 的偏移量为 `0`。超出预算的诊断会标记为截断。离线诊断可包含夹具报文和插件自由文本，仅供本地使用，公开材料须限于核对过的型号级信息。[诊断数据边界](adr/0007-offline-plugin-diagnostics.md)
 
+`watch` 启动即校验。修改、替换、移除或重建指定文件后，在最后一次变更 300 ms 后重跑。指定夹具时，每轮先冻结两个文件的字节，校验成功后用同一份包测试。日志默认从 `debug` 采集，带夹具默认显示 HID Trace，`--no-trace` 可关闭。单轮失败后继续监听，Ctrl+C 会停止调度并等待当前 Worker 退出，成功退出 `0`，监听终止或进程回收待确认时退出 `1`。
+
+桌面「插件管理」会为每个插件记住本次会话最近选定的夹具。「重载并重跑上次测试」校验当前唯一版本后用该夹具测试。「调试输出」可切换显示级别、清空记录和复制摘要。离线原文复制需要确认，其中的插件日志与报文字节按本地敏感数据处理。
+
 夹具是最多 512 KiB 的 JSON，顶层含 `version: 1` 和 `cases`。每个声明能力准备一个用例。`capability` 是能力 ID，`before` 是带标准 `Value` 类型标签的预期初值，如 `{"integer": 20}` 或 `{"choice": "low"}`。为可写能力提供一个不同于初值的 `write`，以及写后查询与回复。可在 `reject` 列出越界、错类型或无法安全编码的值。`exchanges` 按顺序列出 `{"query":{"request":"…","replies":["…"]}}` 和 `{"send":{"request":"…"}}`。十六进制串包含报告 ID，输入回复应是完整报告。一次查询可提供多个候选输入，一个发送必须与预期字节完全一致。额外、漏掉或不匹配的交换都会失败。[示例源码](../plugins/examples/pureaural-demo.rgp.luau) · [示例夹具](../plugins/examples/pureaural-demo.fixture.json)
 
 固件用例验证 `read` 后，还会在独立的假会话中调用 `inspect`。两次都须读到 `before` 指定的版本，并完全消耗各自的预期交换。`inspect` 默认复用 `exchanges`。如果它使用不同的查询，可为该固件用例单独提供 `inspect_exchanges`，格式相同。
+
+### 枚举 HID 集合
+
+```powershell
+cargo run --locked -p rigpanel-cli -- hid list
+cargo run --locked -p rigpanel-cli -- hid list --toml
+```
+
+Windows 上用零访问权限的描述符句柄枚举 HID 顶级集合。普通输出按型号和集合元数据合并计数。`--toml` 的 stdout 仅含证据完整的 `[match]` 与 `[hid]` 片段，stderr 说明无法生成片段的条目及原因。双向报告长度采用 Windows 描述符中的字节数，包含报告 ID 所在字节。片段作为清单候选，仍需核对设备用途和实际协议。[HID 只读验收](testing.md#hid-集合只读复验)
+
+### 编辑器补全
 
 在 VS Code 的工作区设置中加入以下配置，补全 `rigpanel`、`HidHandle` 与插件返回表类型。[Luau Language Server](https://github.com/JohnnyMorganz/luau-lsp#for-general-users)
 

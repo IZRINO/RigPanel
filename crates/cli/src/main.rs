@@ -1,3 +1,4 @@
+mod hid;
 mod plugin;
 
 use rigpanel_platform::GrantClass;
@@ -17,7 +18,9 @@ const HELP: &str = "RigPanel · Windows 11 外设诊断\n\
     settings <插件 ID>   读取当前设备设置\n\
     remove <插件 ID>     撤销授权，无须连接设备\n\
     plugin check <路径> [--log-level <级别>]  离线检查 Luau 插件\n\
-    plugin test <路径> --fixture <JSON 路径> [--trace] [--log-level <级别>]  离线验证插件编解码";
+    plugin test <路径> --fixture <JSON 路径> [--trace] [--log-level <级别>]  离线验证插件编解码\n\
+    plugin watch <路径> [--fixture <JSON 路径>] [--no-trace] [--log-level <级别>]  监听并重跑离线校验\n\
+    hid list [--toml]   枚举 HID 集合元数据";
 
 fn run(args: &[OsString]) -> Result<(), String> {
     match args {
@@ -126,6 +129,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
             }
         }
         [cmd, args @ ..] if cmd == "plugin" => plugin::run(args)?,
+        [cmd, args @ ..] if cmd == "hid" => hid::run(args)?,
         _ => return Err(HELP.into()),
     }
     Ok(())
@@ -135,10 +139,18 @@ fn main() -> ExitCode {
     if let Some(status) = rigpanel_platform::worker_entry() {
         return status;
     }
-    match run(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            let _ = writeln!(io::stderr().lock(), "{err}");
+            match args.as_slice() {
+                [cmd, action, ..] if cmd == "plugin" && action == "watch" => {
+                    plugin::report_watch_error(err);
+                }
+                _ => {
+                    let _ = writeln!(io::stderr().lock(), "{err}");
+                }
+            }
             ExitCode::FAILURE
         }
     }

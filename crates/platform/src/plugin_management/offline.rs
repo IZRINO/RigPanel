@@ -1,10 +1,11 @@
 //! Only the supervised offline worker evaluates Luau, with mock HID transport.
 
-use super::{ManagementError, is_bundled_plugin};
+use super::{ManagementError, is_bundled_plugin, read_authoring_package};
 use rigpanel_plugin_api::{
     CapabilityError, CapabilityId, DeviceControl, Observation, ObservedState, Operation, Setting,
     Value,
 };
+pub use rigpanel_plugin_host::OfflineCancellation;
 use rigpanel_plugin_host::{self as host, HostError};
 use rigpanel_plugin_luau::{
     DEVICE_BUDGET, LuauControl, MockExchange, MockHidTransport,
@@ -45,16 +46,142 @@ impl Default for OfflineOptions {
     }
 }
 
-pub(super) fn run(
+/// Bounded package and fixture bytes shared by the check and test of one round.
+pub struct OfflineSnapshot {
+    format: PackageFormat,
+    package: Vec<u8>,
+    fixture: Option<Vec<u8>>,
+    expected: Option<(String, String)>,
+}
+
+impl OfflineSnapshot {
+    pub fn read(path: &Path, fixture: Option<&Path>) -> Result<Self, ManagementError> {
+        let (format, package) = read_authoring_package(path)?;
+        Self::new(format, package, fixture, None)
+    }
+
+    pub(super) fn new(
+        format: PackageFormat,
+        package: Vec<u8>,
+        fixture: Option<&Path>,
+        expected: Option<(&str, &str)>,
+    ) -> Result<Self, ManagementError> {
+        Ok(Self {
+            format,
+            package,
+            fixture: fixture.map(read_fixture).transpose()?,
+            expected: expected.map(|(id, sha256)| (id.into(), sha256.into())),
+        })
+    }
+
+    pub fn check(
+        &self,
+        log_level: LogLevel,
+        cancellation: Option<&OfflineCancellation>,
+    ) -> Result<OfflineReport, ManagementError> {
+        self.check_using(
+            OfflineOptions {
+                log_level,
+                trace: false,
+            },
+            offline_worker(cancellation),
+        )
+    }
+
+    pub fn test(
+        &self,
+        options: OfflineOptions,
+        cancellation: Option<&OfflineCancellation>,
+    ) -> Result<OfflineReport, ManagementError> {
+        self.test_using(options, offline_worker(cancellation))
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub fn check_with_worker(
+        &self,
+        log_level: LogLevel,
+        executable: &Path,
+    ) -> Result<OfflineReport, ManagementError> {
+        self.check_using(
+            OfflineOptions {
+                log_level,
+                trace: false,
+            },
+            |body, timeout| host::offline_with_worker(executable, body, timeout),
+        )
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub fn test_with_worker(
+        &self,
+        options: OfflineOptions,
+        executable: &Path,
+    ) -> Result<OfflineReport, ManagementError> {
+        self.test_using(options, |body, timeout| {
+            host::offline_with_worker(executable, body, timeout)
+        })
+    }
+
+    pub(super) fn check_using(
+        &self,
+        options: OfflineOptions,
+        worker: impl FnOnce(&[u8], Duration) -> Result<String, HostError>,
+    ) -> Result<OfflineReport, ManagementError> {
+        self.run(None, options, worker)
+    }
+
+    pub(super) fn test_using(
+        &self,
+        options: OfflineOptions,
+        worker: impl FnOnce(&[u8], Duration) -> Result<String, HostError>,
+    ) -> Result<OfflineReport, ManagementError> {
+        let fixture = self
+            .fixture
+            .as_deref()
+            .ok_or(ManagementError::ReadFixture)?;
+        self.run(Some(fixture), options, worker)
+    }
+
+    fn run(
+        &self,
+        fixture: Option<&[u8]>,
+        options: OfflineOptions,
+        worker: impl FnOnce(&[u8], Duration) -> Result<String, HostError>,
+    ) -> Result<OfflineReport, ManagementError> {
+        let report = exchange(self.format, &self.package, fixture, options, worker)?;
+        if let Some((id, sha256)) = &self.expected {
+            let valid = match &report.result {
+                OfflineResult::Checked(result) => {
+                    &result.plugin_id == id && &result.content_sha256 == sha256
+                }
+                OfflineResult::Tested(result) => &result.plugin_id == id,
+                OfflineResult::Failed(_) => true,
+            };
+            if !valid {
+                return Err(ManagementError::OfflineResponse);
+            }
+        }
+        Ok(report)
+    }
+}
+
+fn offline_worker(
+    cancellation: Option<&OfflineCancellation>,
+) -> impl FnOnce(&[u8], Duration) -> Result<String, HostError> {
+    move |body, timeout| match cancellation {
+        Some(signal) => host::offline_cancellable(body, timeout, signal),
+        None => host::offline(body, timeout),
+    }
+}
+
+fn exchange(
     format: PackageFormat,
     package: &[u8],
-    fixture: Option<&Path>,
+    fixture: Option<&[u8]>,
     options: OfflineOptions,
     worker: impl FnOnce(&[u8], Duration) -> Result<String, HostError>,
 ) -> Result<OfflineReport, ManagementError> {
-    let fixture = fixture.map(read_fixture).transpose()?;
-    let mut body =
-        Vec::with_capacity(WIRE_HEADER + package.len() + fixture.as_ref().map_or(0, Vec::len));
+    let mut body = Vec::with_capacity(WIRE_HEADER + package.len() + fixture.map_or(0, <[u8]>::len));
     body.extend_from_slice(&[
         WIRE_VERSION,
         u8::from(fixture.is_some()),
@@ -67,11 +194,13 @@ pub(super) fn run(
     ]);
     body.extend_from_slice(&(package.len() as u32).to_le_bytes());
     body.extend_from_slice(package);
-    if let Some(fixture) = &fixture {
+    if let Some(fixture) = fixture {
         body.extend_from_slice(fixture);
     }
-    let response = worker(&body, SUPERVISOR_BUDGET)
-        .map_err(|error| ManagementError::Operation(crate::host_error(error)))?;
+    let response = worker(&body, SUPERVISOR_BUDGET).map_err(|error| match error {
+        HostError::Cancelled => ManagementError::Cancelled,
+        error => ManagementError::Operation(crate::host_error(error)),
+    })?;
     let report: OfflineReport =
         serde_json::from_str(&response).map_err(|_| ManagementError::OfflineResponse)?;
     if report.version != WIRE_VERSION

@@ -25,8 +25,8 @@ use rigpanel_plugin_luau::loader::ResourcePreflightError;
 
 pub(crate) mod offline;
 pub use offline::{
-    OfflineCaseFailure, OfflineCaseResult, OfflineCheck, OfflineFailure, OfflineOptions,
-    OfflinePhase, OfflineReport, OfflineResult, OfflineTest,
+    OfflineCancellation, OfflineCaseFailure, OfflineCaseResult, OfflineCheck, OfflineFailure,
+    OfflineOptions, OfflinePhase, OfflineReport, OfflineResult, OfflineSnapshot, OfflineTest,
 };
 mod template;
 
@@ -36,6 +36,7 @@ pub enum ManagementError {
     Busy,
     Package(LoadError),
     Changed,
+    PluginUnavailable,
     PluginDirectory,
     SavePackage,
     DeletePackage,
@@ -50,6 +51,13 @@ pub enum ManagementError {
     Module(CapabilityError),
     OfflineResponse,
     Operation(CapabilityError),
+    Cancelled,
+}
+
+impl ManagementError {
+    pub fn cleanup_pending(self) -> bool {
+        self == Self::Operation(CapabilityError::CleanupPending)
+    }
 }
 
 impl std::fmt::Display for ManagementError {
@@ -59,6 +67,7 @@ impl std::fmt::Display for ManagementError {
             Self::Busy => "插件正忙，请等当前操作结束后重试",
             Self::Package(error) => load_error_message(error),
             Self::Changed => "插件目录或所选包已变化，请刷新后重试",
+            Self::PluginUnavailable => "所选插件已移除或当前包无效，请刷新列表检查",
             Self::PluginDirectory => "无法安全打开插件目录",
             Self::SavePackage => "无法保存插件包",
             Self::DeletePackage => "无法删除所选插件包",
@@ -90,6 +99,7 @@ impl std::fmt::Display for ManagementError {
             }
             Self::Operation(CapabilityError::TimedOut) => "工作进程超时",
             Self::Operation(error) => return write!(f, "{error}"),
+            Self::Cancelled => "已停止离线操作",
         })
     }
 }
@@ -199,6 +209,10 @@ impl PluginFile {
 
     pub fn can_delete(&self) -> bool {
         self.identity.is_some()
+    }
+
+    pub fn same_path(&self, other: &Self) -> bool {
+        self.path == other.path
     }
 }
 
@@ -326,6 +340,23 @@ pub fn test(plugin: &ManagedPlugin, fixture: &Path) -> Result<OfflineTest, Manag
     manager()?.test(plugin, fixture, host::offline)
 }
 
+/// For a single desktop action, require the version the user selected.
+pub fn managed_snapshot(
+    plugin: &ManagedPlugin,
+    fixture: Option<&Path>,
+) -> Result<OfflineSnapshot, ManagementError> {
+    manager()?.managed_snapshot(plugin, fixture)
+}
+
+/// For a desktop rerun, resolve the current unique package for the logical ID.
+/// The returned version and both actions refer to the frozen snapshot.
+pub fn reload_snapshot(
+    plugin: &ManagedPlugin,
+    fixture: &Path,
+) -> Result<(Option<String>, OfflineSnapshot), ManagementError> {
+    manager()?.reload_snapshot(plugin, fixture)
+}
+
 #[doc(hidden)]
 #[cfg(feature = "test-fixtures")]
 pub fn check_with_worker(
@@ -358,8 +389,7 @@ pub fn check_path_with_options(
     path: &Path,
     options: OfflineOptions,
 ) -> Result<OfflineReport, ManagementError> {
-    let (format, bytes) = read_authoring_package(path)?;
-    offline::run(format, &bytes, None, options, host::offline)
+    OfflineSnapshot::read(path, None)?.check_using(options, host::offline)
 }
 
 pub fn test_path(path: &Path, fixture: &Path) -> Result<OfflineTest, ManagementError> {
@@ -371,8 +401,7 @@ pub fn test_path_with_options(
     fixture: &Path,
     options: OfflineOptions,
 ) -> Result<OfflineReport, ManagementError> {
-    let (format, bytes) = read_authoring_package(path)?;
-    offline::run(format, &bytes, Some(fixture), options, host::offline)
+    OfflineSnapshot::read(path, Some(fixture))?.test(options, None)
 }
 
 fn read_authoring_package(path: &Path) -> Result<(PackageFormat, Vec<u8>), ManagementError> {
@@ -682,15 +711,9 @@ impl Manager {
         plugin: &ManagedPlugin,
         worker: impl FnOnce(&[u8], Duration) -> Result<String, HostError>,
     ) -> Result<OfflineCheck, ManagementError> {
-        let (format, bytes) = self.offline_bytes(plugin)?;
-        let result =
-            offline::run(format, &bytes, None, OfflineOptions::default(), worker)?.into_check()?;
-        if result.plugin_id != plugin.info.plugin_id
-            || result.content_sha256 != plugin.info.content_sha256
-        {
-            return Err(ManagementError::OfflineResponse);
-        }
-        Ok(result)
+        self.managed_snapshot(plugin, None)?
+            .check_using(OfflineOptions::default(), worker)?
+            .into_check()
     }
 
     fn test(
@@ -699,33 +722,52 @@ impl Manager {
         fixture: &Path,
         worker: impl FnOnce(&[u8], Duration) -> Result<String, HostError>,
     ) -> Result<OfflineTest, ManagementError> {
-        let (format, bytes) = self.offline_bytes(plugin)?;
-        let result = offline::run(
-            format,
-            &bytes,
-            Some(fixture),
-            OfflineOptions::default(),
-            worker,
-        )?
-        .into_test()?;
-        if result.plugin_id != plugin.info.plugin_id {
-            return Err(ManagementError::OfflineResponse);
-        }
-        Ok(result)
+        self.managed_snapshot(plugin, Some(fixture))?
+            .test_using(OfflineOptions::default(), worker)?
+            .into_test()
     }
 
-    fn offline_bytes(
+    fn managed_snapshot(
         &self,
         plugin: &ManagedPlugin,
-    ) -> Result<(PackageFormat, Vec<u8>), ManagementError> {
-        let _directory = controls::lock_plugin_management(&self.grants)?;
+        fixture: Option<&Path>,
+    ) -> Result<OfflineSnapshot, ManagementError> {
+        let directory = controls::lock_plugin_management(&self.grants)?;
         let scan = self.scan()?;
         let selected = self.exact_package(&scan, plugin)?;
-        let (format, bytes) = loader::read_installed_package(&plugin.file.path)?;
-        if loader::parse(format, &bytes)?.content_sha256() != selected.content_sha256() {
-            return Err(ManagementError::Changed);
-        }
-        Ok((format, bytes))
+        let (format, bytes) = read_scanned_package(selected)?;
+        drop(directory);
+        OfflineSnapshot::new(
+            format,
+            bytes,
+            fixture,
+            Some((&plugin.info.plugin_id, &plugin.info.content_sha256)),
+        )
+    }
+
+    fn reload_snapshot(
+        &self,
+        plugin: &ManagedPlugin,
+        fixture: &Path,
+    ) -> Result<(Option<String>, OfflineSnapshot), ManagementError> {
+        let directory = controls::lock_plugin_management(&self.grants)?;
+        let scan = self.scan()?;
+        let id = &plugin.info.plugin_id;
+        let selected = current_package(&scan, id)?.ok_or_else(|| {
+            scan.rejected
+                .iter()
+                .find(|item| item.path == plugin.file.path)
+                .map_or(ManagementError::PluginUnavailable, |item| item.error.into())
+        })?;
+        let (format, bytes) = read_scanned_package(selected)?;
+        drop(directory);
+        let snapshot = OfflineSnapshot::new(
+            format,
+            bytes,
+            Some(fixture),
+            Some((id, selected.content_sha256())),
+        )?;
+        Ok((selected.manifest().version.clone(), snapshot))
     }
 
     fn exact_package<'a>(
@@ -784,6 +826,15 @@ fn ordinary_directory(metadata: &fs::Metadata) -> bool {
     }
     #[cfg(not(windows))]
     metadata.is_dir()
+}
+
+fn read_scanned_package(package: &Package) -> Result<(PackageFormat, Vec<u8>), ManagementError> {
+    let path = package.path().ok_or(ManagementError::PluginUnavailable)?;
+    let (format, bytes) = loader::read_installed_package(path)?;
+    if loader::parse(format, &bytes)?.content_sha256() != package.content_sha256() {
+        return Err(ManagementError::Changed);
+    }
+    Ok((format, bytes))
 }
 
 fn current_package<'a>(scan: &'a Scan, id: &str) -> Result<Option<&'a Package>, ManagementError> {

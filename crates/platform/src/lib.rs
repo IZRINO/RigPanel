@@ -272,7 +272,7 @@ fn host_error(err: HostError) -> CapabilityError {
         HostError::UnsupportedPlatform => CapabilityError::UnsupportedPlatform,
         HostError::TimedOut => CapabilityError::TimedOut,
         HostError::CleanupPending => CapabilityError::CleanupPending,
-        HostError::OperationFailed => CapabilityError::WorkerFailed,
+        HostError::OperationFailed | HostError::Cancelled => CapabilityError::WorkerFailed,
         HostError::InvalidResponse => CapabilityError::InvalidResponse,
         HostError::RequestTooLarge | HostError::ResponseTooLarge => {
             CapabilityError::ResponseTooLarge

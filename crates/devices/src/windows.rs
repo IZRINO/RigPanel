@@ -18,7 +18,7 @@ use windows_sys::core::GUID;
 use super::{DiscoveryError, Flow, Inventory, UsbDevice, UsbId, UsbPresence};
 
 mod hid;
-pub(super) use hid::{HidSession, open_hid, query_hid};
+pub(super) use hid::{HidSession, list_hid_collections, open_hid, query_hid};
 
 pub(super) fn connected_usb(models: &[UsbId]) -> Result<Vec<UsbId>, DiscoveryError> {
     Ok(scan_usb(models)?

@@ -11,10 +11,10 @@ use rigpanel_platform::{
 use crate::{app_settings::AppSettingsStore, lifecycle::PrimaryInstance};
 
 use super::{
-    CardTelemetry, Command, Notice, Panel,
+    CardTelemetry, Command, DebugTicket, Notice, Panel,
     app_preferences::Preferences,
     cards::{BatteryTelemetry, MouseTelemetry},
-    run,
+    finish_live_debug, inspection_debug_result, run,
 };
 
 pub(super) fn model(
@@ -155,7 +155,12 @@ impl Panel {
         }
     }
 
-    pub(super) fn smoke_command(&mut self, command: Command, cx: &mut Context<Self>) {
+    pub(super) fn smoke_command(
+        &mut self,
+        command: Command,
+        inspection_ticket: Option<DebugTicket>,
+        cx: &mut Context<Self>,
+    ) {
         match command {
             Command::Refresh => {
                 let work = cx
@@ -216,6 +221,14 @@ impl Panel {
                     .find(|row| row.plugin_id == id && row.connected && row.installed)
                     .map(inspection)
                     .ok_or(rigpanel_platform::CapabilityError::TargetInvalid);
+                if let Some(ticket) = inspection_ticket {
+                    finish_live_debug(
+                        &self.debug_output,
+                        ticket,
+                        inspection_debug_result(&result, true).into(),
+                        cx,
+                    );
+                }
                 self.record_inspection(id, result, true, true);
             }
         }

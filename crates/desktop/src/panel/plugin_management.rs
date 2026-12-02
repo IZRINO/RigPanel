@@ -1,15 +1,15 @@
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use gpui_kit::{component::input::InputState, *};
 use rigpanel_platform::plugin_management::{
     self as plugins, ImportDisposition, ImportPreview, ManagedPlugin, ManagementError,
-    PermissionChange, PluginFile, PluginList, TemplateRequest,
+    OfflineOptions, OfflineReport, OfflineResult, OfflineSnapshot, PermissionChange, PluginFile,
+    PluginList, TemplateRequest,
 };
 use rigpanel_platform::{DeviceCategory, PowerSource};
 use rigpanel_presentation as text;
+
+use super::debug_output::{DebugOutput, DebugTicket, OfflineOperation};
 
 mod native;
 mod view;
@@ -36,6 +36,45 @@ pub(super) struct PluginManagement {
     screen: Option<Screen>,
     busy: Option<&'static str>,
     feedback: Option<Feedback>,
+    debug_output: Entity<DebugOutput>,
+    fixture_paths: Entity<FixturePaths>,
+}
+
+#[derive(Default)]
+pub(super) struct FixturePaths(HashMap<String, RememberedFixture>);
+
+struct RememberedFixture {
+    installed_file: PluginFile,
+    path: PathBuf,
+}
+
+impl FixturePaths {
+    fn remember(&mut self, plugin: &ManagedPlugin, path: PathBuf) {
+        self.0.insert(
+            plugin.info.plugin_id.clone(),
+            RememberedFixture {
+                installed_file: plugin.file.clone(),
+                path,
+            },
+        );
+    }
+
+    fn get(&self, id: &str) -> Option<&PathBuf> {
+        self.0.get(id).map(|fixture| &fixture.path)
+    }
+
+    fn removed(&mut self, file: &PluginFile, id: Option<&str>, list: Option<&PluginList>) {
+        self.0.retain(|remembered_id, fixture| {
+            if Some(remembered_id.as_str()) != id && !fixture.installed_file.same_path(file) {
+                return true;
+            }
+            list.is_some_and(|list| {
+                list.external
+                    .iter()
+                    .any(|plugin| &plugin.info.plugin_id == remembered_id)
+            })
+        });
+    }
 }
 
 impl EventEmitter<PluginManagementEvent> for PluginManagement {}
@@ -43,7 +82,7 @@ impl EventEmitter<PluginManagementEvent> for PluginManagement {}
 enum Screen {
     Import(Arc<ImportPreview>),
     Permissions(ManagedPlugin, PermissionChange),
-    Delete(PluginFile),
+    Delete(PluginFile, Option<String>),
     Template(TemplateForm),
 }
 
@@ -128,8 +167,14 @@ impl Feedback {
 enum Outcome {
     Listed(PluginList),
     Preview(ImportPreview),
-    Feedback(Feedback),
     Changed(Feedback, Result<PluginList, ManagementError>),
+    Deleted(
+        PluginFile,
+        Option<String>,
+        Result<PluginList, ManagementError>,
+    ),
+    FixtureSelected(ManagedPlugin, PathBuf),
+    Offline(DebugTicket, Box<OfflineRunResult>),
     Cancelled,
 }
 
@@ -184,7 +229,12 @@ impl Selection {
 }
 
 impl PluginManagement {
-    pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(
+        debug_output: Entity<DebugOutput>,
+        fixture_paths: Entity<FixturePaths>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let mut page = Self {
@@ -195,6 +245,8 @@ impl PluginManagement {
             screen: None,
             busy: None,
             feedback: None,
+            debug_output,
+            fixture_paths,
         };
         page.reload(window, cx);
         page
@@ -294,22 +346,33 @@ impl PluginManagement {
                     Ok(Outcome::Preview(preview)) => {
                         view.show(Screen::Import(Arc::new(preview)), window, cx);
                     }
-                    Ok(Outcome::Changed(mut feedback, list)) => {
-                        view.screen = None;
-                        view.results = match list {
-                            Ok(list) => Some(list),
-                            Err(err) => {
-                                feedback
-                                    .detail
-                                    .push_str(&format!("\n未能刷新插件列表。{err}"));
-                                None
-                            }
-                        };
-                        view.feedback = Some(feedback);
-                        view.focus.focus(window, cx);
-                        cx.emit(PluginManagementEvent::CatalogChanged);
+                    Ok(Outcome::Changed(feedback, list)) => {
+                        view.catalog_changed(feedback, list, window, cx);
                     }
-                    Ok(Outcome::Feedback(feedback)) => view.feedback = Some(feedback),
+                    Ok(Outcome::Deleted(file, id, list)) => {
+                        view.fixture_paths.update(cx, |paths, _| {
+                            paths.removed(&file, id.as_deref(), list.as_ref().ok());
+                        });
+                        view.catalog_changed(Feedback::success("插件已删除", ""), list, window, cx);
+                    }
+                    Ok(Outcome::FixtureSelected(plugin, path)) => {
+                        view.fixture_paths
+                            .update(cx, |paths, _| paths.remember(&plugin, path.clone()));
+                        view.run_offline(OfflineRun::Test(plugin, path), window, cx);
+                    }
+                    Ok(Outcome::Offline(ticket, result)) => {
+                        let OfflineRunResult {
+                            first,
+                            test,
+                            feedback,
+                        } = *result;
+                        view.debug_output.update(cx, |output, cx| {
+                            if output.finish_offline(ticket, first, test) {
+                                cx.notify();
+                            }
+                        });
+                        view.feedback = Some(feedback);
+                    }
                     Ok(Outcome::Cancelled) => {}
                     Err(error) => view.feedback = Some(Feedback::error(failure, error)),
                 }
@@ -318,6 +381,28 @@ impl PluginManagement {
         })
         .detach();
         cx.notify();
+    }
+
+    fn catalog_changed(
+        &mut self,
+        mut feedback: Feedback,
+        list: Result<PluginList, ManagementError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.screen = None;
+        self.results = match list {
+            Ok(list) => Some(list),
+            Err(err) => {
+                feedback
+                    .detail
+                    .push_str(&format!("\n未能刷新插件列表。{err}"));
+                None
+            }
+        };
+        self.feedback = Some(feedback);
+        self.focus.focus(window, cx);
+        cx.emit(PluginManagementEvent::CatalogChanged);
     }
 
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -397,12 +482,18 @@ impl PluginManagement {
         );
     }
 
-    fn delete(&mut self, file: PluginFile, window: &mut Window, cx: &mut Context<Self>) {
+    fn delete(
+        &mut self,
+        file: PluginFile,
+        id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.start(
             "正在删除插件…",
             "未能删除插件",
             move || match plugins::delete(&file) {
-                Ok(()) => Ok(Outcome::changed(Feedback::success("插件已删除", ""))),
+                Ok(()) => Ok(Outcome::Deleted(file, id, plugins::list())),
                 Err(error @ ManagementError::DeletePackageAfterRevocation) => Ok(Outcome::changed(
                     Feedback::error("未能删除插件", message(error)),
                 )),
@@ -459,67 +550,49 @@ impl PluginManagement {
     }
 
     fn check(&mut self, plugin: ManagedPlugin, window: &mut Window, cx: &mut Context<Self>) {
-        self.start(
-            "正在离线校验…",
-            "离线校验未通过",
-            move || {
-                let result = check_worker(&plugin).map_err(offline_message)?;
-                let capabilities = result
-                    .capabilities
-                    .iter()
-                    .map(|&id| text::capability(id))
-                    .collect::<Vec<_>>()
-                    .join("、");
-                let detail = format!(
-                    "{} 的脚本已通过检查。声明功能为{capabilities}。",
-                    result.plugin_id
-                );
-                Ok(Outcome::Feedback(Feedback::success("离线校验通过", detail)))
-            },
+        self.run_offline(OfflineRun::Check(plugin), window, cx);
+    }
+
+    fn test(&mut self, plugin: ManagedPlugin, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_with_selection(
+            "正在选择夹具…",
+            "未能运行离线测试",
+            Selection::Fixture,
+            move |path| Ok(Outcome::FixtureSelected(plugin, path)),
             window,
             cx,
         );
     }
 
-    fn test(&mut self, plugin: ManagedPlugin, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_with_selection(
-            "正在选择夹具并运行离线测试…",
-            "未能运行离线测试",
-            Selection::Fixture,
-            move |path| {
-                let test = test_worker(&plugin, &path).map_err(offline_message)?;
-                let total = test.cases.len();
-                let failures: Vec<_> = test
-                    .cases
-                    .into_iter()
-                    .filter_map(|case| {
-                        let failure = case.outcome.err()?;
-                        Some(format!(
-                            "{}（{}）：{}",
-                            text::capability(case.capability),
-                            failure.phase.label(),
-                            text::offline_plugin_error(failure.error)
-                        ))
-                    })
-                    .collect();
-                let feedback = if failures.is_empty() {
-                    Feedback::success(
-                        "离线测试通过",
-                        format!("{} 的 {total} 项用例全部通过。", test.plugin_id),
-                    )
-                } else {
-                    Feedback::error(
-                        "离线测试未通过",
-                        format!(
-                            "{} 的 {total} 项用例中有 {} 项失败。\n{}",
-                            test.plugin_id,
-                            failures.len(),
-                            failures.join("\n")
-                        ),
-                    )
-                };
-                Ok(Outcome::Feedback(feedback))
-            },
+    fn rerun(&mut self, plugin: ManagedPlugin, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self
+            .fixture_paths
+            .read(cx)
+            .get(&plugin.info.plugin_id)
+            .cloned()
+        {
+            self.run_offline(OfflineRun::Rerun(plugin, path), window, cx);
+        }
+    }
+
+    fn run_offline(&mut self, run: OfflineRun, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let (operation, pending) = match &run {
+            OfflineRun::Check(_) => (OfflineOperation::Check, "正在离线校验…"),
+            OfflineRun::Test(..) => (OfflineOperation::Test, "正在运行离线测试…"),
+            OfflineRun::Rerun(..) => (OfflineOperation::Rerun, "正在重载并重跑…"),
+        };
+        let (ticket, level) = self.debug_output.update(cx, |output, cx| {
+            let selection = output.start_offline(operation);
+            cx.notify();
+            selection
+        });
+        self.start(
+            pending,
+            "离线操作未完成",
+            move || Ok(Outcome::Offline(ticket, Box::new(run.execute(level)))),
             window,
             cx,
         );
@@ -541,25 +614,192 @@ fn offline_message(err: ManagementError) -> String {
         ManagementError::Module(error) | ManagementError::Operation(error) => {
             text::offline_plugin_error(error).into()
         }
+        ManagementError::ReadFixture | ManagementError::FixtureTooLarge => {
+            format!("{err}。请重新选择 JSON 夹具。")
+        }
         error => error.to_string(),
     }
 }
 
-fn check_worker(plugin: &ManagedPlugin) -> Result<plugins::OfflineCheck, ManagementError> {
-    #[cfg(test)]
-    if let Some(worker) = std::env::var_os("RIGPANEL_SMOKE_WORKER") {
-        return plugins::check_with_worker(plugin, Path::new(&worker));
-    }
-    plugins::check(plugin)
+type Report = Result<OfflineReport, ManagementError>;
+
+enum OfflineRun {
+    Check(ManagedPlugin),
+    Test(ManagedPlugin, PathBuf),
+    Rerun(ManagedPlugin, PathBuf),
 }
 
-fn test_worker(
-    plugin: &ManagedPlugin,
-    fixture: &Path,
-) -> Result<plugins::OfflineTest, ManagementError> {
+struct OfflineRunResult {
+    first: Report,
+    test: Option<Report>,
+    feedback: Feedback,
+}
+
+impl OfflineRun {
+    fn execute(self, log_level: plugins::LogLevel) -> OfflineRunResult {
+        match self {
+            Self::Check(plugin) => {
+                let first = plugins::managed_snapshot(&plugin, None)
+                    .and_then(|snapshot| check_worker(&snapshot, log_level));
+                let feedback = match &first {
+                    Ok(OfflineReport {
+                        result: OfflineResult::Checked(result),
+                        ..
+                    }) => {
+                        let capabilities = result
+                            .capabilities
+                            .iter()
+                            .map(|&id| text::capability(id))
+                            .collect::<Vec<_>>()
+                            .join("、");
+                        Feedback::success(
+                            "离线校验通过",
+                            format!(
+                                "{} 的脚本已通过检查。声明功能为{capabilities}。",
+                                result.plugin_id
+                            ),
+                        )
+                    }
+                    report => Feedback::error("离线校验未通过", offline_failure(report)),
+                };
+                OfflineRunResult {
+                    first,
+                    test: None,
+                    feedback,
+                }
+            }
+            Self::Test(plugin, path) => {
+                let first = plugins::managed_snapshot(&plugin, Some(&path))
+                    .and_then(|snapshot| test_worker(&snapshot, log_level));
+                let feedback = test_feedback(&first, None);
+                OfflineRunResult {
+                    first,
+                    test: None,
+                    feedback,
+                }
+            }
+            Self::Rerun(plugin, path) => {
+                let (version, snapshot) = match plugins::reload_snapshot(&plugin, &path) {
+                    Ok((version, snapshot)) => {
+                        (version.unwrap_or_else(|| "未声明".into()), snapshot)
+                    }
+                    Err(error) => {
+                        return OfflineRunResult {
+                            first: Err(error),
+                            test: None,
+                            feedback: Feedback::error("重载并重跑未通过", offline_message(error)),
+                        };
+                    }
+                };
+                let first = check_worker(&snapshot, log_level);
+                if matches!(
+                    &first,
+                    Ok(OfflineReport {
+                        result: OfflineResult::Checked(_),
+                        ..
+                    })
+                ) {
+                    let test = test_worker(&snapshot, log_level);
+                    let feedback = test_feedback(&test, Some(&version));
+                    OfflineRunResult {
+                        first,
+                        test: Some(test),
+                        feedback,
+                    }
+                } else {
+                    let detail = offline_failure(&first);
+                    OfflineRunResult {
+                        first,
+                        test: None,
+                        feedback: Feedback::error(
+                            "重载并重跑未通过",
+                            format!("版本 {version} 校验失败。{detail}"),
+                        ),
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn offline_failure(report: &Report) -> String {
+    offline_message(match report {
+        Ok(OfflineReport {
+            result: OfflineResult::Failed(error),
+            ..
+        }) => (*error).into(),
+        Err(error) => *error,
+        _ => ManagementError::OfflineResponse,
+    })
+}
+
+fn test_feedback(report: &Report, version: Option<&str>) -> Feedback {
+    let succeeded = if version.is_some() {
+        "重载并重跑通过"
+    } else {
+        "离线测试通过"
+    };
+    let failed = if version.is_some() {
+        "重载并重跑未通过"
+    } else {
+        "离线测试未通过"
+    };
+    let prefix = version.map_or_else(String::new, |version| format!("版本 {version}。"));
+    let Ok(OfflineReport {
+        result: OfflineResult::Tested(test),
+        ..
+    }) = report
+    else {
+        return Feedback::error(failed, format!("{prefix}{}", offline_failure(report)));
+    };
+    let total = test.cases.len();
+    let failures: Vec<_> = test
+        .cases
+        .iter()
+        .filter_map(|case| {
+            let failure = case.outcome.as_ref().err()?;
+            Some(format!(
+                "{}（{}）：{}",
+                text::capability(case.capability),
+                failure.phase.label(),
+                text::offline_plugin_error(failure.error)
+            ))
+        })
+        .collect();
+    if failures.is_empty() {
+        Feedback::success(
+            succeeded,
+            format!("{prefix}{} 的 {total} 项用例全部通过。", test.plugin_id),
+        )
+    } else {
+        Feedback::error(
+            failed,
+            format!(
+                "{prefix}{} 的 {total} 项用例中有 {} 项失败。\n{}",
+                test.plugin_id,
+                failures.len(),
+                failures.join("\n")
+            ),
+        )
+    }
+}
+
+fn check_worker(snapshot: &OfflineSnapshot, level: plugins::LogLevel) -> Report {
     #[cfg(test)]
     if let Some(worker) = std::env::var_os("RIGPANEL_SMOKE_WORKER") {
-        return plugins::test_with_worker(plugin, fixture, Path::new(&worker));
+        return snapshot.check_with_worker(level, std::path::Path::new(&worker));
     }
-    plugins::test(plugin, fixture)
+    snapshot.check(level, None)
+}
+
+fn test_worker(snapshot: &OfflineSnapshot, log_level: plugins::LogLevel) -> Report {
+    let options = OfflineOptions {
+        log_level,
+        trace: true,
+    };
+    #[cfg(test)]
+    if let Some(worker) = std::env::var_os("RIGPANEL_SMOKE_WORKER") {
+        return snapshot.test_with_worker(options, std::path::Path::new(&worker));
+    }
+    snapshot.test(options, None)
 }

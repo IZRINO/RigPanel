@@ -5,6 +5,10 @@ use std::{
     io::{Read, Write},
     path::Path,
     process::ExitCode,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -92,6 +96,7 @@ pub enum HostError {
     Io(io::Error),
     Exited(Option<i32>),
     TimedOut,
+    Cancelled,
     InvalidResponse,
     RequestTooLarge,
     ResponseTooLarge,
@@ -106,6 +111,7 @@ impl fmt::Display for HostError {
             Self::Io(err) => write!(f, "worker supervision I/O: {err}"),
             Self::Exited(code) => write!(f, "worker exited unsuccessfully ({code:?})"),
             Self::TimedOut => f.write_str("worker timed out"),
+            Self::Cancelled => f.write_str("offline worker cancelled"),
             Self::InvalidResponse => f.write_str("worker reply did not match the protocol"),
             Self::RequestTooLarge => f.write_str("worker request exceeded the size limit"),
             Self::ResponseTooLarge => f.write_str("worker reply exceeded the size limit"),
@@ -228,7 +234,30 @@ pub fn control_external(
 
 /// Upload only inert package/fixture bytes to a worker that opted into this route.
 pub fn offline(body: &[u8], timeout: Duration) -> Result<String, HostError> {
-    offline_with_executable(body, timeout, None)
+    offline_with_executable(body, timeout, None, None)
+}
+
+/// A monotonic stop signal shared by the offline scheduler and the supervisor.
+#[derive(Clone, Default)]
+pub struct OfflineCancellation(Arc<AtomicBool>);
+
+impl OfflineCancellation {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// Returns `Cancelled` only when no worker was started or its exit is confirmed.
+pub fn offline_cancellable(
+    body: &[u8],
+    timeout: Duration,
+    cancellation: &OfflineCancellation,
+) -> Result<String, HostError> {
+    offline_with_executable(body, timeout, None, Some(cancellation))
 }
 
 /// Exercise the real offline route from an integration test executable whose
@@ -239,22 +268,23 @@ pub fn offline_with_worker(
     body: &[u8],
     timeout: Duration,
 ) -> Result<String, HostError> {
-    offline_with_executable(body, timeout, Some(executable))
+    offline_with_executable(body, timeout, Some(executable), None)
 }
 
 fn offline_with_executable(
     body: &[u8],
     timeout: Duration,
     executable: Option<&Path>,
+    cancellation: Option<&OfflineCancellation>,
 ) -> Result<String, HostError> {
     if body.len() > MAX_OFFLINE_REQUEST_BYTES {
         return Err(HostError::RequestTooLarge);
     }
-    exchange_with_executable(Operation::Offline, body, timeout, executable)
+    exchange_with_executable(Operation::Offline, body, timeout, executable, cancellation)
 }
 
 fn exchange(op: Operation, body: &[u8], timeout: Duration) -> Result<String, HostError> {
-    exchange_with_executable(op, body, timeout, None)
+    exchange_with_executable(op, body, timeout, None, None)
 }
 
 fn exchange_with_executable(
@@ -262,10 +292,11 @@ fn exchange_with_executable(
     body: &[u8],
     timeout: Duration,
     executable: Option<&Path>,
+    cancellation: Option<&OfflineCancellation>,
 ) -> Result<String, HostError> {
     #[cfg(windows)]
     {
-        let frame = windows::run(op, &op.request(body), timeout, executable)?;
+        let frame = windows::run(op, &op.request(body), timeout, executable, cancellation)?;
         if reply_length(op, &frame)? != Some(frame.len()) {
             return Err(HostError::InvalidResponse);
         }
@@ -280,7 +311,7 @@ fn exchange_with_executable(
     }
     #[cfg(not(windows))]
     {
-        let _ = (op, body, timeout, executable);
+        let _ = (op, body, timeout, executable, cancellation);
         Err(HostError::UnsupportedPlatform)
     }
 }
