@@ -144,8 +144,8 @@ GPUI 对布尔值画开关，对 `choice` 的稳定枚举 ID 画选项，对定�
 ## 新增设备 / 新增写能力 SOP
 
 1. **先存证据。** 在 `docs/research/<型号>.md` 记录精确 SKU、固件、连接模式、型号级 VID/PID、接口拓扑、读回来源、已证/未知和复验条件。有线、2.4G 和不同固件分别判断。公开夹具用合成标识和获准记录的字段关系；不提交实例串、序列号、端点 GUID、设备日志、录音、账户路径、凭据或厂商专有数据。无证据标“待硬件实测验证”，不注册可写能力。
-2. **先对齐语义。** 优先复用已有标准能力。新含义先在核心定义单位、范围、操作、失败和恢复语义，提供共用展示和校验，再做适配。设备操作走标准模型。选定可逆单元后，检查请求和回复符合 32 KiB UTF-8 正文及每次 4 秒预算。[架构](architecture.md#工作进程与单能力调用)
-3. **接入随附目录。** 每款设备在 `plugins/` 下单建 Rust crate、`src/lib.rs` 及离线测试，在 `crates/platform/Cargo.toml` 加编译期依赖，在 `CATALOG` 绑定唯一插件 ID 和永久非零 `NonZeroU8` 槽号。例如现有目录为 `plugins/inzone-h6-air/`，ID 为 `sony.inzone-h6-air`，槽号为 1。停用的槽号不复用，0 不分给设备。候选匹配不产生授权，不为型号改 GPUI、CLI 或宿主监督分支。
+2. **先对齐语义。** 优先复用已有标准能力。新的共用语义先在核心定义单位、范围、操作、失败和恢复语义，提供共用展示和校验，再做适配。后续插件专属设置可描述只用于设备页的厂商特有功能。选定可逆单元后，检查请求和回复符合 32 KiB UTF-8 正文及每次 4 秒预算。[架构](architecture.md#工作进程与能力调用) · [ADR 0005](adr/0005-plugin-specific-device-settings.md)
+3. **按插件类型接入。** 随附插件在 `plugins/` 下单建 Rust crate、`src/lib.rs` 及离线测试，在 `crates/platform/Cargo.toml` 加编译期依赖，在 `CATALOG` 绑定唯一插件 ID 和永久非零 `NonZeroU8` 槽号。例如现有目录为 `plugins/inzone-h6-air/`，ID 为 `sony.inzone-h6-air`，槽号为 1。停用的槽号不复用，0 不分给设备。外部插件使用 Luau 包。候选匹配不产生授权。[可分享 Luau 插件](#可分享-luau-插件)
 4. **显式升级授权。** 新能力、由读变写、增加采集/板载副作用、扩大目标、约束或操作权限，只要使旧同意覆盖更广，都要提高 `grant_version` 并重新让用户选择操作。旧授权不继承新范围；纯文案修改不扩大授权。撤销即禁止下一次调用、补偿也不能越权。
 5. **先失败测试，后实现。** 从核心公开操作经假传输记录“对哪个目标写了几次”，不要只比 UI 文案。根据下表加离线夹具，再实现最小适配，运行[测试指南](testing.md)的离线验证。
 6. **另做 `#[ignore]` 真机用例。** 标明所需 SKU、固件、连接模式、独立测试机、显式授权和恢复步骤，人工选择单个用例；默认 CI 不触碰设备。H6 Air 写测试在 #1 通过后才进入干净机，区分播放/采集、另一默认端点、双盒、拔插与睡眠；有其他默认端点是环境前提，不在脚本里改路由。新外设须同时证明另一台未被更改。按许可做读回、恢复及实效测量，不改在用游戏机驱动/音量、不自动开麦克风。按型号公开脱敏结果；离线通过不等于真机通过。
@@ -162,13 +162,15 @@ GPUI 对布尔值画开关，对 `choice` 的稳定枚举 ID 画选项，对定�
 
 ## 可分享 Luau 插件
 
+桌面插件管理、包内资源及免编译实机接入的实施计划见[桌面插件管理与免编译实机接入](plugin-management-design.md)。
+
 将 `.rgp.luau` 或 `.rgp` 放到 `%LOCALAPPDATA%\RigPanel\plugins\`，再刷新清单。发现阶段只解析静态清单，按 VID/PID 匹配并显示插件 ID、内容指纹和能力。CLI 通过 `scan` 查看指纹，用 `install <插件 ID> --sha256 <内容指纹>` 选装已确认该版本的外部插件。随附插件继续使用 `install <插件 ID>`。每个插件的各项权限须明确授予。与随附插件同 ID 的包及重复声明同一 ID 的包都会被拒绝。
 
 - `.rgp.luau` 从 `--[[rigpanel` 和换行开始，到独立的 `]]` 行结束清单，剩余 UTF-8 内容是 Luau 源码。`capabilities = [{ … }, …]` 可让编辑器把清单识别为一段长注释。清单解析器也支持 TOML 的 `[[capabilities]]` 写法。
 - `.rgp` 是单卷 ZIP。根目录须有 `manifest.toml` 与 `plugin.luau`，可附 `assets/device.webp` 或 `assets/device.png` 以及 `presets/<名称>.json`。原始包和解压后总计各限 4 MiB，清单限 64 KiB。压缩包限制在 128 个条目以内，禁止目录穿越、绝对路径、重名、链接和未定义的条目。加载器直接将条目读入内存。
 - 两种形态用同一 TOML 清单。`schema_version` 当前为 `1`，`grant_version` 为正整数。`plugin_id` 最长 80 字节，只允许小写 ASCII 字母、数字、点、下划线、连字符，并排除首尾点和 Windows 保留文件名。`[match]` 定义 `vid`、`pid` 和 `connection`，`[hid]` 定义接口号、usage page、usage、输入输出报告长度及报告 ID。清单可提供 `eq_sample_rate_hz`。
 - 每个能力使用既有 ID，声明 `type`、`access` 和 `readback`。支持 `bool`、`integer`、`choice`、`firmware_version`、`peq`、`battery_status`。整数需给出 `unit`、`min`、`max`、`step`，单选需给出 `values`。`access` 可写 `read`、`adjust`、`onboard`，后两项同时声明读取能力，也可用 `["read", "adjust"]` 或 `["read", "onboard"]` 表示。写能力要求 `readback = "exact"`。清单受核心定义的值域、单位和权限类别约束。
-- `power.battery` 使用 `type = "battery_status"`、`access = "read"`、`readback = "exact"`，并要求清单的 `power_source = "battery"`。`read` 返回 `{ percent: number, charging: boolean }`，百分比为 0–100 的整数。实物调用须有匹配的宿主协议校验及独立解码，当前可用离线夹具验证。
+- `power.battery` 使用 `type = "battery_status"`、`access = "read"`、`readback = "exact"`，并要求清单的 `power_source = "battery"`。`read` 返回 `{ percent: number, charging: boolean }`，百分比为 0–100 的整数。当前实机读取要求匹配的宿主策略与独立解码，读数结构可用离线夹具验证。
 
 指纹使用 SHA-256。宿主以定界字段纳入换行规范化的清单、主脚本、按路径排序的附加内容、格式和原始包字节，输出 64 个小写十六进制字符。授权绑定插件 ID、`grant_version` 和指纹。任何文件字节变化都要求重新授权，包括更改 ZIP 元数据。宿主派发前核对授权，worker 按 ID 从固定目录重新加载并核对指纹及授权。
 
@@ -178,7 +180,9 @@ GPUI 对布尔值画开关，对 `choice` 的稳定枚举 ID 画选项，对定�
 
 `hid.query(request, match_fn)` 按清单中的报告 ID 和长度收发，`match_fn` 只检查候选输入报文。发送缓冲区的第一个字节是报告 ID，短输出报告由 Windows 传输层补零。`hid.send` 仅在已预检的提交中可用。`rigpanel.hid` 提供当前回调的同一传输入口。`rigpanel.err` 使用固定错误码，`rigpanel.dsp.peaking_biquad_q2_30` 使用核心的五系数量化算法。Luau VM 使用 16 MiB 内存上限和最长 3400 ms 的执行截止时间，运行在 Windows Job Object 监督的短命进程内。脚本可用的标准库为 `bit32`、`buffer`、`math`、`string`、`table`、`utf8`，文件、网络、环境变量、进程和外部 `require` 均不可用。[Luau 类型声明](rigpanel.d.luau)
 
-当前在线可信策略覆盖 PureAural `3302:4322` 的已核实 HID 集合和固件版本、设备音量、输出增益三个能力，写入只准固件 `0.5`。宿主独立验证查询、回复、目标和预编码写入报文。其他目标或能力可以静态声明和离线测试，需新增 Rust 侧的协议证据与校验才能连接实物。示例用于离线开发验收。[PureAural 协议证据](research/nicehck-pureaural.md#hid-请求与设备读回)
+当前已核验协议策略覆盖 PureAural `3302:4322` 的已核实 HID 集合和固件版本、设备音量、输出增益三个能力，写入只准固件 `0.5`。宿主独立验证查询、回复、目标和预编码写入报文。其他目标或能力目前可以静态声明和离线测试。[PureAural 协议证据](research/nicehck-pureaural.md#hid-请求与设备读回)
+
+社区直通是后续实机路径。对于内置策略未覆盖的操作，先用离线夹具证明查询、写入序列与读回语义，再由用户确认包指纹、目标集合和操作风险。支持的 HID 拓扑可用同一份宿主构建接入，本地编辑产生的新指纹须重新确认。`hid.query` 会发送输出报告，命令语义和回包解释由插件负责，宿主核验传输和结果值约束。[直通授权与开发流程](plugin-management-design.md#双层信任与社区直通授权)
 
 ### 离线开发命令
 
