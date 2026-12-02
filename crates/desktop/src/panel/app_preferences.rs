@@ -21,7 +21,7 @@ use crate::{
     theme::{self, BODY, CAPTION, PAGE_TITLE, Palette, RADIUS_MD, RADIUS_SM, SECTION_TITLE},
 };
 
-use super::{Notice, Panel, content_width};
+use super::{Notice, Panel, battery, content_width};
 
 const REPOSITORY: &str = "https://github.com/IZRINO/RigPanel";
 const SUMMARY: &str = include_str!("../../../../THIRD_PARTY_SUMMARY.tsv");
@@ -98,12 +98,15 @@ impl Panel {
         let store = preferences.store.clone();
         preferences.saving = true;
         preferences.notice = None;
+        self.set_lifecycle_settings_saving(true);
         let work = cx
             .background_executor()
             .spawn(async move { store.apply(change) });
         cx.spawn(async move |view, cx| {
             let result = work.await;
             let _ = view.update(cx, |view, cx| {
+                let before = view.app_settings();
+                let confirmed = result.loaded.settings;
                 let preferences = view.preferences.as_mut().expect("preferences installed");
                 preferences.saving = false;
                 preferences.loaded = result.loaded;
@@ -111,6 +114,11 @@ impl Panel {
                     Some(error) => Notice::error("未能保存应用设置", error.into()),
                     None => Notice::info("应用设置已保存", String::new()),
                 });
+                view.set_lifecycle_settings(confirmed);
+                if before.show_battery_in_taskbar != confirmed.show_battery_in_taskbar {
+                    view.sync_tray_battery(cx);
+                }
+                view.set_lifecycle_settings_saving(false);
                 cx.notify();
             });
         })
@@ -205,7 +213,9 @@ impl Panel {
         let settings = self.app_settings();
         let status = preferences.loaded.startup;
         let minimized = match status {
-            StartupStatus::Minimized => true,
+            StartupStatus::Minimized => {
+                settings.launch_on_startup && settings.start_minimized_to_tray
+            }
             StartupStatus::Normal => false,
             _ => settings.start_minimized_to_tray,
         };
@@ -214,7 +224,33 @@ impl Panel {
                 "当前自启动项指向其他命令。关闭后可为此版本重新开启。"
             }
             StartupStatus::Unavailable => "无法确认 Windows 自启动状态。请检查账户权限后重试。",
+            StartupStatus::Minimized if !minimized => {
+                "Windows 自启动项请求隐藏窗口。请重新保存应用偏好后启用。"
+            }
             _ => "登录当前 Windows 账户后启动 RigPanel。",
+        };
+        let battery_help: SharedString = if !settings.show_battery_in_taskbar {
+            "启用后可在托盘查看支持设备的电量和充电状态。".into()
+        } else {
+            match self.battery_status() {
+                battery::Status::NoSupportedDevice => {
+                    "当前未连接支持电量读取的无线设备，接入后自动显示。".into()
+                }
+                battery::Status::AwaitingReading => {
+                    "已连接支持电量读取的无线设备，正在等待有效读数。".into()
+                }
+                battery::Status::Available(reading) => format!(
+                    "托盘显示 {} · {}% · {}",
+                    reading.device,
+                    reading.percent,
+                    if reading.charging {
+                        "充电中"
+                    } else {
+                        "未充电"
+                    },
+                )
+                .into(),
+            }
         };
         div()
             .flex()
@@ -224,6 +260,13 @@ impl Panel {
             .when(preferences.loaded.file_error, |section| {
                 section.child(
                     Label::new("未能读取应用设置文件，已使用默认偏好。可在此重新保存。")
+                        .text_color(p.state_ink(p.warning))
+                        .text_size(CAPTION),
+                )
+            })
+            .when(self.tray_unavailable(), |section| {
+                section.child(
+                    Label::new("系统托盘暂不可用。RigPanel 会保留主窗口，此时关闭窗口将退出。")
                         .text_color(p.state_ink(p.warning))
                         .text_size(CAPTION),
                 )
@@ -258,11 +301,7 @@ impl Panel {
                     ))
                     .child(setting_row(
                         "任务栏显示设备电量",
-                        if settings.show_battery_in_taskbar {
-                            "当前未连接支持电量读取的无线设备，接入后自动显示。"
-                        } else {
-                            "启用后可在托盘查看支持设备的电量和充电状态。"
-                        },
+                        battery_help,
                         Switch::new("show-battery-in-taskbar")
                             .accessibility_label("任务栏显示设备电量")
                             .checked(settings.show_battery_in_taskbar)

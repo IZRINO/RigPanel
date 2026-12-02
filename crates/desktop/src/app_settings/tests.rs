@@ -186,7 +186,7 @@ fn sharing_violation_on_final_replace_restores_the_previous_registry_value() {
 fn current_user_adapter_keeps_other_values_in_the_isolated_test_key() {
     let directory = tempfile::tempdir().unwrap();
     let id = directory.path().file_name().unwrap().to_str().unwrap();
-    let key = format!(r"Software\RigPanel\NativeSmoke\adapter-{id}");
+    let key = format!(r"Software\RigPanel-AppSettingsTest-{id}");
     let user = RegKey::predef(HKEY_CURRENT_USER);
     let (test_key, _) = user.create_subkey(&key).unwrap();
     struct Cleanup(String);
