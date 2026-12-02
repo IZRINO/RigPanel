@@ -23,12 +23,14 @@ pub(crate) mod battery;
 mod cards;
 mod controls;
 mod illustrations;
+mod plugin_management;
 #[cfg(test)]
 mod smoke;
 
 use app_preferences::Preferences;
 use cards::CardTelemetry;
 use controls::{BackToDevices, ControlReadPermissionChanged, SettingsPanel};
+use plugin_management::{PluginManagement, PluginManagementEvent};
 
 actions!(rigpanel, [RefreshDevices]);
 
@@ -69,6 +71,7 @@ fn run(
         ]);
         controls::bind_keys(cx);
         app_preferences::bind_keys(cx);
+        plugin_management::bind_keys(cx);
         let starts_hidden = window_lifecycle.starts_hidden(requested_minimized);
         let options = WindowOptions {
             show: !starts_hidden,
@@ -368,6 +371,7 @@ struct Panel {
     busy: Option<&'static str>,
     notice: Option<Notice>,
     telemetry: HashMap<String, CardTelemetry>,
+    device_images: illustrations::DeviceImages,
     battery: battery::Monitor,
     prompted_controls: HashSet<(String, Option<String>)>,
     focus: FocusHandle,
@@ -378,6 +382,9 @@ struct Panel {
     app_settings_open: bool,
     app_settings_focus: FocusHandle,
     license_details: Option<Entity<app_preferences::LicenseText>>,
+    plugin_management: Option<Entity<PluginManagement>>,
+    _plugin_management_events: Option<Subscription>,
+    plugin_refresh_pending: bool,
     #[cfg(test)]
     synthetic: bool,
 }
@@ -480,6 +487,7 @@ impl Panel {
             busy: None,
             notice: None,
             telemetry: HashMap::new(),
+            device_images: illustrations::DeviceImages::default(),
             battery: battery::Monitor::default(),
             prompted_controls: HashSet::new(),
             focus,
@@ -490,6 +498,9 @@ impl Panel {
             app_settings_open: false,
             app_settings_focus: cx.focus_handle(),
             license_details: None,
+            plugin_management: None,
+            _plugin_management_events: None,
+            plugin_refresh_pending: false,
             #[cfg(test)]
             synthetic: false,
         }
@@ -500,6 +511,41 @@ impl Panel {
         panel.preferences = Some(preferences);
         panel.begin(Command::Refresh, cx);
         panel
+    }
+
+    fn open_plugin_management(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let page = cx.new(|cx| PluginManagement::new(window, cx));
+        self._plugin_management_events = Some(cx.subscribe_in(
+            &page,
+            window,
+            |view, _, event: &PluginManagementEvent, window, cx| match event {
+                PluginManagementEvent::Close => {
+                    view.plugin_management = None;
+                    view._plugin_management_events = None;
+                    view.focus.focus(window, cx);
+                    view.request_plugin_catalog_refresh(cx);
+                    cx.notify();
+                }
+                PluginManagementEvent::CatalogChanged => {
+                    view.telemetry.clear();
+                    view.prompted_controls.clear();
+                    view.request_plugin_catalog_refresh(cx);
+                }
+            },
+        ));
+        self.plugin_management = Some(page);
+        cx.notify();
+    }
+
+    fn request_plugin_catalog_refresh(&mut self, cx: &mut Context<Self>) {
+        self.plugin_refresh_pending = true;
+        self.refresh_plugin_catalog_when_idle(cx);
+    }
+
+    fn refresh_plugin_catalog_when_idle(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_none() && std::mem::take(&mut self.plugin_refresh_pending) {
+            self.begin(Command::Refresh, cx);
+        }
     }
 
     fn app_settings(&self) -> AppSettings {
@@ -529,6 +575,7 @@ impl Panel {
             let _ = view.update(cx, |view, cx| {
                 view.busy = None;
                 view.receive(update, cx);
+                view.refresh_plugin_catalog_when_idle(cx);
                 cx.notify();
             });
         })
@@ -542,12 +589,14 @@ impl Panel {
                 retain_connected(&mut self.telemetry, self.dashboard.as_ref(), &dashboard);
                 self.battery_dashboard_changed(Some(&dashboard), cx);
                 self.dashboard = Some(dashboard);
+                self.load_device_images(cx);
                 if let Some(title) = done {
                     self.notice = Some(Notice::info(title, String::new()));
                 }
             }
             Update::Snapshot(Err(err), done) => {
                 self.dashboard = None;
+                self.load_device_images(cx);
                 self.telemetry.clear();
                 self.battery_dashboard_changed(None, cx);
                 let err = text::platform_error(err);
@@ -658,7 +707,7 @@ impl Panel {
             .as_ref()
             .and_then(|dashboard| model(dashboard, id))
             .filter(|row| {
-                row.controls_available && row.content_sha256.as_deref() == expected_sha256
+                row.settings_available() && row.content_sha256.as_deref() == expected_sha256
             })
         else {
             self.notice = Some(Notice::error(
@@ -672,14 +721,15 @@ impl Panel {
             .get(id)
             .and_then(CardTelemetry::inspected_firmware)
             .cloned();
-        let prompt_on_entry = !device.control_permissions.read
+        let prompt_on_entry = device.controls_available
+            && !device.control_permissions.read
             && device.connected_count == 1
             && self
                 .prompted_controls
                 .insert((id.to_owned(), device.content_sha256.clone()));
         let settings = cx.new(|cx| {
             #[cfg(test)]
-            if self.synthetic {
+            if self.synthetic && !device.package_presets_declared {
                 return SettingsPanel::smoke(device, firmware, prompt_on_entry, window, cx);
             }
             SettingsPanel::new(device, firmware, prompt_on_entry, window, cx)
@@ -758,6 +808,7 @@ impl Panel {
                         line = line.child(
                             div().flex_1().min_w_0().child(cards::card(
                                 row,
+                                self.device_images.get(row),
                                 self.telemetry
                                     .get(&row.plugin_id)
                                     .filter(|_| self.busy.is_none()),
@@ -785,6 +836,9 @@ impl Render for Panel {
         }
         if self.app_settings_open {
             return self.render_app_preferences(cx).into_any_element();
+        }
+        if let Some(page) = &self.plugin_management {
+            return page.clone().into_any_element();
         }
         let p = Palette::new(cx);
         let inventory = self
@@ -867,6 +921,17 @@ impl Render for Panel {
                                     .label("设置")
                                     .on_click(cx.listener(|view, _, window, cx| {
                                         view.open_app_preferences(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("open-plugin-management")
+                                    .accessibility_id("open-plugin-management")
+                                    .accessibility_label("打开插件管理")
+                                    .icon(gpui_kit::assets::IconName::Plug)
+                                    .label("插件")
+                                    .disabled(self.busy.is_some())
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.open_plugin_management(window, cx);
                                     })),
                             ),
                     ),

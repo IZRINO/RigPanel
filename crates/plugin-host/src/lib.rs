@@ -3,6 +3,7 @@ use rigpanel_plugin_api::valid_plugin_id;
 use std::{
     fmt, io,
     io::{Read, Write},
+    path::Path,
     process::ExitCode,
     time::Duration,
 };
@@ -225,18 +226,46 @@ pub fn control_external(
     exchange(Operation::ControlExternal, &target.encode(body)?, timeout)
 }
 
-/// Upload only inert package/fixture bytes to a CLI worker that opted into this route.
+/// Upload only inert package/fixture bytes to a worker that opted into this route.
 pub fn offline(body: &[u8], timeout: Duration) -> Result<String, HostError> {
+    offline_with_executable(body, timeout, None)
+}
+
+/// Exercise the real offline route from an integration test executable whose
+/// test harness cannot also act as the worker. No device route accepts this override.
+#[cfg(feature = "test-fixtures")]
+pub fn offline_with_worker(
+    executable: &Path,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<String, HostError> {
+    offline_with_executable(body, timeout, Some(executable))
+}
+
+fn offline_with_executable(
+    body: &[u8],
+    timeout: Duration,
+    executable: Option<&Path>,
+) -> Result<String, HostError> {
     if body.len() > MAX_OFFLINE_REQUEST_BYTES {
         return Err(HostError::RequestTooLarge);
     }
-    exchange(Operation::Offline, body, timeout)
+    exchange_with_executable(Operation::Offline, body, timeout, executable)
 }
 
 fn exchange(op: Operation, body: &[u8], timeout: Duration) -> Result<String, HostError> {
+    exchange_with_executable(op, body, timeout, None)
+}
+
+fn exchange_with_executable(
+    op: Operation,
+    body: &[u8],
+    timeout: Duration,
+    executable: Option<&Path>,
+) -> Result<String, HostError> {
     #[cfg(windows)]
     {
-        let frame = windows::run(op, &op.request(body), timeout)?;
+        let frame = windows::run(op, &op.request(body), timeout, executable)?;
         if reply_length(op, &frame)? != Some(frame.len()) {
             return Err(HostError::InvalidResponse);
         }
@@ -251,7 +280,7 @@ fn exchange(op: Operation, body: &[u8], timeout: Duration) -> Result<String, Hos
     }
     #[cfg(not(windows))]
     {
-        let _ = (op, body, timeout);
+        let _ = (op, body, timeout, executable);
         Err(HostError::UnsupportedPlatform)
     }
 }

@@ -24,6 +24,7 @@ pub fn check_eq_band_encoding(id: &str, band: &EqBand) -> Result<(), CapabilityE
 pub struct SessionBinding {
     plugin_id: String,
     content_sha256: Option<String>,
+    grant_revision: Option<u64>,
     target: [u64; 8],
     contexts: Vec<(CapabilityId, u64)>,
     active: Arc<AtomicBool>,
@@ -127,6 +128,7 @@ impl Controls {
             binding: SessionBinding {
                 plugin_id: String::new(),
                 content_sha256: None,
+                grant_revision: None,
                 target: [0; 8],
                 contexts: Vec::new(),
                 active: Arc::new(AtomicBool::new(false)),
@@ -269,7 +271,13 @@ struct CombinedGrant {
     plugin_id: String,
     grant_version: u16,
     content_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "revision_is_initial")]
+    revision: u64,
     permissions: ControlPermissions,
+}
+
+fn revision_is_initial(revision: &u64) -> bool {
+    *revision == 0
 }
 
 impl CombinedGrant {
@@ -304,6 +312,7 @@ impl CombinedGrant {
             Err(_) => None,
         };
         let grant_version = Self::grant_version(entry)?;
+        let revision = grant_revision(root, entry)?.map_or(0, |revision| revision.settings);
         // An existing but invalid record must not re-enable legacy grants.
         let permissions = grant
             .filter(|grant| {
@@ -311,6 +320,7 @@ impl CombinedGrant {
                     && grant.plugin_id == entry.manifest().plugin_id()
                     && grant.grant_version == grant_version
                     && grant.content_sha256.as_deref() == entry.fingerprint()
+                    && grant.revision == revision
             })
             .map_or_else(ControlPermissions::default, |grant| grant.permissions);
         Ok(Some(permissions))
@@ -326,6 +336,7 @@ impl CombinedGrant {
             plugin_id: entry.manifest().plugin_id().into(),
             grant_version: Self::grant_version(entry)?,
             content_sha256: entry.fingerprint().map(str::to_owned),
+            revision: grant_revision(root, entry)?.map_or(0, |revision| revision.settings),
             permissions,
         };
         let contents = serde_json::to_vec(&grant).map_err(|_| CapabilityError::GrantUnavailable)?;
@@ -335,6 +346,18 @@ impl CombinedGrant {
 
     fn remove(root: &Path, entry: Entry<'_>) -> Result<(), CapabilityError> {
         remove_permission(Self::path(root, entry)?)
+    }
+}
+
+fn grant_revision(
+    root: &Path,
+    entry: Entry<'_>,
+) -> Result<Option<external::Revision>, CapabilityError> {
+    match entry {
+        Entry::Bundled(_) => Ok(None),
+        Entry::External(package) => external::revision(root, &package.manifest().plugin_id)
+            .map(Some)
+            .map_err(|_| CapabilityError::GrantUnavailable),
     }
 }
 
@@ -408,6 +431,10 @@ pub(super) fn lock_external_grants(
         return Err(CapabilityError::PermissionDenied);
     }
     lock_named(root, &format!("{id}.external-grant"), from_worker)
+}
+
+pub(super) fn lock_plugin_management(root: &Path) -> Result<File, CapabilityError> {
+    lock_named(root, "plugin-directory", false)
 }
 
 pub(super) fn lock(
@@ -546,6 +573,13 @@ fn set_permission(
     let suffix = scope_suffix(class)?;
     let _host = lock_permissions(root, entry, false)?;
     let _worker = lock_permissions(root, entry, true)?;
+    if let Entry::External(package) = entry {
+        external::recheck(root, package)?;
+        if !allow {
+            external::invalidate_session(root, &package.manifest().plugin_id)
+                .map_err(|_| CapabilityError::GrantUnavailable)?;
+        }
+    }
     if allow {
         require_installed(root, entry)?;
     }
@@ -601,7 +635,23 @@ pub(super) fn set_device_control_permission(
     }
     let _host = lock_permissions(root, entry, false)?;
     let _worker = lock_permissions(root, entry, true)?;
+    if let Entry::External(package) = entry {
+        external::recheck(root, package)?;
+    }
+    set_device_control_permission_locked(root, entry, allow, ensure_unique_target)
+}
+
+pub(super) fn set_device_control_permission_locked(
+    root: &Path,
+    entry: Entry<'_>,
+    allow: bool,
+    ensure_unique_target: impl FnOnce() -> Result<(), CapabilityError>,
+) -> Result<(), CapabilityError> {
     if !allow {
+        if let Entry::External(package) = entry {
+            return external::revoke_control(root, &package.manifest().plugin_id)
+                .map_err(|_| CapabilityError::GrantUnavailable);
+        }
         // Deny every scope first; failure during legacy cleanup must not
         // leave a partial device grant active.
         CombinedGrant::save(root, entry, ControlPermissions::default())?;
@@ -873,6 +923,7 @@ fn controls_in(
         binding: SessionBinding {
             plugin_id: entry.manifest().plugin_id().into(),
             content_sha256: entry.fingerprint().map(str::to_owned),
+            grant_revision: grant_revision(root, entry)?.map(|revision| revision.session),
             target: batch.target,
             contexts,
             active: Arc::new(AtomicBool::new(true)),
@@ -934,6 +985,10 @@ fn apply_setting_in(
     authorize(root, entry, scope)?;
     let _lock = lock(root, entry, false)?;
     binding.check_active()?;
+    if binding.grant_revision != grant_revision(root, entry)?.map(|revision| revision.session) {
+        binding.invalidate();
+        return Err(CapabilityError::PermissionDenied);
+    }
     authorize(root, entry, scope)?;
     let result = read(entry, binding.target, capability).and_then(|fresh| {
         if fresh.context != binding.read_context(capability) {

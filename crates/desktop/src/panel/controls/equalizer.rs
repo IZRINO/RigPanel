@@ -10,7 +10,7 @@ use gpui_kit::{
     *,
 };
 use rigpanel_platform::{
-    CapabilityError, CapabilityId, EqBand, EqCurve, EqPreset, PresetGroup, Setting,
+    CapabilityError, CapabilityId, EqBand, EqCurve, EqPreset, GrantClass, PresetGroup, Setting,
     check_eq_band_encoding,
 };
 use rigpanel_presentation as text;
@@ -45,6 +45,7 @@ struct PresetForm {
 enum EditTarget {
     Device,
     Local,
+    PluginPreview,
 }
 
 pub(super) struct EqualizerEditor {
@@ -74,6 +75,17 @@ impl Default for EqualizerEditor {
 }
 
 impl EqualizerEditor {
+    pub(super) fn new(package_presets_declared: bool) -> Self {
+        Self {
+            group: if package_presets_declared {
+                PresetGroup::Plugin
+            } else {
+                PresetGroup::Music
+            },
+            ..Self::default()
+        }
+    }
+
     fn follows_device(&self) -> bool {
         self.target == EditTarget::Device
     }
@@ -415,7 +427,13 @@ impl Draft {
         Ok(curve)
     }
 
-    fn table(&self, unstable: &[bool; 10], disabled: bool, cx: &App) -> impl IntoElement {
+    fn table(
+        &self,
+        unstable: &[bool; 10],
+        disabled: bool,
+        package_preview: bool,
+        cx: &App,
+    ) -> impl IntoElement {
         let Palette {
             border,
             muted,
@@ -473,12 +491,20 @@ impl Draft {
                             }),
                     )
                     .children(row.iter().zip(BAND_FIELDS).map(|(input, field)| {
-                        div().flex_1().min_w_0().child(field.render(
-                            Some(index),
-                            input,
-                            disabled,
-                            cx,
-                        ))
+                        let cell = div().flex_1().min_w_0();
+                        if package_preview {
+                            cell.child(
+                                Label::new(input.read(cx).value())
+                                    .id((
+                                        "eq-preview-value",
+                                        index * BAND_FIELDS.len() + field.index(),
+                                    ))
+                                    .font(mono_font(cx))
+                                    .line_height(px(23.)),
+                            )
+                        } else {
+                            cell.child(field.render(Some(index), input, disabled, cx))
+                        }
                     })),
             );
         }
@@ -536,11 +562,16 @@ fn device_change(plugin_id: &str, desired: EqCurve, current: Option<&EqCurve>) -
 
 impl SettingsPanel {
     fn can_edit_eq(&self) -> bool {
-        !self.equalizer.follows_device() || self.can_apply(CapabilityId::AudioPeq)
+        match self.equalizer.target {
+            EditTarget::Device => self.can_apply(CapabilityId::AudioPeq),
+            EditTarget::Local => true,
+            EditTarget::PluginPreview => false,
+        }
     }
 
     fn can_start_local_eq(&self) -> bool {
-        self.equalizer.follows_device()
+        self.content_sha256.is_none()
+            && self.equalizer.follows_device()
             && !self.finishing_settings()
             && !self.can_apply(CapabilityId::AudioPeq)
     }
@@ -620,6 +651,10 @@ impl SettingsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if group == PresetGroup::Plugin {
+            self.preview_plugin_preset(name, window, cx);
+            return;
+        }
         if !self.equalizer.follows_device()
             || !self.can_apply(CapabilityId::AudioPeq)
             || self.equalizer.form.is_some()
@@ -649,6 +684,48 @@ impl SettingsPanel {
         }
     }
 
+    fn preview_plugin_preset(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.finishing_settings() || self.equalizer.form.is_some() {
+            return;
+        }
+        let Some(preset) = self
+            .equalizer
+            .presets
+            .iter()
+            .find(|preset| preset.group == PresetGroup::Plugin && preset.name == name)
+        else {
+            return;
+        };
+        let curve = preset.curve.clone();
+        self.equalizer.target = EditTarget::PluginPreview;
+        self.equalizer.selected = Some(PresetKey {
+            name: name.into(),
+            group: PresetGroup::Plugin,
+        });
+        self.equalizer.use_curve(curve, window, cx);
+        self.tab = Tab::Equalizer;
+        cx.notify();
+    }
+
+    fn can_apply_plugin_preview(&self) -> bool {
+        self.equalizer.target == EditTarget::PluginPreview
+            && self.equalizer.selected_preset().is_some()
+            && self.write_grant(CapabilityId::AudioPeq) == Some(GrantClass::Onboard)
+            && self.can_apply(CapabilityId::AudioPeq)
+            && !self.finishing_settings()
+    }
+
+    fn apply_plugin_preview(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.can_apply_plugin_preview()
+            && let Some(preset) = self.equalizer.selected_preset()
+        {
+            let curve = preset.curve.clone();
+            self.equalizer.target = EditTarget::Device;
+            self.apply(Setting::Peq(curve), window, cx);
+            cx.notify();
+        }
+    }
+
     pub(super) fn open_eq_save_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.tab == Tab::Equalizer {
             self.open_preset_form(window, cx);
@@ -656,7 +733,10 @@ impl SettingsPanel {
     }
 
     fn can_open_preset_form(&self) -> bool {
-        !self.preset_busy() && !self.finishing_settings() && self.equalizer.form.is_none()
+        self.content_sha256.is_none()
+            && !self.preset_busy()
+            && !self.finishing_settings()
+            && self.equalizer.form.is_none()
     }
 
     fn open_preset_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -719,14 +799,17 @@ impl SettingsPanel {
                 .child(self.preset_picker(viewport_width, false, cx));
 
         let Some(draft) = &editor.draft else {
-            return content.child(div().child(self.new_local_curve_button(cx)));
+            return content.when(self.can_start_local_eq(), |content| {
+                content.child(div().child(self.new_local_curve_button(cx)))
+            });
         };
-        let local = !editor.follows_device();
+        let local = editor.target == EditTarget::Local;
+        let package_preview = editor.target == EditTarget::PluginPreview;
         let curve = draft.curve(cx);
         let bands = std::array::from_fn(|index| draft.band(index, cx).ok());
         let unstable = unstable_bands(&self.plugin_id, bands);
         let warning = encoding_warning(&unstable);
-        let unconfirmed = !local
+        let unconfirmed = editor.follows_device()
             && curve
                 .as_ref()
                 .ok()
@@ -764,7 +847,11 @@ impl SettingsPanel {
         let parameters = div()
             .id("eq-parameters")
             .role(accesskit::Role::Group)
-            .aria_label("频段设置")
+            .aria_label(if package_preview {
+                "频段参数"
+            } else {
+                "频段设置"
+            })
             .flex()
             .flex_col()
             .min_w_0()
@@ -779,18 +866,36 @@ impl SettingsPanel {
                     .justify_between()
                     .gap_2()
                     .child(
-                        Label::new("频段设置")
-                            .text_size(SECTION_TITLE)
-                            .font_weight(FontWeight::SEMIBOLD),
+                        Label::new(if package_preview {
+                            "频段参数"
+                        } else {
+                            "频段设置"
+                        })
+                        .text_size(SECTION_TITLE)
+                        .font_weight(FontWeight::SEMIBOLD),
                     )
-                    .child(mode_switch),
+                    .when(!package_preview, |d| d.child(mode_switch)),
             )
-            .child(
-                draft
-                    .preamp_slider
-                    .render(Field::Preamp, None, disabled, cx),
-            )
-            .child(match &editor.sliders {
+            .when(package_preview, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .child(Label::new("全局增益"))
+                        .child(
+                            Label::new(format!("{} dB", draft.preamp.read(cx).value()))
+                                .font(mono_font(cx)),
+                        ),
+                )
+            })
+            .when(!package_preview, |d| {
+                d.child(
+                    draft
+                        .preamp_slider
+                        .render(Field::Preamp, None, disabled, cx),
+                )
+            })
+            .child(match editor.sliders.as_ref().filter(|_| !package_preview) {
                 Some(sliders) => div()
                     .flex()
                     .flex_col()
@@ -803,7 +908,9 @@ impl SettingsPanel {
                     ))
                     .child(sliders.render(disabled, cx))
                     .into_any_element(),
-                None => draft.table(&unstable, disabled, cx).into_any_element(),
+                None => draft
+                    .table(&unstable, disabled, package_preview, cx)
+                    .into_any_element(),
             });
         content.child(
             div()
@@ -827,10 +934,10 @@ impl SettingsPanel {
                                 .min_w_0()
                                 .gap_2()
                                 .child(
-                                    Label::new(if local {
-                                        "本地曲线"
-                                    } else {
-                                        "参数均衡器"
+                                    Label::new(match editor.target {
+                                        EditTarget::Local => "本地曲线",
+                                        EditTarget::PluginPreview => "预设预览",
+                                        EditTarget::Device => "参数均衡器",
                                     })
                                     .text_size(SECTION_TITLE)
                                     .font_weight(FontWeight::SEMIBOLD),
@@ -870,14 +977,30 @@ impl SettingsPanel {
                                 .when(self.can_start_local_eq(), |d| {
                                     d.child(self.new_local_curve_button(cx))
                                 })
-                                .child(
-                                    eq_button("eq-save-as")
-                                        .label("另存为")
-                                        .disabled(!self.can_open_preset_form() || curve.is_err())
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            view.open_preset_form(window, cx);
-                                        })),
-                                ),
+                                .when(self.content_sha256.is_none(), |d| {
+                                    d.child(
+                                        eq_button("eq-save-as")
+                                            .label("另存为")
+                                            .disabled(
+                                                !self.can_open_preset_form() || curve.is_err(),
+                                            )
+                                            .on_click(cx.listener(|view, _, window, cx| {
+                                                view.open_preset_form(window, cx);
+                                            })),
+                                    )
+                                })
+                                .when(package_preview, |d| {
+                                    d.child(
+                                        eq_button("apply-plugin-preset")
+                                            .accessibility_id("apply-plugin-preset")
+                                            .primary()
+                                            .label("应用到设备")
+                                            .disabled(!self.can_apply_plugin_preview())
+                                            .on_click(cx.listener(|view, _, window, cx| {
+                                                view.apply_plugin_preview(window, cx);
+                                            })),
+                                    )
+                                }),
                         ),
                 )
                 .when(local, |d| {
@@ -948,12 +1071,17 @@ impl SettingsPanel {
                     }),
             )
             .child(
-                div().flex().gap_2().children(
+                div().flex().flex_wrap().gap_2().children(
                     [
                         ("music-presets", "音乐", PresetGroup::Music),
                         ("game-presets", "游戏", PresetGroup::Game),
                         ("custom-presets", "自定义", PresetGroup::Custom),
+                        ("plugin-presets", "插件附带", PresetGroup::Plugin),
                     ]
+                    .into_iter()
+                    .filter(|(_, _, tab)| {
+                        (*tab == PresetGroup::Plugin) == self.package_presets_declared
+                    })
                     .map(|(id, name, tab)| {
                         eq_button(id)
                             .ghost()
@@ -966,6 +1094,14 @@ impl SettingsPanel {
                             }))
                     }),
                 ),
+            )
+            .child(
+                Label::new(match group {
+                    PresetGroup::Plugin => "来源：插件附带 · 选择预设开始预览",
+                    _ => text::preset_source(group),
+                })
+                .text_size(CAPTION)
+                .text_color(muted),
             )
             .when_some(self.device_curve(), |d, _| {
                 d.child(
@@ -993,11 +1129,13 @@ impl SettingsPanel {
                 )
             })
             .when(empty, |d| {
-                let official = group != PresetGroup::Custom;
-                let label = match (official, busy) {
-                    (true, true) => "正在加载官方预设…",
-                    (true, false) => "官方预设暂不可用",
-                    (false, _) => "尚无自定义预设",
+                let official = matches!(group, PresetGroup::Music | PresetGroup::Game);
+                let label = match (group, busy) {
+                    (PresetGroup::Plugin, true) => "正在读取插件附带的预设…",
+                    (PresetGroup::Plugin, false) => "没有可预览的插件预设",
+                    (PresetGroup::Custom, _) => "尚无自定义预设",
+                    (_, true) => "正在加载官方预设…",
+                    (_, false) => "官方预设暂不可用",
                 };
                 d.child(
                     div()
@@ -1042,10 +1180,13 @@ impl SettingsPanel {
         } = Palette::new(cx);
         let name = preset.name.clone();
         let group = preset.group;
+        let preview_only = group == PresetGroup::Plugin;
         let unsafe_curve =
             unstable_bands(&self.plugin_id, preset.curve.bands.map(Some)).contains(&true);
         let badge = if active {
             Some("设备当前")
+        } else if unconfirmed && preview_only {
+            Some("预览中")
         } else if unconfirmed {
             Some("未确认")
         } else if unsafe_curve {
@@ -1058,16 +1199,26 @@ impl SettingsPanel {
             .h(px(66.))
             .flex_1()
             .min_w_0()
-            .bg(if active { accent_subtle } else { raised })
-            .border_color(if active { accent } else { border })
+            .bg(if active || (preview_only && unconfirmed) {
+                accent_subtle
+            } else {
+                raised
+            })
+            .border_color(if active || (preview_only && unconfirmed) {
+                accent
+            } else {
+                border
+            })
             .accessibility_label(name.clone())
             .selected(active)
-            .toggled(active)
-            .disabled(
+            .toggled(active || (preview_only && unconfirmed))
+            .disabled(if preview_only {
+                self.finishing_settings()
+            } else {
                 !self.equalizer.follows_device()
                     || !self.can_apply(CapabilityId::AudioPeq)
-                    || unsafe_curve,
-            )
+                    || unsafe_curve
+            })
             .when(!preset.description.is_empty(), |tile| {
                 tile.tooltip(preset.description.clone())
             })
@@ -1248,6 +1399,9 @@ impl SettingsPanel {
     }
 
     fn eq_status(&self) -> Option<&'static str> {
+        if self.package_presets_declared && !self.onboard_available {
+            return None;
+        }
         match (
             self.connected,
             self.permissions.onboard,

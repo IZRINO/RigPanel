@@ -164,15 +164,23 @@ GPUI 对布尔值画开关，对 `choice` 的稳定枚举 ID 画选项，对定�
 
 桌面插件管理、包内资源及免编译实机接入的实施计划见[桌面插件管理与免编译实机接入](plugin-management-design.md)。
 
-将 `.rgp.luau` 或 `.rgp` 放到 `%LOCALAPPDATA%\RigPanel\plugins\`，再刷新清单。发现阶段只解析静态清单，按 VID/PID 匹配并显示插件 ID、内容指纹和能力。CLI 通过 `scan` 查看指纹，用 `install <插件 ID> --sha256 <内容指纹>` 选装已确认该版本的外部插件。随附插件继续使用 `install <插件 ID>`。每个插件的各项权限须明确授予。与随附插件同 ID 的包及重复声明同一 ID 的包都会被拒绝。
+在桌面的「插件管理」中导入 `.rgp.luau` 或 `.rgp`，也可将包直接放到 `%LOCALAPPDATA%\RigPanel\plugins\` 后刷新。发现阶段只解析静态清单，按 VID/PID 匹配并显示插件 ID、内容指纹和能力。CLI 通过 `scan` 查看指纹，用 `install <插件 ID> --sha256 <内容指纹>` 选装已确认该版本的外部插件。随附插件继续使用 `install <插件 ID>`。每个插件的各项权限须明确授予。与随附插件同 ID 的包及重复声明同一 ID 的包都会被拒绝。
 
 - `.rgp.luau` 从 `--[[rigpanel` 和换行开始，到独立的 `]]` 行结束清单，剩余 UTF-8 内容是 Luau 源码。`capabilities = [{ … }, …]` 可让编辑器把清单识别为一段长注释。清单解析器也支持 TOML 的 `[[capabilities]]` 写法。
-- `.rgp` 是单卷 ZIP。根目录须有 `manifest.toml` 与 `plugin.luau`，可附 `assets/device.webp` 或 `assets/device.png` 以及 `presets/<名称>.json`。原始包和解压后总计各限 4 MiB，清单限 64 KiB。压缩包限制在 128 个条目以内，禁止目录穿越、绝对路径、重名、链接和未定义的条目。加载器直接将条目读入内存。
-- 两种形态用同一 TOML 清单。`schema_version` 当前为 `1`，`grant_version` 为正整数。`plugin_id` 最长 80 字节，只允许小写 ASCII 字母、数字、点、下划线、连字符，并排除首尾点和 Windows 保留文件名。`[match]` 定义 `vid`、`pid` 和 `connection`，`[hid]` 定义接口号、usage page、usage、输入输出报告长度及报告 ID。清单可提供 `eq_sample_rate_hz`。
+- `.rgp` 是单卷 ZIP。根目录须有 `manifest.toml` 与 `plugin.luau`，资源位于 `assets/`、`presets/`。原始包和解压后总计各限 4 MiB，清单限 64 KiB。压缩包限制在 128 个条目以内，禁止目录穿越、绝对路径、重名、链接和未定义的条目。加载器直接将条目读入内存。
+- 两种形态用同一 TOML 清单。`schema_version` 支持 `1` 和 `2`，`grant_version` 为正整数。版本 2 要求填写分发标签 `version`，例如 `"1.0.0"`。`plugin_id` 最长 80 字节，只允许小写 ASCII 字母、数字、点、下划线、连字符，并排除首尾点和 Windows 保留文件名。`[match]` 定义 `vid`、`pid` 和 `connection`，`[hid]` 定义接口号、usage page、usage、输入输出报告长度及报告 ID。清单可提供 `eq_sample_rate_hz`。
 - 每个能力使用既有 ID，声明 `type`、`access` 和 `readback`。支持 `bool`、`integer`、`choice`、`firmware_version`、`peq`、`battery_status`。整数需给出 `unit`、`min`、`max`、`step`，单选需给出 `values`。`access` 可写 `read`、`adjust`、`onboard`，后两项同时声明读取能力，也可用 `["read", "adjust"]` 或 `["read", "onboard"]` 表示。写能力要求 `readback = "exact"`。清单受核心定义的值域、单位和权限类别约束。
 - `power.battery` 使用 `type = "battery_status"`、`access = "read"`、`readback = "exact"`，并要求清单的 `power_source = "battery"`。`read` 返回 `{ percent: number, charging: boolean }`，百分比为 0–100 的整数。当前实机读取要求匹配的宿主策略与独立解码，读数结构可用离线夹具验证。
 
 指纹使用 SHA-256。宿主以定界字段纳入换行规范化的清单、主脚本、按路径排序的附加内容、格式和原始包字节，输出 64 个小写十六进制字符。授权绑定插件 ID、`grant_version` 和指纹。任何文件字节变化都要求重新授权，包括更改 ZIP 元数据。宿主派发前核对授权，worker 按 ID 从固定目录重新加载并核对指纹及授权。
+
+### 包内资源
+
+版本 2 的 `.rgp` 清单可在顶层声明 `device_image = "assets/device.webp"`、`eq_presets = "presets/curves.json"` 或其中任意一个。路径按包内条目的原名精确匹配，允许子目录，分别接受 PNG 或 WebP、JSON 的普通条目。版本 1 的包可继续加载并保留原有指纹。
+
+设备图使用静态 PNG 或 WebP，建议保留透明背景。每边最多 2048 像素，面积最多 2,097,152 像素。读取或解码无效时，设备卡片显示该类设备的线稿。
+
+预设 JSON 最多 128 KiB。顶层包含 `version`（值为 `1`）、`sample_rate_hz` 和 `presets`。`sample_rate_hz` 要与清单的 `eq_sample_rate_hz` 一致，清单须声明 `audio.eq.peq`。列表接受 1–64 条曲线。每条包含 `name`、可选的 `description` 和 `curve`。名称最多 48 字符，忽略大小写后须唯一，描述最多 240 字符。`curve` 包含十个 `bands`（每段为 `frequency_hz`、`gain_cdb`、`q_centi`）和整数 `preamp_db`。曲线须符合标准 PEQ 描述，并且每段频率低于采样率的一半。桌面将它们标为「插件附带」，选择后在本机预览。
 
 ### 模块契约与在线范围
 

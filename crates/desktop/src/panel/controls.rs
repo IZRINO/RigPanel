@@ -123,7 +123,7 @@ impl Command {
     fn execute(self, id: &str, expected_sha256: Option<&str>) -> Update {
         use rigpanel_platform as platform;
         match self {
-            Self::Read => Update::Read(platform::controls_version(id, expected_sha256)),
+            Self::Read => Update::Read(Box::new(platform::controls_version(id, expected_sha256))),
             Self::SetControlPermission { allow } => Update::Permission {
                 allow,
                 result: platform::set_device_control_permission(id, expected_sha256, allow),
@@ -141,7 +141,11 @@ impl Command {
             }
             Self::LoadPresets => Update::Presets {
                 changed: PresetChange::Load,
-                result: platform::load_presets(id),
+                result: if let Some(hash) = expected_sha256 {
+                    platform::load_plugin_presets(id, hash)
+                } else {
+                    platform::load_presets(id)
+                },
             },
             Self::RefreshPresets => Update::Presets {
                 changed: PresetChange::Refresh,
@@ -181,7 +185,7 @@ enum PresetChange {
 }
 
 enum Update {
-    Read(Result<Controls, CapabilityError>),
+    Read(Box<Result<Controls, CapabilityError>>),
     Permission {
         allow: bool,
         result: Result<(), CapabilityError>,
@@ -302,6 +306,8 @@ pub(super) struct SettingsPanel {
     device_status: OperationStatus,
     preset_status: OperationStatus,
     permissions: ControlPermissions,
+    controls_available: bool,
+    package_presets_declared: bool,
     adjust_available: bool,
     onboard_available: bool,
     eq_sample_rate_hz: Option<u32>,
@@ -345,10 +351,16 @@ impl SettingsPanel {
             connection_unverified: false,
             inspected_firmware: firmware
                 .filter(|_| device.connected && device.connected_count == 1 && device.installed),
-            tab: Tab::Adjust,
+            tab: if device.controls_available {
+                Tab::Adjust
+            } else {
+                Tab::Equalizer
+            },
             device_status: OperationStatus::default(),
             preset_status: OperationStatus::default(),
             permissions: device.control_permissions,
+            controls_available: device.controls_available,
+            package_presets_declared: device.package_presets_declared,
             adjust_available: device.adjust_available,
             onboard_available: device.onboard_available,
             eq_sample_rate_hz: device.eq_sample_rate_hz,
@@ -358,7 +370,7 @@ impl SettingsPanel {
             edit_timer: None,
             consent_open: false,
             scalars: ScalarDrafts::default(),
-            equalizer: EqualizerEditor::default(),
+            equalizer: EqualizerEditor::new(device.package_presets_declared),
             #[cfg(test)]
             fixture: None,
         }
@@ -369,7 +381,7 @@ impl SettingsPanel {
         if self.has_equalizer() {
             self.begin(Command::LoadPresets, window, cx);
         }
-        if self.permissions.read && self.single_target {
+        if self.controls_available && self.permissions.read && self.single_target {
             self.begin(Command::Read, window, cx);
         } else if prompt_on_entry && self.single_target {
             cx.defer_in(window, |view, window, cx| view.ask_control(window, cx));
@@ -377,7 +389,8 @@ impl SettingsPanel {
     }
 
     fn has_equalizer(&self) -> bool {
-        self.content_sha256.is_none() && self.eq_sample_rate_hz.is_some()
+        self.eq_sample_rate_hz.is_some()
+            && (self.content_sha256.is_none() || self.package_presets_declared)
     }
 
     fn has_control_permission(&self) -> bool {
@@ -482,7 +495,7 @@ impl SettingsPanel {
 
     fn update_settings(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
         match update {
-            Update::Read(result) => self.receive_readings(result, window, cx),
+            Update::Read(result) => self.receive_readings(*result, window, cx),
             Update::Permission { allow, result } => match result {
                 Ok(()) if allow => {
                     self.permissions = ControlPermissions {
@@ -539,6 +552,9 @@ impl SettingsPanel {
                     }
                     Err(err) => {
                         let title = match changed {
+                            PresetChange::Load if self.package_presets_declared => {
+                                "未能读取插件附带的预设"
+                            }
                             PresetChange::Load => "未能读取本地预设",
                             PresetChange::Refresh => "未能获取官方预设",
                             PresetChange::Save(_) => "未能保存自定义预设",
@@ -547,7 +563,7 @@ impl SettingsPanel {
                         self.preset_error(title, err);
                     }
                 }
-                if first_load {
+                if first_load && self.content_sha256.is_none() {
                     self.begin(Command::RefreshPresets, window, cx);
                 }
             }
@@ -900,7 +916,8 @@ impl SettingsPanel {
     }
 
     fn ask_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.has_control_permission()
+        if !self.controls_available
+            || self.has_control_permission()
             || !self.single_target
             || self.device_busy()
             || self.consent_open
@@ -1101,9 +1118,20 @@ impl Render for SettingsPanel {
                     })
             }
             Tab::Equalizer => body
-                .when(!self.has_control_permission(), |body| {
-                    body.child(self.permission_hint(cx))
-                })
+                .when(
+                    self.controls_available && !self.has_control_permission(),
+                    |body| body.child(self.permission_hint(cx)),
+                )
+                .when(
+                    self.package_presets_declared && !self.onboard_available,
+                    |body| {
+                        body.child(
+                            Label::new("此插件的均衡器预设当前仅供本机预览。")
+                                .text_size(CAPTION)
+                                .text_color(palette.muted),
+                        )
+                    },
+                )
                 .child(self.render_equalizer(window.viewport_size().width, cx)),
         };
         div()
@@ -1171,17 +1199,19 @@ impl Render for SettingsPanel {
                             )
                             .child(self.connection_summary(cx)),
                     )
-                    .child(
-                        Button::new("read-device-settings")
-                            .icon(IconName::RefreshCw)
-                            .label("重新读取")
-                            .accessibility_label("重新读取设备设置")
-                            .tooltip("重新读取设备设置（F5 / Ctrl+R）")
-                            .disabled(self.finishing_settings() || !self.permissions.read)
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.read_settings(window, cx);
-                            })),
-                    ),
+                    .when(self.controls_available, |bar| {
+                        bar.child(
+                            Button::new("read-device-settings")
+                                .icon(IconName::RefreshCw)
+                                .label("重新读取")
+                                .accessibility_label("重新读取设备设置")
+                                .tooltip("重新读取设备设置（F5 / Ctrl+R）")
+                                .disabled(self.finishing_settings() || !self.permissions.read)
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.read_settings(window, cx);
+                                })),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -1199,7 +1229,10 @@ impl Render for SettingsPanel {
                             ("tab-equalizer", Tab::Equalizer, "均衡器"),
                         ]
                         .into_iter()
-                        .filter(|(_, tab, _)| *tab != Tab::Equalizer || self.has_equalizer())
+                        .filter(|(_, tab, _)| match tab {
+                            Tab::Adjust => self.controls_available,
+                            Tab::Equalizer => self.has_equalizer(),
+                        })
                         .map(|(id, tab, label)| {
                             Button::new(id)
                                 .label(label)

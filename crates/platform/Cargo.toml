@@ -6,7 +6,7 @@ license.workspace = true
 publish = false
 
 [features]
-test-fixtures = []
+test-fixtures = ["rigpanel-plugin-host/test-fixtures"]
 
 [dependencies]
 rigpanel-devices = { path = "../devices" }

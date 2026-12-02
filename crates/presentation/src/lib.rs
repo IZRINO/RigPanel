@@ -1,8 +1,8 @@
 //! Shared display text for the two clients. This module performs no I/O.
 use rigpanel_platform::{
     AmplifierMode, CapabilityError as Error, CapabilityId, Connection, DigitalFilter,
-    EndpointCounts, FirmwareVersion, Inspection, ModelRow, Observation, OutputGain, Reason,
-    Setting,
+    EndpointCounts, FirmwareVersion, Inspection, ModelRow, Observation, OutputGain, PresetGroup,
+    Reason, Setting,
 };
 
 pub fn connection(row: &ModelRow) -> String {
@@ -22,6 +22,28 @@ pub fn connection_label(connection: Connection) -> &'static str {
     }
 }
 
+pub fn preset_source(group: PresetGroup) -> &'static str {
+    match group {
+        PresetGroup::Music | PresetGroup::Game => "厂商官方",
+        PresetGroup::Custom => "本机自定义",
+        PresetGroup::Plugin => "插件附带",
+    }
+}
+
+#[cfg(test)]
+mod preset_source_tests {
+    use super::preset_source;
+    use rigpanel_platform::PresetGroup;
+
+    #[test]
+    fn package_presets_have_a_source_distinct_from_vendor_and_user_presets() {
+        assert_eq!(preset_source(PresetGroup::Plugin), "插件附带");
+        assert_eq!(preset_source(PresetGroup::Music), "厂商官方");
+        assert_eq!(preset_source(PresetGroup::Game), "厂商官方");
+        assert_eq!(preset_source(PresetGroup::Custom), "本机自定义");
+    }
+}
+
 pub fn capability(id: CapabilityId) -> &'static str {
     match id {
         CapabilityId::AudioEndpointInventory => "播放与麦克风",
@@ -37,6 +59,34 @@ pub fn capability(id: CapabilityId) -> &'static str {
         CapabilityId::AudioPeq => "均衡器",
         CapabilityId::AudioOutputVolume => "播放音量",
         CapabilityId::AudioMicTest => "麦克风测试",
+    }
+}
+
+pub fn plugin_permissions(
+    permissions: rigpanel_platform::plugin_management::PluginPermissions,
+) -> Vec<&'static str> {
+    [
+        (permissions.inspect, "检查设备状态"),
+        (permissions.settings.read, "读取设备设置"),
+        (permissions.settings.adjust, "修改设备设置"),
+        (permissions.settings.onboard, "保存设置到设备"),
+    ]
+    .into_iter()
+    .filter_map(|(allowed, label)| allowed.then_some(label))
+    .collect()
+}
+
+pub fn offline_plugin_error(error: Error) -> &'static str {
+    match error {
+        Error::InvalidDescriptor => "脚本未提供有效的插件回调，请检查脚本和清单",
+        Error::ConstraintViolation => "夹具值或回调结果不符合声明的范围",
+        Error::InvalidResponse => "结果和夹具的预期不一致",
+        Error::TimedOut => "离线检查超时，请检查脚本是否能正常结束",
+        Error::CleanupPending => "离线检查未正常结束，请重启 RigPanel 后再试",
+        Error::WorkerFailed | Error::WorkerIo | Error::WorkerExited => {
+            "离线检查中断，请重试或检查插件脚本"
+        }
+        cause => self::error(cause),
     }
 }
 
@@ -181,6 +231,18 @@ pub fn platform_error(err: rigpanel_platform::PlatformError) -> &'static str {
 mod tests {
     use super::*;
     use rigpanel_platform::ObservedState;
+
+    #[test]
+    fn fixed_inspection_remains_visible_when_settings_are_revoked() {
+        use rigpanel_platform::{ControlPermissions, plugin_management::PluginPermissions};
+        let revoked_settings = PluginPermissions {
+            inspect: true,
+            settings: ControlPermissions::default(),
+        };
+        let nothing = PluginPermissions::default();
+        assert_eq!(plugin_permissions(revoked_settings), ["检查设备状态"]);
+        assert!(plugin_permissions(nothing).is_empty());
+    }
 
     #[test]
     fn both_clients_show_the_exact_firmware_version_and_different_readback_failures() {

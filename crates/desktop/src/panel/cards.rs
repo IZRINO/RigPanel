@@ -7,6 +7,7 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::*, *};
 use rigpanel_platform::ModelRow;
 use rigpanel_presentation as text;
+use std::sync::Arc;
 
 use super::{Command, Panel, illustrations};
 use crate::theme::{
@@ -63,12 +64,13 @@ impl BodyAction {
 
 pub(super) fn card(
     row: &ModelRow,
+    image: Option<Arc<RenderImage>>,
     telemetry: Option<&CardTelemetry>,
     busy: bool,
     cx: &mut Context<Panel>,
 ) -> impl IntoElement + use<> {
     let p = Palette::new(cx);
-    let action = if row.controls_available {
+    let action = if row.settings_available() {
         Some(BodyAction::Settings)
     } else if row.installed && row.connected && row.inspect_available {
         Some(BodyAction::Inspect)
@@ -115,7 +117,7 @@ pub(super) fn card(
                 }))
         })
         .child(header(row, p, cx))
-        .child(illustrations::stage(row, p.muted))
+        .child(illustrations::stage(row, image, p.muted))
         .child(footer(row, summary(row, telemetry), busy, p, cx));
 
     div()
@@ -282,12 +284,20 @@ fn footer(
         && !row.controls_available
         && !row.installed
     {
-        return bottom.child(caption("仅支持离线验证", p.muted));
+        return bottom.child(caption(
+            if row.package_presets_declared {
+                "可预览插件附带的均衡器预设"
+            } else {
+                "仅支持离线验证"
+            },
+            p.muted,
+        ));
     }
     if !row.installed {
         let id = row.plugin_id.clone();
         let expected_sha256 = row.content_sha256.clone();
-        let row_has_controls = row.controls_available;
+        let row_has_controls = row.settings_available();
+        let offline_settings = row.package_presets_declared;
         return bottom.child(
             div()
                 .flex()
@@ -296,7 +306,9 @@ fn footer(
                 .gap_2()
                 .child(
                     caption(
-                        if row.connected {
+                        if offline_settings && !row.connected {
+                            "可离线预览预设"
+                        } else if row.connected {
                             "已连接，可启用"
                         } else {
                             "连接设备后即可启用"
@@ -315,7 +327,7 @@ fn footer(
                         } else {
                             "启用设备"
                         })
-                        .disabled(busy || !row.connected)
+                        .disabled(busy || (!row.connected && !offline_settings))
                         .h(px(32.))
                         .text_size(BODY)
                         .flex_shrink_0()

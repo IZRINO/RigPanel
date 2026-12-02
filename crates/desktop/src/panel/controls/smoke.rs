@@ -98,7 +98,7 @@ impl Fixture {
     pub(super) fn execute(&self, command: Command) -> Update {
         let mut state = self.0.lock().unwrap();
         match command {
-            Command::Read => Update::Read(if state.permissions.read {
+            Command::Read => Update::Read(Box::new(if state.permissions.read {
                 Ok(Controls::fixture(
                     state.permissions,
                     state.values.clone(),
@@ -106,7 +106,7 @@ impl Fixture {
                 ))
             } else {
                 Err(CapabilityError::PermissionDenied)
-            }),
+            })),
             Command::SetControlPermission { allow } => {
                 state.permissions = ControlPermissions {
                     read: allow,

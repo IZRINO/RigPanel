@@ -10,6 +10,8 @@ fn row(category: DeviceCategory, power_source: PowerSource) -> ModelRow {
         category,
         power_source,
         image_asset: None,
+        package_image_declared: false,
+        package_presets_declared: false,
         connected_count: 1,
         connection_epoch: None,
         plugin_id: "fixture.device".into(),

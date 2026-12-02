@@ -5,6 +5,7 @@
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase, System.Drawing, System.Windows.Forms
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 Add-Type -ReferencedAssemblies System.Drawing, Accessibility -TypeDefinition @'
 using Accessibility;
 using System;
@@ -184,6 +185,38 @@ public static class RigPanelWindow {
             }
         } finally { SetThreadDpiAwarenessContext(old); }
     }
+
+    public static int CountFixturePixels(IntPtr w, string file, int x, int y, int width, int height, bool green) {
+        var old = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try {
+            Rect r;
+            if (!GetWindowRect(w, out r)) throw new InvalidOperationException("GetWindowRect failed");
+            using (var bitmap = new Bitmap(file)) {
+                int count = 0;
+                for (int cy = Math.Max(0, y-r.Top); cy < Math.Min(bitmap.Height, y-r.Top+height); cy++) {
+                    for (int cx = Math.Max(0, x-r.Left); cx < Math.Min(bitmap.Width, x-r.Left+width); cx++) {
+                        var c = bitmap.GetPixel(cx, cy);
+                        if (green ? c.G > c.R + 48 && c.G > c.B + 32 :
+                            c.R > c.G + 50 && c.B > c.G + 26) count++;
+                    }
+                }
+                return count;
+            }
+        } finally { SetThreadDpiAwarenessContext(old); }
+    }
+
+    public static bool VisibleInContent(IntPtr w, int x, int y, int width, int height) {
+        var old = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try {
+            Rect r;
+            var origin = new Point();
+            if (!GetClientRect(w, out r) || !ClientToScreen(w, ref origin))
+                throw new InvalidOperationException("Could not locate the window client");
+            var header = (int)(GetDpiForWindow(w) * 95 / 96);
+            return x >= origin.X && y >= origin.Y + header &&
+                x + width <= origin.X + r.Right && y + height <= origin.Y + r.Bottom;
+        } finally { SetThreadDpiAwarenessContext(old); }
+    }
 }
 '@
 
@@ -208,6 +241,31 @@ function Wait-Node([string]$Name, [System.Windows.Automation.ControlType]$Type, 
         Start-Sleep -Milliseconds 100
     } while ($timer.ElapsedMilliseconds -lt 5000 -and !$process.HasExited)
     throw "UI Automation did not find '$Name'"
+}
+
+function Find-SmokeId([string]$Id) {
+    $tree = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
+    $filter = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::AutomationIdProperty, $Id)
+    $tree.FindAll([System.Windows.Automation.TreeScope]::Descendants, $filter) |
+        Where-Object { !$_.Current.IsOffscreen -and !$_.Current.BoundingRectangle.IsEmpty }
+}
+
+function Wait-SmokeId([string]$Id, [switch]$Enabled) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $found = @(Find-SmokeId $Id | Where-Object { !$Enabled -or $_.Current.IsEnabled })
+        if ($found.Count -gt 0) { return $found[0] }
+        Start-Sleep -Milliseconds 100
+    } while ($timer.ElapsedMilliseconds -lt 5000 -and !$process.HasExited)
+    throw "UI Automation did not find '$Id'"
+}
+
+function Wait-PluginResult([string]$Title) {
+    Wait-Condition {
+        $result = @(Find-SmokeId 'plugin-result-title')
+        $result.Count -eq 1 -and ([string]$result[0].Current.Name).Trim() -ceq $Title
+    } "Plugin operation did not report '$Title'" 16000
 }
 
 function Wait-NodeGone([string]$Name) {
@@ -305,12 +363,12 @@ function Save-Shot([string]$Name, [IntPtr]$Window = $handle) {
         $Window, (Join-Path $OutputDir "$Name.png"), $canvasTheme))
 }
 
-function Wait-Condition([scriptblock]$Test, [string]$Failure) {
+function Wait-Condition([scriptblock]$Test, [string]$Failure, [int]$TimeoutMs = 7000) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     do {
         if (& $Test) { return }
         Start-Sleep -Milliseconds 75
-    } while ($timer.ElapsedMilliseconds -lt 7000)
+    } while ($timer.ElapsedMilliseconds -lt $TimeoutMs)
     throw $Failure
 }
 
@@ -408,6 +466,9 @@ function Start-Smoke([switch]$Minimized) {
     $launch.EnvironmentVariables['RIGPANEL_NATIVE_SMOKE'] = '1'
     $launch.EnvironmentVariables['RIGPANEL_SMOKE_THEME'] = $Theme
     $launch.EnvironmentVariables['RIGPANEL_SMOKE_RUN_ID'] = $runId
+    $launch.EnvironmentVariables['RIGPANEL_SMOKE_WORKER'] = $worker
+    $launch.EnvironmentVariables['RIGPANEL_SMOKE_IMPORT_PATH_FILE'] = $importPathFile
+    $launch.EnvironmentVariables['RIGPANEL_SMOKE_FIXTURE_PATH_FILE'] = $fixturePathFile
     $launch.EnvironmentVariables['LOCALAPPDATA'] = $data
     $launch.EnvironmentVariables.Remove('RIGPANEL_SMOKE_MINIMIZED')
     if ($Minimized) { $launch.EnvironmentVariables['RIGPANEL_SMOKE_MINIMIZED'] = '1' }
@@ -480,10 +541,224 @@ function Invoke-TrayMenu([IntPtr]$TrayHost, [string]$Choice) {
     Wait-Condition { ![RigPanelWindow]::IsWindowVisible($popup) } "The tray menu did not dismiss after '$Choice'"
 }
 
+function New-SmokePackage([string]$Path, [string]$Id, [string]$Name, [string]$Extension, [string]$Image) {
+    $manifest = @"
+schema_version = 2
+grant_version = 1
+version = "0.1.0"
+plugin_id = "$Id"
+device = "$Name"
+short_name = "$Name"
+category = "dac_amp"
+power_source = "wired_only"
+eq_sample_rate_hz = 96000
+device_image = "assets/device.$Extension"
+eq_presets = "presets/curves.json"
+capabilities = [{ id = "audio.eq.peq", type = "peq", access = ["read", "onboard"], readback = "exact" }]
+
+[match]
+vid = 0xf102
+pid = 0xaa77
+connection = "usb_type_c"
+
+[hid]
+interface = 0
+usage_page = 0xff01
+usage = 1
+input_bytes = 64
+output_bytes = 64
+input_report_id = 1
+output_report_id = 1
+"@
+    $bands = @(31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000 | ForEach-Object {
+        @{ frequency_hz = $_; gain_cdb = $(if ($_ -eq 1000) { 175 } else { 0 }); q_centi = 100 }
+    })
+    $presets = @{
+        version = 1
+        sample_rate_hz = 96000
+        presets = @(@{ name = '合成插件曲线'; description = '烟测专用 · 1 kHz 提升 1.75 dB'
+                       curve = @{ bands = $bands; preamp_db = -2 } })
+    } | ConvertTo-Json -Compress -Depth 8
+    $entries = [ordered]@{
+        'manifest.toml' = [Text.Encoding]::UTF8.GetBytes($manifest)
+        'plugin.luau' = [Text.Encoding]::UTF8.GetBytes('error("Synthetic resource package must not run during discovery")')
+        "assets/device.$Extension" = [Convert]::FromBase64String($Image)
+        'presets/curves.json' = [Text.Encoding]::UTF8.GetBytes($presets)
+    }
+    $archive = [IO.Compression.ZipFile]::Open($Path, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($entry in $entries.GetEnumerator()) {
+            $stream = $archive.CreateEntry($entry.Key).Open()
+            try {
+                $stream.Write($entry.Value, 0, $entry.Value.Length)
+            } finally {
+                $stream.Dispose()
+            }
+        }
+    } finally {
+        $archive.Dispose()
+    }
+}
+
+function Assert-PackageFigure(
+    [System.Windows.Automation.AutomationElement]$Figure, [string]$Screenshot, [bool]$Green, [bool]$Expected
+) {
+    $rect = $Figure.Current.BoundingRectangle
+    $count = [RigPanelWindow]::CountFixturePixels(
+        $handle, (Join-Path $OutputDir "$Screenshot.png"),
+        [int]$rect.X, [int]$rect.Y, [int]$rect.Width, [int]$rect.Height, $Green)
+    if (($count -gt 80) -ne $Expected) {
+        throw "Unexpected fixture raster in '$Screenshot' ($count pixels for $($Figure.Current.Name))"
+    }
+}
+
+function Scroll-ToPluginNode([string]$Target, [switch]$AutomationId) {
+    for ($i = 0; $i -lt 30; $i++) {
+        $nodes = if ($AutomationId) { Find-SmokeId $Target } else { Find-Node $Target }
+        foreach ($node in $nodes) {
+            $r = $node.Current.BoundingRectangle
+            if ([RigPanelWindow]::VisibleInContent($handle, [int]$r.X, [int]$r.Y, [int]$r.Width, [int]$r.Height)) {
+                return $node
+            }
+        }
+        [RigPanelWindow]::Scroll($handle, -1)
+        Start-Sleep -Milliseconds 180
+    }
+    throw "Could not scroll '$Target' into the window content"
+}
+
+function Test-PluginManagement {
+    $plugins = Join-Path $data 'RigPanel\plugins'
+    [void][IO.Directory]::CreateDirectory($plugins)
+    $utf8 = [Text.UTF8Encoding]::new($false)
+    $example = Join-Path $root 'plugins\examples\pureaural-demo.rgp.luau'
+    $fixture = Join-Path $root 'plugins\examples\pureaural-demo.fixture.json'
+    $replacement = Join-Path $data 'pureaural-replacement.rgp.luau'
+    $exampleText = [IO.File]::ReadAllText($example, $utf8)
+    [IO.File]::WriteAllText($replacement, "$exampleText`n-- Synthetic new distribution`n", $utf8)
+    [IO.File]::WriteAllText((Join-Path $plugins 'broken.rgp.luau'), '-- missing manifest', $utf8)
+    $conflict = $exampleText.Replace('example.pureaural-demo', 'smoke.duplicate')
+    [IO.File]::WriteAllText((Join-Path $plugins 'conflict-a.rgp.luau'), $conflict, $utf8)
+    [IO.File]::WriteAllText((Join-Path $plugins 'conflict-b.rgp.luau'), "$conflict`n-- duplicate ID", $utf8)
+
+    # Tiny synthetic transparent shapes. The damaged PNG has intact dimensions and a bad IDAT.
+    $png = 'iVBORw0KGgoAAAANSUhEUgAAADwAAAAgCAYAAABO6BuSAAAAw0lEQVR4nO2YwQ0DIQwE1yuKILpXarhG0koqoZU0kjKQrookul9yCgmID8aeH8gIr9ZGFoDjOI4ipOfwsl2fGJwck3QL1iC0JJwwBi24+563Ozw7Acp5rLePNe+Xn/FBa08ehR73S8KJicTWxBDGkNNyri7pf/0xirulnHNMYs5hwhiEMcIIfdnCnm9tH/OLNnMOEwqpqcpSjLReNtpk1jJa5phE/Szd+gYRxiCMwd5PMS1kq39a0nN4tBd7pop0HNTxAuamOOXYvid3AAAAAElFTkSuQmCC'
+    $brokenPng = $png.Replace('08ehR73S8KJ', '08ehR73W8KJ')
+    $webp = 'UklGRmwAAABXRUJQVlA4TF8AAAAvO8AHEBcwGwKBJI39jSYSCCSpDLn//AesH1hFktXofSPl+UmgBhNIuLQ2r8gIiOj/BNBhMxp/b0sYgVZeScBoTXK1qZQ+kVITkdXQqlKmJLmYiGoQdGCJtyWMyC20OAA='
+    $packed = Join-Path $data 'smoke-device.rgp'
+    New-SmokePackage $packed 'smoke.png' '合成 PNG 耳放' 'png' $png
+    New-SmokePackage (Join-Path $plugins 'smoke.webp.rgp') 'smoke.webp' '合成 WebP 耳放' 'webp' $webp
+    New-SmokePackage (Join-Path $plugins 'smoke.fallback.rgp') 'smoke.fallback' '回退测试耳放' 'png' $brokenPng
+    [IO.File]::WriteAllText($importPathFile, $example, $utf8)
+    [IO.File]::WriteAllText($fixturePathFile, $fixture, $utf8)
+
+    [RigPanelWindow]::Resize($handle, 1100, 830)
+    Click-Element (Wait-SmokeId 'open-plugin-management' -Enabled)
+    [void](Wait-Node '插件管理')
+    [void](Wait-SmokeId 'plugin-external')
+    Click-Element (Wait-SmokeId 'plugin-import' -Enabled)
+    $firstHash = (Wait-SmokeId 'plugin-preview-sha256').Current.Name
+    if (($firstHash -replace '\s', '') -cnotmatch '^[a-f0-9]{64}$') { throw 'Preview lacks the complete digest' }
+    [void](Wait-SmokeId 'plugin-preview-copy-sha256' -Enabled)
+    Save-Shot 'plugins-import-preview'
+    [RigPanelWindow]::Resize($handle, 540, 620)
+    Save-Shot 'plugins-import-narrow'
+    [RigPanelWindow]::Resize($handle, 1100, 830)
+    Click-Element (Wait-SmokeId 'plugin-import-cancel' -Enabled)
+    if (Get-ChildItem -LiteralPath $plugins -File | Where-Object {
+        (Get-FileHash -LiteralPath $_.FullName).Hash -eq (Get-FileHash -LiteralPath $example).Hash
+    }) { throw 'Cancel imported a plugin' }
+    Click-Element (Wait-SmokeId 'plugin-import' -Enabled)
+    Click-Element (Wait-SmokeId 'plugin-import-confirm' -Enabled)
+    $rawHash = (Get-FileHash -LiteralPath $example).Hash
+    Wait-Condition {
+        $null -ne (Get-ChildItem -LiteralPath $plugins -File | Where-Object {
+            (Get-FileHash -LiteralPath $_.FullName).Hash -eq $rawHash
+        } | Select-Object -First 1)
+    } 'Confirmed import did not preserve the previewed bytes'
+    Click-Element (Wait-SmokeId 'plugin-check:example.pureaural-demo' -Enabled)
+    Wait-PluginResult '离线校验通过'
+    Save-Shot 'plugins-offline-check'
+    Click-Element (Wait-SmokeId 'plugin-test:example.pureaural-demo' -Enabled)
+    Wait-PluginResult '离线测试通过'
+    Save-Shot 'plugins-offline-test'
+
+    [IO.File]::WriteAllText($importPathFile, $replacement, $utf8)
+    Click-Element (Wait-SmokeId 'plugin-import' -Enabled)
+    [void](Wait-SmokeId 'plugin-replacement-warning')
+    if ((Wait-SmokeId 'plugin-preview-sha256').Current.Name -ceq $firstHash) {
+        throw 'Replacement preview showed the old fingerprint'
+    }
+    Save-Shot 'plugins-replacement-preview'
+    Click-Element (Wait-SmokeId 'plugin-import-cancel' -Enabled)
+    $installed = Get-ChildItem -LiteralPath $plugins -File | Where-Object {
+        (Get-FileHash -LiteralPath $_.FullName).Hash -eq $rawHash
+    }
+    if (@($installed).Count -ne 1) { throw 'Replacement cancellation lost the original package' }
+    Click-Element (Wait-SmokeId 'plugin-import' -Enabled)
+    Click-Element (Wait-SmokeId 'plugin-import-confirm' -Enabled)
+    Wait-Condition {
+        (Get-FileHash -LiteralPath $installed.FullName).Hash -eq (Get-FileHash -LiteralPath $replacement).Hash
+    } 'Confirmed replacement did not preserve the new previewed bytes'
+
+    [IO.File]::WriteAllText($importPathFile, $packed, $utf8)
+    Click-Element (Wait-SmokeId 'plugin-import' -Enabled)
+    Click-Element (Wait-SmokeId 'plugin-import-confirm' -Enabled)
+    Wait-Condition {
+        $null -ne (Get-ChildItem -LiteralPath $plugins -Filter '*.rgp' -File | Where-Object {
+            (Get-FileHash -LiteralPath $_.FullName).Hash -eq (Get-FileHash -LiteralPath $packed).Hash
+        } | Select-Object -First 1)
+    } 'Confirmed ZIP import did not persist the package'
+
+    $broken = Scroll-ToPluginNode 'plugin-rejection:broken.rgp.luau' -AutomationId
+    if ($broken.Current.Name -notlike '*缺少插件清单*') {
+        throw 'Invalid package did not report its manifest error'
+    }
+    Save-Shot 'plugins-rejected'
+    $conflict = Scroll-ToPluginNode 'plugin-rejection:conflict-a.rgp.luau' -AutomationId
+    if ($conflict.Current.Name -notlike '*同一插件 ID*') {
+        throw 'Conflicting package did not report its duplicate ID'
+    }
+    Save-Shot 'plugins-conflict'
+    [void](Scroll-ToPluginNode '随附插件')
+    [void](Scroll-ToPluginNode 'Sony INZONE H6 Air')
+    Save-Shot 'plugins-bundled'
+    [RigPanelWindow]::Key($handle, 0x1b)
+    [void](Wait-Node '我的设备')
+
+    [RigPanelWindow]::Resize($handle, 1250, 830)
+    [void](Scroll-ToPluginNode '合成 PNG 耳放 · 插件设备图')
+    $pngFigure = Wait-Node '合成 PNG 耳放 · 插件设备图'
+    $webpFigure = Wait-Node '合成 WebP 耳放 · 插件设备图'
+    $fallbackFigure = Wait-Node '回退测试耳放 · 设备线稿'
+    Save-Shot 'plugins-device-images'
+    Assert-PackageFigure $pngFigure 'plugins-device-images' $true $true
+    Assert-PackageFigure $webpFigure 'plugins-device-images' $false $true
+    Assert-PackageFigure $fallbackFigure 'plugins-device-images' $true $false
+
+    Click-Node '打开 合成 PNG 耳放 的设置'
+    [void](Wait-Node '来源：插件附带 · 选择预设开始预览')
+    Click-Node '合成插件曲线'
+    [void](Wait-Node '预设预览')
+    if ((Wait-SmokeId 'apply-plugin-preset').Current.IsEnabled) {
+        throw 'An unverified package enabled device EQ writes'
+    }
+    Save-Shot 'plugins-equalizer-preview'
+    [RigPanelWindow]::Key($handle, 0x1b)
+    [void](Wait-Node '我的设备')
+    Write-Output 'Plugin management verified immutable previews, replacement, RGP0, PNG/WebP rendering, SVG fallback and a local-only EQ preview.'
+}
+
 $root = Split-Path -Parent $PSScriptRoot
 $testName = 'panel::smoke::native_desktop_smoke'
 Push-Location $root
 try {
+    $artifacts = cargo build --locked -p rigpanel-desktop --message-format json
+    if ($LASTEXITCODE -ne 0) { throw 'Could not build the offline desktop worker' }
+    $worker = $artifacts | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+        Where-Object { $_.executable -and $_.target.name -eq 'rigpanel-desktop' -and !$_.profile.test } |
+        Select-Object -Last 1 -ExpandProperty executable
+    if (!$worker) { throw 'Desktop offline worker not found' }
     $artifacts = cargo test --locked -p rigpanel-desktop --no-run --message-format json
     if ($LASTEXITCODE -ne 0) { throw 'Could not build the desktop test executable' }
     $binary = $artifacts | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
@@ -498,6 +773,8 @@ $OutputDir = [IO.Path]::GetFullPath($OutputDir)
 $runId = [guid]::NewGuid().ToString('N')
 $data = Join-Path $OutputDir "data-$runId"
 $settingsFile = Join-Path $data 'RigPanel\app-settings.json'
+$importPathFile = Join-Path $data 'plugin-import-path.txt'
+$fixturePathFile = Join-Path $data 'plugin-fixture-path.txt'
 $runKey = "Software\RigPanel\NativeSmoke\$runId"
 $children = [Collections.Generic.List[object]]::new()
 [void][IO.Directory]::CreateDirectory($data)
@@ -754,6 +1031,10 @@ try {
     [void](Wait-Node '烟测音乐二')
     Save-Shot 'home-return'
 
+    Test-PluginManagement
+    [RigPanelWindow]::Scroll($handle, 15)
+    [RigPanelWindow]::Resize($handle, 540, 620)
+
     Click-Node $amp
     [void](Wait-Node '设备音量' $slider -Enabled)
     Click-Node '撤销控制权限'
@@ -800,6 +1081,11 @@ try {
     [RigPanelWindow]::CloseOwnedWindow($handle, $process.Id)
     Assert-SmokeExit $process 'window close with Exit selected' $trayHost
     Write-Output 'Lifecycle verified quiet and normal duplicate launches, both tray callbacks, quiet startup, and process/icon cleanup.'
+} catch {
+    if ($handle -and [RigPanelWindow]::IsWindow($handle)) {
+        try { Save-Shot 'failure' } catch { Write-Warning $_ }
+    }
+    throw
 } finally {
     try {
         foreach ($record in $children) {

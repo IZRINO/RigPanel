@@ -42,16 +42,20 @@ impl Registry {
     }
 
     pub(super) fn scan(plugins: &Path) -> Self {
+        Self {
+            // An unreadable external directory must not disable bundled devices.
+            packages: Self::detailed_scan(plugins)
+                .map(|scan| scan.packages)
+                .unwrap_or_default(),
+        }
+    }
+
+    pub(super) fn detailed_scan(plugins: &Path) -> Result<loader::Scan, loader::LoadError> {
         let reserved: Vec<_> = CATALOG
             .iter()
             .map(|(_, plugin)| plugin.manifest.plugin_id)
             .collect();
-        Self {
-            // An unreadable external directory must not disable bundled devices.
-            packages: loader::scan(plugins, &reserved)
-                .map(|scan| scan.packages)
-                .unwrap_or_default(),
-        }
+        loader::scan(plugins, &reserved)
     }
 
     pub(super) fn entries(&self) -> impl Iterator<Item = Entry<'_>> {

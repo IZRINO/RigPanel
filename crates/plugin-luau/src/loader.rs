@@ -10,6 +10,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub use crate::resources::{BundledEqPreset, DeviceImage, ImageFormat, ResourceError};
+
 pub const MAX_PACKAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 const MAX_ZIP_ENTRIES: usize = 128;
@@ -36,6 +38,13 @@ impl PackageFormat {
             Err(LoadError::UnsupportedFormat)
         }
     }
+
+    pub const fn suffix(self) -> &'static str {
+        match self {
+            Self::SingleFile => ".rgp.luau",
+            Self::Zip => ".rgp",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -52,6 +61,8 @@ pub enum LoadError {
     DuplicateEntry,
     MissingManifest,
     MissingSource,
+    InvalidResourcePath,
+    MissingResource,
     DuplicatePluginId,
     ReservedPluginId,
 }
@@ -70,6 +81,12 @@ impl std::fmt::Display for LoadError {
             Self::DuplicateEntry => "duplicate ZIP entry",
             Self::MissingManifest => "plugin manifest is missing",
             Self::MissingSource => "plugin source is missing",
+            Self::InvalidResourcePath => {
+                "declared resources must use supported paths in a .rgp archive"
+            }
+            Self::MissingResource => {
+                "a resource declared in the manifest is missing from the archive"
+            }
             Self::DuplicatePluginId => "more than one plugin declares this ID",
             Self::ReservedPluginId => "this plugin ID belongs to a bundled plugin",
         })
@@ -79,6 +96,7 @@ impl std::fmt::Display for LoadError {
 impl std::error::Error for LoadError {}
 
 pub struct Package {
+    path: Option<PathBuf>,
     manifest: ExternalManifest,
     source: String,
     content_sha256: String,
@@ -86,6 +104,10 @@ pub struct Package {
 }
 
 impl Package {
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
     pub fn manifest(&self) -> &ExternalManifest {
         &self.manifest
     }
@@ -99,9 +121,28 @@ impl Package {
     }
 
     pub fn image_asset(&self) -> Option<&str> {
-        ["assets/device.webp", "assets/device.png"]
-            .into_iter()
-            .find(|name| self.assets.contains_key(*name))
+        if self.manifest.schema_version == 1 {
+            ["assets/device.webp", "assets/device.png"]
+                .into_iter()
+                .find(|name| self.assets.contains_key(*name))
+        } else {
+            self.manifest.device_image.as_deref()
+        }
+    }
+
+    /// Return decoder input only after checking the explicitly declared image.
+    pub fn device_image(&self) -> Option<DeviceImage<'_>> {
+        let path = self.manifest.device_image.as_deref()?;
+        DeviceImage::prepare(path, self.asset(path)?)
+    }
+
+    /// Read only the preset library declared by this exact package.
+    pub fn eq_presets(&self) -> Result<Vec<BundledEqPreset>, ResourceError> {
+        let Some(path) = self.manifest.eq_presets.as_deref() else {
+            return Ok(Vec::new());
+        };
+        let bytes = self.asset(path).ok_or(ResourceError::InvalidPresetFile)?;
+        crate::resources::parse_eq_presets(&self.manifest, bytes)
     }
 
     /// Packaged, inert bytes. Paths are logical archive keys.
@@ -127,12 +168,47 @@ impl std::fmt::Debug for Package {
 pub struct RejectedPackage {
     pub path: PathBuf,
     pub error: LoadError,
+    /// Conflicting packages can still have a valid static manifest and canonical fingerprint.
+    pub manifest: Option<ExternalManifest>,
+    pub fingerprint: Option<String>,
+    /// Raw file hash for bounded, readable candidates, including invalid packages.
+    pub raw_sha256: Option<String>,
+}
+
+impl RejectedPackage {
+    fn conflicting(path: PathBuf, package: Package, raw_sha256: String, error: LoadError) -> Self {
+        Self {
+            path,
+            error,
+            manifest: Some(package.manifest),
+            fingerprint: Some(package.content_sha256),
+            raw_sha256: Some(raw_sha256),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct Scan {
     pub packages: Vec<Package>,
     pub rejected: Vec<RejectedPackage>,
+    decoded_bytes: usize,
+}
+
+impl Scan {
+    /// Check the same limits as a future scan before publishing an addition
+    /// or replacing an accepted package from this scan.
+    pub fn allows_change(&self, previous: Option<&Package>, incoming: &Package) -> bool {
+        let candidate_count =
+            self.packages.len() + self.rejected.len() + usize::from(previous.is_none());
+        let previous_bytes = previous.map_or(0, Package::decoded_bytes);
+        candidate_count <= MAX_DIRECTORY_PACKAGES
+            && self
+                .decoded_bytes
+                .checked_sub(previous_bytes)
+                .is_some_and(|remaining| {
+                    remaining + incoming.decoded_bytes() <= MAX_DIRECTORY_BYTES
+                })
+    }
 }
 
 /// Read the actual package bytes with the same limit enforced by `parse`.
@@ -168,6 +244,20 @@ pub fn read_package(path: &Path) -> Result<(PackageFormat, Vec<u8>), LoadError> 
     Ok((format, bytes))
 }
 
+/// Installed replacements retain the previous filename so one atomic file
+/// operation can switch versions, even when the distribution format changes.
+pub fn read_installed_package(path: &Path) -> Result<(PackageFormat, Vec<u8>), LoadError> {
+    let (suffix_format, bytes) = read_package(path)?;
+    let format = if bytes.starts_with(b"--[[rigpanel\n") || bytes.starts_with(b"--[[rigpanel\r\n") {
+        PackageFormat::SingleFile
+    } else if bytes.starts_with(b"PK\x03\x04") {
+        PackageFormat::Zip
+    } else {
+        suffix_format
+    };
+    Ok((format, bytes))
+}
+
 fn is_redirected(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -183,7 +273,9 @@ fn is_redirected(metadata: &fs::Metadata) -> bool {
 
 pub fn load(path: &Path) -> Result<Package, LoadError> {
     let (format, bytes) = read_package(path)?;
-    parse(format, &bytes)
+    let mut package = parse(format, &bytes)?;
+    package.path = Some(path.to_owned());
+    Ok(package)
 }
 
 /// Scan direct children of a fixed directory and reject all copies of a
@@ -196,10 +288,9 @@ pub fn scan(dir: &Path, reserved_ids: &[&str]) -> Result<Scan, LoadError> {
         Err(_) => return Err(LoadError::Io),
     }
     let mut scan = Scan::default();
-    let mut accepted = BTreeMap::<String, (PathBuf, Package)>::new();
+    let mut accepted = BTreeMap::<String, (PathBuf, Package, String)>::new();
     let mut duplicates = BTreeSet::new();
     let mut candidate_count = 0;
-    let mut decoded_bytes = 0;
     for entry in fs::read_dir(dir).map_err(|_| LoadError::Io)? {
         let path = entry.map_err(|_| LoadError::Io)?.path();
         if PackageFormat::from_path(&path).is_err() {
@@ -209,15 +300,35 @@ pub fn scan(dir: &Path, reserved_ids: &[&str]) -> Result<Scan, LoadError> {
         if candidate_count > MAX_DIRECTORY_PACKAGES {
             return Err(LoadError::PackageTooLarge);
         }
-        let package = match load(&path) {
-            Ok(package) => package,
+        let (format, bytes) = match read_installed_package(&path) {
+            Ok(file) => file,
             Err(error) => {
-                scan.rejected.push(RejectedPackage { path, error });
+                scan.rejected.push(RejectedPackage {
+                    path,
+                    error,
+                    manifest: None,
+                    fingerprint: None,
+                    raw_sha256: None,
+                });
                 continue;
             }
         };
-        decoded_bytes += package.decoded_bytes();
-        if decoded_bytes > MAX_DIRECTORY_BYTES {
+        let raw_sha256 = raw_sha256(&bytes);
+        let mut package = match parse(format, &bytes) {
+            Ok(package) => package,
+            Err(error) => {
+                scan.rejected.push(RejectedPackage {
+                    path,
+                    error,
+                    manifest: None,
+                    fingerprint: None,
+                    raw_sha256: Some(raw_sha256),
+                });
+                continue;
+            }
+        };
+        scan.decoded_bytes += package.decoded_bytes();
+        if scan.decoded_bytes > MAX_DIRECTORY_BYTES {
             return Err(LoadError::PackageTooLarge);
         }
         let id = &package.manifest.plugin_id;
@@ -225,20 +336,28 @@ pub fn scan(dir: &Path, reserved_ids: &[&str]) -> Result<Scan, LoadError> {
             LoadError::ReservedPluginId
         } else if duplicates.contains(id) {
             LoadError::DuplicatePluginId
-        } else if let Some((previous, _)) = accepted.remove(id) {
-            scan.rejected.push(RejectedPackage {
-                path: previous,
-                error: LoadError::DuplicatePluginId,
-            });
+        } else if let Some((previous, other, other_sha256)) = accepted.remove(id) {
+            scan.rejected.push(RejectedPackage::conflicting(
+                previous,
+                other,
+                other_sha256,
+                LoadError::DuplicatePluginId,
+            ));
             duplicates.insert(id.clone());
             LoadError::DuplicatePluginId
         } else {
-            accepted.insert(id.clone(), (path, package));
+            package.path = Some(path.clone());
+            accepted.insert(id.clone(), (path, package, raw_sha256));
             continue;
         };
-        scan.rejected.push(RejectedPackage { path, error });
+        scan.rejected.push(RejectedPackage::conflicting(
+            path, package, raw_sha256, error,
+        ));
     }
-    scan.packages = accepted.into_values().map(|(_, package)| package).collect();
+    scan.packages = accepted
+        .into_values()
+        .map(|(_, package, _)| package)
+        .collect();
     scan.rejected.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(scan)
 }
@@ -310,6 +429,18 @@ fn build_package(
     let parsed: ExternalManifest =
         toml::from_str(&manifest).map_err(|_| LoadError::InvalidManifest)?;
     parsed.validate().map_err(|_| LoadError::InvalidManifest)?;
+    validate_resource_path(
+        format,
+        &assets,
+        parsed.device_image.as_deref(),
+        safe_image_path,
+    )?;
+    validate_resource_path(
+        format,
+        &assets,
+        parsed.eq_presets.as_deref(),
+        safe_presets_path,
+    )?;
 
     // Length-framed fields establish unambiguous boundaries. Include both
     // normalized contents and the exact distribution bytes, even metadata.
@@ -329,18 +460,44 @@ fn build_package(
         PackageFormat::Zip => 2,
     }]);
     hash_field(&mut hash, package);
-    let mut content_sha256 = String::with_capacity(64);
-    for byte in hash.finalize() {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        content_sha256.push(char::from(HEX[usize::from(byte >> 4)]));
-        content_sha256.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
     Ok(Package {
+        path: None,
         manifest: parsed,
         source: source.into(),
-        content_sha256,
+        content_sha256: lower_hex(&hash.finalize()),
         assets,
     })
+}
+
+pub fn raw_sha256(bytes: &[u8]) -> String {
+    lower_hex(&Sha256::digest(bytes))
+}
+
+fn lower_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut result = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        result.push(char::from(HEX[usize::from(byte >> 4)]));
+        result.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    result
+}
+
+fn validate_resource_path(
+    format: PackageFormat,
+    assets: &BTreeMap<String, Vec<u8>>,
+    path: Option<&str>,
+    valid: fn(&str) -> bool,
+) -> Result<(), LoadError> {
+    if let Some(path) = path {
+        if format != PackageFormat::Zip || !valid(path) {
+            return Err(LoadError::InvalidResourcePath);
+        }
+        if !assets.contains_key(path) {
+            return Err(LoadError::MissingResource);
+        }
+    }
+    Ok(())
 }
 
 fn hash_field(hash: &mut Sha256, bytes: &[u8]) {
@@ -486,7 +643,10 @@ fn zip_entries(
         // Some archives report a different creating system yet still supply
         // Unix mode bits. Apply the same check before the reader normalizes them.
         let attributes = le32(bytes, cursor + 38);
-        if !regular_entry_mode(name, (attributes >> 16) & 0o170000) || attributes & 0x0400 != 0 {
+        if !regular_entry_mode(name, (attributes >> 16) & 0o170000)
+            || attributes & 0x0400 != 0
+            || attributes & 0x10 != 0 && !name.ends_with('/')
+        {
             return Err(LoadError::UnsafeEntry);
         }
         if !seen.insert(name) {
@@ -561,24 +721,45 @@ fn validate_zip_extra_fields(mut fields: &[u8]) -> Result<(), LoadError> {
 }
 
 fn safe_entry_name(name: &str) -> bool {
-    match name {
-        "manifest.toml" | "plugin.luau" | "assets/" | "presets/" | "assets/device.webp"
-        | "assets/device.png" => true,
-        _ => name
-            .strip_prefix("presets/")
-            .and_then(|name| name.strip_suffix(".json"))
-            .is_some_and(safe_preset_stem),
-    }
+    matches!(
+        name,
+        "manifest.toml" | "plugin.luau" | "assets/" | "presets/"
+    ) || safe_image_path(name)
+        || safe_presets_path(name)
+        || name
+            .strip_prefix("assets/")
+            .or_else(|| name.strip_prefix("presets/"))
+            .and_then(|path| path.strip_suffix('/'))
+            .is_some_and(safe_resource_stem)
 }
 
-fn safe_preset_stem(stem: &str) -> bool {
+fn safe_image_path(name: &str) -> bool {
+    safe_resource_path(name, "assets/", &["png", "webp"])
+}
+
+fn safe_presets_path(name: &str) -> bool {
+    safe_resource_path(name, "presets/", &["json"])
+}
+
+fn safe_resource_path(name: &str, directory: &str, extensions: &[&str]) -> bool {
+    name.strip_prefix(directory)
+        .and_then(|path| path.rsplit_once('.'))
+        .is_some_and(|(stem, extension)| {
+            extensions.contains(&extension) && safe_resource_stem(stem)
+        })
+}
+
+fn safe_resource_stem(stem: &str) -> bool {
+    stem.len() <= 192 && stem.split('/').all(safe_component)
+}
+
+fn safe_component(stem: &str) -> bool {
     let first = stem
         .split('.')
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase();
     !stem.is_empty()
-        && stem.len() <= 192
         && stem == stem.trim()
         && !stem.starts_with('.')
         && !stem.ends_with('.')

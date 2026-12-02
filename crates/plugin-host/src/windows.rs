@@ -5,6 +5,7 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::CommandExt,
     },
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     ptr,
     time::{Duration, Instant},
@@ -80,13 +81,16 @@ pub(super) fn run(
     operation: Operation,
     request: &[u8],
     timeout: Duration,
+    executable: Option<&Path>,
 ) -> Result<Vec<u8>, HostError> {
     if timeout.is_zero() {
         return Err(HostError::TimedOut);
     }
     let start = Instant::now();
     let job = single_worker_job()?;
-    let mut child = Command::new(std::env::current_exe()?)
+    let executable =
+        executable.map_or_else(std::env::current_exe, |path| Ok(PathBuf::from(path)))?;
+    let mut child = Command::new(executable)
         .arg(WORKER_ARG)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::piped())

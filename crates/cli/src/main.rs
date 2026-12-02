@@ -128,7 +128,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    if let Some(status) = rigpanel_platform::worker_entry_with_offline(plugin::worker) {
+    if let Some(status) = rigpanel_platform::worker_entry() {
         return status;
     }
     match run(&std::env::args_os().skip(1).collect::<Vec<_>>()) {

@@ -821,6 +821,7 @@ fn an_invalidated_binding_is_unusable_in_all_its_clones() {
     let binding = SessionBinding {
         plugin_id: PUREAURAL_ID.to_owned(),
         content_sha256: None,
+        grant_revision: None,
         target: [1; 8],
         contexts: Vec::new(),
         active: Arc::new(AtomicBool::new(true)),
@@ -1054,6 +1055,70 @@ fn stale_external_grant_rejects_an_unloadable_package_by_id() {
         control_entry(&root, &changed, EXTERNAL_ID, None),
         Err(CapabilityError::PermissionDenied)
     ));
+}
+
+#[test]
+fn a_reimport_and_reauthorization_never_revive_an_old_binding() {
+    use crate::{
+        plugin_management::Manager,
+        tests::{EXTERNAL_ID, EXTERNAL_SOURCE},
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("grants");
+    let plugins = plugin_dir(&root);
+    let manager = Manager::new(root.clone());
+    let picked = temp.path().join("old.rgp.luau");
+    fs::write(&picked, EXTERNAL_SOURCE).unwrap();
+    let import = manager.preview_import(&picked).unwrap();
+    manager.commit_import(&import).unwrap();
+    let registry = Registry::scan(&plugins);
+    let entry = registry.find(EXTERNAL_ID).unwrap();
+    let original_hash = entry.fingerprint().unwrap();
+    set_device_control_permission(&root, entry, true, || Ok(())).unwrap();
+    let target = host::ExternalTarget::new(EXTERNAL_ID, original_hash).unwrap();
+    let trace = Rc::new(RefCell::new(ReadTrace::default()));
+    let observed = controls_in(&root, entry, |text| {
+        worker_external_with(&root, &plugins, target, text, |_, _, _| {
+            Ok(Box::new(ReadDevice {
+                session: 1,
+                trace: Rc::clone(&trace),
+                scenario: ReadScenario::default(),
+                observed_firmware: None,
+            }))
+        })
+    })
+    .unwrap();
+
+    let edited = temp.path().join("new.rgp.luau");
+    fs::write(&edited, format!("{EXTERNAL_SOURCE}\n-- edit\n")).unwrap();
+    manager
+        .commit_import(&manager.preview_import(&edited).unwrap())
+        .unwrap();
+    manager
+        .commit_import(&manager.preview_import(&picked).unwrap())
+        .unwrap();
+    let registry = Registry::scan(&plugins);
+    let entry = registry.find(EXTERNAL_ID).unwrap();
+    assert_eq!(entry.fingerprint(), Some(original_hash));
+    assert!(!is_installed(&root, entry).unwrap());
+    set_device_control_permission(&root, entry, true, || Ok(())).unwrap();
+    let before = trace.borrow().reads.len();
+    assert_eq!(
+        apply_setting_in(
+            &root,
+            &plugins,
+            &observed.binding,
+            Setting::DeviceVolume(100),
+            Setting::DeviceVolume(50),
+        ),
+        Err(CapabilityError::PermissionDenied)
+    );
+    assert_eq!(
+        observed.binding.check_active(),
+        Err(CapabilityError::TargetInvalid)
+    );
+    assert_eq!(trace.borrow().reads.len(), before);
 }
 
 #[test]

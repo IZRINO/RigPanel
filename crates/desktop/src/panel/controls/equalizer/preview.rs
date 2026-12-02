@@ -154,9 +154,9 @@ impl SettingsPanel {
             .controls
             .as_ref()
             .and_then(|controls| controls.eq_sample_rate_hz)
-            .or(self.eq_sample_rate_hz)
-            .filter(|rate| *rate > 40_000);
+            .or(self.eq_sample_rate_hz);
         let rate = sample_rate.unwrap_or(48_000);
+        let anchor = anchor.filter(|(frequency, _)| *frequency <= preview_max_frequency(rate));
         let muted = Palette::new(cx).muted;
         div()
             .flex()
@@ -253,10 +253,12 @@ impl CurveSamples {
         };
         let nodes = curve.bands.map(|band| sample(f64::from(band.frequency_hz)));
         let mut line = Vec::with_capacity(usize::from(INTERVALS) + nodes.len() + 2);
+        let limit = preview_max_frequency(rate);
         line.extend(
-            (0..=INTERVALS)
-                .map(|i| sample(20. * 1000_f64.powf(f64::from(i) / f64::from(INTERVALS)))),
+            (0..INTERVALS)
+                .map(|i| sample(20. * (limit / 20.).powf(f64::from(i) / f64::from(INTERVALS)))),
         );
+        line.push(sample(limit));
         // The polyline passes through the exact band frequencies and anchor.
         line.extend(nodes);
         if let Some((frequency, reference_db)) = anchor {
@@ -266,6 +268,10 @@ impl CurveSamples {
         line.dedup();
         Self { line, nodes }
     }
+}
+
+fn preview_max_frequency(rate: u32) -> f64 {
+    (f64::from(rate) / 2.).min(20_000.)
 }
 
 struct Plot {
@@ -640,6 +646,16 @@ fn log_position(frequency: f64) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::{Plot, centered_marker, hit_band, log_position, plot_position};
+
+    #[test]
+    fn a_low_sample_rate_preview_ends_at_its_nyquist_frequency() {
+        let curve = super::super::flat_curve();
+        let mut curve = curve;
+        curve.bands[9].frequency_hz = 10_000;
+        let plot = Plot::sample(Some(&curve), None, 22_050, None);
+        let draft = plot.draft.unwrap();
+        assert_eq!(draft.line.last().unwrap().0, log_position(11_025.));
+    }
     use gpui_kit::{Bounds, point, px, size};
     use rigpanel_platform::{EqBand, EqCurve};
 

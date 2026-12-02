@@ -36,6 +36,8 @@ pub(super) fn model(
         category,
         power_source,
         image_asset: None,
+        package_image_declared: false,
+        package_presets_declared: false,
         connected_count,
         connection_epoch: (connected_count != 0).then(|| ConnectionEpoch::fixture(1)),
         plugin_id: id.into(),
@@ -155,7 +157,26 @@ impl Panel {
 
     pub(super) fn smoke_command(&mut self, command: Command, cx: &mut Context<Self>) {
         match command {
-            Command::Refresh => {}
+            Command::Refresh => {
+                let work = cx
+                    .background_executor()
+                    .spawn(async { rigpanel_platform::offline_fixture_dashboard() });
+                cx.spawn(async move |view, cx| {
+                    if let Ok(dashboard) = work.await {
+                        let _ = view.update(cx, |view, cx| {
+                            if let Some(current) = &mut view.dashboard {
+                                current
+                                    .devices
+                                    .retain(|row| row.plugin_id.starts_with("fixture."));
+                                current.devices.extend(dashboard.devices);
+                            }
+                            view.load_device_images(cx);
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
             Command::SetInstalled {
                 id,
                 installed,

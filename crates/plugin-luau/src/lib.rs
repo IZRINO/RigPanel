@@ -2,6 +2,7 @@
 
 pub mod adapter;
 pub mod loader;
+mod resources;
 mod runtime;
 pub mod transport;
 

@@ -28,6 +28,7 @@ pub enum PresetGroup {
     Music,
     Game,
     Custom,
+    Plugin,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

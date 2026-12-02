@@ -10,12 +10,17 @@ use std::{
 mod controls;
 mod external;
 mod inspect_wire;
+mod package_resources;
+pub mod plugin_management;
 mod presets;
 mod registry;
 pub use controls::{
     ApplyResult, ControlPermissions, Controls, SessionBinding, apply_setting,
     check_eq_band_encoding, controls, controls_version, read_device_battery,
     set_control_permission, set_control_permission_version,
+};
+pub use package_resources::{
+    PluginDeviceImage, PluginImageFormat, load_plugin_device_images, load_plugin_presets,
 };
 pub use presets::{
     EqPreset, PresetGroup, delete_user_preset, load_presets, refresh_official_presets,
@@ -59,6 +64,8 @@ pub struct ModelRow {
     pub category: DeviceCategory,
     pub power_source: PowerSource,
     pub image_asset: Option<&'static str>,
+    pub package_image_declared: bool,
+    pub package_presets_declared: bool,
     pub connected_count: usize,
     /// Evidence for keeping cached information across scans in this session.
     pub connection_epoch: Option<ConnectionEpoch>,
@@ -78,6 +85,13 @@ pub struct ModelRow {
     pub onboard_available: bool,
     pub control_permissions: ControlPermissions,
     pub eq_sample_rate_hz: Option<u32>,
+}
+
+impl ModelRow {
+    /// Settings include local EQ previews offered by the package.
+    pub fn settings_available(&self) -> bool {
+        self.controls_available || self.package_presets_declared
+    }
 }
 
 /// Equality-only evidence for one complete set of present physical USB nodes.
@@ -338,6 +352,7 @@ fn persist_small_grant(root: &Path, path: PathBuf, contents: &[u8]) -> Result<()
     fs::create_dir_all(root).map_err(|_| PlatformError::CreateGrantDir)?;
     let mut file = tempfile::NamedTempFile::new_in(root).map_err(|_| PlatformError::SaveGrant)?;
     file.write_all(contents)
+        .and_then(|()| file.as_file().sync_all())
         .map_err(|_| PlatformError::SaveGrant)?;
     file.persist(path).map_err(|_| PlatformError::SaveGrant)?;
     Ok(())
@@ -427,7 +442,10 @@ impl<B: Backend> Platform<B> {
     }
 
     fn refresh(&self) -> Result<Dashboard, PlatformError> {
-        let connected = self.connected_models()?;
+        self.dashboard(self.connected_models()?)
+    }
+
+    fn dashboard(&self, connected: Discovery) -> Result<Dashboard, PlatformError> {
         let registry = Registry::scan(&self.plugins);
         let mut devices = Vec::new();
         let mut bundled = connected.models.into_iter();
@@ -470,6 +488,8 @@ impl<B: Backend> Platform<B> {
                 category: m.category(),
                 power_source: m.power_source(),
                 image_asset,
+                package_image_declared: matches!(entry, Entry::External(package) if package.manifest().device_image.is_some()),
+                package_presets_declared: matches!(entry, Entry::External(package) if package.manifest().eq_presets.is_some()),
                 connected_count: count,
                 connection_epoch: epoch.map(ConnectionEpoch),
                 plugin_id: m.plugin_id().into(),
@@ -520,6 +540,8 @@ impl<B: Backend> Platform<B> {
             );
         };
         entry.expected(expected)?;
+        let _lock = controls::lock(&self.grants, entry, false)?;
+        external::recheck(&self.grants, package)?;
         if !external::installed(&self.grants, package) {
             return Err(CapabilityError::PermissionDenied);
         }
@@ -560,30 +582,34 @@ impl<B: Backend> Platform<B> {
             return Err(CapabilityError::PermissionDenied);
         }
         controls::set_device_control_permission(&self.grants, entry, allow, || {
-            let models = self.connected_models().map_err(|error| match error {
-                PlatformError::Worker(error) => error,
-                _ => CapabilityError::EnumerationFailed,
-            })?;
-            let count = match entry {
-                Entry::Bundled((slot, _)) => CATALOG
-                    .iter()
-                    .position(|(key, _)| key == slot)
-                    .map_or(0, |index| models.models[index].count),
-                Entry::External(_) => {
-                    let usb = entry.manifest().usb();
-                    models
-                        .external
-                        .iter()
-                        .find(|(vid, pid, _)| (*vid, *pid) == (usb.vid, usb.pid))
-                        .map_or(0, |(_, _, model)| model.count)
-                }
-            };
-            match count {
-                0 => Err(CapabilityError::TargetInvalid),
-                1 => Ok(()),
-                _ => Err(CapabilityError::TargetAmbiguous),
-            }
+            self.ensure_unique_target(entry)
         })
+    }
+
+    fn ensure_unique_target(&self, entry: Entry<'_>) -> Result<(), CapabilityError> {
+        let models = self.connected_models().map_err(|error| match error {
+            PlatformError::Worker(error) => error,
+            _ => CapabilityError::EnumerationFailed,
+        })?;
+        let count = match entry {
+            Entry::Bundled((slot, _)) => CATALOG
+                .iter()
+                .position(|(key, _)| key == slot)
+                .map_or(0, |index| models.models[index].count),
+            Entry::External(_) => {
+                let usb = entry.manifest().usb();
+                models
+                    .external
+                    .iter()
+                    .find(|(vid, pid, _)| (*vid, *pid) == (usb.vid, usb.pid))
+                    .map_or(0, |(_, _, model)| model.count)
+            }
+        };
+        match count {
+            0 => Err(CapabilityError::TargetInvalid),
+            1 => Ok(()),
+            _ => Err(CapabilityError::TargetAmbiguous),
+        }
     }
 
     fn set_installed_version(
@@ -625,6 +651,7 @@ impl<B: Backend> Platform<B> {
                 .map_err(PlatformError::Worker)?;
             let _worker = controls::lock_external_grants(&self.grants, id, true)
                 .map_err(PlatformError::Worker)?;
+            external::recheck(&self.grants, package).map_err(PlatformError::Worker)?;
             if !external::installed(&self.grants, package)
                 && !self
                     .connected_models()?
@@ -670,6 +697,23 @@ impl<B: Backend> Platform<B> {
 /// Blocking operations: run on a background executor, not the GPUI thread.
 pub fn refresh() -> Result<Dashboard, PlatformError> {
     Platform::new(grant_root()?, Windows).refresh()
+}
+
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub fn offline_fixture_dashboard() -> Result<Dashboard, PlatformError> {
+    let models = CATALOG
+        .iter()
+        .map(|_| ConnectedModel {
+            count: 0,
+            epoch: None,
+        })
+        .collect();
+    Platform::new(grant_root()?, Windows).dashboard(Discovery {
+        version: DISCOVERY_VERSION,
+        models,
+        external: Vec::new(),
+    })
 }
 
 pub fn inspect(plugin_id: &str) -> Result<Inspection, CapabilityError> {
@@ -723,18 +767,6 @@ pub fn set_device_control_permission(
 
 /// Embed first in each executable's `main`. No UI or logging before dispatch.
 pub fn worker_entry() -> Option<ExitCode> {
-    worker_entry_inner(None::<fn(&[u8]) -> Result<String, HostError>>)
-}
-
-pub fn worker_entry_with_offline(
-    offline: impl FnOnce(&[u8]) -> Result<String, HostError>,
-) -> Option<ExitCode> {
-    worker_entry_inner(Some(offline))
-}
-
-fn worker_entry_inner(
-    offline: Option<impl FnOnce(&[u8]) -> Result<String, HostError>>,
-) -> Option<ExitCode> {
     host::worker_entry_with_routes(
         || {
             let mut ids: Vec<_> = CATALOG
@@ -784,7 +816,7 @@ fn worker_entry_inner(
             controls::worker_external(&root, &plugin_dir(&root), target, body)
                 .map_err(|_| String::new())
         },
-        offline,
+        Some(plugin_management::offline::worker),
     )
 }
 

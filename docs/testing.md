@@ -39,7 +39,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.
 
 应用设置流程检查键盘导航、开关和单选项的即时保存、关于信息及完整声明翻页。脚本用隔离的 `HKCU\Software\RigPanel\NativeSmoke\<id>` 核对自启动命令的启用、参数更新和撤销，再检查关闭到托盘、重复与静默启动、托盘打开和退出。合成设备操作只存在于测试进程内，测试进程使用独立的 `LOCALAPPDATA`。真实登录自启和电量实物读取需要独立验收。
 
-通过时脚本会输出 `Native smoke passed` 和截图目录。默认目录为系统临时文件夹下的新 `rigpanel-ui-*`，也可用 `-OutputDir` 指定。查看 `home-*.png`、`app-settings-*.png`、`settings-*.png` 和 `equalizer-*.png`，检查文字裁切、对齐和纵轴留白。PureAural 实物读写、断电恢复、播放和采集各有独立验收步骤。
+插件管理流程核对外部、异常和随附三类条目，取消和确认导入及同 ID 替换，并实际运行示例的 RGP0 校验和夹具测试。烟测以隔离路径代替原生选取操作，后续预览、确认和发布使用正式逻辑。合成包验证透明 PNG、WebP 的实际渲染像素、损坏图回退线稿，以及标为「插件附带」的曲线预览和应用按钮的权限门槛。`Esc` 返回「我的设备」。
+
+通过时脚本会输出 `Native smoke passed` 和截图目录。默认目录为系统临时文件夹下的新 `rigpanel-ui-*`，也可用 `-OutputDir` 指定。查看 `home-*.png`、`app-settings-*.png`、`settings-*.png`、`equalizer-*.png` 和 `plugins-*.png`，检查文字裁切、对齐、纵轴留白及图片回退。PureAural 实物读写、断电恢复、播放和采集各有独立验收步骤。
 
 ## Windows 安装器与第三方许可
 

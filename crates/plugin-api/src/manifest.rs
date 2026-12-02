@@ -91,6 +91,7 @@ impl HidCollectionSpec {
 pub struct ExternalManifest {
     pub schema_version: u16,
     pub grant_version: u16,
+    pub version: Option<String>,
     pub plugin_id: String,
     pub device: String,
     pub short_name: String,
@@ -100,6 +101,8 @@ pub struct ExternalManifest {
     pub matches: ExternalMatch,
     pub hid: HidCollectionSpec,
     pub eq_sample_rate_hz: Option<u32>,
+    pub device_image: Option<String>,
+    pub eq_presets: Option<String>,
     pub capabilities: Vec<ExternalCapability>,
 }
 
@@ -111,7 +114,15 @@ impl ExternalManifest {
     /// Validate all declarations even if a given capability will not be used
     /// during this call. Capabilities must retain their canonical meaning.
     pub fn validate(&self) -> Result<(), CapabilityError> {
-        if self.schema_version != 1
+        let supported_schema = match self.schema_version {
+            1 => self.version.is_none() && self.device_image.is_none() && self.eq_presets.is_none(),
+            2 => self
+                .version
+                .as_deref()
+                .is_some_and(|version| version == version.trim() && valid_label(version)),
+            _ => false,
+        };
+        if !supported_schema
             || self.grant_version == 0
             || !valid_plugin_id(&self.plugin_id)
             || !valid_label(&self.device)
