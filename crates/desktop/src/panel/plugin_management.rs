@@ -1,4 +1,7 @@
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use gpui_kit::{component::input::InputState, *};
 use rigpanel_platform::plugin_management::{
@@ -10,8 +13,6 @@ use rigpanel_presentation as text;
 
 mod native;
 mod view;
-
-use native::Selection;
 
 actions!(rigpanel, [BackFromPlugins, RefreshPlugins]);
 
@@ -138,6 +139,50 @@ impl Outcome {
     }
 }
 
+enum Selection {
+    Package,
+    Fixture,
+}
+
+impl Selection {
+    fn prompt(self, cx: &App) -> Task<Result<Option<PathBuf>, String>> {
+        #[cfg(test)]
+        if std::env::var_os("RIGPANEL_NATIVE_SMOKE").as_deref() == Some(std::ffi::OsStr::new("1"))
+            && let Some(file) = std::env::var_os(match self {
+                Self::Package => "RIGPANEL_SMOKE_IMPORT_PATH_FILE",
+                Self::Fixture => "RIGPANEL_SMOKE_FIXTURE_PATH_FILE",
+            })
+        {
+            return cx.background_executor().spawn(async move {
+                let path = std::fs::read_to_string(file).map_err(|err| err.to_string())?;
+                let path = path
+                    .trim_start_matches('\u{feff}')
+                    .trim_end_matches(['\r', '\n']);
+                Ok((!path.is_empty()).then(|| PathBuf::from(path)))
+            });
+        }
+
+        let prompt = match self {
+            Self::Package => "选择插件文件",
+            Self::Fixture => "选择 JSON 夹具",
+        };
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.foreground_executor().spawn(async move {
+            let result = paths
+                .await
+                .map_err(|_| "未收到文件选择结果。请重试。".to_owned())?;
+            result
+                .map(|paths| paths.and_then(|paths| paths.into_iter().next()))
+                .map_err(|err| format!("无法选择文件。{err}"))
+        })
+    }
+}
+
 impl PluginManagement {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
@@ -188,12 +233,58 @@ impl PluginManagement {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.start_task(
+            pending,
+            failure,
+            |cx| cx.background_executor().spawn(async move { work() }),
+            window,
+            cx,
+        );
+    }
+
+    fn start_with_selection(
+        &mut self,
+        pending: &'static str,
+        failure: &'static str,
+        selection: Selection,
+        work: impl FnOnce(PathBuf) -> Result<Outcome, String> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_task(
+            pending,
+            failure,
+            |cx| {
+                let path = selection.prompt(cx);
+                let executor = cx.background_executor().clone();
+                async move {
+                    let Some(path) = path.await? else {
+                        return Ok(Outcome::Cancelled);
+                    };
+                    executor.spawn(async move { work(path) }).await
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn start_task<F>(
+        &mut self,
+        pending: &'static str,
+        failure: &'static str,
+        work: impl FnOnce(&App) -> F,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) where
+        F: Future<Output = Result<Outcome, String>> + 'static,
+    {
         if self.busy.is_some() {
             return;
         }
         self.busy = Some(pending);
         self.feedback = None;
-        let work = cx.background_executor().spawn(async move { work() });
+        let work = work(cx);
         cx.spawn_in(window, async move |page, cx| {
             let result = work.await;
             let _ = page.update_in(cx, |view, window, cx| {
@@ -242,14 +333,11 @@ impl PluginManagement {
     }
 
     fn choose_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let owner = native::owner(window);
-        self.start(
+        self.start_with_selection(
             "正在选择并检查插件…",
             "未能预览插件",
-            move || {
-                let Some(path) = native::choose(owner, Selection::Package)? else {
-                    return Ok(Outcome::Cancelled);
-                };
+            Selection::Package,
+            |path| {
                 plugins::preview_import(&path)
                     .map(Outcome::Preview)
                     .map_err(message)
@@ -326,13 +414,12 @@ impl PluginManagement {
     }
 
     fn open_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let owner = native::owner(window);
         self.start(
             "正在打开插件目录…",
             "未能打开插件目录",
-            move || {
+            || {
                 let dir = plugins::plugin_directory().map_err(message)?;
-                native::open(&dir, owner)?;
+                native::open(&dir)?;
                 Ok(Outcome::Cancelled)
             },
             window,
@@ -352,7 +439,6 @@ impl PluginManagement {
                 return;
             }
         };
-        let owner = native::owner(window);
         self.start(
             "正在生成模板…",
             "未能生成模板",
@@ -361,7 +447,7 @@ impl PluginManagement {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 let detail =
                     format!("已生成 {name} 及 rigpanel.d.luau。填好模板中的设备信息后，刷新列表。");
-                let feedback = match native::open(&path, owner) {
+                let feedback = match native::open(&path) {
                     Ok(()) => Feedback::success("插件模板已创建", detail),
                     Err(err) => Feedback::success("插件模板已创建", format!("{detail}\n{err}")),
                 };
@@ -396,14 +482,11 @@ impl PluginManagement {
     }
 
     fn test(&mut self, plugin: ManagedPlugin, window: &mut Window, cx: &mut Context<Self>) {
-        let owner = native::owner(window);
-        self.start(
+        self.start_with_selection(
             "正在选择夹具并运行离线测试…",
             "未能运行离线测试",
-            move || {
-                let Some(path) = native::choose(owner, Selection::Fixture)? else {
-                    return Ok(Outcome::Cancelled);
-                };
+            Selection::Fixture,
+            move |path| {
                 let test = test_worker(&plugin, &path).map_err(offline_message)?;
                 let total = test.cases.len();
                 let failures: Vec<_> = test
