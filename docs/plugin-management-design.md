@@ -4,7 +4,7 @@
 
 1. **已交付。** 应用设置、系统托盘、关于页与第三方开源合规已合入 `main` 并通过 Windows 门禁。真实登录自启、交互卸载和电量实物读取各有独立验收。[Issue #7](https://github.com/IZRINO/RigPanel/issues/7) · [测试指南](testing.md)
 2. **已实现。** 桌面插件管理及包内资源使用 PureAural 示例和合成 `.rgp` 验收。通过测试指南可复现离线校验、替换、图片呈现与预设预览。[测试指南](testing.md#windows-桌面合成烟测)
-3. **待实施。** 社区直通与插件专属设置。实现限域传输、直通风险确认和通用控件，先在 PureAural `0.5` 上试点外部完整 PEQ 和专属设置，再用此前未内置支持的新实物验收免编译接入。[ADR 0006](adr/0006-scoped-direct-hid-for-luau-plugins.md) · [ADR 0005](adr/0005-plugin-specific-device-settings.md)
+3. **设计已确认，待实施。** 3A 为社区直通与 PureAural `0.5` 外部完整 PEQ，随后用此前未内置支持的新实物验收免编译接入。3B 为插件专属设置，PureAural 试点项为只读 PEQ 预设编号。[里程碑 3 规格与验收矩阵](milestone3-direct-hid-and-custom-settings.md#验收矩阵) · [ADR 0006](adr/0006-scoped-direct-hid-for-luau-plugins.md) · [ADR 0005](adr/0005-plugin-specific-device-settings.md)
 
 ## 插件调试路线图
 
@@ -36,6 +36,8 @@
 
 ## 双层信任与社区直通授权
 
+分路、授权记录、交互与传输限额见 [3A 实施规格](milestone3-direct-hid-and-custom-settings.md#3a-社区直通)。
+
 - **内置 / 已核验协议（Verified）**沿用随附插件和外部插件的既有授权。外部路径先唯一匹配内置 `ExternalHidPolicy`，再按能力和操作检查查询、写入和回复。PureAural 的现有外部策略覆盖固件、设备音量和输出增益。整条外部 PEQ 属于该集合上尚无策略覆盖的操作。
 - **社区 / 本地直通（Direct HID）**使用 `ScopedDirectHidTransport` 访问清单指定且当次唯一绑定的真实控制集合。Luau 编码请求和写入、解码回复。没有内置策略覆盖的操作可以申请直通。已核验路径的核验失败或策略含混时拒绝操作，禁止自动降级到直通。
 
@@ -61,5 +63,7 @@
 随后用同一份构建和此前未内置支持的实物验收免编译接入。先确认精确 SKU、连接拓扑、固件和设备操作证据，再验证由插件包完成匹配、读取、受控写入及恢复。ATK 鼠标和华硕磁轴键盘仍待型号级证据。[外设准入门槛](feature-roadmap.md#phase-2复用核心流程接入输入外设)
 
 ## 插件专属设置
+
+清单 v3、核心接口和控件契约见 [3B 实施规格](milestone3-direct-hid-and-custom-settings.md#3b-插件专属设置)。
 
 设备设置页的通用控件由主软件提供。插件声明本插件范围内的设置 ID、标签、分组和值描述。首版使用开关、整数及档位三类单值。内核按 `ValueSpec` 核验值，实机读写遵循对应的已核验协议策略或用户显式确认的社区直通授权。首批控件与至少一项有实机证据的专属设置一起验收。跨设备配置、应用联动和托盘电量使用标准能力，电量呈现沿用 Issue #7 的真实且有效的读数条件。
