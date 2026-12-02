@@ -408,9 +408,12 @@ impl Panel {
                         ),
                     )
                     .child(
-                        Label::new("© RigPanel 项目贡献者 · 主项目许可证待确认")
-                            .text_color(p.muted)
-                            .text_size(CAPTION),
+                        Label::new(concat!(
+                            "© RigPanel 项目贡献者 · 开源许可 ",
+                            env!("CARGO_PKG_LICENSE")
+                        ))
+                        .text_color(p.muted)
+                        .text_size(CAPTION),
                     )
                     .child(
                         div().border_t_1().border_color(p.border).pt_3().child(

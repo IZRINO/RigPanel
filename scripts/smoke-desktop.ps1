@@ -588,7 +588,7 @@ try {
     if (!$link.Current.IsKeyboardFocusable -or !$linkAction) {
         throw 'The About repository link did not expose activation and keyboard focus'
     }
-    [void](Scroll-ToSettingsNode '© RigPanel 项目贡献者 · 主项目许可证待确认' $text)
+    [void](Scroll-ToSettingsNode '© RigPanel 项目贡献者 · 开源许可 MPL-2.0' $text)
     Save-Shot 'app-settings-about'
     Invoke-NodeKey (Scroll-ToSettingsNode '第三方许可' $button) 0x0d
     [void](Scroll-ToSettingsNode '主要依赖')
@@ -613,7 +613,7 @@ try {
     [RigPanelWindow]::Key($handle, 0x1b)
     [void](Wait-Node '我的设备')
     Wait-NodeGone '应用设置'
-    Write-Output 'About verified the repository link, version, read-only notices, scrolling, and Escape navigation.'
+    Write-Output 'About verified the repository link, version, project license, read-only notices, scrolling, and Escape navigation.'
 
     $consentText = @(
         '确认启用外部插件'

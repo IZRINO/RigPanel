@@ -50,3 +50,7 @@ CLI 的 `install` 授予固定检查权限，`grant-read` 单独授予设置读�
 | [术语表](GLOSSARY.md) / [决策记录](docs/adr) / [Issues](https://github.com/IZRINO/RigPanel/issues) | 同一份项目范围与待办 |
 
 本项目独立开发，未获相关厂商背书；仓库不包含厂商软件、专有音效、预设数据包或签名驱动。
+
+### 开源许可
+
+RigPanel 源代码采用 Mozilla Public License 2.0（MPL-2.0）。[项目许可证](LICENSE) · [第三方许可声明](THIRD_PARTY_NOTICES.md)
