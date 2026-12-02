@@ -24,12 +24,12 @@ use windows_sys::Win32::{
             DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, FLASHW_ALL, FLASHWINFO,
             FlashWindowEx, GWLP_USERDATA, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, HICON,
             ICONINFO, IMAGE_ICON, IsIconic, IsWindowVisible, LR_DEFAULTCOLOR, LoadImageW,
-            MF_STRING, PostMessageW, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
-            SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNA, SetForegroundWindow,
-            SetWindowLongPtrW, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-            TrackPopupMenu, UnregisterClassW, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_LBUTTONDBLCLK,
-            WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW,
-            WS_POPUP,
+            MB_ICONWARNING, MB_OK, MF_STRING, MessageBoxW, PostMessageW, RegisterClassW,
+            RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOW,
+            SW_SHOWNA, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TPM_NONOTIFY,
+            TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, UnregisterClassW, WM_APP, WM_CLOSE,
+            WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_NULL,
+            WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
         },
     },
 };
@@ -40,8 +40,8 @@ use crate::{
 };
 
 use super::{
-    hides_on_close,
-    instance::{PrimaryInstance, SHOW_WINDOW, wide},
+    acknowledge_wake, hide_if_tray_reachable, hides_on_close,
+    instance::{PrimaryInstance, REQUEST_WAKE, SHOW_WINDOW, wide},
     starts_hidden,
 };
 
@@ -124,8 +124,7 @@ impl Lifecycle {
 
     pub(crate) fn set_settings_saving(&self, saving: bool) {
         let state = &self.0.state;
-        state.settings_saving.set(saving);
-        if !saving && state.pending_close.replace(false) {
+        if state.settings_saving.replace(saving) && !saving && state.pending_close.get() {
             state.request_close();
         }
     }
@@ -292,7 +291,7 @@ impl State {
         }
     }
 
-    fn update_tray(&self) {
+    fn update_tray(&self) -> bool {
         // Keep the generated icon alive until the Shell has copied it.
         if self.tray_available.get()
             && let Some((data, _icon)) = self.presentation()
@@ -302,6 +301,7 @@ impl State {
             self.register_tray();
             self.recover_hidden_window();
         }
+        self.tray_available.get()
     }
 
     fn recover_hidden_window(&self) {
@@ -321,6 +321,7 @@ impl State {
             self.pending_close.set(true);
             return false;
         }
+        self.pending_close.set(false);
         if !self.exiting.get()
             && hides_on_close(
                 self.settings.get().close_action == CloseAction::MinimizeToTray,
@@ -330,8 +331,19 @@ impl State {
         {
             return false;
         }
+        self.exiting.set(true);
         self.main_window.set(null_mut());
         true
+    }
+
+    fn accept_wake(&self) -> bool {
+        // Only acknowledge from a live window. Defer changing visibility to the usual
+        // posted message to avoid reentering GPUI during a synchronous cross-process call.
+        acknowledge_wake(
+            self.exiting.get() || self.pending_close.get(),
+            !self.main_window.get().is_null(),
+            || unsafe { PostMessageW(self.hwnd.get(), SHOW_WINDOW, 0, 0) != 0 },
+        )
     }
 
     fn open(&self, activate: bool) {
@@ -368,12 +380,29 @@ impl State {
 
     fn hide(&self) {
         let window = self.main_window.get();
-        if !window.is_null() && !self.exiting.get() {
-            if self.tray_available.get() {
-                unsafe { ShowWindow(window, SW_HIDE) };
-            } else {
-                // Explorer may have disappeared while the close request was queued.
-                self.request_close();
+        if window.is_null() || self.exiting.get() {
+            return;
+        }
+        let still_open = || self.main_window.get() == window && !self.exiting.get();
+        // Verify the icon is still registered immediately before removing the taskbar window.
+        // Updating the existing presentation also attempts to re-register after Explorer loss.
+        let hidden = hide_if_tray_reachable(
+            || self.update_tray(),
+            || {
+                if still_open() {
+                    unsafe { ShowWindow(window, SW_HIDE) };
+                }
+            },
+        );
+        if !hidden && still_open() {
+            self.recover_hidden_window();
+            unsafe {
+                MessageBoxW(
+                    window,
+                    wide("Windows 无法显示 RigPanel 托盘图标，窗口已保留。").as_ptr(),
+                    wide("系统托盘不可用").as_ptr(),
+                    MB_OK | MB_ICONWARNING,
+                );
             }
         }
     }
@@ -455,6 +484,7 @@ unsafe extern "system" fn window_proc(
             state.exit();
             return 0;
         }
+        (REQUEST_WAKE, Some(state)) => return state.accept_wake() as LRESULT,
         (SHOW_WINDOW, Some(state)) => {
             state.open(wparam == 0);
             return 0;
@@ -520,6 +550,18 @@ fn tooltip(battery: Option<&Readout>) -> [u16; 128] {
 
 struct Icon(HICON);
 
+fn battery_fill(percent: u8, charging: bool) -> u32 {
+    if charging {
+        0xff54_c78b
+    } else if percent <= 10 {
+        0xffe0_4f5f
+    } else if percent <= 20 {
+        0xffe5_9a24
+    } else {
+        0xff54_a6f6
+    }
+}
+
 impl Icon {
     fn application(module: HINSTANCE) -> Option<Self> {
         // The same executable resource is used by GPUI's Windows window class.
@@ -572,19 +614,18 @@ impl Icon {
         let pixels = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u32>(), 32 * 32) };
         pixels.fill(0);
         let fill_end = 6 + (usize::from(battery.percent) * 19).div_ceil(100);
-        let fill = if battery.charging {
-            0xff54_c78b
-        } else if battery.percent <= 20 {
-            0xffe0_4f5f
+        let fill = battery_fill(battery.percent, battery.charging);
+        let outline = if battery.percent == 0 {
+            fill
         } else {
-            0xff54_a6f6
+            0xffee_f1f5
         };
         let rect = |x: usize, y: usize, w: usize, h: usize| (x..x + w, y..y + h);
         for (color, (xs, ys)) in [
             (0xff18_1b20, rect(1, 6, 28, 20)),
             (0xff18_1b20, rect(28, 10, 4, 12)),
-            (0xffee_f1f5, rect(3, 8, 24, 16)),
-            (0xffee_f1f5, rect(27, 12, 3, 8)),
+            (outline, rect(3, 8, 24, 16)),
+            (outline, rect(27, 12, 3, 8)),
             (0xff18_1b20, rect(5, 10, 20, 12)),
             (fill, rect(6, 11, fill_end - 6, 10)),
         ] {
@@ -637,6 +678,16 @@ mod tests {
     fn tip_text(reading: Option<&Readout>) -> String {
         let tip = tooltip(reading);
         String::from_utf16(tip.split(|unit| *unit == 0).next().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn battery_colors_distinguish_warning_danger_and_charging() {
+        assert_eq!(battery_fill(0, false), 0xffe0_4f5f);
+        assert_eq!(battery_fill(10, false), 0xffe0_4f5f);
+        assert_eq!(battery_fill(11, false), 0xffe5_9a24);
+        assert_eq!(battery_fill(20, false), 0xffe5_9a24);
+        assert_eq!(battery_fill(21, false), 0xff54_a6f6);
+        assert_eq!(battery_fill(10, true), 0xff54_c78b);
     }
 
     #[test]

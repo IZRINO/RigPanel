@@ -15,11 +15,13 @@ use windows_sys::Win32::{
         CreateMutexW, GetCurrentProcess, OpenProcessToken, ReleaseMutex, WaitForSingleObject,
     },
     UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, PostMessageW, WM_APP,
+        AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, SMTO_ABORTIFHUNG,
+        SMTO_BLOCK, SMTO_ERRORONEXIT, SendMessageTimeoutW, WM_APP,
     },
 };
 
 pub(super) const SHOW_WINDOW: u32 = WM_APP + 0x128;
+pub(super) const REQUEST_WAKE: u32 = WM_APP + 0x12a;
 
 pub(crate) struct PrimaryInstance {
     mutex: OwnedHandle,
@@ -65,6 +67,10 @@ impl PrimaryInstance {
                 WAIT_TIMEOUT => {}
                 _ => return Err(io::Error::last_os_error()),
             }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::other("无法唤醒已运行的 RigPanel 窗口。"));
+            }
             let peer = unsafe { FindWindowW(class.as_ptr(), null()) };
             if !peer.is_null() {
                 let mut pid = 0;
@@ -72,15 +78,26 @@ impl PrimaryInstance {
                     // Explorer can grant a shortcut launch foreground rights. Transfer
                     // them to the receiver when Windows allows it.
                     unsafe { AllowSetForegroundWindow(pid) };
-                    if unsafe { PostMessageW(peer, SHOW_WINDOW, 0, 0) } != 0 {
+                    let mut accepted = 0;
+                    let delivered = unsafe {
+                        SendMessageTimeoutW(
+                            peer,
+                            REQUEST_WAKE,
+                            0,
+                            0,
+                            SMTO_BLOCK | SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+                            remaining.as_millis().max(1) as u32,
+                            &mut accepted,
+                        )
+                    };
+                    if delivered != 0 && accepted == 1 {
                         return Ok(None);
                     }
                 }
             }
-            if Instant::now() >= deadline {
-                return Err(io::Error::other("无法唤醒已运行的 RigPanel 窗口。"));
-            }
-            thread::sleep(Duration::from_millis(30));
+            thread::sleep(
+                Duration::from_millis(30).min(deadline.saturating_duration_since(Instant::now())),
+            );
         }
     }
 
