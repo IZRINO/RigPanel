@@ -435,27 +435,31 @@ fn worker_entry_inner(
                 Operation::Offline => offline.is_some() && has_worker_job(),
                 _ => true,
             })?;
+        let private =
+            |result: Result<String, String>| result.map_err(|_| HostError::OperationFailed);
         let result = match operation {
-            Operation::Discover => discover(),
+            Operation::Discover => private(discover()),
             Operation::Health(_) => Ok(String::new()),
-            Operation::Inspect(plugin) => inspect(plugin),
-            Operation::Control(plugin) => control?(plugin, std::str::from_utf8(&body).ok()?),
+            Operation::Inspect(plugin) => private(inspect(plugin)),
+            Operation::Control(plugin) => {
+                private(control?(plugin, std::str::from_utf8(&body).ok()?))
+            }
             Operation::InspectExternal => {
                 let (target, text) = ExternalTarget::decode(&body)?;
                 if !text.is_empty() {
                     return None;
                 }
-                inspect_external?(target)
+                private(inspect_external?(target))
             }
             Operation::ControlExternal => {
                 let (target, text) = ExternalTarget::decode(&body)?;
-                control_external?(target, text)
+                private(control_external?(target, text))
             }
-            Operation::Offline => offline?(&body).map_err(|_| String::new()),
+            Operation::Offline => offline?(&body),
         };
         let (code, text) = match &result {
             Ok(text) if text.len() <= MAX_REPLY_BYTES => (0, text.as_bytes()),
-            Ok(_) => (2, &[][..]),
+            Ok(_) | Err(HostError::ResponseTooLarge) => (2, &[][..]),
             Err(_) => (1, &[][..]),
         };
         let mut writer = io::stdout().lock();

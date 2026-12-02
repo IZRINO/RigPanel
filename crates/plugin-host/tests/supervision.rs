@@ -37,7 +37,14 @@ mod suite {
     const HASH: &str = "072c49bf23f38412c450cb125e861ebb68cea367f76325ed19f707bc66a6857b";
 
     fn worker(case: &str) -> ExitCode {
-        if matches!(case, "routes" | "direct-external") {
+        if matches!(
+            case,
+            "routes"
+                | "direct-external"
+                | "offline-result-too-large"
+                | "offline-timeout"
+                | "offline-exit"
+        ) {
             return worker_entry_with_routes(
                 || Ok("discovered".into()),
                 |_| Ok("inspected".into()),
@@ -50,14 +57,27 @@ mod suite {
                     assert_eq!((target.plugin_id(), target.expected_sha256()), (ID, HASH));
                     Ok(body.into())
                 },
-                Some(|body: &[u8]| {
-                    if case == "direct-external" {
+                Some(|body: &[u8]| match case {
+                    "direct-external" => {
                         assert_eq!(body, b"fixture");
-                        return Ok("external test callback ran".into());
+                        Ok("external test callback ran".into())
                     }
-                    assert_eq!(body.len(), MAX_OFFLINE_REQUEST_BYTES);
-                    assert!(body.iter().all(|&byte| byte == 0xff));
-                    Ok("offline".into())
+                    "offline-result-too-large" => Err(HostError::ResponseTooLarge),
+                    "offline-timeout" => {
+                        fs::write(
+                            std::env::var_os(MARKER).unwrap(),
+                            std::process::id().to_string(),
+                        )
+                        .unwrap();
+                        thread::sleep(Duration::from_secs(8));
+                        unreachable!("the supervisor should have terminated this worker")
+                    }
+                    "offline-exit" => std::process::exit(13),
+                    _ => {
+                        assert_eq!(body.len(), MAX_OFFLINE_REQUEST_BYTES);
+                        assert!(body.iter().all(|&byte| byte == 0xff));
+                        Ok("offline".into())
+                    }
                 }),
             )
             .unwrap();
@@ -195,6 +215,21 @@ mod suite {
 
     fn run_case(case: &str) {
         match case {
+            "offline-result-too-large" => assert!(matches!(
+                offline(b"", PLAIN),
+                Err(HostError::ResponseTooLarge)
+            )),
+            "offline-timeout" => {
+                let error = offline(b"", Duration::from_millis(650)).unwrap_err();
+                assert!(matches!(error, HostError::TimedOut));
+                let marker = PathBuf::from(std::env::var_os(MARKER).unwrap());
+                let pid: u32 = fs::read_to_string(&marker).unwrap().parse().unwrap();
+                assert!(process_ended(pid), "offline worker survived timeout");
+            }
+            "offline-exit" => assert!(matches!(
+                offline(b"", PLAIN),
+                Err(HostError::Exited(Some(13)))
+            )),
             "routes" => {
                 let target = ExternalTarget::new(ID, HASH).unwrap();
                 assert_eq!(
@@ -483,6 +518,9 @@ mod suite {
             "control-invalid-reply-utf8",
             "control-trailing-reply",
             "control-too-large-reply",
+            "offline-result-too-large",
+            "offline-timeout",
+            "offline-exit",
             "routes",
         ] {
             let marker = Marker::unique(scenario);
@@ -514,6 +552,8 @@ mod suite {
             &b"RGP1\x05\0\x01\0\0"[..],     // empty external identity
             &b"RGP2\x06\0\x01\x80"[..],     // external request too large
             &b"RGP0\x07\0\x01\0\x50\0"[..], // offline request too large
+            &b"RGP0\x07\0\x01\0\0\0"[..],   // offline truncated body
+            &b"RGP0\x07\0\0\0\0\0x"[..],    // offline trailing bytes
         ] {
             rejects_request("routes", frame, Some(&job));
         }

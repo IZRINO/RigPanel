@@ -182,11 +182,15 @@ GPUI 对布尔值画开关，对 `choice` 的稳定枚举 ID 画选项，对定�
 
 预设 JSON 最多 128 KiB。顶层包含 `version`（值为 `1`）、`sample_rate_hz` 和 `presets`。`sample_rate_hz` 要与清单的 `eq_sample_rate_hz` 一致，清单须声明 `audio.eq.peq`。列表接受 1–64 条曲线。每条包含 `name`、可选的 `description` 和 `curve`。名称最多 48 字符，忽略大小写后须唯一，描述最多 240 字符。`curve` 包含十个 `bands`（每段为 `frequency_hz`、`gain_cdb`、`q_centi`）和整数 `preamp_db`。曲线须符合标准 PEQ 描述，并且每段频率低于采样率的一半。桌面将它们标为「插件附带」，选择后在本机预览。
 
+`plugin check` 在初始化 Luau 之前预检同一份包里声明的资源，完整解码静图并校验预设。损坏的图像像素流、动图和无效预设都会导致检查失败。解码的 RGBA8 像素最多 8 MiB，检查完成后即释放。
+
 ### 模块契约与在线范围
 
 脚本返回一张模块表。`read(hid, cap_id)` 返回原始类型的标准值，可附读回上下文。`encode(cap_id, value, context)` 返回一组待提交的 `buffer`。固件检查可提供 `inspect(hid)`，省略时通过 `read` 读取 `device.firmware_version`。导出可选的 `check_write_support(hid)` 前须声明读取该固件能力。回调返回兼容固件的版本或 `nil`，遇到不兼容固件应调用 `rigpanel.err("unsupported_firmware")`。缺省 `write` 由宿主按序发出预检报文。实现 `write` 时须按相同顺序完整发送预检的报文。
 
 `hid.query(request, match_fn)` 按清单中的报告 ID 和长度收发，`match_fn` 只检查候选输入报文。发送缓冲区的第一个字节是报告 ID，短输出报告由 Windows 传输层补零。`hid.send` 仅在已预检的提交中可用。`rigpanel.hid` 提供当前回调的同一传输入口。`rigpanel.err` 使用固定错误码，`rigpanel.dsp.peaking_biquad_q2_30` 使用核心的五系数量化算法。Luau VM 使用 16 MiB 内存上限和最长 3400 ms 的执行截止时间，运行在 Windows Job Object 监督的短命进程内。脚本可用的标准库为 `bit32`、`buffer`、`math`、`string`、`table`、`utf8`，文件、网络、环境变量、进程和外部 `require` 均不可用。[Luau 类型声明](rigpanel.d.luau)
+
+模块初始化和各回调均可用 `rigpanel.log("debug", "当前处理分支")` 记录离线诊断。等级须为小写的 `trace`、`debug`、`info`、`warn` 或 `error`，消息须为 Luau 字符串。实机不采集这些文本，仍校验参数。全局 `print` 不可用。
 
 当前已核验协议策略覆盖 PureAural `3302:4322` 的已核实 HID 集合和固件版本、设备音量、输出增益三个能力，写入只准固件 `0.5`。宿主独立验证查询、回复、目标和预编码写入报文。其他目标或能力目前可以静态声明和离线测试。[PureAural 协议证据](research/nicehck-pureaural.md#hid-请求与设备读回)
 
@@ -194,12 +198,19 @@ GPUI 对布尔值画开关，对 `choice` 的稳定枚举 ID 画选项，对定�
 
 ### 离线开发命令
 
-```powershell
-cargo run --locked -p rigpanel-cli -- plugin check plugins/examples/pureaural-demo.rgp.luau
-cargo run --locked -p rigpanel-cli -- plugin test plugins/examples/pureaural-demo.rgp.luau --fixture plugins/examples/pureaural-demo.fixture.json
+```text
+rigpanel-cli plugin check <插件路径> [--log-level <级别>]
+rigpanel-cli plugin test <插件路径> --fixture <夹具路径> [--trace] [--log-level <级别>]
 ```
 
-`check` 校验清单、Luau 语法和模块导出，输出插件 ID、指纹及能力列表。`test` 使用假 HID 传输逐项验证读取、编码、写入和读回，并报告每项结果。检查失败时退出码非零。两条命令向受监督的离线 worker 提交有界文件字节，调用期限最多 8 秒，包含传输时间。
+```powershell
+cargo run --locked -p rigpanel-cli -- plugin check plugins/examples/pureaural-demo.rgp.luau
+cargo run --locked -p rigpanel-cli -- plugin test plugins/examples/pureaural-demo.rgp.luau --fixture plugins/examples/pureaural-demo.fixture.json --trace --log-level debug
+```
+
+`check` 校验清单、已声明的资源、Luau 语法和模块导出，stdout 输出插件 ID、指纹及能力列表。`test` 使用假 HID 逐项验证读取、编码、写入和读回，stdout 输出插件 ID 和每项结果。两条命令成功返回 `0`，失败返回 `1`，调用受监督的离线 worker 最多 8 秒，包含传输时间。
+
+日志、失败摘要和可用的 Luau 源码行及调用栈走 stderr。源码位置使用逻辑文件名，单文件包显示 `plugin.rgp.luau`，ZIP 显示 `plugin.luau`。日志等级默认 `info`，`--log-level` 设置采集的最低等级。`test --trace` 单独启用假 HID 时间轴，显示报文、匹配结果和首个差异字节，报告 ID 的偏移量为 `0`。超出预算的诊断会标记为截断。离线诊断可包含夹具报文和插件自由文本，仅供本地使用，公开材料须限于核对过的型号级信息。[诊断数据边界](adr/0007-offline-plugin-diagnostics.md)
 
 夹具是最多 512 KiB 的 JSON，顶层含 `version: 1` 和 `cases`。每个声明能力准备一个用例。`capability` 是能力 ID，`before` 是带标准 `Value` 类型标签的预期初值，如 `{"integer": 20}` 或 `{"choice": "low"}`。为可写能力提供一个不同于初值的 `write`，以及写后查询与回复。可在 `reject` 列出越界、错类型或无法安全编码的值。`exchanges` 按顺序列出 `{"query":{"request":"…","replies":["…"]}}` 和 `{"send":{"request":"…"}}`。十六进制串包含报告 ID，输入回复应是完整报告。一次查询可提供多个候选输入，一个发送必须与预期字节完全一致。额外、漏掉或不匹配的交换都会失败。[示例源码](../plugins/examples/pureaural-demo.rgp.luau) · [示例夹具](../plugins/examples/pureaural-demo.fixture.json)
 

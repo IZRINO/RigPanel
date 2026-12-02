@@ -17,10 +17,17 @@ use std::{
 };
 
 pub use rigpanel_plugin_api::HidCollectionSpec;
+pub use rigpanel_plugin_luau::diagnostics::{
+    Diagnostics, ExchangeKind, Frame, LogLevel, MatchOutcome, SourceLocation, TraceEvent, TraceKind,
+};
 pub use rigpanel_plugin_luau::loader::LoadError;
+use rigpanel_plugin_luau::loader::ResourcePreflightError;
 
 pub(crate) mod offline;
-pub use offline::{OfflineCaseFailure, OfflineCaseResult, OfflineCheck, OfflinePhase, OfflineTest};
+pub use offline::{
+    OfflineCaseFailure, OfflineCaseResult, OfflineCheck, OfflineFailure, OfflineOptions,
+    OfflinePhase, OfflineReport, OfflineResult, OfflineTest,
+};
 mod template;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -39,6 +46,7 @@ pub enum ManagementError {
     ReadFixture,
     FixtureTooLarge,
     Fixture,
+    Resource(ResourcePreflightError),
     Module(CapabilityError),
     OfflineResponse,
     Operation(CapabilityError),
@@ -61,6 +69,16 @@ impl std::fmt::Display for ManagementError {
             Self::ReadFixture => "无法读取夹具 JSON 文件",
             Self::FixtureTooLarge => "夹具 JSON 超过 512 KiB",
             Self::Fixture => "夹具 JSON 格式、版本或能力清单有误",
+            Self::Resource(ResourcePreflightError::InvalidImage) => {
+                "包内设备图的格式、静态帧或尺寸不符合要求"
+            }
+            Self::Resource(ResourcePreflightError::ImageDecode) => {
+                "无法在规定的内存上限内完整解码包内设备图"
+            }
+            Self::Resource(ResourcePreflightError::EqPresets(error)) => {
+                return write!(f, "包内均衡器预设不符合要求（{error}）");
+            }
+            Self::Resource(ResourcePreflightError::TimedOut) => "包内资源预检超时",
             Self::Module(error) => return write!(f, "Luau 模块检查失败（{error}）"),
             Self::OfflineResponse => "无法识别离线工作进程的回复",
             Self::Operation(CapabilityError::TargetInvalid) => "请连接要授权的设备后重试",
@@ -333,21 +351,28 @@ pub fn test_with_worker(
 
 /// Authoring commands work on user-selected files as well as installed packages.
 pub fn check_path(path: &Path) -> Result<OfflineCheck, ManagementError> {
+    check_path_with_options(path, OfflineOptions::default())?.into_check()
+}
+
+pub fn check_path_with_options(
+    path: &Path,
+    options: OfflineOptions,
+) -> Result<OfflineReport, ManagementError> {
     let (format, bytes) = read_authoring_package(path)?;
-    let offline::Reply::Checked(result) = offline::run(format, &bytes, None, host::offline)? else {
-        return Err(ManagementError::OfflineResponse);
-    };
-    Ok(result)
+    offline::run(format, &bytes, None, options, host::offline)
 }
 
 pub fn test_path(path: &Path, fixture: &Path) -> Result<OfflineTest, ManagementError> {
+    test_path_with_options(path, fixture, OfflineOptions::default())?.into_test()
+}
+
+pub fn test_path_with_options(
+    path: &Path,
+    fixture: &Path,
+    options: OfflineOptions,
+) -> Result<OfflineReport, ManagementError> {
     let (format, bytes) = read_authoring_package(path)?;
-    let offline::Reply::Tested(result) =
-        offline::run(format, &bytes, Some(fixture), host::offline)?
-    else {
-        return Err(ManagementError::OfflineResponse);
-    };
-    Ok(result)
+    offline::run(format, &bytes, Some(fixture), options, host::offline)
 }
 
 fn read_authoring_package(path: &Path) -> Result<(PackageFormat, Vec<u8>), ManagementError> {
@@ -658,9 +683,8 @@ impl Manager {
         worker: impl FnOnce(&[u8], Duration) -> Result<String, HostError>,
     ) -> Result<OfflineCheck, ManagementError> {
         let (format, bytes) = self.offline_bytes(plugin)?;
-        let offline::Reply::Checked(result) = offline::run(format, &bytes, None, worker)? else {
-            return Err(ManagementError::OfflineResponse);
-        };
+        let result =
+            offline::run(format, &bytes, None, OfflineOptions::default(), worker)?.into_check()?;
         if result.plugin_id != plugin.info.plugin_id
             || result.content_sha256 != plugin.info.content_sha256
         {
@@ -676,10 +700,14 @@ impl Manager {
         worker: impl FnOnce(&[u8], Duration) -> Result<String, HostError>,
     ) -> Result<OfflineTest, ManagementError> {
         let (format, bytes) = self.offline_bytes(plugin)?;
-        let offline::Reply::Tested(result) = offline::run(format, &bytes, Some(fixture), worker)?
-        else {
-            return Err(ManagementError::OfflineResponse);
-        };
+        let result = offline::run(
+            format,
+            &bytes,
+            Some(fixture),
+            OfflineOptions::default(),
+            worker,
+        )?
+        .into_test()?;
         if result.plugin_id != plugin.info.plugin_id {
             return Err(ManagementError::OfflineResponse);
         }

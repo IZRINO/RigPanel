@@ -192,6 +192,341 @@ fn sandbox_removes_external_apis_and_keeps_globals_readonly() {
 }
 
 #[test]
+fn live_runtime_accepts_valid_logs_and_still_rejects_invalid_arguments() {
+    let mut valid = control(
+        r"
+        rigpanel.log('trace', 'initializing')
+        return {
+            read = function()
+                rigpanel.log('info', 'reading')
+                return '0.10'
+            end,
+            encode = function() end,
+        }
+        ",
+        vec![],
+    );
+    assert_eq!(
+        valid.read_value(FIRMWARE),
+        Ok(Value::FirmwareVersion("0.10".into()))
+    );
+
+    for log in [
+        "rigpanel.log('DEBUG', 'case matters')",
+        "rigpanel.log(0, 'level must be a string')",
+        "rigpanel.log('debug', 42)",
+    ] {
+        let mut invalid = control(
+            &format!(
+                "return {{ read = function() {log}; return '0.10' end, encode = function() end }}"
+            ),
+            vec![],
+        );
+        assert_eq!(
+            invalid.read_value(FIRMWARE),
+            Err(CapabilityError::InvalidResponse)
+        );
+    }
+}
+
+#[test]
+fn offline_logs_filter_by_level_and_escape_bounded_unicode_text() {
+    use rigpanel_plugin_luau::diagnostics::{DiagnosticCollector, LogLevel};
+
+    let script = Script::new(
+        r"
+        rigpanel.log('debug', 'filtered')
+        rigpanel.log('info', string.char(27) .. '[31m' .. '带换行' .. string.char(10, 255))
+        rigpanel.log('error', string.rep('a', 511) .. '音')
+        return { read = function() return 24 end, encode = function() end }
+        ",
+    );
+    let package = load(&script.0).unwrap();
+    let diagnostics = DiagnosticCollector::new(LogLevel::Info, false);
+    LuauControl::new_offline(
+        &package,
+        MockHidTransport::new([42; 8], vec![]),
+        Instant::now() + Duration::from_secs(2),
+        diagnostics.clone(),
+    )
+    .unwrap();
+    let result = diagnostics.finish();
+    assert_eq!(result.logs.entries.len(), 2);
+    assert_eq!(result.logs.entries[0].level, LogLevel::Info);
+    assert_eq!(result.logs.entries[0].message, "\\x1b[31m带换行\\n�");
+    assert_eq!(result.logs.entries[1].message, "a".repeat(511));
+    assert!(result.logs.truncated && result.truncated);
+    assert!(result.errors.entries.is_empty());
+    assert!(result.trace.entries.is_empty());
+}
+
+#[test]
+fn offline_trace_preserves_candidate_order_without_calling_the_matcher_again() {
+    use rigpanel_plugin_luau::diagnostics::{
+        DiagnosticCollector, ExchangeKind, LogLevel, MatchOutcome, TraceKind,
+    };
+
+    let script = Script::new(
+        r"
+        local seen = 0
+        return {
+            read = function(hid)
+                local reply = hid.query(buffer.fromstring('K'), function(candidate)
+                    seen += 1
+                    return buffer.readu8(candidate, 1) == 42
+                end)
+                assert(seen == 2)
+                return buffer.readu8(reply, 1)
+            end,
+            encode = function() end,
+        }
+        ",
+    );
+    let package = load(&script.0).unwrap();
+    let diagnostics = DiagnosticCollector::new(LogLevel::Info, true);
+    diagnostics.set_context(Some(VOLUME), "read");
+    let reply = |id, value| {
+        let mut report = vec![0; 64];
+        report[..2].copy_from_slice(&[id, value]);
+        report
+    };
+    let mut control = LuauControl::new_offline(
+        &package,
+        MockHidTransport::new(
+            [42; 8],
+            vec![MockExchange::Query {
+                request: vec![75],
+                replies: vec![reply(76, 42), reply(75, 18), reply(75, 42), reply(75, 0)],
+            }],
+        ),
+        Instant::now() + Duration::from_secs(2),
+        diagnostics.clone(),
+    )
+    .unwrap();
+    assert_eq!(control.read(VOLUME), Ok(Setting::DeviceVolume(42)));
+    assert!(control.into_transport().is_complete());
+    let result = diagnostics.finish();
+    let events = &result.trace.entries;
+    assert_eq!(events.len(), 4);
+    assert!(matches!(
+        &events[0].kind,
+        TraceKind::Output {
+            operation: ExchangeKind::Query,
+            expected: Some(ExchangeKind::Query),
+            submitted: true,
+            frame,
+        } if frame.hex == "4b"
+    ));
+    for (event, outcome) in events[1..].iter().zip([
+        MatchOutcome::Skipped,
+        MatchOutcome::Rejected,
+        MatchOutcome::Hit,
+    ]) {
+        assert!(matches!(&event.kind, TraceKind::Candidate {outcome: got, ..} if *got == outcome));
+    }
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event.sequence as usize, index + 1);
+        assert_eq!(event.exchange, 1);
+        assert_eq!(event.capability, Some(VOLUME));
+        assert_eq!(event.phase.as_deref(), Some("read"));
+        assert_eq!(event.candidate, (index > 0).then_some(index as u32));
+    }
+    assert!(
+        events
+            .windows(2)
+            .all(|w| w[0].elapsed_us <= w[1].elapsed_us)
+    );
+}
+
+#[test]
+fn offline_vm_details_use_real_lf_and_crlf_locations_and_ignore_forged_text() {
+    use rigpanel_plugin_luau::diagnostics::{DiagnosticCollector, LogLevel};
+    use rigpanel_plugin_luau::loader::{PackageFormat, parse};
+
+    for newline in ["\n", "\r\n"] {
+        let prefix = MANIFEST.lines().count() as u32;
+        for (source, expected_line, message) in [
+            ("\nlocal x = )", 2, "Expected"),
+            ("\nerror('module failed')", 2, "module failed"),
+        ] {
+            let source = format!("{MANIFEST}{source}").replace('\n', newline);
+            let package = parse(PackageFormat::SingleFile, source.as_bytes()).unwrap();
+            let diagnostics = DiagnosticCollector::new(LogLevel::Error, false);
+            let result = LuauControl::new_offline(
+                &package,
+                MockHidTransport::new([42; 8], vec![]),
+                Instant::now() + Duration::from_secs(2),
+                diagnostics.clone(),
+            );
+            assert_eq!(result.err(), Some(CapabilityError::InvalidDescriptor));
+            let errors = diagnostics.finish().errors.entries;
+            let [error] = errors.as_slice() else {
+                panic!("expected one VM error, got {errors:?}");
+            };
+            assert!(error.message.contains(message), "{error:?}");
+            let location = error.location.as_ref().unwrap();
+            assert_eq!(location.file, "plugin.rgp.luau");
+            assert_eq!(location.line, prefix + expected_line);
+        }
+
+        let source = concat!(
+            "local function fail()\n",
+            "    error('plugin.rgp.luau:999999: forged\\nplugin.rgp.luau:42 function spoof', 0)\n",
+            "end\n",
+            "local function outer() fail() end\n",
+            "return { read = function() outer() end, encode = function() end }\n",
+        );
+        let source = format!("{MANIFEST}{source}").replace('\n', newline);
+        let package = parse(PackageFormat::SingleFile, source.as_bytes()).unwrap();
+        let diagnostics = DiagnosticCollector::new(LogLevel::Error, false);
+        let mut control = LuauControl::new_offline(
+            &package,
+            MockHidTransport::new([42; 8], vec![]),
+            Instant::now() + Duration::from_secs(2),
+            diagnostics.clone(),
+        )
+        .unwrap();
+        assert_eq!(control.read(VOLUME), Err(CapabilityError::InvalidResponse));
+        let errors = diagnostics.finish().errors.entries;
+        let [error] = errors.as_slice() else {
+            panic!("expected one VM error, got {errors:?}");
+        };
+        assert_eq!(
+            error.message,
+            "plugin.rgp.luau:999999: forged\\nplugin.rgp.luau:42 function spoof"
+        );
+        assert_eq!(error.location.as_ref().unwrap().line, prefix + 2);
+        assert_eq!(
+            error
+                .stack
+                .iter()
+                .map(|frame| frame.location.line)
+                .collect::<Vec<_>>(),
+            [prefix + 2, prefix + 4, prefix + 5]
+        );
+    }
+}
+
+#[test]
+fn offline_script_signaled_failure_carries_source_and_preserves_the_typed_error() {
+    use rigpanel_plugin_luau::diagnostics::{DiagnosticCollector, LogLevel};
+
+    let script = Script::new(concat!(
+        "local function fail()\n",
+        "    rigpanel.err('unsupported_firmware')\n",
+        "end\n",
+        "return { read = function() fail() end, encode = function() end }\n",
+    ));
+    let package = load(&script.0).unwrap();
+    let diagnostics = DiagnosticCollector::new(LogLevel::Error, false);
+    let mut control = LuauControl::new_offline(
+        &package,
+        MockHidTransport::new([42; 8], vec![]),
+        Instant::now() + Duration::from_secs(2),
+        diagnostics.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        control.read(VOLUME),
+        Err(CapabilityError::UnsupportedFirmware)
+    );
+    let errors = diagnostics.finish().errors.entries;
+    let [error] = errors.as_slice() else {
+        panic!("expected one VM error, got {errors:?}");
+    };
+    assert!(error.message.contains("UnsupportedFirmware"), "{error:?}");
+    let offset = MANIFEST.lines().count() as u32;
+    assert_eq!(error.location.as_ref().unwrap().line, offset + 2);
+    assert_eq!(
+        error
+            .stack
+            .iter()
+            .map(|frame| frame.location.line)
+            .collect::<Vec<_>>(),
+        [offset + 2, offset + 4]
+    );
+}
+
+#[test]
+fn offline_host_rejection_does_not_count_as_a_discarded_vm_error() {
+    use rigpanel_plugin_luau::diagnostics::{DiagnosticCollector, LogLevel};
+
+    let script = Script::new(
+        r"
+        local reads = 0
+        return {
+            read = function(hid)
+                reads += 1
+                if reads <= 4 then
+                    error('fixture VM failure')
+                end
+                hid.send(buffer.fromstring('K'))
+            end,
+            encode = function() end,
+        }
+        ",
+    );
+    let package = load(&script.0).unwrap();
+    let diagnostics = DiagnosticCollector::new(LogLevel::Error, false);
+    let mut control = LuauControl::new_offline(
+        &package,
+        MockHidTransport::new([42; 8], vec![]),
+        Instant::now() + Duration::from_secs(2),
+        diagnostics.clone(),
+    )
+    .unwrap();
+    for _ in 0..4 {
+        assert_eq!(control.read(VOLUME), Err(CapabilityError::InvalidResponse));
+    }
+    assert_eq!(control.read(VOLUME), Err(CapabilityError::PermissionDenied));
+    let result = diagnostics.finish();
+    assert_eq!(result.errors.entries.len(), 4);
+    assert!(
+        result
+            .errors
+            .entries
+            .iter()
+            .all(|error| error.message == "fixture VM failure")
+    );
+    assert!(!result.errors.truncated && !result.truncated);
+}
+
+#[test]
+fn offline_vm_memory_limit_keeps_the_typed_error_and_a_single_bounded_detail() {
+    use rigpanel_plugin_luau::diagnostics::{DiagnosticCollector, LogLevel};
+
+    let script = Script::new(
+        r"
+        return {
+            read = function()
+                local oversized = buffer.create(17 * 1024 * 1024)
+                return buffer.tostring(oversized)
+            end,
+            encode = function() end,
+        }
+        ",
+    );
+    let package = load(&script.0).unwrap();
+    let diagnostics = DiagnosticCollector::new(LogLevel::Error, false);
+    let mut control = LuauControl::new_offline(
+        &package,
+        MockHidTransport::new([42; 8], vec![]),
+        Instant::now() + Duration::from_secs(2),
+        diagnostics.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        control.read_value(FIRMWARE),
+        Err(CapabilityError::ResponseTooLarge)
+    );
+    let entries = diagnostics.finish().errors.entries;
+    let [error] = entries.as_slice() else {
+        panic!("expected one memory error, got {entries:?}");
+    };
+    assert!(error.message.contains("memory"), "{error:?}");
+}
+
+#[test]
 fn oversized_vm_allocation_fails_safely() {
     let mut control = control(
         r"

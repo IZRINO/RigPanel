@@ -13,6 +13,10 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = "x86_64-pc-windows-msvc"
 PRODUCTS = ("rigpanel-desktop", "rigpanel-cli")
+CRATES_IO_SOURCES = {
+    "registry+https://github.com/rust-lang/crates.io-index",
+    "sparse+https://index.crates.io/",
+}
 SUMMARY_CRATES = (
     "gpui-kit", "gpui-component", "gpui-pre", "mlua", "serde", "ureq", "windows",
 )
@@ -55,13 +59,39 @@ def release_graph(offline):
         reachable.add(package_id)
         pending.extend(dep["pkg"] for dep in nodes[package_id]["deps"]
                        if any(kind["kind"] != "dev" for kind in dep["dep_kinds"]))
-    keys = {}
+    identities = {}
+    aliases = {}
     for package_id in reachable:
         package = packages[package_id]
-        key = package["name"], package["version"]
-        if key in keys:
-            raise ValueError(f"Multiple release metadata sources for {key}; resolve them explicitly")
-        keys[key] = package
+        identity = package["name"], package["version"], package["source"] or ""
+        if identity in identities:
+            raise ValueError(f"Multiple Cargo packages share release identity {identity}")
+        identities[identity] = package
+        aliases.setdefault(identity[:2], []).append(identity)
+
+    def resolve_tree_identity(display):
+        name, version, *rest = display.split(maxsplit=2)
+        candidates = aliases.get((name, version.removeprefix("v")), ())
+        if len(candidates) == 1:
+            return candidates[0]
+        # Cargo displays nondefault sources in parentheses, with Git revisions
+        # abbreviated. The default registry does not carry a source suffix.
+        location = rest[0].removesuffix(" (proc-macro)") if rest else ""
+        if location == "(proc-macro)":
+            location = ""
+        matches = []
+        for key in candidates:
+            source = key[2]
+            if source.startswith("git+") and location.startswith("(") and location.endswith(")"):
+                url, _, rev = location[1:-1].rpartition("#")
+                base, full_rev = source.removeprefix("git+").rsplit("#", 1)
+                if base == url and rev and full_rev.startswith(rev):
+                    matches.append(key)
+            elif source in CRATES_IO_SOURCES and not location:
+                matches.append(key)
+        if len(matches) != 1:
+            raise ValueError(f"Cannot identify Cargo release source for {display}")
+        return matches[0]
 
     def tree(edges):
         command = ["tree", "--target", TARGET, "--edges", edges,
@@ -71,10 +101,7 @@ def release_graph(offline):
         result = {}
         for line in filter(None, run(command).splitlines()):
             identity, features = line.split("|", 1)
-            name, version, *_ = identity.split()
-            key = name, version.removeprefix("v")
-            if key not in keys:
-                raise ValueError(f"Release package {key} is missing in the Cargo metadata graph")
+            key = resolve_tree_identity(identity)
             result.setdefault(key, set()).update(filter(None, features.removesuffix(" (*)").split(",")))
         return result
 
@@ -86,8 +113,8 @@ def release_graph(offline):
                    if packages[root]["name"] == "rigpanel-desktop")
     workspace = set(meta["workspace_members"])
     return version, {
-        key: (keys[key], "Target" if key in runtime else "Build / proc-macro", active[key])
-        for key in sorted(active) if keys[key]["id"] not in workspace
+        key: (identities[key], "Target" if key in runtime else "Build / proc-macro", active[key])
+        for key in sorted(active) if identities[key]["id"] not in workspace
     }
 
 
@@ -104,15 +131,21 @@ class Notices:
     def source(self, key, filename):
         package = self.graph[key][0]
         source = package["source"]
-        name, version = key
-        if source in ("registry+https://github.com/rust-lang/crates.io-index",
-                      "sparse+https://index.crates.io/"):
+        name, version, _ = key
+        if source in CRATES_IO_SOURCES:
             return f"https://docs.rs/crate/{name}/{version}/source/{filename}"
         if source and source.startswith("git+"):
             repository, rev = source[4:].split("#", 1)
             directory = Path(package["manifest_path"]).parent
-            manifest = json.loads((directory / ".cargo_vcs_info.json").read_text(encoding="utf-8"))
-            path = (Path(manifest["path_in_vcs"]) / filename).as_posix()
+            root = Path(subprocess.check_output(
+                ["git", "rev-parse", "--show-toplevel"], cwd=directory, encoding="utf-8"
+            ).rstrip("\r\n"))
+            actual_rev = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=directory, encoding="utf-8"
+            ).strip()
+            if actual_rev != rev:
+                raise ValueError(f"Git checkout differs from the locked source for {name} {version}")
+            path = (directory.resolve().relative_to(root.resolve()) / filename).as_posix()
             return f"{repository.split('?')[0].removesuffix('.git')}/blob/{rev}/{path}"
         raise ValueError(f"Unreviewed source for {name} {version}: {source}")
 
@@ -143,9 +176,9 @@ class Notices:
         return self.text(label, source["url"], data)
 
     def crate(self, key, package, use):
-        name, version = key
+        name, version, _ = key
         folder = Path(package["manifest_path"]).parent
-        supplemental = self.evidence["packages"].get("@".join(key), {})
+        supplemental = self.evidence["packages"].get(f"{name}@{version}", {})
         license_id = package["license"]
         if not license_id:
             raise ValueError(f"{name} {version}: missing SPDX expression; review the upstream license")
@@ -175,23 +208,27 @@ class Notices:
             legal += f" · {md(note)}"
         return f"| `{name}` | `{version}` | `{md(license_id)}` | {use} | {source} | {attribution} | {legal} |"
 
+    def component_package(self, reference):
+        name, version = reference.split("@", 1)
+        matches = [key for key in self.graph if key[:2] == (name, version)]
+        if len(matches) != 1:
+            raise ValueError(f"Review component source: {reference} is absent or ambiguous")
+        return matches[0]
+
     def component(self, item):
         required = item.get("requires")
         if required:
-            name, version = required["package"].split("@", 1)
-            key = name, version
-            if key not in self.graph:
-                raise ValueError(f"Review component {item['name']}: {name} {version} is no longer selected")
+            key = self.component_package(required["package"])
             _, _, features = self.graph[key]
             if not set(required.get("features", [])) <= features or set(required.get("forbidden", [])) & features:
-                raise ValueError(f"Review component {item['name']}: release features changed for {name}")
+                raise ValueError(f"Review component {item['name']}: release features changed for {key[0]}")
         if "version_file" in item:
             root = Path(self.graph[key][0]["manifest_path"]).parent
             version = json.loads((root / item["version_file"]).read_text(encoding="utf-8"))["version"]
             if version != item["version"]:
                 raise ValueError(f"Review component {item['name']}: bundled version changed")
         texts = [self.original(path) for path in item.get("originals", [])]
-        texts.extend(self.crate_file(tuple(ref["package"].split("@", 1)), ref["path"])
+        texts.extend(self.crate_file(self.component_package(ref["package"]), ref["path"])
                      for ref in item.get("files", []))
         links = " · ".join(link for link, _ in texts)
         label = " ".join(filter(None, (item["name"], item["version"])))
@@ -237,7 +274,7 @@ class Notices:
         summary = []
         for crate in SUMMARY_CRATES:
             summary.extend(f"{name}\t{pkg_version}\t{package['license']}"
-                           for (name, pkg_version), (package, use, _) in self.graph.items()
+                           for (name, pkg_version, _), (package, use, _) in self.graph.items()
                            if name == crate and use == "Target")
         summary.extend(f"{item['name']}\t{item['version']}\t{item['license']}"
                        for item in self.evidence["components"] if item.get("summary"))

@@ -8,9 +8,12 @@ use std::{
     fs::{self, OpenOptions},
     io::{Cursor, ErrorKind, Read},
     path::{Path, PathBuf},
+    time::Instant,
 };
 
-pub use crate::resources::{BundledEqPreset, DeviceImage, ImageFormat, ResourceError};
+pub use crate::resources::{
+    BundledEqPreset, DeviceImage, ImageFormat, ResourceError, ResourcePreflightError,
+};
 
 pub const MAX_PACKAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
@@ -99,6 +102,7 @@ pub struct Package {
     path: Option<PathBuf>,
     manifest: ExternalManifest,
     source: String,
+    source_line_offset: u32,
     content_sha256: String,
     assets: BTreeMap<String, Vec<u8>>,
 }
@@ -114,6 +118,14 @@ impl Package {
 
     pub fn source(&self) -> &str {
         &self.source
+    }
+
+    pub(crate) fn source_layout(&self) -> (&'static str, u32) {
+        if self.source_line_offset == 0 {
+            ("plugin.luau", 0)
+        } else {
+            ("plugin.rgp.luau", self.source_line_offset)
+        }
     }
 
     pub fn content_sha256(&self) -> &str {
@@ -143,6 +155,28 @@ impl Package {
         };
         let bytes = self.asset(path).ok_or(ResourceError::InvalidPresetFile)?;
         crate::resources::parse_eq_presets(&self.manifest, bytes)
+    }
+
+    /// Verify only explicit resource declarations in this loaded package.
+    /// The offline check calls this before creating its Lua VM.
+    pub fn preflight_resources(&self, deadline: Instant) -> Result<(), ResourcePreflightError> {
+        use ResourcePreflightError as Error;
+        Error::check_deadline(deadline)?;
+        let image = if self.manifest.device_image.is_some() {
+            self.device_image()
+                .ok_or(Error::InvalidImage)
+                .and_then(|image| {
+                    Error::check_deadline(deadline)?;
+                    image.verify_pixels(deadline)
+                })
+        } else {
+            Ok(())
+        };
+        Error::check_deadline(deadline)?;
+        image?;
+        let presets = self.eq_presets();
+        Error::check_deadline(deadline)?;
+        presets.map(|_| ()).map_err(Error::EqPresets)
     }
 
     /// Packaged, inert bytes. Paths are logical archive keys.
@@ -377,20 +411,24 @@ pub fn parse(format: PackageFormat, bytes: &[u8]) -> Result<Package, LoadError> 
             // Only an entire `]]` line terminates it, since TOML itself uses
             // `[[capabilities]]`.
             let mut manifest_end = 0;
-            for line in payload.split_inclusive('\n') {
+            for (index, line) in payload.split_inclusive('\n').enumerate() {
                 let without_eol = line
                     .strip_suffix("\r\n")
                     .or_else(|| line.strip_suffix('\n'))
                     .unwrap_or(line);
                 if without_eol == "]]" {
                     let (manifest, script) = payload.split_at(manifest_end);
-                    return build_package(
+                    let mut package = build_package(
                         format,
                         bytes,
                         manifest.as_bytes(),
                         &script.as_bytes()[line.len()..],
                         BTreeMap::new(),
-                    );
+                    )?;
+                    // Count the envelope's opening and closing lines as well
+                    // as the intervening TOML, for either LF or CRLF.
+                    package.source_line_offset = index as u32 + 2;
+                    return Ok(package);
                 }
                 manifest_end += line.len();
                 if manifest_end > MAX_MANIFEST_BYTES {
@@ -464,6 +502,7 @@ fn build_package(
         path: None,
         manifest: parsed,
         source: source.into(),
+        source_line_offset: 0,
         content_sha256: lower_hex(&hash.finalize()),
         assets,
     })

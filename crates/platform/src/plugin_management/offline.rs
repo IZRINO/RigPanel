@@ -8,7 +8,8 @@ use rigpanel_plugin_api::{
 use rigpanel_plugin_host::{self as host, HostError};
 use rigpanel_plugin_luau::{
     DEVICE_BUDGET, LuauControl, MockExchange, MockHidTransport,
-    loader::{self, LoadError, Package, PackageFormat},
+    diagnostics::{DiagnosticCollector, Diagnostics, LogLevel},
+    loader::{self, LoadError, Package, PackageFormat, ResourcePreflightError},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -19,28 +20,51 @@ use std::{
 };
 
 const MAX_FIXTURE_BYTES: usize = 512 * 1024;
-// Mode byte, format byte, little-endian u32 package length, package, optional fixture.
-const WIRE_HEADER: usize = 6;
+const WIRE_VERSION: u8 = 2;
+const HID_TRACE: u8 = 1;
+// Version, mode, format, level, options, little-endian package length.
+const WIRE_HEADER: usize = 5 + size_of::<u32>();
 const SUPERVISOR_BUDGET: Duration = Duration::from_secs(8);
 
 const _: () = assert!(
     WIRE_HEADER + loader::MAX_PACKAGE_BYTES + MAX_FIXTURE_BYTES <= host::MAX_OFFLINE_REQUEST_BYTES
 );
 
+#[derive(Clone, Copy, Debug)]
+pub struct OfflineOptions {
+    pub log_level: LogLevel,
+    pub trace: bool,
+}
+
+impl Default for OfflineOptions {
+    fn default() -> Self {
+        Self {
+            log_level: LogLevel::Info,
+            trace: false,
+        }
+    }
+}
+
 pub(super) fn run(
     format: PackageFormat,
     package: &[u8],
     fixture: Option<&Path>,
+    options: OfflineOptions,
     worker: impl FnOnce(&[u8], Duration) -> Result<String, HostError>,
-) -> Result<Reply, ManagementError> {
+) -> Result<OfflineReport, ManagementError> {
     let fixture = fixture.map(read_fixture).transpose()?;
     let mut body =
         Vec::with_capacity(WIRE_HEADER + package.len() + fixture.as_ref().map_or(0, Vec::len));
-    body.push(u8::from(fixture.is_some()));
-    body.push(match format {
-        PackageFormat::SingleFile => 0,
-        PackageFormat::Zip => 1,
-    });
+    body.extend_from_slice(&[
+        WIRE_VERSION,
+        u8::from(fixture.is_some()),
+        match format {
+            PackageFormat::SingleFile => 0,
+            PackageFormat::Zip => 1,
+        },
+        options.log_level.wire_byte(),
+        if options.trace { HID_TRACE } else { 0 },
+    ]);
     body.extend_from_slice(&(package.len() as u32).to_le_bytes());
     body.extend_from_slice(package);
     if let Some(fixture) = &fixture {
@@ -48,14 +72,19 @@ pub(super) fn run(
     }
     let response = worker(&body, SUPERVISOR_BUDGET)
         .map_err(|error| ManagementError::Operation(crate::host_error(error)))?;
-    match serde_json::from_str(&response).map_err(|_| ManagementError::OfflineResponse)? {
-        reply @ Reply::Checked(_) if fixture.is_none() => Ok(reply),
-        reply @ Reply::Tested(_) if fixture.is_some() => Ok(reply),
-        Reply::Failed(OfflineError::Package(error)) => Err(ManagementError::Package(error)),
-        Reply::Failed(OfflineError::Module(error)) => Err(ManagementError::Module(error)),
-        Reply::Failed(OfflineError::Fixture) => Err(ManagementError::Fixture),
-        _ => Err(ManagementError::OfflineResponse),
+    let report: OfflineReport =
+        serde_json::from_str(&response).map_err(|_| ManagementError::OfflineResponse)?;
+    if report.version != WIRE_VERSION
+        || !matches!(
+            (&report.result, fixture.is_some()),
+            (OfflineResult::Checked(_), false)
+                | (OfflineResult::Tested(_), true)
+                | (OfflineResult::Failed(_), _)
+        )
+    {
+        return Err(ManagementError::OfflineResponse);
     }
+    Ok(report)
 }
 
 fn read_fixture(path: &Path) -> Result<Vec<u8>, ManagementError> {
@@ -96,11 +125,16 @@ fn read_fixture(path: &Path) -> Result<Vec<u8>, ManagementError> {
 /// Only byte slices reach this worker route. It has no device or grant
 /// dependency and cannot turn package or fixture data into a host path.
 pub(crate) fn worker(body: &[u8]) -> Result<String, HostError> {
+    let deadline = Instant::now() + DEVICE_BUDGET;
     let (header, payload) = body
         .split_at_checked(WIRE_HEADER)
         .ok_or(HostError::InvalidResponse)?;
-    let &[mode, format, size @ ..] =
+    let &[version, mode, format, level, options, size @ ..] =
         <&[u8; WIRE_HEADER]>::try_from(header).map_err(|_| HostError::InvalidResponse)?;
+    if version != WIRE_VERSION || options & !HID_TRACE != 0 || (mode != 1 && options != 0) {
+        return Err(HostError::InvalidResponse);
+    }
+    let level = LogLevel::try_from(level).map_err(|_| HostError::InvalidResponse)?;
     let format = match format {
         0 => PackageFormat::SingleFile,
         1 => PackageFormat::Zip,
@@ -118,32 +152,47 @@ pub(crate) fn worker(body: &[u8]) -> Result<String, HostError> {
         1 if fixture.len() <= MAX_FIXTURE_BYTES => Some(fixture),
         _ => return Err(HostError::InvalidResponse),
     };
-    let reply = evaluate(format, package, fixture).unwrap_or_else(Reply::Failed);
-    serde_json::to_string(&reply).map_err(|_| HostError::InvalidResponse)
+    let diagnostics = DiagnosticCollector::new(level, options & HID_TRACE != 0);
+    let result = evaluate(format, package, fixture, deadline, &diagnostics)
+        .unwrap_or_else(OfflineResult::Failed);
+    OfflineReport {
+        version: WIRE_VERSION,
+        result,
+        diagnostics: diagnostics.finish(),
+    }
+    .encode()
 }
 
 fn evaluate(
     format: PackageFormat,
     package: &[u8],
     fixture: Option<&[u8]>,
-) -> Result<Reply, OfflineError> {
-    let deadline = Instant::now() + DEVICE_BUDGET;
-    let package = loader::parse(format, package).map_err(OfflineError::Package)?;
+    deadline: Instant,
+    diagnostics: &DiagnosticCollector,
+) -> Result<OfflineResult, OfflineFailure> {
+    let package = loader::parse(format, package).map_err(OfflineFailure::Package)?;
     let plugin_id = &package.manifest().plugin_id;
     if is_bundled_plugin(plugin_id) {
-        return Err(OfflineError::Package(LoadError::ReservedPluginId));
+        return Err(OfflineFailure::Package(LoadError::ReservedPluginId));
     }
     if let Some(fixture) = fixture {
-        let fixture = serde_json::from_slice(fixture).map_err(|_| OfflineError::Fixture)?;
-        let cases = run_fixture(&package, fixture, deadline)?;
-        return Ok(Reply::Tested(OfflineTest {
+        let fixture = serde_json::from_slice(fixture).map_err(|_| OfflineFailure::Fixture)?;
+        let cases = run_fixture(&package, fixture, deadline, diagnostics)?;
+        return Ok(OfflineResult::Tested(OfflineTest {
             plugin_id: plugin_id.clone(),
             cases,
         }));
     }
 
-    LuauControl::new(&package, mock(Vec::new()), deadline).map_err(OfflineError::Module)?;
-    Ok(Reply::Checked(OfflineCheck {
+    package
+        .preflight_resources(deadline)
+        .map_err(|error| match error {
+            ResourcePreflightError::TimedOut => OfflineFailure::Module(CapabilityError::TimedOut),
+            error => OfflineFailure::Resource(error),
+        })?;
+    LuauControl::new_offline(&package, mock(Vec::new()), deadline, diagnostics.clone())
+        .map_err(OfflineFailure::Module)?;
+    Ok(OfflineResult::Checked(OfflineCheck {
         plugin_id: plugin_id.clone(),
         content_sha256: package.content_sha256().into(),
         capabilities: package
@@ -155,12 +204,68 @@ fn evaluate(
     }))
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OfflineReport {
+    pub version: u8,
+    pub result: OfflineResult,
+    pub diagnostics: Diagnostics,
+}
+
+impl OfflineReport {
+    fn encode(mut self) -> Result<String, HostError> {
+        let mut text = format!("{{\"version\":{},\"result\":", self.version);
+        text.push_str(&wire_json(&self.result)?);
+        text.push_str(",\"diagnostics\":");
+        let available = host::MAX_REPLY_BYTES
+            .checked_sub(text.len() + 1) // closing brace
+            .ok_or(HostError::ResponseTooLarge)?;
+        let diagnostics = loop {
+            let candidate = wire_json(&self.diagnostics)?;
+            if candidate.len() <= available {
+                break candidate;
+            }
+            // The core result, envelope and first Trace difference are reserved.
+            // The collection slots decide which entries can be released.
+            if !(self.diagnostics.shrink_trace()
+                || self.diagnostics.shrink_logs()
+                || self.diagnostics.shrink_errors())
+            {
+                return Err(HostError::ResponseTooLarge);
+            }
+        };
+        text.push_str(&diagnostics);
+        text.push('}');
+        Ok(text)
+    }
+
+    pub(super) fn into_check(self) -> Result<OfflineCheck, ManagementError> {
+        match self.result {
+            OfflineResult::Checked(result) => Ok(result),
+            OfflineResult::Failed(error) => Err(error.into()),
+            _ => Err(ManagementError::OfflineResponse),
+        }
+    }
+
+    pub(super) fn into_test(self) -> Result<OfflineTest, ManagementError> {
+        match self.result {
+            OfflineResult::Tested(result) => Ok(result),
+            OfflineResult::Failed(error) => Err(error.into()),
+            _ => Err(ManagementError::OfflineResponse),
+        }
+    }
+}
+
+fn wire_json(value: &impl Serialize) -> Result<String, HostError> {
+    serde_json::to_string(value).map_err(|_| HostError::InvalidResponse)
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum Reply {
+pub enum OfflineResult {
     Checked(OfflineCheck),
     Tested(OfflineTest),
-    Failed(OfflineError),
+    Failed(OfflineFailure),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -178,12 +283,30 @@ pub struct OfflineTest {
     pub cases: Vec<OfflineCaseResult>,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum OfflineError {
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum OfflineFailure {
     Package(LoadError),
+    Resource(ResourcePreflightError),
     Module(CapabilityError),
     Fixture,
+}
+
+impl From<OfflineFailure> for ManagementError {
+    fn from(failure: OfflineFailure) -> Self {
+        match failure {
+            OfflineFailure::Package(error) => Self::Package(error),
+            OfflineFailure::Resource(error) => Self::Resource(error),
+            OfflineFailure::Module(error) => Self::Module(error),
+            OfflineFailure::Fixture => Self::Fixture,
+        }
+    }
+}
+
+impl std::fmt::Display for OfflineFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        ManagementError::from(*self).fmt(f)
+    }
 }
 
 #[derive(Deserialize)]
@@ -296,13 +419,28 @@ impl OfflinePhase {
     fn failure(self, error: CapabilityError) -> OfflineCaseFailure {
         OfflineCaseFailure { phase: self, error }
     }
+
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Fixture => "fixture",
+            Self::Module => "module",
+            Self::Read => "read",
+            Self::Inspect => "inspect",
+            Self::Encode => "encode",
+            Self::Boundary => "boundary",
+            Self::Write => "write",
+            Self::Readback => "readback",
+            Self::Exchange => "exchange",
+        }
+    }
 }
 
 fn run_fixture(
     package: &Package,
     mut fixture: Fixture,
     deadline: Instant,
-) -> Result<Vec<OfflineCaseResult>, OfflineError> {
+    diagnostics: &DiagnosticCollector,
+) -> Result<Vec<OfflineCaseResult>, OfflineFailure> {
     let view = package.manifest().view();
     if fixture.version != 1
         || fixture.cases.iter().enumerate().any(|(i, case)| {
@@ -312,7 +450,7 @@ fn run_fixture(
                     .any(|other| other.capability == case.capability)
         })
     {
-        return Err(OfflineError::Fixture);
+        return Err(OfflineFailure::Fixture);
     }
 
     Ok(view
@@ -324,7 +462,9 @@ fn run_fixture(
                 .iter()
                 .position(|case| case.capability == capability)
                 .ok_or_else(|| OfflinePhase::Fixture.failure(CapabilityError::InvalidDescriptor))
-                .and_then(|i| run_case(package, fixture.cases.swap_remove(i), deadline));
+                .and_then(|i| {
+                    run_case(package, fixture.cases.swap_remove(i), deadline, diagnostics)
+                });
             OfflineCaseResult {
                 capability,
                 outcome,
@@ -337,10 +477,16 @@ fn mock(exchanges: Vec<MockExchange>) -> MockHidTransport {
     MockHidTransport::new([1; 8], exchanges)
 }
 
-fn run_case(package: &Package, case: Case, deadline: Instant) -> Result<(), OfflineCaseFailure> {
+fn run_case(
+    package: &Package,
+    case: Case,
+    deadline: Instant,
+    diagnostics: &DiagnosticCollector,
+) -> Result<(), OfflineCaseFailure> {
     use CapabilityError::{ConstraintViolation, InvalidResponse, ReadbackMismatch, UnsafeWrite};
     use OfflinePhase as Phase;
     let capability = case.capability;
+    let phase = |phase: Phase| diagnostics.set_context(Some(capability), phase.tag());
     let firmware = capability == CapabilityId::DeviceFirmwareVersion;
     let view = package.manifest().view();
     let spec = view
@@ -363,63 +509,75 @@ fn run_case(package: &Package, case: Case, deadline: Instant) -> Result<(), Offl
             .map(|exchanges| exchanges.into_iter().map(MockExchange::from).collect())
             .unwrap_or_else(|| steps.clone())
     });
-    let mut control = LuauControl::new(package, mock(steps), deadline)
-        .map_err(|error| Phase::Module.failure(error))?;
-    let before = control
-        .read_value(capability)
-        .map_err(|error| Phase::Read.failure(error))?;
-    if before != case.before {
-        return Err(Phase::Read.failure(ReadbackMismatch));
-    }
-    let context = control.read_context(capability);
+    let start = |steps| {
+        phase(Phase::Module);
+        LuauControl::new_offline(package, mock(steps), deadline, diagnostics.clone())
+            .map_err(|error| Phase::Module.failure(error))
+    };
+    {
+        let mut control = start(steps)?;
+        phase(Phase::Read);
+        let before = control
+            .read_value(capability)
+            .map_err(|error| Phase::Read.failure(error))?;
+        if before != case.before {
+            return Err(Phase::Read.failure(ReadbackMismatch));
+        }
+        let context = control.read_context(capability);
 
-    for invalid in &case.reject {
-        let result = spec.validate(invalid).and_then(|()| {
-            if writable {
-                control.check_write_encoding(&Setting::from_value(capability, invalid)?)
-            } else {
-                Ok(())
+        phase(Phase::Boundary);
+        for invalid in &case.reject {
+            let result = spec.validate(invalid).and_then(|()| {
+                if writable {
+                    control.check_write_encoding(&Setting::from_value(capability, invalid)?)
+                } else {
+                    Ok(())
+                }
+            });
+            match result {
+                Err(ConstraintViolation | UnsafeWrite) => (),
+                Err(error) => return Err(Phase::Boundary.failure(error)),
+                Ok(()) => return Err(Phase::Boundary.failure(ConstraintViolation)),
             }
-        });
-        match result {
-            Err(ConstraintViolation | UnsafeWrite) => (),
-            Err(error) => return Err(Phase::Boundary.failure(error)),
-            Ok(()) => return Err(Phase::Boundary.failure(ConstraintViolation)),
         }
-    }
 
-    if let Some(desired) = &case.write {
-        let setting = |value| {
-            spec.validate(value)?;
-            Setting::from_value(capability, value)
-        };
-        let before = setting(&before).map_err(|error| Phase::Fixture.failure(error))?;
-        let desired = setting(desired).map_err(|error| Phase::Fixture.failure(error))?;
-        control
-            .check_write_encoding(&before)
-            .and_then(|()| control.check_write_encoding(&desired))
-            .map_err(|error| Phase::Encode.failure(error))?;
-        control
-            .prepare_write(&before)
-            .and_then(|()| control.prepare_write(&desired))
-            .map_err(|error| Phase::Encode.failure(error))?;
-        control
-            .write(&desired)
-            .map_err(|error| Phase::Write.failure(error))?;
-        let observed = control
-            .read_after_write(capability)
-            .map_err(|error| Phase::Readback.failure(error))?;
-        if observed != desired || control.read_context(capability) != context {
-            return Err(Phase::Readback.failure(ReadbackMismatch));
+        if let Some(desired) = &case.write {
+            let setting = |value| {
+                spec.validate(value)?;
+                Setting::from_value(capability, value)
+            };
+            let before = setting(&before).map_err(|error| Phase::Fixture.failure(error))?;
+            let desired = setting(desired).map_err(|error| Phase::Fixture.failure(error))?;
+            phase(Phase::Encode);
+            control
+                .check_write_encoding(&before)
+                .and_then(|()| control.check_write_encoding(&desired))
+                .map_err(|error| Phase::Encode.failure(error))?;
+            control
+                .prepare_write(&before)
+                .and_then(|()| control.prepare_write(&desired))
+                .map_err(|error| Phase::Encode.failure(error))?;
+            phase(Phase::Write);
+            control
+                .write(&desired)
+                .map_err(|error| Phase::Write.failure(error))?;
+            phase(Phase::Readback);
+            let observed = control
+                .read_after_write(capability)
+                .map_err(|error| Phase::Readback.failure(error))?;
+            if observed != desired || control.read_context(capability) != context {
+                return Err(Phase::Readback.failure(ReadbackMismatch));
+            }
         }
-    }
 
-    if !control.into_transport().is_complete() {
-        return Err(Phase::Exchange.failure(InvalidResponse));
+        phase(Phase::Exchange);
+        if !control.into_transport().is_complete() {
+            return Err(Phase::Exchange.failure(InvalidResponse));
+        }
     }
     if let Some(steps) = inspect_steps {
-        let mut control = LuauControl::new(package, mock(steps), deadline)
-            .map_err(|error| Phase::Module.failure(error))?;
+        let mut control = start(steps)?;
+        phase(Phase::Inspect);
         let result = control
             .inspect()
             .map_err(|error| Phase::Inspect.failure(error))?;

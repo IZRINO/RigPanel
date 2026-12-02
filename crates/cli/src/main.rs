@@ -2,7 +2,11 @@ mod plugin;
 
 use rigpanel_platform::GrantClass;
 use rigpanel_presentation as text;
-use std::{ffi::OsString, process::ExitCode};
+use std::{
+    ffi::OsString,
+    io::{self, Write},
+    process::ExitCode,
+};
 
 const HELP: &str = "RigPanel · Windows 11 外设诊断\n\
     scan                列出设备和本地插件（不安装）\n\
@@ -12,8 +16,8 @@ const HELP: &str = "RigPanel · Windows 11 外设诊断\n\
     grant-read <插件 ID> 授权读取设备设置\n\
     settings <插件 ID>   读取当前设备设置\n\
     remove <插件 ID>     撤销授权，无须连接设备\n\
-    plugin check <路径>  离线检查 Luau 插件\n\
-    plugin test <路径> --fixture <JSON 路径>  离线验证插件编解码";
+    plugin check <路径> [--log-level <级别>]  离线检查 Luau 插件\n\
+    plugin test <路径> --fixture <JSON 路径> [--trace] [--log-level <级别>]  离线验证插件编解码";
 
 fn run(args: &[OsString]) -> Result<(), String> {
     match args {
@@ -134,7 +138,7 @@ fn main() -> ExitCode {
     match run(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("{err}");
+            let _ = writeln!(io::stderr().lock(), "{err}");
             ExitCode::FAILURE
         }
     }

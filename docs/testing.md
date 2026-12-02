@@ -19,12 +19,15 @@ cargo build --locked -p rigpanel-desktop -p rigpanel-cli
 cargo test --locked -p rigpanel-plugin-luau
 cargo test --locked -p rigpanel-platform changing_external
 cargo test --locked -p rigpanel-platform edited_external_package
+cargo test --locked -p rigpanel-platform --test offline_worker
 cargo test --locked -p rigpanel-cli --test plugin
-cargo run --locked -p rigpanel-cli -- plugin check plugins/examples/pureaural-demo.rgp.luau
-cargo run --locked -p rigpanel-cli -- plugin test plugins/examples/pureaural-demo.rgp.luau --fixture plugins/examples/pureaural-demo.fixture.json
+cargo run --locked -p rigpanel-cli -- plugin check plugins/examples/pureaural-demo.rgp.luau --log-level debug
+cargo run --locked -p rigpanel-cli -- plugin test plugins/examples/pureaural-demo.rgp.luau --fixture plugins/examples/pureaural-demo.fixture.json --trace
 ```
 
 自动化覆盖静态发现非法语法和死循环、执行超时、Luau 内存和访问限制、Zip 目录穿越与解压上限、授权后内容变化，以及假 HID 编解码。`check` 输出 `content_sha256` 和声明能力。`test` 在独立的假 HID 会话中核对固件 `read` 和 `inspect`，并验证音量和输出增益的预编码、预期写报文及读回。两条开发命令使用离线 worker。准备自己的夹具时，发送缓冲区从报告 ID 开始，预期输入为包含报告 ID 的完整报告，报文按交换顺序逐条匹配。[插件格式与夹具](plugin-development.md#离线开发命令)
+
+`check` 在创建 Luau VM 前预检声明的设备图和 PEQ 预设。检查或测试时，日志和可用的源码详情走 stderr，诊断默认从 `info` 采集。`test --trace` 在 stderr 显示假 HID 时间轴，可观察跳过、拒绝、命中、错误以及首个报文差异。stdout 保留原摘要，两条命令成功退出 `0`，失败退出 `1`。Windows 的 `offline_worker` 测试覆盖 RGP0 v2 帧边界和诊断预算。原始诊断仅供本地开发，实机验收见下文。
 
 ## Windows 桌面合成烟测
 

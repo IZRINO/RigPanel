@@ -1,10 +1,12 @@
 //! External Luau device plugins.
 
 pub mod adapter;
+pub mod diagnostics;
 pub mod loader;
 mod resources;
 mod runtime;
 pub mod transport;
+mod vm_diagnostics;
 
 pub use adapter::LuauControl;
 pub use transport::{HidTransport, MockExchange, MockHidTransport, hid_error};

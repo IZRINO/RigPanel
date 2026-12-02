@@ -21,6 +21,7 @@ export type RigPanelSettingValue = boolean | number | string | RigPanelEqCurve
 export type RigPanelValue = RigPanelSettingValue | RigPanelBattery
 -- Integer 0..2^53-1 or opaque 8-byte little-endian u64.
 export type RigPanelReadContext = number | buffer
+export type RigPanelLogLevel = "trace" | "debug" | "info" | "warn" | "error"
 export type RigPanelErrorCode =
     "constraint_violation"
     | "invalid_response"
@@ -49,6 +50,8 @@ export type RigPanelPlugin = {
 
 declare rigpanel: {
     err: (code: RigPanelErrorCode) -> never,
+    --- Writes a diagnostic message during offline checks and tests.
+    log: (level: RigPanelLogLevel, message: string) -> (),
     dsp: {
         --- Five signed Q2.30 words in order b0, b1, b2, -a1, -a2.
         peaking_biquad_q2_30: (band: RigPanelEqBand, sample_rate_hz: number) -> { number },

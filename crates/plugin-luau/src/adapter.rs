@@ -1,6 +1,7 @@
+use crate::diagnostics::DiagnosticCollector;
 use crate::loader::Package;
 use crate::runtime::{self, Context, HidCall, Runtime};
-use crate::transport::{HidTransport, hid_error};
+use crate::transport::{HidTransport, MockHidTransport, hid_error};
 use mlua::Value as LuaValue;
 use rigpanel_plugin_api::{
     CanonicalPatch, CapabilityError, CapabilityId, DeviceControl, ExternalManifest,
@@ -35,10 +36,24 @@ impl<T: HidTransport> LuauControl<T> {
         transport: T,
         deadline: Instant,
     ) -> Result<Self, CapabilityError> {
+        Self::initialize(package, transport, deadline, None)
+    }
+
+    fn initialize(
+        package: &Package,
+        transport: T,
+        deadline: Instant,
+        diagnostics: Option<DiagnosticCollector>,
+    ) -> Result<Self, CapabilityError> {
         package.manifest().validate()?;
         Ok(Self {
             manifest: package.manifest().clone(),
-            runtime: Runtime::new(package.source(), deadline)?,
+            runtime: Runtime::new(
+                package.source(),
+                package.source_layout(),
+                deadline,
+                diagnostics,
+            )?,
             binding: transport.binding(),
             transport,
             firmware: None,
@@ -172,8 +187,7 @@ impl<T: HidTransport> LuauControl<T> {
                 Some(context) => context.to_luau(&self.runtime.lua)?,
             };
             self.runtime
-                .encode
-                .call((capability.as_str(), value, context))
+                .call(&self.runtime.encode, (capability.as_str(), value, context))
         })();
         let frames = runtime::read_frames(
             self.runtime
@@ -192,6 +206,19 @@ impl<T: HidTransport> LuauControl<T> {
             .iter()
             .find(|(id, _)| *id == capability)
             .map(|(_, context)| *context)
+    }
+}
+
+impl LuauControl<MockHidTransport> {
+    /// Evaluate supplied plugin bytes using an offline-only mock session.
+    pub fn new_offline(
+        package: &Package,
+        transport: MockHidTransport,
+        deadline: Instant,
+        diagnostics: DiagnosticCollector,
+    ) -> Result<Self, CapabilityError> {
+        let transport = transport.with_diagnostics(diagnostics.clone());
+        Self::initialize(package, transport, deadline, Some(diagnostics))
     }
 }
 

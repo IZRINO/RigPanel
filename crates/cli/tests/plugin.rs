@@ -6,7 +6,7 @@ use std::{
     fs::File,
     io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
 };
 
 fn demo(name: &str) -> PathBuf {
@@ -33,6 +33,44 @@ fn cli(data: &Path, args: &[&OsStr]) -> Output {
         .args(args)
         .output()
         .unwrap()
+}
+
+fn check(data: &Path, plugin: &Path, options: &[&str]) -> Output {
+    let mut args = vec![
+        OsStr::new("plugin"),
+        OsStr::new("check"),
+        plugin.as_os_str(),
+    ];
+    args.extend(options.iter().map(OsStr::new));
+    cli(data, &args)
+}
+
+fn test_fixture(data: &Path, plugin: &Path, fixture: &Path, options: &[&str]) -> Output {
+    let mut args = vec![
+        OsStr::new("plugin"),
+        OsStr::new("test"),
+        plugin.as_os_str(),
+        OsStr::new("--fixture"),
+        fixture.as_os_str(),
+    ];
+    args.extend(options.iter().map(OsStr::new));
+    cli(data, &args)
+}
+
+fn write_archive(path: &Path, manifest: &str, source: &str, resources: &[(&str, &[u8])]) {
+    let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
+    for (name, bytes) in [
+        ("manifest.toml", manifest.as_bytes()),
+        ("plugin.luau", source.as_bytes()),
+    ]
+    .into_iter()
+    .chain(resources.iter().copied())
+    {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap();
 }
 
 fn ok(out: Output) -> String {
@@ -77,6 +115,241 @@ fn check_reports_the_manifest_and_hash_without_an_install() {
 }
 
 #[test]
+fn plugin_options_reject_invalid_values_and_modes_before_opening_files() {
+    let data = tempfile::tempdir().unwrap();
+    for (args, expected_error) in [
+        (
+            &["check", "missing.rgp", "--log-level", "INFO"][..],
+            "trace, debug, info, warn, error",
+        ),
+        (
+            &["check", "missing.rgp", "--log-level"][..],
+            "--log-level 需要级别",
+        ),
+        (
+            &["check", "missing.rgp", "--trace"][..],
+            "--trace 仅用于 plugin test",
+        ),
+        (
+            &["test", "missing.rgp", "--trace"][..],
+            "plugin test 需要 --fixture",
+        ),
+        (
+            &["test", "missing.rgp", "--fixture"][..],
+            "--fixture 需要 JSON 夹具路径",
+        ),
+        (
+            &[
+                "test",
+                "missing.rgp",
+                "--fixture",
+                "missing.json",
+                "--trace",
+                "--trace",
+            ][..],
+            "--trace 只能指定一次",
+        ),
+    ] {
+        let args: Vec<_> = std::iter::once(OsStr::new("plugin"))
+            .chain(args.iter().map(OsStr::new))
+            .collect();
+        let out = cli(data.path(), &args);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(error.contains(expected_error), "{args:?}: {error}");
+    }
+}
+
+#[test]
+fn fixture_path_can_start_with_two_dashes() {
+    let data = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        demo("pureaural-demo.fixture.json"),
+        data.path().join("--trace"),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_rigpanel-cli"))
+        .current_dir(data.path())
+        .env("LOCALAPPDATA", data.path())
+        .arg("plugin")
+        .arg("test")
+        .arg(demo("pureaural-demo.rgp.luau"))
+        .args(["--fixture", "--trace"])
+        .output()
+        .unwrap();
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = ok(out);
+    assert_eq!(stdout.matches("：通过").count(), 3);
+}
+
+#[test]
+fn check_logs_follow_the_threshold_and_only_write_to_stderr() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = data.path().join("logging.rgp.luau");
+    let (manifest, demo) = demo_parts();
+    let source = r#"
+rigpanel.log("debug", "debug-message")
+rigpanel.log("info", "温度🚀\n\27[31mend\255")
+rigpanel.log("error", "error-message")
+"#;
+    std::fs::write(
+        &plugin,
+        format!("--[[rigpanel\n{manifest}\n]]\n{source}{demo}"),
+    )
+    .unwrap();
+    let run = |options| check(data.path(), &plugin, options);
+
+    let default = run(&[]);
+    let stderr = std::str::from_utf8(&default.stderr).unwrap();
+    assert!(
+        stderr.contains("info") && stderr.contains("温度🚀"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("end�"), "{stderr}");
+    assert!(stderr.contains(r"\n\x1b[31m"), "{stderr}");
+    assert!(stderr.contains("error-message"), "{stderr}");
+    assert!(!stderr.contains("debug-message"), "{stderr}");
+    assert!(!stderr.contains('\u{1b}'), "{stderr}");
+    assert_eq!(stderr.lines().count(), 2, "{stderr}");
+    let stdout = ok(default);
+    assert!(stdout.starts_with("plugin_id: example.pureaural-demo\ncontent_sha256: "));
+    assert!(!stdout.contains("温度") && !stdout.contains("-message"));
+
+    let debug = run(&["--log-level", "debug"]);
+    let stderr = std::str::from_utf8(&debug.stderr).unwrap();
+    assert!(stderr.contains("debug-message"), "{stderr}");
+    assert_eq!(ok(debug), stdout);
+
+    let error = run(&["--log-level", "error"]);
+    let stderr = std::str::from_utf8(&error.stderr).unwrap();
+    assert!(stderr.contains("error-message"), "{stderr}");
+    assert!(
+        !stderr.contains("debug-message") && !stderr.contains("温度"),
+        "{stderr}"
+    );
+    assert_eq!(ok(error), stdout);
+}
+
+#[test]
+fn losing_stderr_does_not_change_the_offline_result_or_exit_code() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = data.path().join("logs.rgp.luau");
+    let (manifest, demo) = demo_parts();
+    let run = || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rigpanel-cli"))
+            .env("LOCALAPPDATA", data.path())
+            .arg("plugin")
+            .arg("check")
+            .arg(&plugin)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stderr.take());
+        child.wait_with_output().unwrap()
+    };
+
+    std::fs::write(
+        &plugin,
+        format!("--[[rigpanel\n{manifest}\n]]\nrigpanel.log('info', 'offline')\n{demo}"),
+    )
+    .unwrap();
+    let out = run();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .starts_with("plugin_id: example.pureaural-demo")
+    );
+
+    std::fs::write(
+        &plugin,
+        format!("--[[rigpanel\n{manifest}\n]]\nerror('failed init')\n"),
+    )
+    .unwrap();
+    let out = run();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn check_validates_log_arguments_even_at_error_threshold() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = data.path().join("log-arguments.rgp.luau");
+    let (manifest, demo) = demo_parts();
+    for (arguments, invalid_argument) in [
+        (r#""INFO", "msg""#, "invalid RigPanel log level"),
+        (r#""debug", 7"#, "RigPanel log message must be a string"),
+    ] {
+        std::fs::write(
+            &plugin,
+            format!("--[[rigpanel\n{manifest}\n]]\nrigpanel.log({arguments})\n{demo}"),
+        )
+        .unwrap();
+        let out = check(data.path(), &plugin, &["--log-level", "error"]);
+        assert_eq!(out.status.code(), Some(1), "{arguments}");
+        assert!(out.stdout.is_empty(), "{arguments}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains("InvalidDescriptor"), "{stderr}");
+        assert!(
+            stderr.contains("plugin.rgp.luau:") && stderr.contains(invalid_argument),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn check_diagnostics_point_to_the_physical_single_file_line_and_zip_chunk_line() {
+    let data = tempfile::tempdir().unwrap();
+    let (manifest, _) = demo_parts();
+
+    let prefix = format!("--[[rigpanel\n{manifest}\n]]\n");
+    let filename = "location.rgp.luau";
+    let init_failure = "-- init\nerror('init-location-marker')\n";
+    let location = prefix.lines().count() + 2;
+    for newline in ["\n", "\r\n"] {
+        let plugin = data.path().join(filename);
+        std::fs::write(
+            &plugin,
+            format!("{prefix}{init_failure}").replace('\n', newline),
+        )
+        .unwrap();
+        let out = check(data.path(), &plugin, &[]);
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains(&format!("plugin.rgp.luau:{location}")),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("init-location-marker") && stderr.contains("InvalidDescriptor"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains(filename), "{stderr}");
+    }
+
+    let plugin = data.path().join("another-name.rgp");
+    write_archive(&plugin, &manifest, "-- syntax\nlocal invalid = )\n", &[]);
+    let out = check(data.path(), &plugin, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("plugin.luau:2") && stderr.contains("InvalidDescriptor"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains(&data.path().display().to_string()),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn fixture_checks_all_three_capabilities_and_reports_a_bad_round_trip() {
     let data = tempfile::tempdir().unwrap();
     let plugin = demo("pureaural-demo.rgp.luau");
@@ -117,6 +390,198 @@ fn fixture_checks_all_three_capabilities_and_reports_a_bad_round_trip() {
     assert!(output.contains("audio.device.volume：失败"), "{output}");
     assert!(output.contains("audio.output.gain：通过"), "{output}");
     assert!(!data.path().join("RigPanel").exists());
+}
+
+#[test]
+fn trace_reports_actual_candidate_decisions_and_the_first_send_difference() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = data.path().join("trace.rgp.luau");
+    let (manifest, demo_source) = demo_parts();
+    let source = demo_source.replace(
+        "    return hid.query(request, function(report)\n",
+        "    return hid.query(request, function(report)\n\
+         if opcode == VERSION and buffer.readu8(report, 2) == GAIN then\n\
+             rigpanel.log('info', 'firmware-rejection-probe')\n\
+         end\n",
+    );
+    std::fs::write(&plugin, format!("--[[rigpanel\n{manifest}\n]]\n{source}")).unwrap();
+
+    let template = std::fs::read(demo("pureaural-demo.fixture.json")).unwrap();
+    let mut body: serde_json::Value = serde_json::from_slice(&template).unwrap();
+    let firmware = &mut body["cases"][0];
+    let candidates = firmware["exchanges"][0]["query"]["replies"]
+        .as_array_mut()
+        .unwrap();
+    let hit = candidates[1].clone();
+    candidates.insert(0, format!("4a8019{}", "00".repeat(61)).into());
+    firmware["inspect_exchanges"] = serde_json::json!([
+        {"query": {"request": "4b800c", "replies": [hit]}}
+    ]);
+    body["cases"][1]["exchanges"][2]["send"]["request"] = "4b0185011a".into();
+    let fixture = data.path().join("trace.json");
+    std::fs::write(&fixture, serde_json::to_vec(&body).unwrap()).unwrap();
+
+    let plain = test_fixture(data.path(), &plugin, &fixture, &["--log-level", "trace"]);
+    assert_eq!(plain.status.code(), Some(1));
+    let stderr = String::from_utf8(plain.stderr).unwrap();
+    assert!(!stderr.contains("HID Trace"), "{stderr}");
+
+    let traced = test_fixture(data.path(), &plugin, &fixture, &["--trace"]);
+    assert_eq!(traced.status.code(), Some(1));
+    assert_eq!(traced.stdout, plain.stdout);
+    let stderr = String::from_utf8(traced.stderr).unwrap();
+    assert!(stderr.contains("HID Trace"), "{stderr}");
+    assert_eq!(
+        stderr.matches("firmware-rejection-probe").count(),
+        1,
+        "{stderr}"
+    );
+    let positions = ["matches=skipped", "matches=false", "matches=true"].map(|event| {
+        stderr
+            .find(event)
+            .unwrap_or_else(|| panic!("{event}: {stderr}"))
+    });
+    assert!(
+        positions[0] < positions[1] && positions[1] < positions[2],
+        "{stderr}"
+    );
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.contains("send") && line.contains("4b01850119")),
+        "{stderr}"
+    );
+    assert!(
+        stderr.lines().any(|line| {
+            line.contains("diff offset=4")
+                && line.contains("4b01850119")
+                && line.contains("4b0185011a")
+        }),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn trace_marks_truncation_without_losing_the_first_difference() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = demo("pureaural-demo.rgp.luau");
+    let template = std::fs::read(demo("pureaural-demo.fixture.json")).unwrap();
+    let mut body: serde_json::Value = serde_json::from_slice(&template).unwrap();
+    let candidates = body["cases"][0]["exchanges"][0]["query"]["replies"]
+        .as_array_mut()
+        .unwrap();
+    let hit = candidates[1].clone();
+    *candidates = vec![candidates[0].clone(); 110];
+    candidates.push(hit);
+    body["cases"][1]["exchanges"][2]["send"]["request"] = "4b0185011a".into();
+    let fixture = data.path().join("many-candidates.json");
+    std::fs::write(&fixture, serde_json::to_vec(&body).unwrap()).unwrap();
+
+    let out = test_fixture(data.path(), &plugin, &fixture, &["--trace"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("device.firmware_version：通过"), "{stdout}");
+    assert!(stdout.contains("audio.device.volume：失败"), "{stdout}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("截断"), "{stderr}");
+    assert!(stderr.contains("diff offset=4"), "{stderr}");
+    assert!(stderr.matches("matches=false").count() < 96, "{stderr}");
+}
+
+#[test]
+fn trace_explains_fixture_exchange_failures_and_nonmatching_inputs() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = demo("pureaural-demo.rgp.luau");
+    let mut body: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(demo("pureaural-demo.fixture.json")).unwrap())
+            .unwrap();
+    let exchanges = &mut body["cases"][0]["exchanges"];
+    let original = exchanges[0].clone();
+    let reply = original["query"]["replies"][1].clone();
+    let query = |replies: serde_json::Value| serde_json::json!({"query": {"request": "4b800c", "replies": replies}});
+    let fixture = data.path().join("invalid-exchanges.json");
+    for (exchanges, phase_and_error, message) in [
+        (
+            serde_json::json!([]),
+            "读取，InvalidResponse",
+            "额外的 query 调用",
+        ),
+        (
+            serde_json::json!([{"send": {"request": "4b800c"}}]),
+            "读取，InvalidResponse",
+            "交换类型不符",
+        ),
+        (
+            serde_json::json!([&original, &original]),
+            "报文交换，InvalidResponse",
+            "未耗尽交换 count=1",
+        ),
+        (
+            serde_json::json!([query(serde_json::json!([]))]),
+            "读取，TimedOut",
+            "模拟查询超时",
+        ),
+        (
+            serde_json::json!([query(serde_json::json!(["4b80", &reply]))]),
+            "读取，InvalidResponse",
+            "input len=2 4b80 matches=error",
+        ),
+    ] {
+        body["cases"][0]["exchanges"] = exchanges;
+        std::fs::write(&fixture, serde_json::to_vec(&body).unwrap()).unwrap();
+        let out = test_fixture(data.path(), &plugin, &fixture, &["--trace"]);
+        assert_eq!(out.status.code(), Some(1));
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            stdout.contains(&format!(
+                "device.firmware_version：失败（{phase_and_error}）"
+            )),
+            "{stdout}"
+        );
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains(message), "{stderr}");
+    }
+}
+
+#[test]
+fn test_reports_vm_stack_and_match_error_without_changing_the_case_summary() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = data.path().join("callback.rgp");
+    let (manifest, demo_source) = demo_parts();
+    let source = demo_source.replace(
+        "    return hid.query(request, function(report)\n",
+        "    return hid.query(request, function(report)\n\
+         if opcode == VERSION and buffer.readu8(report, 2) == GAIN then\n\
+             local function fail_match()\n\
+                 error('callback-location-marker')\n\
+             end\n\
+             fail_match()\n\
+         end\n",
+    );
+    let error_line = source
+        .lines()
+        .position(|line| line.contains("error('callback-location-marker')"))
+        .unwrap()
+        + 1;
+    write_archive(&plugin, &manifest, &source, &[]);
+
+    let fixture = demo("pureaural-demo.fixture.json");
+    let out = test_fixture(data.path(), &plugin, &fixture, &["--trace"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("device.firmware_version：失败（读取，InvalidResponse）"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("audio.output.gain：通过"), "{stdout}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains(&format!("plugin.luau:{error_line}"))
+            && stderr.contains("callback-location-marker")
+            && stderr.contains("matches=error"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("at plugin.luau:"), "{stderr}");
 }
 
 #[test]
@@ -165,35 +630,76 @@ fn check_accepts_zip_and_validates_its_module_exports() {
     let data = tempfile::tempdir().unwrap();
     let plugin = data.path().join("demo.rgp");
     let (manifest, source) = demo_parts();
-    let write_archive = |source: &str| {
-        let mut zip = zip::ZipWriter::new(File::create(&plugin).unwrap());
-        zip.start_file("manifest.toml", zip::write::SimpleFileOptions::default())
-            .unwrap();
-        zip.write_all(manifest.as_bytes()).unwrap();
-        zip.start_file("plugin.luau", zip::write::SimpleFileOptions::default())
-            .unwrap();
-        zip.write_all(source.as_bytes()).unwrap();
-        zip.finish().unwrap();
-    };
-    let check = || {
-        cli(
-            data.path(),
-            &[
-                OsStr::new("plugin"),
-                OsStr::new("check"),
-                plugin.as_os_str(),
-            ],
-        )
-    };
-    write_archive(&source);
-    assert!(ok(check()).contains("example.pureaural-demo"));
+    write_archive(&plugin, &manifest, &source, &[]);
+    assert!(ok(check(data.path(), &plugin, &[])).contains("example.pureaural-demo"));
 
-    write_archive("return { read = function() end, encode = 'diagnostic-marker' }");
-    let out = check();
+    write_archive(
+        &plugin,
+        &manifest,
+        "return { read = function() end, encode = 'diagnostic-marker' }",
+        &[],
+    );
+    let out = check(data.path(), &plugin, &[]);
     assert!(!out.status.success());
     let error = String::from_utf8(out.stderr).unwrap();
     assert!(error.contains("InvalidDescriptor"), "{error}");
     assert!(!error.contains("diagnostic-marker"), "{error}");
+}
+
+#[test]
+fn check_preflights_declared_resources_before_initializing_luau() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = data.path().join("resources.rgp");
+    let (manifest, source) = demo_parts();
+    let manifest = manifest.replace("schema_version = 1", "schema_version = 2\nversion = \"1\"");
+    let png = hex::decode(concat!(
+        "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489",
+        "0000000d49444154789c6310314a390100027b0173704738320000000049454e44ae426082"
+    ))
+    .unwrap();
+    let webp =
+        hex::decode("524946461e000000574542505650384c110000002f000000100750995294acc88188e87f0000")
+            .unwrap();
+    for (path, pixels) in [("assets/device.png", png), ("assets/device.webp", webp)] {
+        let manifest = format!("device_image = \"{path}\"\n{manifest}");
+        write_archive(&plugin, &manifest, &source, &[(path, &pixels)]);
+        assert!(ok(check(data.path(), &plugin, &[])).contains("example.pureaural-demo"));
+
+        let mut invalid = pixels;
+        if path.ends_with(".png") {
+            invalid[41] = 0; // Keep PNG structure and dimensions, corrupt IDAT.
+        } else {
+            invalid[25..37].fill(0xff); // Keep RIFF layout and VP8L dimension fields.
+        }
+        write_archive(
+            &plugin,
+            &manifest,
+            "error('resources-before-vm')",
+            &[(path, &invalid)],
+        );
+        assert_resource_failure(check(data.path(), &plugin, &[]), "包内设备图");
+    }
+
+    let path = "presets/bad.json";
+    write_archive(
+        &plugin,
+        &format!("eq_presets = \"{path}\"\n{manifest}"),
+        "error('resources-before-vm')",
+        &[(
+            path,
+            br#"{"version":1,"sample_rate_hz":48000,"presets":[]}"#,
+        )],
+    );
+    assert_resource_failure(check(data.path(), &plugin, &[]), "包内均衡器预设");
+}
+
+fn assert_resource_failure(out: Output, resource_kind: &str) {
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains(resource_kind), "{stderr}");
+    assert!(!stderr.contains("resources-before-vm"), "{stderr}");
+    assert!(!stderr.contains("InvalidDescriptor"), "{stderr}");
 }
 
 #[test]
