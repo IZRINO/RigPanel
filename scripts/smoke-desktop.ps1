@@ -10,10 +10,21 @@ using System;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
+using System.Text;
 
 public static class RigPanelWindow {
     [StructLayout(LayoutKind.Sequential)] struct Rect { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)] struct Point { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] struct TrayIcon {
+        public uint Size;
+        public IntPtr Window;
+        public uint Id;
+        public Guid ItemGuid;
+    }
+    delegate bool EnumWindow(IntPtr window, IntPtr context);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindow callback, IntPtr context);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out int processId);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int size);
     [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect bounds);
     [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr window, out Rect bounds);
@@ -26,6 +37,52 @@ public static class RigPanelWindow {
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr window, uint flags);
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr window);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("shell32.dll")] static extern int Shell_NotifyIconGetRect(ref TrayIcon icon, out Rect bounds);
+
+    public static bool IsOwned(IntPtr window, int expectedProcessId) {
+        int actualProcessId;
+        return GetWindowThreadProcessId(window, out actualProcessId) != 0 && actualProcessId == expectedProcessId;
+    }
+
+    public static IntPtr FindOwnedWindow(int processId, string className, bool prefix) {
+        IntPtr found = IntPtr.Zero;
+        var name = new StringBuilder(256);
+        EnumWindows((window, context) => {
+            if (!IsOwned(window, processId) || GetClassName(window, name, name.Capacity) == 0) return true;
+            string kind = name.ToString();
+            if (!(prefix ? kind.StartsWith(className, StringComparison.Ordinal) : kind == className)) return true;
+            found = window;
+            return false;
+        }, IntPtr.Zero);
+        return found;
+    }
+
+    static bool TrayBounds(IntPtr host, out Rect bounds) {
+        var icon = new TrayIcon { Size = (uint)Marshal.SizeOf(typeof(TrayIcon)), Window = host, Id = 1 };
+        return Shell_NotifyIconGetRect(ref icon, out bounds) == 0;
+    }
+
+    public static bool HasTrayIcon(IntPtr host) {
+        Rect bounds;
+        return host != IntPtr.Zero && TrayBounds(host, out bounds);
+    }
+
+    public static void TrayClick(IntPtr host, int processId, bool contextMenu) {
+        if (!IsOwned(host, processId)) throw new InvalidOperationException("Tray host does not belong to the smoke process");
+        Rect bounds;
+        if (!TrayBounds(host, out bounds)) throw new InvalidOperationException("The smoke icon is missing from the notification area");
+        var point = new Point { X = (bounds.Left + bounds.Right) / 2, Y = (bounds.Top + bounds.Bottom) / 2 };
+        int windowMessage = contextMenu ? 0x7b : 0x202;
+        // NOTIFYICON_VERSION_4 carries the icon ID and mouse event in lParam.
+        if (!PostMessage(host, 0x8127, Coords(point), new IntPtr((1 << 16) | windowMessage)))
+            throw new InvalidOperationException("The smoke tray callback could not be posted");
+    }
+
+    public static void CloseOwnedWindow(IntPtr window, int processId) {
+        if (!IsOwned(window, processId)) throw new InvalidOperationException("Window does not belong to the smoke process");
+        Post(window, 0x10, 0, IntPtr.Zero);
+    }
 
     static IntPtr Coords(Point p) { return new IntPtr((p.Y << 16) | (p.X & 0xffff)); }
     static void Post(IntPtr w, uint msg, int key, IntPtr payload) {
@@ -62,6 +119,18 @@ public static class RigPanelWindow {
             var p = new Point { X = r.Right / 2, Y = 3 * r.Bottom / 4 };
             if (!ClientToScreen(w, ref p)) throw new InvalidOperationException("ClientToScreen failed");
             Post(w, 0x20a, (120 * notches) << 16, Coords(p));
+        } finally { SetThreadDpiAwarenessContext(old); }
+    }
+
+    public static void ScrollAt(IntPtr w, int x, int y, int notches) {
+        var old = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try {
+            var client = new Point { X = x, Y = y };
+            Rect rect;
+            if (!ScreenToClient(w, ref client) || !GetClientRect(w, out rect) ||
+                client.X < 0 || client.Y < 0 || client.X >= rect.Right || client.Y >= rect.Bottom)
+                throw new InvalidOperationException("Scroll would fall outside the smoke window");
+            Post(w, 0x20a, (120 * notches) << 16, Coords(new Point { X = x, Y = y }));
         } finally { SetThreadDpiAwarenessContext(old); }
     }
 
@@ -215,6 +284,180 @@ function Save-Shot([string]$Name, [IntPtr]$Window = $handle) {
         $Window, (Join-Path $OutputDir "$Name.png"), ($Theme -eq 'dark' -and $Window -eq $handle)))
 }
 
+function Wait-Condition([scriptblock]$Test, [string]$Failure) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if (& $Test) { return }
+        Start-Sleep -Milliseconds 75
+    } while ($timer.ElapsedMilliseconds -lt 7000)
+    throw $Failure
+}
+
+function Invoke-NodeKey([System.Windows.Automation.AutomationElement]$Node, [int]$Key) {
+    $name = $Node.Current.Name
+    if (!$Node.Current.IsKeyboardFocusable -or $Node.Current.ProcessId -ne $process.Id -or
+        ![RigPanelWindow]::IsOwned($handle, $process.Id)) {
+        throw "'$name' is not a focusable control of the smoke process"
+    }
+    $Node.SetFocus()
+    Wait-Condition { $Node.Current.HasKeyboardFocus } "Could not focus '$name'"
+    [RigPanelWindow]::Key($handle, $Key)
+}
+
+function Scroll-ToSettingsNode([string]$Name, [System.Windows.Automation.ControlType]$Type) {
+    for ($i = 0; $i -lt 8; $i++) {
+        $node = @(Find-Node $Name $Type)
+        if ($node.Count -gt 0) { return $node[0] }
+        [RigPanelWindow]::Scroll($handle, -2)
+        Start-Sleep -Milliseconds 180
+    }
+    return Wait-Node $Name $Type
+}
+
+function Assert-SettingsControls([bool]$Startup, [bool]$Minimized, [bool]$Battery, [bool]$ExitOnClose) {
+    foreach ($setting in @(
+        @{ Name = '开机自启动'; Checked = $Startup }
+        @{ Name = '自启动时最小化到托盘'; Checked = $Minimized }
+        @{ Name = '任务栏显示设备电量'; Checked = $Battery }
+    )) {
+        $node = Wait-Node $setting.Name ([System.Windows.Automation.ControlType]::Button) -Enabled
+        $pattern = $node.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+        $expected = if ($setting.Checked) { 'On' } else { 'Off' }
+        if (!$node.Current.IsKeyboardFocusable -or $pattern.Current.ToggleState.ToString() -cne $expected) {
+            throw "Switch '$($setting.Name)' did not expose its confirmed state and keyboard focus"
+        }
+    }
+    foreach ($choice in @(
+        @{ Name = '隐藏到任务栏托盘'; Selected = !$ExitOnClose }
+        @{ Name = '退出程序'; Selected = $ExitOnClose }
+    )) {
+        $node = Wait-Node $choice.Name ([System.Windows.Automation.ControlType]::RadioButton) -Enabled
+        $pattern = $node.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+        if (!$node.Current.IsKeyboardFocusable -or $pattern.Current.IsSelected -ne $choice.Selected) {
+            throw "Radio button '$($choice.Name)' did not expose its confirmed state and keyboard focus"
+        }
+    }
+}
+
+function Read-SmokeRunValue([string]$Name = 'RigPanel') {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($runKey)
+    if (!$key) { return $null }
+    try {
+        return $key.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    } finally {
+        $key.Dispose()
+    }
+}
+
+function Assert-SavedSettings([bool]$Startup, [bool]$Minimized, [bool]$Battery, [string]$CloseAction) {
+    Wait-Condition {
+        if (![IO.File]::Exists($settingsFile)) { return $false }
+        $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+        $reader = [IO.StreamReader]::new([IO.File]::Open($settingsFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share))
+        try {
+            $saved = $reader.ReadToEnd() | ConvertFrom-Json
+        } finally {
+            $reader.Dispose()
+        }
+        return $saved.version -eq 1 -and
+            $saved.launch_on_startup -is [bool] -and $saved.launch_on_startup -eq $Startup -and
+            $saved.start_minimized_to_tray -is [bool] -and $saved.start_minimized_to_tray -eq $Minimized -and
+            $saved.show_battery_in_taskbar -is [bool] -and $saved.show_battery_in_taskbar -eq $Battery -and
+            $saved.close_action -ceq $CloseAction
+    } "Settings did not persist Startup=$Startup, Minimized=$Minimized, Battery=$Battery, CloseAction=$CloseAction"
+    [void](Wait-Node '应用设置已保存')
+    Assert-SettingsControls $Startup $Minimized $Battery ($CloseAction -eq 'exit')
+    $expected = if ($Startup -and $Minimized) { "$quotedExe --minimized" } elseif ($Startup) { $quotedExe }
+    if ((Read-SmokeRunValue) -cne $expected -or (Read-SmokeRunValue 'KeepForSmoke') -cne 'unchanged') {
+        throw 'Disposable Run values do not match the confirmed settings'
+    }
+}
+
+function Start-Smoke([switch]$Minimized) {
+    $launch = [Diagnostics.ProcessStartInfo]::new($binary)
+    $launch.UseShellExecute = $false
+    $launch.CreateNoWindow = $true
+    $launch.Arguments = "--ignored --exact $testName"
+    $launch.EnvironmentVariables['RIGPANEL_NATIVE_SMOKE'] = '1'
+    $launch.EnvironmentVariables['RIGPANEL_SMOKE_THEME'] = $Theme
+    $launch.EnvironmentVariables['RIGPANEL_SMOKE_RUN_ID'] = $runId
+    $launch.EnvironmentVariables['LOCALAPPDATA'] = $data
+    $launch.EnvironmentVariables.Remove('RIGPANEL_SMOKE_MINIMIZED')
+    if ($Minimized) { $launch.EnvironmentVariables['RIGPANEL_SMOKE_MINIMIZED'] = '1' }
+    $launch.RedirectStandardOutput = $true
+    $launch.RedirectStandardError = $true
+    $child = [Diagnostics.Process]::Start($launch)
+    $record = [pscustomobject]@{ Process = $child; Output = $null; Errors = $null }
+    $children.Add($record)
+    $record.Output = $child.StandardOutput.ReadToEndAsync()
+    $record.Errors = $child.StandardError.ReadToEndAsync()
+    return $child
+}
+
+function Wait-VisibleSmokeWindow([Diagnostics.Process]$Child) {
+    Wait-Condition {
+        $Child.Refresh()
+        !$Child.HasExited -and [RigPanelWindow]::IsOwned($Child.MainWindowHandle, $Child.Id) -and
+            [RigPanelWindow]::IsWindowVisible($Child.MainWindowHandle)
+    } 'Native smoke window did not open'
+    return $Child.MainWindowHandle
+}
+
+function Find-TrayHost([Diagnostics.Process]$Child) {
+    return [RigPanelWindow]::FindOwnedWindow($Child.Id, 'RigPanel.Lifecycle.', $true)
+}
+
+function Hide-SmokeWindow([IntPtr]$TrayHost) {
+    [RigPanelWindow]::CloseOwnedWindow($handle, $process.Id)
+    Wait-Condition {
+        !$process.HasExited -and [RigPanelWindow]::IsOwned($handle, $process.Id) -and
+            ![RigPanelWindow]::IsWindowVisible($handle) -and [RigPanelWindow]::HasTrayIcon($TrayHost)
+    } 'Closing the smoke window did not leave its process and icon in the notification area'
+}
+
+function Assert-QuietWindow([Diagnostics.Process]$Child, [IntPtr]$KnownWindow = [IntPtr]::Zero) {
+    for ($i = 0; $i -lt 10; $i++) {
+        $Child.Refresh()
+        if ($Child.HasExited -or [RigPanelWindow]::IsWindowVisible($KnownWindow) -or
+            $Child.MainWindowHandle -ne [IntPtr]::Zero) {
+            throw 'The quiet launch did not leave a hidden primary process'
+        }
+        Start-Sleep -Milliseconds 75
+    }
+}
+
+function Assert-SmokeExit([Diagnostics.Process]$Child, [string]$Action, [IntPtr]$TrayHost = [IntPtr]::Zero) {
+    if (!$Child.WaitForExit(7000)) { throw "'$Action' did not end the smoke process" }
+    if ($Child.ExitCode -ne 0) { throw "'$Action' ended the smoke process with code $($Child.ExitCode)" }
+    if ($TrayHost -ne [IntPtr]::Zero) {
+        Wait-Condition {
+            ![RigPanelWindow]::IsOwned($TrayHost, $Child.Id) -and ![RigPanelWindow]::HasTrayIcon($TrayHost)
+        } "'$Action' left the native tray host or icon behind"
+    }
+}
+
+function Invoke-TrayMenu([IntPtr]$TrayHost, [string]$Choice) {
+    [RigPanelWindow]::TrayClick($TrayHost, $process.Id, $true)
+    Wait-Condition {
+        $popup = [RigPanelWindow]::FindOwnedWindow($process.Id, '#32768', $false)
+        $popup -ne [IntPtr]::Zero -and [RigPanelWindow]::IsWindowVisible($popup)
+    } 'The scoped tray callback did not open a native popup'
+    $popup = [RigPanelWindow]::FindOwnedWindow($process.Id, '#32768', $false)
+    $tree = [System.Windows.Automation.AutomationElement]::FromHandle($popup)
+    $condition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::MenuItem)
+    $items = @($tree.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition) |
+        Where-Object { $_.Current.ProcessId -eq $process.Id -and $_.Current.IsEnabled })
+    $names = @($items | ForEach-Object { $_.Current.Name })
+    if ($names.Count -ne 2 -or $names[0] -cne '打开 RigPanel' -or $names[1] -cne '退出 RigPanel') {
+        throw 'The owned tray popup did not expose the Open and Exit menu items'
+    }
+    $item = $items | Where-Object { $_.Current.Name -ceq $Choice }
+    $item.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    Wait-Condition { ![RigPanelWindow]::IsWindowVisible($popup) } "The tray menu did not dismiss after '$Choice'"
+}
+
 $root = Split-Path -Parent $PSScriptRoot
 $testName = 'panel::smoke::native_desktop_smoke'
 Push-Location $root
@@ -230,29 +473,22 @@ try {
 }
 
 $OutputDir = [IO.Path]::GetFullPath($OutputDir)
-$data = Join-Path $OutputDir ('data-' + [guid]::NewGuid().ToString('N'))
+$runId = [guid]::NewGuid().ToString('N')
+$data = Join-Path $OutputDir "data-$runId"
+$settingsFile = Join-Path $data 'RigPanel\app-settings.json'
+$runKey = "Software\RigPanel\NativeSmoke\$runId"
+$children = [Collections.Generic.List[object]]::new()
 [void][IO.Directory]::CreateDirectory($data)
-$launch = [Diagnostics.ProcessStartInfo]::new($binary)
-$launch.UseShellExecute = $false
-$launch.CreateNoWindow = $true
-$launch.Arguments = "--ignored --exact $testName"
-$launch.EnvironmentVariables['RIGPANEL_NATIVE_SMOKE'] = '1'
-$launch.EnvironmentVariables['RIGPANEL_SMOKE_THEME'] = $Theme
-$launch.EnvironmentVariables['LOCALAPPDATA'] = $data
-$launch.RedirectStandardOutput = $true
-$launch.RedirectStandardError = $true
-$process = [Diagnostics.Process]::Start($launch)
-$stdout = $process.StandardOutput.ReadToEndAsync()
-$stderr = $process.StandardError.ReadToEndAsync()
-$completed = $false
 try {
-    for ($i = 0; $i -lt 50; $i++) {
-        $process.Refresh()
-        $handle = $process.MainWindowHandle
-        if ($handle -ne [IntPtr]::Zero -or $process.HasExited) { break }
-        Start-Sleep -Milliseconds 100
+    $registry = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($runKey)
+    try {
+        $registry.SetValue('KeepForSmoke', 'unchanged')
+    } finally {
+        $registry.Dispose()
     }
-    if ($handle -eq [IntPtr]::Zero) { throw 'Native smoke window did not open' }
+    $process = Start-Smoke
+    $handle = Wait-VisibleSmokeWindow $process
+    $quotedExe = '"{0}"' -f $process.MainModule.FileName
     [void](Wait-Node '我的设备')
     $amp = '打开 测试耳放 的设置'
     $mouse = '检测 测试无线鼠标 的状态'
@@ -283,6 +519,74 @@ try {
     $c = (Wait-Node '测试磁轴键盘').Current.BoundingRectangle
     if ($a.Top -ne $b.Top -or $c.X -le $b.X -or $c.Top -ge $a.Bottom) { throw 'Expected three columns' }
     Save-Shot 'home-wide'
+
+    $button = [System.Windows.Automation.ControlType]::Button
+    $text = [System.Windows.Automation.ControlType]::Text
+    $radio = [System.Windows.Automation.ControlType]::RadioButton
+    $gear = Wait-Node '打开应用设置' $button -Enabled
+    $refresh = Wait-Node '刷新' $button -Enabled
+    if ($gear.Current.BoundingRectangle.Left -lt $refresh.Current.BoundingRectangle.Right) {
+        throw 'The settings gear is not to the right of Refresh'
+    }
+    Invoke-NodeKey $gear 0x0d # Enter
+    [void](Wait-Node '应用设置')
+    [void](Wait-Node '系统')
+    Assert-SettingsControls $false $false $false $true
+    if ($null -ne (Read-SmokeRunValue)) { throw 'The fresh profile registered startup' }
+    Save-Shot 'app-settings-defaults'
+    Click-Element (Wait-Node '返回' $button -Enabled)
+    [void](Wait-Node '我的设备')
+    Click-Element (Wait-Node '打开应用设置' $button -Enabled)
+    Invoke-NodeKey (Wait-Node '开机自启动' $button -Enabled) 0x20 # Space
+    Assert-SavedSettings $true $false $false 'exit'
+    Click-Element (Wait-Node '自启动时最小化到托盘' $button -Enabled)
+    Assert-SavedSettings $true $true $false 'exit'
+    Click-Element (Wait-Node '任务栏显示设备电量' $button -Enabled)
+    Assert-SavedSettings $true $true $true 'exit'
+    Invoke-NodeKey (Wait-Node '隐藏到任务栏托盘' $radio -Enabled) 0x20
+    Assert-SavedSettings $true $true $true 'minimize_to_tray'
+    Click-Element (Wait-Node '开机自启动' $button -Enabled)
+    Assert-SavedSettings $false $true $true 'minimize_to_tray'
+    Click-Element (Wait-Node '开机自启动' $button -Enabled)
+    Assert-SavedSettings $true $true $true 'minimize_to_tray'
+    Save-Shot 'app-settings-saved'
+    Write-Output 'App settings verified with keyboard and UI Automation, versioned persistence, and isolated Run enable/update/remove.'
+
+    [void](Scroll-ToSettingsNode '关于 RigPanel')
+    $version = [regex]::Match(
+        [IO.File]::ReadAllText((Join-Path $root 'Cargo.toml')),
+        '(?m)^version = "([^"]+)"').Groups[1].Value
+    [void](Scroll-ToSettingsNode "版本 $version · Windows 11 x64" $text)
+    $link = Scroll-ToSettingsNode '项目仓库' ([System.Windows.Automation.ControlType]::Hyperlink)
+    $linkValue = $link.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+    if (!$link.Current.IsKeyboardFocusable -or $linkValue.Current.Value -cne 'https://github.com/IZRINO/RigPanel') {
+        throw 'The About repository link did not expose its URL and keyboard focus'
+    }
+    [void](Scroll-ToSettingsNode '© RigPanel 项目贡献者 · 主项目许可证待确认' $text)
+    Save-Shot 'app-settings-about'
+    Invoke-NodeKey (Scroll-ToSettingsNode '第三方许可' $button) 0x0d
+    [void](Scroll-ToSettingsNode '主要依赖')
+    $license = Scroll-ToSettingsNode '完整第三方许可声明' ([System.Windows.Automation.ControlType]::Edit)
+    $value = $license.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current
+    if (!$value.IsReadOnly -or !$value.Value.StartsWith('# Third-party notices', [StringComparison]::Ordinal)) {
+        throw 'About did not expose the embedded read-only notices'
+    }
+    $licenseText = $license.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern)
+    $bounds = $license.Current.BoundingRectangle
+    $x = [int]($bounds.Left + 12)
+    $y = [int]($bounds.Top + [Math]::Min(25, $bounds.Height / 2))
+    $point = [System.Windows.Point]::new($x, $y)
+    $before = $licenseText.RangeFromPoint($point)
+    [RigPanelWindow]::ScrollAt($handle, $x, $y, -5)
+    $start = [System.Windows.Automation.Text.TextPatternRangeEndpoint]::Start
+    Wait-Condition {
+        $licenseText.RangeFromPoint($point).CompareEndpoints($start, $before, $start) -gt 0
+    } 'The full notice text did not scroll'
+    Save-Shot 'app-settings-notices-scrolled'
+    [RigPanelWindow]::Key($handle, 0x1b)
+    [void](Wait-Node '我的设备')
+    Wait-NodeGone '应用设置'
+    Write-Output 'About verified the repository link, version, read-only notices, scrolling, and Escape navigation.'
 
     $consentText = @(
         '确认启用外部插件'
@@ -316,8 +620,6 @@ try {
     Click-Node '关闭设备列表提示'
     Wait-NodeGone '关闭设备列表提示'
 
-    $button = [System.Windows.Automation.ControlType]::Button
-    $text = [System.Windows.Automation.ControlType]::Text
     $slider = [System.Windows.Automation.ControlType]::Slider
     $music = @('烟测曲线', '烟测音乐二', '烟测音乐三', '烟测音乐四')
     $game = @('烟测脚步', '烟测枪声', '烟测语音', '烟测氛围')
@@ -431,12 +733,65 @@ try {
     [void](Wait-Node '已撤销设备控制权限')
     [void](Wait-Node '允许操控设备' $button -Enabled)
 
-    $completed = $true
+    $trayHost = Find-TrayHost $process
+    if (![RigPanelWindow]::HasTrayIcon($trayHost)) { throw 'The desktop has no shell notification icon' }
+    Hide-SmokeWindow $trayHost
+    Assert-SmokeExit (Start-Smoke -Minimized) 'quiet duplicate launch'
+    Assert-QuietWindow $process $handle
+    Assert-SmokeExit (Start-Smoke) 'normal duplicate launch'
+    if ((Wait-VisibleSmokeWindow $process) -ne $handle) { throw 'Duplicate launch created a replacement window' }
+    [void](Wait-Node '已撤销设备控制权限')
+
+    Hide-SmokeWindow $trayHost
+    [RigPanelWindow]::TrayClick($trayHost, $process.Id, $false)
+    if ((Wait-VisibleSmokeWindow $process) -ne $handle) { throw 'Tray click did not reveal the original window' }
+    Hide-SmokeWindow $trayHost
+    Invoke-TrayMenu $trayHost '打开 RigPanel'
+    if ((Wait-VisibleSmokeWindow $process) -ne $handle) { throw 'Tray Open did not reveal the original window' }
+    Hide-SmokeWindow $trayHost
+    Invoke-TrayMenu $trayHost '退出 RigPanel'
+    Assert-SmokeExit $process 'tray Exit' $trayHost
+
+    $process = Start-Smoke -Minimized
+    Assert-QuietWindow $process
+    Wait-Condition { [RigPanelWindow]::HasTrayIcon((Find-TrayHost $process)) } 'Quiet startup did not register a shell icon'
+    Assert-QuietWindow $process
+    $trayHost = Find-TrayHost $process
+    [RigPanelWindow]::TrayClick($trayHost, $process.Id, $false)
+    $handle = Wait-VisibleSmokeWindow $process
+    [void](Wait-Node '我的设备')
+    [RigPanelWindow]::Resize($handle, 1250, 800)
+    Click-Element (Wait-Node '打开应用设置' $button -Enabled)
+    Assert-SettingsControls $true $true $true $false
+    Click-Element (Wait-Node '退出程序' $radio -Enabled)
+    Assert-SavedSettings $true $true $true 'exit'
+    Click-Element (Wait-Node '开机自启动' $button -Enabled)
+    Assert-SavedSettings $false $true $true 'exit'
+    [RigPanelWindow]::CloseOwnedWindow($handle, $process.Id)
+    Assert-SmokeExit $process 'window close with Exit selected' $trayHost
+    Write-Output 'Lifecycle verified quiet and normal duplicate launches, both tray callbacks, quiet startup, and process/icon cleanup.'
 } finally {
-    if (!$process.HasExited) { [void]$process.CloseMainWindow() }
-    if (!$process.WaitForExit(3000)) { Stop-Process -Id $process.Id; $process.WaitForExit() }
-    if ($stdout.Result) { Write-Output $stdout.Result }
-    if ($stderr.Result) { Write-Output $stderr.Result }
-    if ($completed -and $process.ExitCode -ne 0) { throw "Native test exited with code $($process.ExitCode)" }
+    try {
+        foreach ($record in $children) {
+            $child = $record.Process
+            if (!$child.HasExited) {
+                $ownedHost = Find-TrayHost $child
+                if ([RigPanelWindow]::IsOwned($ownedHost, $child.Id)) {
+                    [RigPanelWindow]::CloseOwnedWindow($ownedHost, $child.Id)
+                } else {
+                    [void]$child.CloseMainWindow()
+                }
+                if (!$child.WaitForExit(3000)) {
+                    Stop-Process -Id $child.Id
+                    $child.WaitForExit()
+                }
+            }
+            if ($record.Output -and $record.Output.Result) { Write-Output $record.Output.Result }
+            if ($record.Errors -and $record.Errors.Result) { Write-Output $record.Errors.Result }
+            $child.Dispose()
+        }
+    } finally {
+        [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKey($runKey, $false)
+    }
 }
 Write-Output "Native smoke passed: $OutputDir"
