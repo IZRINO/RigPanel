@@ -103,6 +103,7 @@ fn run(
                     ));
                 }
                 panel.lifecycle = Some(window_lifecycle);
+                panel.sync_tray_battery(cx);
                 panel
             })
         }) {
