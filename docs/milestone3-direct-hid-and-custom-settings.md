@@ -1,6 +1,6 @@
 # 里程碑 3：社区直通与插件专属设置
 
-设计已确认，待实施。3A 和 3B 分批验收。3B 的静态、离线和桌面合成验收可独立进行，PureAural 专属设置的实机验收需要 3A 的直通路径。[插件管理路线图](plugin-management-design.md)
+3A 已实现，实物验收单独进行。3B 待实施。其静态、离线和桌面合成验收可独立进行，PureAural 专属设置的实机验收需要 3A 的直通路径。[插件管理路线图](plugin-management-design.md) · [3A 自动化](testing.md#3a-社区直通)
 
 ## 问题
 

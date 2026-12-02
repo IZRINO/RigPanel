@@ -1,13 +1,20 @@
 //! Synthetic desktop exercise for the native smoke test; all operations stay in memory.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    fs::OpenOptions,
+    io::Write,
+    sync::{Arc, Mutex},
+};
 
 use gpui_kit::{Context, Window};
-use rigpanel_platform::{AmplifierMode, DigitalFilter, EqBand, OutputGain, PresetGroup};
+use rigpanel_platform::{
+    AmplifierMode, CapabilityId, DigitalFilter, EqBand, OutputGain, PresetGroup, TrustPath,
+};
 
 use super::{
     ApplyResult, CapabilityError, Command, ControlPermissions, Controls, DebugOutput, EqCurve,
-    EqPreset, FirmwareVersion, ModelRow, PresetChange, Setting, SettingsPanel, Update,
+    EqPreset, FirmwareVersion, ModelRow, PresetChange, ReadFailure, ReadRecovery, Setting,
+    SettingsPanel, Update,
 };
 
 #[derive(Clone)]
@@ -22,7 +29,7 @@ struct State {
 
 impl SettingsPanel {
     pub(in crate::panel) fn smoke_permissions(&self) -> ControlPermissions {
-        self.permissions
+        self.row.control_permissions
     }
 
     pub(in crate::panel) fn smoke(
@@ -30,11 +37,12 @@ impl SettingsPanel {
         firmware: Option<FirmwareVersion>,
         prompt_on_entry: bool,
         debug_output: gpui_kit::Entity<DebugOutput>,
+        recovery: ReadRecovery,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut view = Self::initial_view(device, firmware, debug_output, cx);
-        view.fixture = Some(Fixture::new(view.permissions));
+        let mut view = Self::initial_view(device, firmware, debug_output, recovery, cx);
+        view.fixture = Some(Fixture::new(view.row.control_permissions));
         view.activate(prompt_on_entry, window, cx);
         view
     }
@@ -96,18 +104,26 @@ impl Fixture {
         })))
     }
 
-    pub(super) fn execute(&self, command: Command) -> Update {
+    pub(super) fn execute(&self, command: Command, row: &ModelRow) -> Update {
         let mut state = self.0.lock().unwrap();
+        if row.plugin_id == "smoke.webp" {
+            return state.execute_direct(command, row);
+        }
         match command {
-            Command::Read => Update::Read(Box::new(if state.permissions.read {
-                Ok(Controls::fixture(
-                    state.permissions,
-                    state.values.clone(),
-                    Some(FirmwareVersion::parse("0.5").unwrap()),
-                ))
-            } else {
-                Err(CapabilityError::PermissionDenied)
-            })),
+            Command::Read | Command::ReadForeground { .. } => {
+                Update::Read(Box::new(if state.permissions.read {
+                    Ok(Controls::fixture(
+                        state.permissions,
+                        state.values.clone(),
+                        Some(FirmwareVersion::parse("0.5").unwrap()),
+                    ))
+                } else {
+                    Err(ReadFailure {
+                        path: Some(TrustPath::Verified),
+                        error: CapabilityError::PermissionDenied,
+                    })
+                }))
+            }
             Command::SetControlPermission { allow } => {
                 state.permissions = ControlPermissions {
                     read: allow,
@@ -122,6 +138,7 @@ impl Fixture {
             Command::Apply {
                 expected, desired, ..
             } => Update::Applied {
+                path: TrustPath::Verified,
                 result: state.apply(&expected, &desired),
                 setting: desired,
             },
@@ -166,11 +183,76 @@ impl Fixture {
                     result: Ok(state.presets.clone()),
                 }
             }
+            Command::PreviewDirect | Command::SetDirectPermission { .. } => Update::DirectPreview(
+                Err(rigpanel_platform::plugin_management::ManagementError::PluginUnavailable),
+            ),
         }
     }
 }
 
 impl State {
+    fn execute_direct(&mut self, command: Command, row: &ModelRow) -> Update {
+        match command {
+            Command::ReadForeground { .. } => {
+                let permissions = row.direct_permissions.settings;
+                if !permissions.read {
+                    return Update::Read(Box::new(Err(ReadFailure {
+                        path: Some(TrustPath::DirectHid),
+                        error: CapabilityError::PermissionDenied,
+                    })));
+                }
+                record_direct_operation("read");
+                let readings = self
+                    .values
+                    .iter()
+                    .filter(|setting| setting.capability() == CapabilityId::AudioPeq)
+                    .cloned()
+                    .collect();
+                let mut controls = Controls::fixture(Default::default(), readings, None)
+                    .with_fixture_direct(permissions, &[CapabilityId::AudioPeq]);
+                if !permissions.onboard {
+                    controls.writable.clear();
+                }
+                Update::Read(Box::new(Ok(controls)))
+            }
+            Command::Apply { desired, .. } => {
+                let permissions = row.direct_permissions;
+                let result = if permissions.settings.read && permissions.settings.onboard {
+                    record_direct_operation("apply");
+                    if let Some(value) = self
+                        .values
+                        .iter_mut()
+                        .find(|setting| setting.capability() == CapabilityId::AudioPeq)
+                    {
+                        *value = desired.clone();
+                    }
+                    Ok(ApplyResult::Unconfirmed)
+                } else {
+                    Err(CapabilityError::PermissionDenied)
+                };
+                Update::Applied {
+                    setting: desired,
+                    path: TrustPath::DirectHid,
+                    result,
+                }
+            }
+            // Consent and package preview use the production functions against
+            // the isolated LOCALAPPDATA. These command variants do not run HID.
+            Command::PreviewDirect | Command::SetDirectPermission { .. } | Command::LoadPresets => {
+                command.execute(row)
+            }
+            Command::Read => Update::Read(Box::new(Err(ReadFailure {
+                path: Some(TrustPath::Verified),
+                error: CapabilityError::PermissionDenied,
+            }))),
+            Command::SetControlPermission { allow } => Update::Permission {
+                allow,
+                result: Err(CapabilityError::PermissionDenied),
+            },
+            _ => unreachable!("direct package offers only its bundled EQ presets"),
+        }
+    }
+
     fn apply(
         &mut self,
         expected: &Setting,
@@ -224,6 +306,17 @@ impl State {
         }
         Ok(())
     }
+}
+
+fn record_direct_operation(operation: &str) {
+    let path =
+        std::env::var_os("RIGPANEL_SMOKE_DIRECT_IO_FILE").expect("isolated direct smoke log");
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("open synthetic I/O log");
+    writeln!(file, "{operation}").expect("record synthetic I/O");
 }
 
 #[test]

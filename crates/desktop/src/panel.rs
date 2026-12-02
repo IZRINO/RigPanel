@@ -26,6 +26,7 @@ pub(crate) mod battery;
 mod cards;
 mod controls;
 mod debug_output;
+mod direct_consent;
 mod illustrations;
 mod plugin_management;
 #[cfg(test)]
@@ -33,7 +34,9 @@ mod smoke;
 
 use app_preferences::Preferences;
 use cards::CardTelemetry;
-use controls::{BackToDevices, ControlReadPermissionChanged, SettingsPanel};
+use controls::{
+    BackToDevices, ControlReadPermissionChanged, ReadRecovery, SettingsPanel, TargetStateUnknown,
+};
 use debug_output::{DebugOutput, DebugTicket, LiveOperation, LiveOutcome};
 use plugin_management::{FixturePaths, PluginManagement, PluginManagementEvent};
 
@@ -395,9 +398,10 @@ struct Panel {
     device_images: illustrations::DeviceImages,
     battery: battery::Monitor,
     prompted_controls: HashSet<(String, Option<String>)>,
+    read_recovery: ReadRecovery,
     focus: FocusHandle,
     settings: Option<Entity<SettingsPanel>>,
-    _settings_events: Option<[Subscription; 2]>,
+    _settings_events: Option<[Subscription; 3]>,
     lifecycle: Option<Lifecycle>,
     preferences: Option<Preferences>,
     forced_theme: Option<ThemeMode>,
@@ -565,6 +569,7 @@ impl Panel {
             device_images: illustrations::DeviceImages::default(),
             battery: battery::Monitor::default(),
             prompted_controls: HashSet::new(),
+            read_recovery: ReadRecovery::default(),
             focus,
             settings: None,
             _settings_events: None,
@@ -798,7 +803,7 @@ impl Panel {
                 view.busy = None;
                 let available = snapshot.is_ok();
                 view.receive(Update::Snapshot(snapshot, None), cx);
-                if available && !view.app_settings_open {
+                if available && !view.app_settings_open && view.plugin_management.is_none() {
                     view.show_settings(&id, expected_sha256.as_deref(), window, cx);
                 }
                 cx.notify();
@@ -834,20 +839,24 @@ impl Panel {
             .get(id)
             .and_then(CardTelemetry::inspected_firmware)
             .cloned();
-        let prompt_on_entry = device.controls_available
+        let prompt_on_entry = (device.controls_available || device.direct_available.settings.read)
             && !device.control_permissions.read
+            && !device.direct_permissions.settings.read
             && device.connected_count == 1
             && self
                 .prompted_controls
                 .insert((id.to_owned(), device.content_sha256.clone()));
         let settings = cx.new(|cx| {
             #[cfg(test)]
-            if self.synthetic && !device.package_presets_declared {
+            if self.synthetic
+                && (!device.package_presets_declared || device.plugin_id == "smoke.webp")
+            {
                 return SettingsPanel::smoke(
                     device,
                     firmware,
                     prompt_on_entry,
                     self.debug_output.clone(),
+                    self.read_recovery.clone(),
                     window,
                     cx,
                 );
@@ -857,6 +866,7 @@ impl Panel {
                 firmware,
                 prompt_on_entry,
                 self.debug_output.clone(),
+                self.read_recovery.clone(),
                 window,
                 cx,
             )
@@ -876,6 +886,25 @@ impl Panel {
                         cx,
                     );
                 }
+            },
+        );
+        let unknown = cx.subscribe(
+            &settings,
+            |view,
+             _,
+             TargetStateUnknown {
+                 vendor_id,
+                 product_id,
+             },
+             cx| {
+                if let Some(dashboard) = &view.dashboard {
+                    for row in &dashboard.devices {
+                        if (row.vendor_id, row.product_id) == (*vendor_id, *product_id) {
+                            view.telemetry.remove(&row.plugin_id);
+                        }
+                    }
+                }
+                cx.notify();
             },
         );
         let back = cx.subscribe_in(
@@ -899,7 +928,7 @@ impl Panel {
                 cx.notify();
             },
         );
-        self._settings_events = Some([back, permission]);
+        self._settings_events = Some([back, permission, unknown]);
         self.settings = Some(settings);
         cx.notify();
     }

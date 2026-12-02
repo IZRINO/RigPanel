@@ -8,6 +8,7 @@ use std::{
 };
 
 mod controls;
+mod direct_grants;
 mod external;
 mod inspect_wire;
 mod package_resources;
@@ -15,10 +16,11 @@ pub mod plugin_management;
 mod presets;
 mod registry;
 pub use controls::{
-    ApplyResult, ControlPermissions, Controls, SessionBinding, apply_setting,
-    check_eq_band_encoding, controls, controls_version, read_device_battery,
-    set_control_permission, set_control_permission_version,
+    ApplyResult, ControlPermissions, Controls, SessionBinding, SettingsReadError, apply_setting,
+    check_eq_band_encoding, controls, controls_direct, controls_for_settings, controls_version,
+    inspect_direct, read_device_battery, set_control_permission, set_control_permission_version,
 };
+pub use direct_grants::DirectSetting;
 pub use package_resources::{
     PluginDeviceImage, PluginImageFormat, load_plugin_device_images, load_plugin_presets,
 };
@@ -26,6 +28,7 @@ pub use presets::{
     EqPreset, PresetGroup, delete_user_preset, load_presets, refresh_official_presets,
     save_user_preset,
 };
+pub use registry::TrustPath;
 use registry::{Entry, Registry};
 pub use rigpanel_plugin_api::{
     AmplifierMode, BatteryReading, CapabilityDescriptor, CapabilityError, CapabilityId, Connection,
@@ -58,8 +61,11 @@ pub struct Dashboard {
 }
 
 /// One candidate per model, not per USB interface. The grant covers the model.
+#[derive(Clone)]
 pub struct ModelRow {
     pub name: String,
+    pub vendor_id: u16,
+    pub product_id: u16,
     pub connection: Connection,
     pub category: DeviceCategory,
     pub power_source: PowerSource,
@@ -84,13 +90,18 @@ pub struct ModelRow {
     pub adjust_available: bool,
     pub onboard_available: bool,
     pub control_permissions: ControlPermissions,
+    pub direct_permissions: plugin_management::PluginPermissions,
+    pub direct_available: plugin_management::PluginPermissions,
+    pub direct_settings: Vec<DirectSetting>,
     pub eq_sample_rate_hz: Option<u32>,
 }
 
 impl ModelRow {
     /// Settings include local EQ previews offered by the package.
     pub fn settings_available(&self) -> bool {
-        self.controls_available || self.package_presets_declared
+        self.controls_available
+            || self.package_presets_declared
+            || self.direct_available.settings.read
     }
 }
 
@@ -244,13 +255,18 @@ pub enum PlatformError {
 
 trait Backend {
     fn connected(&self) -> Result<Discovery, PlatformError>;
-    fn inspect(&self, plugin: BuiltinPlugin) -> Result<String, CapabilityError>;
+    fn inspect(
+        &self,
+        worker: host::DeviceWorkerKey<'_>,
+        plugin: BuiltinPlugin,
+    ) -> Result<String, CapabilityError>;
 
     fn inspect_external(
         &self,
+        worker: host::DeviceWorkerKey<'_>,
         target: host::ExternalTarget<'_>,
     ) -> Result<String, CapabilityError> {
-        host::inspect_external(target, TIMEOUT).map_err(host_error)
+        worker.inspect_external(target, TIMEOUT).map_err(host_error)
     }
 }
 
@@ -262,13 +278,18 @@ impl Backend for Windows {
         decode_discovery(&wire)
     }
 
-    fn inspect(&self, plugin: BuiltinPlugin) -> Result<String, CapabilityError> {
-        host::inspect(plugin, TIMEOUT).map_err(host_error)
+    fn inspect(
+        &self,
+        worker: host::DeviceWorkerKey<'_>,
+        plugin: BuiltinPlugin,
+    ) -> Result<String, CapabilityError> {
+        worker.inspect(plugin, TIMEOUT).map_err(host_error)
     }
 }
 
 fn host_error(err: HostError) -> CapabilityError {
     match err {
+        HostError::BeforeDispatch(error) => host_error(*error),
         HostError::UnsupportedPlatform => CapabilityError::UnsupportedPlatform,
         HostError::TimedOut => CapabilityError::TimedOut,
         HostError::CleanupPending => CapabilityError::CleanupPending,
@@ -482,8 +503,19 @@ impl<B: Backend> Platform<B> {
             let (controls_available, control_permissions) =
                 controls::permissions(&self.grants, entry, installed)
                     .map_err(PlatformError::Worker)?;
+            let (direct, direct_permissions) = match entry {
+                Entry::External(package) => (
+                    direct_grants::support(package),
+                    direct_grants::current(&self.grants, package)
+                        .map(|(_, permissions)| permissions)
+                        .unwrap_or_default(),
+                ),
+                Entry::Bundled(_) => Default::default(),
+            };
             devices.push(ModelRow {
                 name: m.device().into(),
+                vendor_id: m.usb().vid,
+                product_id: m.usb().pid,
                 connection: m.connection(),
                 category: m.category(),
                 power_source: m.power_source(),
@@ -505,6 +537,9 @@ impl<B: Backend> Platform<B> {
                 adjust_available: controls::supports_scope(entry, GrantClass::Adjust),
                 onboard_available: controls::supports_scope(entry, GrantClass::Onboard),
                 control_permissions,
+                direct_permissions,
+                direct_available: direct.operations,
+                direct_settings: direct.settings,
                 eq_sample_rate_hz: entry.eq_sample_rate(),
             });
         }
@@ -549,7 +584,10 @@ impl<B: Backend> Platform<B> {
             return Err(CapabilityError::UnsupportedCapability);
         }
         let target = host::ExternalTarget::new(id, package.content_sha256()).map_err(host_error)?;
-        let wire = self.backend.inspect_external(target)?;
+        let directory = controls::lock_directory(&self.grants)?;
+        let usb = entry.manifest().usb();
+        let worker = host::DeviceWorkerKey::new(usb.vid, usb.pid, &directory);
+        let wire = self.backend.inspect_external(worker, target)?;
         inspect_wire::decode_external(package.manifest().view(), &wire)
     }
 
@@ -562,7 +600,11 @@ impl<B: Backend> Platform<B> {
     ) -> Result<Inspection, CapabilityError> {
         authorize_v1(&self.grants, entry, capability, op, class)?;
         let (key, plugin) = entry;
-        let text = self.backend.inspect(*key)?;
+        let _lock = controls::lock_if_controlled(&self.grants, Entry::Bundled(entry), false)?;
+        let directory = controls::lock_directory(&self.grants)?;
+        let usb = plugin.manifest.matches.usb;
+        let worker = host::DeviceWorkerKey::new(usb.vid, usb.pid, &directory);
+        let text = self.backend.inspect(worker, *key)?;
         inspect_wire::decode(plugin, text.as_bytes())
     }
 

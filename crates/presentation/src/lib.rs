@@ -200,6 +200,7 @@ pub fn error(error: Error) -> &'static str {
         Error::UnsupportedCapability => "这台设备不支持此功能",
         Error::UnsupportedOperation => "设备不支持这项操作",
         Error::ReadbackMismatch => "设备当前值与请求值不一致，请重新读取确认",
+        Error::Unconfirmed => "无法确认设备当前状态，请手动重新读取设备设置",
         Error::CleanupPending => "设备通信未正常结束，请重启 RigPanel 后再试",
         Error::EnumerationFailed => "Windows 未能找到设备列表，请刷新后重试",
         Error::InvalidResponse | Error::ResponseTooLarge => "设备返回了无法识别的数据",

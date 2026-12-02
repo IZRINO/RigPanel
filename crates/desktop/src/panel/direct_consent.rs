@@ -1,0 +1,325 @@
+use std::{cell::Cell, rc::Rc};
+
+use gpui_kit::{
+    component::{
+        Disableable, Icon, IconName, WindowExt,
+        button::{Button, ButtonVariants},
+        checkbox::Checkbox,
+    },
+    prelude::*,
+    *,
+};
+use rigpanel_platform::{
+    GrantClass,
+    plugin_management::{DirectGrantPreview, PluginPermissions},
+};
+use rigpanel_presentation as text;
+
+use crate::theme::{BODY, CAPTION, Palette, RADIUS_MD, SECTION_TITLE, mono_font, ui_font};
+
+pub(super) fn open(
+    preview: DirectGrantPreview,
+    on_finish: impl Fn(Option<PluginPermissions>, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let initial = preview.selected;
+    let selected = Rc::new(Cell::new(initial));
+    let on_finish = Rc::new(on_finish);
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let p = Palette::new(cx);
+        let state = selected.get();
+        let cancel = Rc::clone(&on_finish);
+        let escape = Rc::clone(&on_finish);
+        let confirm = Rc::clone(&on_finish);
+        let plugin = &preview.plugin;
+        let hid = plugin.hid;
+        let hash = &plugin.content_sha256;
+        let action = if state == PluginPermissions::default() && state != initial {
+            "撤销社区直通权限"
+        } else {
+            "保存所选权限"
+        };
+        let option = |id, title, checked, disabled, update: fn(&mut PluginPermissions, bool)| {
+            let selected = Rc::clone(&selected);
+            Checkbox::new(id)
+                .accessibility_id(id)
+                .label(title)
+                .checked(checked)
+                .disabled(disabled)
+                .on_change(move |checked, window, _| {
+                    let mut state = selected.get();
+                    update(&mut state, *checked);
+                    selected.set(state);
+                    window.refresh();
+                })
+        };
+        dialog
+            .width(px(624.))
+            .centered()
+            .overlay_closable(false)
+            .close_button(false)
+            .font(ui_font(cx))
+            .text_color(p.ink)
+            .title(
+                value("direct-consent-title", "确认社区直通权限")
+                    .text_size(SECTION_TITLE)
+                    .font_weight(FontWeight::SEMIBOLD),
+            )
+            .on_cancel(move |_, window, cx| {
+                escape(None, window, cx);
+                true
+            })
+            .on_ok(|_, _, _| false)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .text_size(BODY)
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .p_3()
+                            .rounded(RADIUS_MD)
+                            .border_1()
+                            .border_color(p.border)
+                            .bg(p.raised)
+                            .child(
+                                Icon::new(IconName::CircleAlert)
+                                    .size_4()
+                                    .flex_shrink_0()
+                                    .text_color(p.state_ink(p.warning)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(value(
+                                        "direct-consent-risk",
+                                        "hid.query 也会发送输出报告。即使只授权读取，插件也可能改变此设备的设置或板载状态。",
+                                    ))
+                                    .child(value(
+                                        "direct-consent-auto-read",
+                                        "插件负责解释设备命令和回应。允许读取后，进入设备设置页会自动读取直通设置。",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(value(
+                                "direct-consent-model",
+                                format!("型号  {}", plugin.name),
+                            ))
+                            .child(
+                                value(
+                                    "direct-consent-plugin",
+                                    format!("插件 ID  {}", wrap_ascii(&plugin.plugin_id)),
+                                )
+                                .font(mono_font(cx)),
+                            )
+                            .child(value(
+                                "direct-consent-target",
+                                format!(
+                                    "VID:PID  {:04X}:{:04X} · 接口 MI_{:02X} · {}",
+                                    plugin.vendor_id,
+                                    plugin.product_id,
+                                    hid.interface,
+                                    text::connection_label(plugin.connection)
+                                ),
+                            ))
+                            .child(value(
+                                "direct-consent-usage",
+                                format!(
+                                    "UsagePage / Usage  0x{:04X} / 0x{:04X}",
+                                    hid.usage_page, hid.usage,
+                                ),
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_x_4()
+                                    .gap_y_1()
+                                    .child(value(
+                                        "direct-consent-input",
+                                        format!(
+                                            "输入 Report ID  0x{:02X} · {} 字节",
+                                            hid.input_report_id, hid.input_bytes,
+                                        ),
+                                    ))
+                                    .child(value(
+                                        "direct-consent-output",
+                                        format!(
+                                            "输出 Report ID  0x{:02X} · {} 字节",
+                                            hid.output_report_id, hid.output_bytes,
+                                        ),
+                                    )),
+                            )
+                            .child(value("direct-consent-sha-heading", "SHA-256").text_color(p.muted))
+                            .child(
+                                value("direct-consent-sha256", wrap_ascii(hash))
+                                    .font(mono_font(cx))
+                                    .text_size(CAPTION),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                value("direct-consent-settings-heading", "适用的直通设置")
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .child(settings(&preview)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                value("direct-consent-operations", "选择允许的操作")
+                                    .font_weight(FontWeight::SEMIBOLD),
+                            )
+                            .when(preview.available.inspect, |options| {
+                                options.child(option(
+                                    "direct-consent-inspect",
+                                    "检查设备状态",
+                                    state.inspect,
+                                    false,
+                                    |selected, checked| selected.inspect = checked,
+                                ))
+                            })
+                            .when(preview.available.settings.read, |options| {
+                                options.child(option(
+                                    "direct-consent-read",
+                                    "读取设备设置",
+                                    state.settings.read,
+                                    false,
+                                    |selected, checked| {
+                                        selected.settings.read = checked;
+                                        if !checked {
+                                            selected.settings.adjust = false;
+                                            selected.settings.onboard = false;
+                                        }
+                                    },
+                                ))
+                            })
+                            .when(preview.available.settings.adjust, |options| {
+                                options.child(option(
+                                    "direct-consent-adjust",
+                                    "调节设备设置",
+                                    state.settings.adjust,
+                                    !state.settings.read,
+                                    |selected, checked| selected.settings.adjust = checked,
+                                ))
+                            })
+                            .when(preview.available.settings.onboard, |options| {
+                                options.child(option(
+                                    "direct-consent-onboard",
+                                    "将设置保存到设备",
+                                    state.settings.onboard,
+                                    !state.settings.read,
+                                    |selected, checked| selected.settings.onboard = checked,
+                                ))
+                            })
+                            .when(
+                                preview.available.settings.adjust
+                                    || preview.available.settings.onboard,
+                                |options| {
+                                    options.child(
+                                        value("direct-consent-dependency", "调节与板载保存都需要读取权限。")
+                                            .text_size(CAPTION)
+                                            .text_color(p.muted),
+                                    )
+                                },
+                            ),
+                    ),
+            )
+            .footer(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("direct-consent-cancel")
+                            .accessibility_id("direct-consent-cancel")
+                            .label("取消")
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                cancel(None, window, cx);
+                            }),
+                    )
+                    .child(
+                        Button::new("direct-consent-confirm")
+                            .accessibility_id("direct-consent-confirm")
+                            .label(action)
+                            .primary()
+                            .disabled(state == initial)
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                confirm(Some(state), window, cx);
+                            }),
+                    ),
+            )
+    });
+}
+
+fn settings(preview: &DirectGrantPreview) -> impl IntoElement {
+    let settings = preview
+        .settings
+        .iter()
+        .map(|setting| {
+            let operation = match setting.write {
+                Some(GrantClass::Adjust) => "读取、调节",
+                Some(GrantClass::Onboard) => "读取、板载保存",
+                _ => "只读",
+            };
+            format!(
+                "{} ({}) · {operation}",
+                text::capability(setting.capability),
+                setting.capability.as_str(),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    value(
+        "direct-consent-settings",
+        if settings.is_empty() {
+            "此插件的社区直通仅适用于状态检查。".to_owned()
+        } else {
+            settings
+        },
+    )
+}
+
+fn wrap_ascii(value: &str) -> String {
+    value
+        .as_bytes()
+        .chunks(32)
+        .map(|line| std::str::from_utf8(line).expect("validated ASCII identifier"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn value(id: &'static str, text: impl Into<SharedString>) -> Stateful<Div> {
+    let text = text.into();
+    div()
+        .id(id)
+        .accessibility_id(id)
+        .role(Role::Label)
+        .aria_label(text.clone())
+        .aria_value(text.clone())
+        .whitespace_normal()
+        .line_height(px(19.))
+        .child(div().min_w_0().w_full().whitespace_normal().child(text))
+}

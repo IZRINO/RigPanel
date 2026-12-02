@@ -154,7 +154,7 @@ impl SettingsPanel {
             .controls
             .as_ref()
             .and_then(|controls| controls.eq_sample_rate_hz)
-            .or(self.eq_sample_rate_hz);
+            .or(self.row.eq_sample_rate_hz);
         let rate = sample_rate.unwrap_or(48_000);
         let anchor = anchor.filter(|(frequency, _)| *frequency <= preview_max_frequency(rate));
         let muted = Palette::new(cx).muted;

@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::UsbId;
 
@@ -44,6 +44,162 @@ impl std::fmt::Display for HidQueryError {
 }
 
 impl std::error::Error for HidQueryError {}
+
+/// A terminal direct exchange result. These errors contain no target or report data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectHidError {
+    Transport(HidQueryError),
+    InputBudgetExceeded,
+    CleanupPending,
+}
+
+impl From<HidQueryError> for DirectHidError {
+    fn from(error: HidQueryError) -> Self {
+        Self::Transport(error)
+    }
+}
+
+impl std::fmt::Display for DirectHidError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(error) => error.fmt(f),
+            Self::InputBudgetExceeded => f.write_str("HID input report budget exhausted"),
+            Self::CleanupPending => f.write_str("HID I/O cleanup not confirmed"),
+        }
+    }
+}
+
+impl std::error::Error for DirectHidError {}
+
+/// A query either gets a matching input or proves that only its input wait
+/// timed out and was reaped. In both cases its output was fully submitted.
+pub enum DirectHidQuery {
+    Matched(Vec<u8>),
+    CleanInputTimeout,
+}
+
+/// A uniquely bound community DirectHid collection. Keep it inside the
+/// separately supervised worker; neither it nor its binding goes to a plugin.
+pub struct DirectHidSession {
+    #[cfg(windows)]
+    inner: super::windows::DirectHidSession,
+    #[cfg(not(windows))]
+    _unsupported: std::convert::Infallible,
+}
+
+impl DirectHidSession {
+    pub fn binding(&self) -> [u64; 8] {
+        #[cfg(windows)]
+        {
+            self.inner.binding()
+        }
+        #[cfg(not(windows))]
+        {
+            unreachable!("HID sessions require Windows")
+        }
+    }
+
+    /// Recheck the original handle's attachment and the worker deadline.
+    pub fn verify_current(&self) -> Result<(), DirectHidError> {
+        #[cfg(windows)]
+        {
+            self.inner.verify_current()
+        }
+        #[cfg(not(windows))]
+        {
+            Err(HidQueryError::UnsupportedPlatform.into())
+        }
+    }
+
+    /// Re-enumerate to prove one model and one exact collection still match
+    /// the existing handle. Does not reopen the I/O handle or send reports.
+    pub fn verify_unique(&self) -> Result<(), DirectHidError> {
+        #[cfg(windows)]
+        {
+            self.inner.verify_unique()
+        }
+        #[cfg(not(windows))]
+        {
+            Err(HidQueryError::UnsupportedPlatform.into())
+        }
+    }
+
+    /// Send one report and match its input on the original handle.
+    /// Remaining input is debited even for discarded frames. The caller
+    /// must impose a worker-wide output budget and decide whether to retry.
+    pub fn query(
+        &mut self,
+        request: &[u8],
+        deadline: Instant,
+        remaining_input: &mut usize,
+        output_may_have_submitted: &mut bool,
+        accepts: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<DirectHidQuery, DirectHidError> {
+        #[cfg(windows)]
+        {
+            self.inner.query(
+                request,
+                deadline,
+                remaining_input,
+                output_may_have_submitted,
+                accepts,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (
+                request,
+                deadline,
+                remaining_input,
+                output_may_have_submitted,
+                accepts,
+            );
+            Err(HidQueryError::UnsupportedPlatform.into())
+        }
+    }
+
+    /// Send one authorized setting report. An attempted submission sets the
+    /// caller's flag, including when completion is unknown.
+    pub fn send(
+        &mut self,
+        request: &[u8],
+        deadline: Instant,
+        output_may_have_submitted: &mut bool,
+    ) -> Result<(), DirectHidError> {
+        #[cfg(windows)]
+        {
+            self.inner
+                .send(request, deadline, output_may_have_submitted)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (request, deadline, output_may_have_submitted);
+            Err(HidQueryError::UnsupportedPlatform.into())
+        }
+    }
+}
+
+/// Open one exact control collection. Initial bind and reopen both require
+/// exactly one physical device of the model. Reopen never substitutes another
+/// attachment. The absolute deadline covers discovery and all reports.
+pub fn open_direct_hid(
+    model: UsbId,
+    collection: HidCollection,
+    target: Option<[u64; 8]>,
+    deadline: Instant,
+) -> Result<DirectHidSession, DirectHidError> {
+    #[cfg(windows)]
+    {
+        Ok(DirectHidSession {
+            inner: super::windows::open_direct_hid(model, collection, target, deadline)?,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (model, collection, target, deadline);
+        Err(HidQueryError::UnsupportedPlatform.into())
+    }
+}
 
 pub struct HidQueryResults {
     pub devices: Vec<Result<Vec<u8>, HidQueryError>>,

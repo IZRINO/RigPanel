@@ -8,6 +8,9 @@ use std::sync::{
 };
 use std::time::Instant;
 
+mod scoped;
+pub use scoped::{SettingsReadError, controls_direct, controls_for_settings, inspect_direct};
+
 pub(super) use rigpanel_plugin_luau::DEVICE_BUDGET;
 
 /// Checks the bundled model's PEQ encoding policy without touching the
@@ -27,10 +30,19 @@ pub struct SessionBinding {
     grant_revision: Option<u64>,
     target: [u64; 8],
     contexts: Vec<(CapabilityId, u64)>,
+    direct: Option<scoped::DirectBinding>,
     active: Arc<AtomicBool>,
 }
 
 impl SessionBinding {
+    pub fn trust_path(&self, capability: CapabilityId) -> TrustPath {
+        if self.direct.as_ref().is_some_and(|d| d.contains(capability)) {
+            TrustPath::DirectHid
+        } else {
+            TrustPath::Verified
+        }
+    }
+
     fn read_context(&self, capability: CapabilityId) -> Option<u64> {
         self.contexts
             .iter()
@@ -89,6 +101,7 @@ pub struct Controls {
     pub readings: Vec<(CapabilityId, Result<Setting, CapabilityError>)>,
     pub firmware: Option<FirmwareVersion>,
     pub permissions: ControlPermissions,
+    pub direct_permissions: ControlPermissions,
     pub descriptors: Vec<OwnedCapabilityDescriptor>,
     pub writable: Vec<CapabilityId>,
     pub eq_sample_rate_hz: Option<u32>,
@@ -131,15 +144,28 @@ impl Controls {
                 grant_revision: None,
                 target: [0; 8],
                 contexts: Vec::new(),
+                direct: None,
                 active: Arc::new(AtomicBool::new(false)),
             },
             readings,
             firmware,
             permissions,
+            direct_permissions: ControlPermissions::default(),
             descriptors,
             writable,
             eq_sample_rate_hz: entry.eq_sample_rate(),
         }
+    }
+
+    #[doc(hidden)]
+    pub fn with_fixture_direct(
+        mut self,
+        permissions: ControlPermissions,
+        capabilities: &[CapabilityId],
+    ) -> Self {
+        self.direct_permissions = permissions;
+        self.binding.direct = Some(scoped::DirectBinding::fixture(capabilities));
+        self
     }
 }
 
@@ -402,10 +428,7 @@ pub(super) fn supports_scope(entry: Entry<'_>, class: GrantClass) -> bool {
 }
 
 fn lock_named(root: &Path, name: &str, from_worker: bool) -> Result<File, CapabilityError> {
-    let directory = root
-        .parent()
-        .ok_or(CapabilityError::GrantUnavailable)?
-        .join("locks");
+    let directory = lock_directory(root)?;
     fs::create_dir_all(&directory).map_err(|_| CapabilityError::GrantUnavailable)?;
     let domain = if from_worker { "worker" } else { "host" };
     let file = OpenOptions::new()
@@ -420,6 +443,13 @@ fn lock_named(root: &Path, name: &str, from_worker: bool) -> Result<File, Capabi
         TryLockError::Error(_) => CapabilityError::GrantUnavailable,
     })?;
     Ok(file)
+}
+
+pub(super) fn lock_directory(root: &Path) -> Result<PathBuf, CapabilityError> {
+    Ok(root
+        .parent()
+        .ok_or(CapabilityError::GrantUnavailable)?
+        .join("locks"))
 }
 
 pub(super) fn lock_external_grants(
@@ -746,10 +776,9 @@ fn write_scope(entry: Entry<'_>, capability: CapabilityId) -> Result<GrantClass,
             }
         }
         Entry::External(package)
-            if class != GrantClass::Adjust
-                || !can_read_firmware(entry)
-                || !registry::external_hid_policy(package)
-                    .is_some_and(|policy| (policy.supports_write)(capability)) =>
+            if !can_read_firmware(entry)
+                || registry::external_route(package, capability)
+                    != Ok((TrustPath::Verified, true)) =>
         {
             return Err(CapabilityError::UnsupportedOperation);
         }
@@ -779,18 +808,28 @@ fn can_read_firmware(entry: Entry<'_>) -> bool {
         == Ok(GrantClass::Inspect)
 }
 
-fn exchange(entry: Entry<'_>, request: &Request) -> Exchange {
-    exchange_with(request, |body| call_worker(entry, body))
+fn exchange(root: &Path, entry: Entry<'_>, request: &Request) -> Exchange {
+    exchange_with(request, |body| call_worker(root, entry, body, host_error))
 }
 
-fn call_worker(entry: Entry<'_>, body: &str) -> Result<String, CapabilityError> {
+fn call_worker(
+    root: &Path,
+    entry: Entry<'_>,
+    body: &str,
+    map_error: fn(HostError) -> CapabilityError,
+) -> Result<String, CapabilityError> {
+    let directory = lock_directory(root)?;
+    let usb = entry.manifest().usb();
+    let worker = host::DeviceWorkerKey::new(usb.vid, usb.pid, &directory);
     match entry {
-        Entry::Bundled((slot, _)) => host::control(*slot, body, TIMEOUT).map_err(host_error),
+        Entry::Bundled((slot, _)) => worker.control(*slot, body, TIMEOUT).map_err(map_error),
         Entry::External(package) => {
             let target =
                 host::ExternalTarget::new(&package.manifest().plugin_id, package.content_sha256())
                     .map_err(host_error)?;
-            host::control_external(target, body, TIMEOUT).map_err(host_error)
+            worker
+                .control_external(target, body, TIMEOUT)
+                .map_err(map_error)
         }
     }
 }
@@ -814,7 +853,9 @@ pub fn controls_version(
     let root = root()?;
     let registry = Registry::for_id(&plugin_dir(&root), id);
     let entry = control_entry(&root, &registry, id, expected_sha256)?;
-    controls_in(&root, entry, |body| call_worker(entry, body))
+    controls_in(&root, entry, |body| {
+        call_worker(&root, entry, body, host_error)
+    })
 }
 
 /// Reads one connected, uniquely identified battery device in the control worker.
@@ -847,7 +888,9 @@ pub fn read_device_battery(row: &ModelRow) -> Result<BatteryReading, CapabilityE
     if row.content_sha256.as_deref() != entry.fingerprint() {
         return Err(CapabilityError::PermissionDenied);
     }
-    battery_in(&root, entry, &epoch.0, |body| call_worker(entry, body))
+    battery_in(&root, entry, &epoch.0, |body| {
+        call_worker(&root, entry, body, host_error)
+    })
 }
 
 fn battery_in(
@@ -889,6 +932,14 @@ fn controls_in(
     let Reply::ReadAll(batch) = exchange_with(&Request::ReadAll, call)?? else {
         return Err(CapabilityError::InvalidResponse);
     };
+    controls_from_batch(root, entry, batch)
+}
+
+fn controls_from_batch(
+    root: &Path,
+    entry: Entry<'_>,
+    batch: BatchReadback,
+) -> Result<Controls, CapabilityError> {
     let ids: Vec<_> = entry.setting_ids().collect();
     if batch.readings.len() != ids.len() || (batch.firmware.is_some() && !can_read_firmware(entry))
     {
@@ -928,11 +979,13 @@ fn controls_in(
             grant_revision: grant_revision(root, entry)?.map(|revision| revision.session),
             target: batch.target,
             contexts,
+            direct: None,
             active: Arc::new(AtomicBool::new(true)),
         },
         readings,
         firmware: batch.firmware,
         permissions: permissions(root, entry, true)?.1,
+        direct_permissions: ControlPermissions::default(),
         descriptors,
         writable,
         eq_sample_rate_hz: entry.eq_sample_rate(),
@@ -940,11 +993,13 @@ fn controls_in(
 }
 
 fn read(
+    root: &Path,
     entry: Entry<'_>,
     target: [u64; 8],
     capability: CapabilityId,
 ) -> Result<Readback, CapabilityError> {
-    let Reply::Read(readback) = exchange(entry, &Request::Read { target, capability })?? else {
+    let Reply::Read(readback) = exchange(root, entry, &Request::Read { target, capability })??
+    else {
         return Err(CapabilityError::InvalidResponse);
     };
     validate_setting(entry, capability, &readback.value, Operation::Read)?;
@@ -977,6 +1032,9 @@ fn apply_setting_in(
         &binding.plugin_id,
         binding.content_sha256.as_deref(),
     )?;
+    if binding.trust_path(desired.capability()) == TrustPath::DirectHid {
+        return scoped::apply(root, entry, binding, expected, desired);
+    }
     if matches!(entry, Entry::External(_)) {
         require_installed(root, entry)?;
     }
@@ -992,13 +1050,14 @@ fn apply_setting_in(
         return Err(CapabilityError::PermissionDenied);
     }
     authorize(root, entry, scope)?;
-    let result = read(entry, binding.target, capability).and_then(|fresh| {
+    let result = read(root, entry, binding.target, capability).and_then(|fresh| {
         if fresh.context != binding.read_context(capability) {
             return Err(CapabilityError::ExternalChange);
         }
         let context = fresh.context;
         apply_from_snapshot(expected, desired, fresh, |before, desired| {
             exchange(
+                root,
                 entry,
                 &Request::Commit {
                     target: binding.target,
@@ -1060,6 +1119,9 @@ pub(super) fn worker_external(
     target: host::ExternalTarget<'_>,
     text: &str,
 ) -> Result<String, CapabilityError> {
+    if text.starts_with("{\"scoped\"") {
+        return scoped::worker(root, plugins, target, text);
+    }
     worker_external_with(root, plugins, target, text, |entry, target, deadline| {
         entry.open(target, deadline)
     })

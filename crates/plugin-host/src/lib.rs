@@ -102,6 +102,8 @@ pub enum HostError {
     ResponseTooLarge,
     OperationFailed,
     CleanupPending,
+    /// The host proved this device request never reached the dispatch point.
+    BeforeDispatch(Box<HostError>),
 }
 
 impl fmt::Display for HostError {
@@ -117,6 +119,7 @@ impl fmt::Display for HostError {
             Self::ResponseTooLarge => f.write_str("worker reply exceeded the size limit"),
             Self::OperationFailed => f.write_str("worker could not complete the operation"),
             Self::CleanupPending => f.write_str("worker termination has not been confirmed"),
+            Self::BeforeDispatch(error) => error.fmt(f),
         }
     }
 }
@@ -125,6 +128,7 @@ impl std::error::Error for HostError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
+            Self::BeforeDispatch(error) => error.source(),
             _ => None,
         }
     }
@@ -232,6 +236,77 @@ pub fn control_external(
     exchange(Operation::ControlExternal, &target.encode(body)?, timeout)
 }
 
+/// Supervises hardware workers for a USB model. The embedding platform supplies
+/// the same private lock directory across all routes that can touch the model.
+#[derive(Clone, Copy)]
+pub struct DeviceWorkerKey<'a> {
+    #[cfg(windows)]
+    vid: u16,
+    #[cfg(windows)]
+    pid: u16,
+    #[cfg(windows)]
+    locks_directory: &'a Path,
+    #[cfg(not(windows))]
+    _locks_directory: &'a Path,
+}
+
+impl<'a> DeviceWorkerKey<'a> {
+    pub fn new(vid: u16, pid: u16, locks_directory: &'a Path) -> Self {
+        #[cfg(windows)]
+        {
+            Self {
+                vid,
+                pid,
+                locks_directory,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (vid, pid);
+            Self {
+                _locks_directory: locks_directory,
+            }
+        }
+    }
+
+    pub fn inspect(self, plugin: BuiltinPlugin, timeout: Duration) -> Result<String, HostError> {
+        self.exchange(Operation::Inspect(plugin), &[], timeout)
+    }
+
+    pub fn control(
+        self,
+        plugin: BuiltinPlugin,
+        body: &str,
+        timeout: Duration,
+    ) -> Result<String, HostError> {
+        if body.len() > MAX_REQUEST_BYTES {
+            return Err(HostError::RequestTooLarge);
+        }
+        self.exchange(Operation::Control(plugin), body.as_bytes(), timeout)
+    }
+
+    pub fn inspect_external(
+        self,
+        target: ExternalTarget<'_>,
+        timeout: Duration,
+    ) -> Result<String, HostError> {
+        self.exchange(Operation::InspectExternal, &target.encode("")?, timeout)
+    }
+
+    pub fn control_external(
+        self,
+        target: ExternalTarget<'_>,
+        body: &str,
+        timeout: Duration,
+    ) -> Result<String, HostError> {
+        self.exchange(Operation::ControlExternal, &target.encode(body)?, timeout)
+    }
+
+    fn exchange(self, op: Operation, body: &[u8], timeout: Duration) -> Result<String, HostError> {
+        exchange_with_executable(op, body, timeout, None, None, Some(self))
+    }
+}
+
 /// Upload only inert package/fixture bytes to a worker that opted into this route.
 pub fn offline(body: &[u8], timeout: Duration) -> Result<String, HostError> {
     offline_with_executable(body, timeout, None, None)
@@ -280,11 +355,18 @@ fn offline_with_executable(
     if body.len() > MAX_OFFLINE_REQUEST_BYTES {
         return Err(HostError::RequestTooLarge);
     }
-    exchange_with_executable(Operation::Offline, body, timeout, executable, cancellation)
+    exchange_with_executable(
+        Operation::Offline,
+        body,
+        timeout,
+        executable,
+        cancellation,
+        None,
+    )
 }
 
 fn exchange(op: Operation, body: &[u8], timeout: Duration) -> Result<String, HostError> {
-    exchange_with_executable(op, body, timeout, None, None)
+    exchange_with_executable(op, body, timeout, None, None, None)
 }
 
 fn exchange_with_executable(
@@ -293,10 +375,18 @@ fn exchange_with_executable(
     timeout: Duration,
     executable: Option<&Path>,
     cancellation: Option<&OfflineCancellation>,
+    device: Option<DeviceWorkerKey<'_>>,
 ) -> Result<String, HostError> {
     #[cfg(windows)]
     {
-        let frame = windows::run(op, &op.request(body), timeout, executable, cancellation)?;
+        let frame = windows::run(
+            op,
+            &op.request(body),
+            timeout,
+            executable,
+            cancellation,
+            device,
+        )?;
         if reply_length(op, &frame)? != Some(frame.len()) {
             return Err(HostError::InvalidResponse);
         }
@@ -311,7 +401,7 @@ fn exchange_with_executable(
     }
     #[cfg(not(windows))]
     {
-        let _ = (op, body, timeout, executable, cancellation);
+        let _ = (op, body, timeout, executable, cancellation, device);
         Err(HostError::UnsupportedPlatform)
     }
 }

@@ -6,6 +6,8 @@ use rigpanel_platform::{
 fn row(category: DeviceCategory, power_source: PowerSource) -> ModelRow {
     ModelRow {
         name: "Synthetic fixture".into(),
+        vendor_id: 0xf103,
+        product_id: 1,
         connection: Connection::Usb,
         category,
         power_source,
@@ -30,6 +32,9 @@ fn row(category: DeviceCategory, power_source: PowerSource) -> ModelRow {
             read: true,
             ..Default::default()
         },
+        direct_permissions: Default::default(),
+        direct_available: Default::default(),
+        direct_settings: Vec::new(),
         eq_sample_rate_hz: None,
     }
 }

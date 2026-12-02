@@ -2,7 +2,7 @@ use crate::DEVICE_BUDGET;
 use crate::diagnostics::{
     DiagnosticCollector, ExchangeKind, FRAME_BYTES, Frame, LogLevel, MatchOutcome, TraceKind,
 };
-use crate::transport::{HidTransport, hid_error};
+use crate::transport::{HidPhase, HidTransport, PlannedReport};
 use crate::vm_diagnostics::{self, VmDiagnostics, VmReturn};
 use mlua::{
     Buffer, ChunkMode, Error, Function, IntoLuaMulti, Lua, LuaOptions, StdLib, Table,
@@ -39,10 +39,11 @@ impl Runtime {
         layout: (&'static str, u32),
         deadline: Instant,
         diagnostics: Option<DiagnosticCollector>,
+        direct: bool,
     ) -> Result<Self, CapabilityError> {
         let deadline = deadline.min(Instant::now() + DEVICE_BUDGET);
         within_budget(deadline)?;
-        let result = Self::initialize(source, layout, deadline, diagnostics);
+        let result = Self::initialize(source, layout, deadline, diagnostics, direct);
         within_budget(deadline)?;
         result.map_err(|error| map_error(&error, CapabilityError::InvalidDescriptor))
     }
@@ -52,6 +53,7 @@ impl Runtime {
         layout: (&'static str, u32),
         deadline: Instant,
         diagnostics: Option<DiagnosticCollector>,
+        direct: bool,
     ) -> mlua::Result<Self> {
         let lua = Lua::new_with(
             StdLib::BIT
@@ -69,7 +71,10 @@ impl Runtime {
         });
         let globals = lua.globals();
         keep_safe_globals(&globals)?;
-        globals.raw_set("rigpanel", rigpanel_table(&lua, diagnostics.as_ref())?)?;
+        globals.raw_set(
+            "rigpanel",
+            rigpanel_table(&lua, diagnostics.as_ref(), direct)?,
+        )?;
         let vm_diagnostics = diagnostics
             .as_ref()
             .map(|diagnostics| VmDiagnostics::new(&lua, diagnostics.clone(), layout, deadline))
@@ -122,8 +127,11 @@ impl Runtime {
         result: mlua::Result<R>,
         fallback: CapabilityError,
     ) -> Result<R, CapabilityError> {
-        self.check_deadline()?;
-        result.map_err(|error| map_error(&error, fallback))
+        let result = result.map_err(|error| map_error(&error, fallback));
+        if result.as_ref().err() != Some(&CapabilityError::CleanupPending) {
+            self.check_deadline()?;
+        }
+        result
     }
 
     pub(crate) fn call<R: VmReturn>(
@@ -147,6 +155,8 @@ impl Runtime {
         R: VmReturn,
     {
         self.check_deadline()?;
+        transport.begin_hid_phase(policy.capability, policy.phase)?;
+        let direct = transport.is_direct();
         let access = HidAccess {
             transport: RefCell::new(transport),
             policy,
@@ -159,11 +169,17 @@ impl Runtime {
             vm_diagnostics: self.vm_diagnostics.as_ref(),
         };
         let result = self.lua.scope(|scope| {
-            let hid = self.lua.create_table_with_capacity(0, 2)?;
+            let hid = self.lua.create_table_with_capacity(0, 3)?;
             hid.raw_set(
                 "query",
-                scope.create_function(|lua, args| access.query(lua, args))?,
+                scope.create_function(|lua, args| access.query(lua, args, false))?,
             )?;
+            if direct {
+                hid.raw_set(
+                    "try_query",
+                    scope.create_function(|lua, args| access.query(lua, args, true))?,
+                )?;
+            }
             hid.raw_set("send", scope.create_function(|_, req| access.send(req))?)?;
             hid.set_readonly(true);
             self.lua.set_named_registry_value(ACTIVE_HID, hid.clone())?;
@@ -173,14 +189,42 @@ impl Runtime {
             cleared?;
             Ok(result)
         });
-        let result = self.result(result, policy.error)?;
-        if policy
-            .frames
-            .is_some_and(|frames| access.next_frame.get() != frames.len())
-        {
-            return Err(CapabilityError::UnsafeWrite);
+        let result = self.result(result, policy.error).and_then(|result| {
+            if policy
+                .frames
+                .is_some_and(|frames| access.next_frame.get() != frames.len())
+            {
+                return Err(CapabilityError::UnsafeWrite);
+            }
+            Ok(result)
+        });
+        let mut transport = access.transport.borrow_mut();
+        if let Some(error) = transport.hid_failure() {
+            return Err(error);
         }
-        Ok(result)
+        match result {
+            Ok(result) => {
+                transport.complete_hid_phase()?;
+                Ok(result)
+            }
+            Err(CapabilityError::UnsupportedFirmware)
+                if direct && policy.phase == HidPhase::Compatibility =>
+            {
+                // A deliberate refusal still needs a fully resolved query
+                // on the current handle and must allow the final recheck.
+                transport.complete_hid_phase()?;
+                Err(CapabilityError::UnsupportedFirmware)
+            }
+            Err(error) => {
+                let error = if direct && error == CapabilityError::UnsupportedFirmware {
+                    policy.error
+                } else {
+                    error
+                };
+                transport.halt_hid(error);
+                Err(error)
+            }
+        }
     }
 }
 
@@ -235,7 +279,11 @@ fn keep_safe_globals(globals: &Table) -> mlua::Result<()> {
     Ok(())
 }
 
-fn rigpanel_table(lua: &Lua, diagnostics: Option<&DiagnosticCollector>) -> mlua::Result<Table> {
+fn rigpanel_table(
+    lua: &Lua,
+    diagnostics: Option<&DiagnosticCollector>,
+    direct: bool,
+) -> mlua::Result<Table> {
     let rigpanel = lua.create_table_with_capacity(0, 4)?;
     let offline = diagnostics.is_some();
     let log_diagnostics = diagnostics.cloned();
@@ -300,22 +348,25 @@ fn rigpanel_table(lua: &Lua, diagnostics: Option<&DiagnosticCollector>) -> mlua:
     dsp.set_readonly(true);
     rigpanel.raw_set("dsp", dsp)?;
 
-    let hid = lua.create_table_with_capacity(0, 2)?;
+    let hid = lua.create_table_with_capacity(0, 3)?;
     let trace = diagnostics.filter(|diagnostics| diagnostics.trace_enabled());
-    let query_trace = trace.cloned();
-    let send_trace = trace.cloned();
-    hid.raw_set(
-        "query",
-        lua.create_function(move |lua, args: (LuaValue, LuaValue)| {
-            match active_hid(lua, "query") {
-                Ok(query) => query.call::<Buffer>(args),
+    let query = |method: &'static str| {
+        let query_trace = trace.cloned();
+        lua.create_function(
+            move |lua, args: (LuaValue, LuaValue)| match active_hid(lua, method) {
+                Ok(query) => query.call::<Option<Buffer>>(args),
                 Err(error) => {
                     rejected_hid(query_trace.as_ref(), ExchangeKind::Query, &args.0);
                     Err(error)
                 }
-            }
-        })?,
-    )?;
+            },
+        )
+    };
+    hid.raw_set("query", query("query")?)?;
+    if direct {
+        hid.raw_set("try_query", query("try_query")?)?;
+    }
+    let send_trace = trace.cloned();
     hid.raw_set(
         "send",
         lua.create_function(move |lua, req: LuaValue| match active_hid(lua, "send") {
@@ -342,9 +393,11 @@ fn active_hid(lua: &Lua, method: &str) -> mlua::Result<Function> {
 #[derive(Clone, Copy)]
 pub(crate) struct HidCall<'a> {
     pub(crate) capability: CapabilityId,
+    pub(crate) phase: HidPhase,
     pub(crate) report: HidCollectionSpec,
     pub(crate) binding: [u64; 8],
-    pub(crate) frames: Option<&'a [Vec<u8>]>,
+    pub(crate) frames: Option<&'a [PlannedReport]>,
+    pub(crate) preflight: Option<&'a dyn Fn() -> Result<(), CapabilityError>>,
     pub(crate) error: CapabilityError,
 }
 
@@ -358,11 +411,19 @@ struct HidAccess<'a, T> {
 }
 
 impl<T: HidTransport> HidAccess<'_, T> {
-    fn query(&self, lua: &Lua, (request, predicate): (LuaValue, LuaValue)) -> mlua::Result<Buffer> {
+    fn query(
+        &self,
+        lua: &Lua,
+        (request, predicate): (LuaValue, LuaValue),
+        try_query: bool,
+    ) -> mlua::Result<Option<Buffer>> {
         let mut submitted = false;
-        let result = self.query_checked(lua, &request, predicate, &mut submitted);
+        let result = self.query_checked(lua, &request, predicate, try_query, &mut submitted);
         if !submitted {
             rejected_hid(self.trace, ExchangeKind::Query, &request);
+        }
+        if let Err(error) = &result {
+            self.stop(error);
         }
         result
     }
@@ -372,8 +433,9 @@ impl<T: HidTransport> HidAccess<'_, T> {
         lua: &Lua,
         request: &LuaValue,
         predicate: LuaValue,
+        try_query: bool,
         submitted: &mut bool,
-    ) -> mlua::Result<Buffer> {
+    ) -> mlua::Result<Option<Buffer>> {
         let invalid = || Error::external(CapabilityError::InvalidResponse);
         let (LuaValue::Buffer(request), LuaValue::Function(predicate)) = (request, predicate)
         else {
@@ -424,22 +486,30 @@ impl<T: HidTransport> HidAccess<'_, T> {
             }
         };
         *submitted = true;
-        let reply = transport.query_luau(&request, &matches);
-        let exchange = reply.as_ref().ok().and_then(|reply| reply.trace_exchange);
+        let reply = transport.query_scoped(&request, &matches, try_query);
+        let exchange = reply
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .and_then(|reply| reply.trace_exchange);
         let result = (|| {
+            if matches!(reply, Err(CapabilityError::CleanupPending)) {
+                return Err(Error::external(CapabilityError::CleanupPending));
+            }
             self.check_active(&**transport)?;
             if let Some(error) = failure.into_inner() {
                 return Err(error);
             }
-            let reply = reply
-                .map_err(|error| Error::external(hid_error(error)))?
-                .bytes;
+            let Some(reply) = reply.map_err(Error::external)? else {
+                return Ok(None);
+            };
+            let reply = reply.bytes;
             if reply.len() != usize::from(self.policy.report.input_bytes)
                 || reply.first() != Some(&self.policy.report.input_report_id)
             {
                 return Err(invalid());
             }
-            lua.create_buffer(reply)
+            lua.create_buffer(reply).map(Some)
         })();
         if result.is_err()
             && let (Some(trace), Some(exchange)) = (self.trace, exchange)
@@ -455,7 +525,22 @@ impl<T: HidTransport> HidAccess<'_, T> {
         if !submitted {
             rejected_hid(self.trace, ExchangeKind::Send, &request);
         }
+        if let Err(error) = &result {
+            self.stop(error);
+        }
         result
+    }
+
+    fn stop(&self, error: &Error) {
+        if let Ok(mut transport) = self.transport.try_borrow_mut() {
+            let error = map_error(error, self.policy.error);
+            let error = if error == CapabilityError::UnsupportedFirmware {
+                CapabilityError::InvalidResponse
+            } else {
+                error
+            };
+            transport.halt_hid(error);
+        }
     }
 
     fn send_checked(&self, request: &LuaValue, submitted: &mut bool) -> mlua::Result<()> {
@@ -474,14 +559,17 @@ impl<T: HidTransport> HidAccess<'_, T> {
             return Err(Error::external(CapabilityError::UnsafeWrite));
         };
         let request = output_bytes(request, self.policy.report).map_err(Error::external)?;
-        if &request != expected {
+        if request != expected.bytes {
             return Err(Error::external(CapabilityError::UnsafeWrite));
         }
         self.check_active(&**transport)?;
+        if next == 0
+            && let Some(preflight) = self.policy.preflight
+        {
+            preflight().map_err(Error::external)?;
+        }
         *submitted = true;
-        transport
-            .send(expected)
-            .map_err(|error| Error::external(hid_error(error)))?;
+        transport.send_planned(expected).map_err(Error::external)?;
         self.next_frame.set(next + 1);
         self.check_active(&**transport)
     }
@@ -491,6 +579,9 @@ impl<T: HidTransport> HidAccess<'_, T> {
     }
 
     fn check_active(&self, transport: &T) -> mlua::Result<()> {
+        if let Some(error) = transport.hid_failure() {
+            return Err(Error::external(error));
+        }
         self.check_time()?;
         if transport.binding() != self.policy.binding {
             return Err(Error::external(CapabilityError::TargetInvalid));
@@ -560,21 +651,61 @@ fn output_bytes(buffer: &Buffer, report: HidCollectionSpec) -> Result<Vec<u8>, C
 pub(crate) fn read_frames(
     value: LuaValue,
     report: HidCollectionSpec,
-) -> Result<Vec<Vec<u8>>, CapabilityError> {
-    let bad_frame = |_| CapabilityError::UnsafeWrite;
+    direct: bool,
+) -> Result<Vec<PlannedReport>, CapabilityError> {
     array(value, 1, MAX_OUTPUT_FRAMES, |value| {
-        let LuaValue::Buffer(buffer) = value else {
-            return Err(CapabilityError::UnsafeWrite);
+        let (buffer, after_ms) = match value {
+            LuaValue::Buffer(buffer) => (buffer, 0),
+            value if direct => planned_report(value)?,
+            _ => return Err(CapabilityError::UnsafeWrite),
         };
-        output_bytes(&buffer, report)
+        Ok(PlannedReport {
+            bytes: output_bytes(&buffer, report)?,
+            after_ms,
+        })
     })
-    .map_err(bad_frame)
+    .and_then(|reports| {
+        let total = reports
+            .iter()
+            .map(|report| u16::from(report.after_ms))
+            .sum::<u16>();
+        if total > 500 {
+            return Err(CapabilityError::UnsafeWrite);
+        }
+        Ok(reports)
+    })
+    .map_err(|_| CapabilityError::UnsafeWrite)
 }
 
-pub(crate) fn write_frames(lua: &Lua, frames: &[Vec<u8>]) -> mlua::Result<Table> {
+fn planned_report(value: LuaValue) -> Result<(Buffer, u8), CapabilityError> {
+    let table = plain_table(value)?;
+    let mut report = None;
+    let mut after_ms = 0;
+    for pair in table.pairs::<LuaValue, LuaValue>() {
+        let (key, value) = pair.map_err(|_| CapabilityError::UnsafeWrite)?;
+        match required_string(key, 8)?.as_str() {
+            "report" => {
+                let LuaValue::Buffer(value) = value else {
+                    return Err(CapabilityError::UnsafeWrite);
+                };
+                report = Some(value);
+            }
+            "after_ms" => {
+                after_ms = integer(value)?;
+                if after_ms > 50 {
+                    return Err(CapabilityError::UnsafeWrite);
+                }
+            }
+            _ => return Err(CapabilityError::UnsafeWrite),
+        }
+    }
+    Ok((report.ok_or(CapabilityError::UnsafeWrite)?, after_ms))
+}
+
+pub(crate) fn write_frames(lua: &Lua, frames: &[PlannedReport]) -> mlua::Result<Table> {
     let table = lua.create_table_with_capacity(frames.len(), 0)?;
     for (index, frame) in frames.iter().enumerate() {
-        table.raw_set(index + 1, lua.create_buffer(frame)?)?;
+        table.raw_set(index + 1, lua.create_buffer(&frame.bytes)?)?;
     }
     table.set_readonly(true);
     Ok(table)

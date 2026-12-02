@@ -27,6 +27,7 @@ pub enum CapabilityError {
     UnsupportedCapability,
     UnsupportedOperation,
     ReadbackMismatch,
+    Unconfirmed,
     CleanupPending,
     EnumerationFailed,
     InvalidResponse,

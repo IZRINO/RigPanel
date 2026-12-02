@@ -172,7 +172,7 @@ GPUI 对布尔值画开关，对 `choice` 的稳定枚举 ID 画选项，对定�
 - 每个能力使用既有 ID，声明 `type`、`access` 和 `readback`。支持 `bool`、`integer`、`choice`、`firmware_version`、`peq`、`battery_status`。整数需给出 `unit`、`min`、`max`、`step`，单选需给出 `values`。`access` 可写 `read`、`adjust`、`onboard`，后两项同时声明读取能力，也可用 `["read", "adjust"]` 或 `["read", "onboard"]` 表示。写能力要求 `readback = "exact"`。清单受核心定义的值域、单位和权限类别约束。
 - `power.battery` 使用 `type = "battery_status"`、`access = "read"`、`readback = "exact"`，并要求清单的 `power_source = "battery"`。`read` 返回 `{ percent: number, charging: boolean }`，百分比为 0–100 的整数。当前实机读取要求匹配的宿主策略与独立解码，读数结构可用离线夹具验证。
 
-指纹使用 SHA-256。宿主以定界字段纳入换行规范化的清单、主脚本、按路径排序的附加内容、格式和原始包字节，输出 64 个小写十六进制字符。授权绑定插件 ID、`grant_version` 和指纹。任何文件字节变化都要求重新授权，包括更改 ZIP 元数据。宿主派发前核对授权，worker 按 ID 从固定目录重新加载并核对指纹及授权。
+指纹使用 SHA-256。宿主以定界字段纳入换行规范化的清单、主脚本、按路径排序的附加内容、格式和原始包字节，输出 64 个小写十六进制字符。授权绑定插件 ID、`grant_version`、指纹、信任路径和操作类别。任何文件字节变化都要求重新授权，包括更改 ZIP 元数据。宿主派发前核对授权，worker 按 ID 从固定目录重新加载并核对指纹及授权。
 
 ### 包内资源
 
@@ -186,15 +186,19 @@ GPUI 对布尔值画开关，对 `choice` 的稳定枚举 ID 画选项，对定�
 
 ### 模块契约与在线范围
 
-脚本返回一张模块表。`read(hid, cap_id)` 返回原始类型的标准值，可附读回上下文。`encode(cap_id, value, context)` 返回一组待提交的 `buffer`。固件检查可提供 `inspect(hid)`，省略时通过 `read` 读取 `device.firmware_version`。导出可选的 `check_write_support(hid)` 前须声明读取该固件能力。回调返回兼容固件的版本或 `nil`，遇到不兼容固件应调用 `rigpanel.err("unsupported_firmware")`。缺省 `write` 由宿主按序发出预检报文。实现 `write` 时须按相同顺序完整发送预检的报文。
+脚本返回一张模块表。`read(hid, cap_id)` 返回原始类型的标准值，可附读回上下文。`encode(cap_id, value, context)` 只做编码，返回 1–32 项待提交报告。已核验路径每项使用 `buffer`。社区直通也接受 `{ report = buffer, after_ms = 20 }`，省略间隔时取零。每项间隔为 0–50 ms 的整数，同一计划累计至多 500 ms。宿主冻结字节并兑现间隔，包括发出后续查询前的等待。缺省 `write` 由宿主按序发送，脚本提供 `write` 时按同一顺序完整发送宿主交给回调的预检缓冲区。
 
-`hid.query(request, match_fn)` 按清单中的报告 ID 和长度收发，`match_fn` 只检查候选输入报文。发送缓冲区的第一个字节是报告 ID，短输出报告由 Windows 传输层补零。`hid.send` 仅在已预检的提交中可用。`rigpanel.hid` 提供当前回调的同一传输入口。`rigpanel.err` 使用固定错误码，`rigpanel.dsp.peaking_biquad_q2_30` 使用核心的五系数量化算法。Luau VM 使用 16 MiB 内存上限和最长 3400 ms 的执行截止时间，运行在 Windows Job Object 监督的短命进程内。脚本可用的标准库为 `bit32`、`buffer`、`math`、`string`、`table`、`utf8`，文件、网络、环境变量、进程和外部 `require` 均不可用。[Luau 类型声明](rigpanel.d.luau)
+固件检查可提供 `inspect(hid)`，省略时通过 `read` 读取 `device.firmware_version`。导出可选的 `check_write_support(hid)` 前须声明读取该固件能力。直通兼容性回调须在同一句柄上查询设备并返回支持的版本，遇到不兼容版本可调用 `rigpanel.err("unsupported_firmware")`。此回调使用当前设置的读取授权。固定检查权限由用户独立选择。
+
+`hid.query(request, match_fn)` 按清单中的报告 ID 和长度收发，`match_fn` 只检查候选输入报文。发送缓冲区的第一个字节是报告 ID，短输出报告由 Windows 传输层补零。`hid.send` 仅在已预检的提交中可用。`rigpanel.hid` 提供当前回调的同一传输入口。`rigpanel.err` 使用固定错误码，`rigpanel.dsp.peaking_biquad_q2_30` 使用核心的五系数量化算法。Luau VM 使用 16 MiB 内存上限，运行在 Windows Job Object 监督的短命进程内。脚本可用的标准库为 `bit32`、`buffer`、`math`、`string`、`table`、`utf8`，文件、网络、环境变量、进程和外部 `require` 均不可用。[Luau 类型声明](rigpanel.d.luau)
+
+直通 worker 从包复核开始共用 3400 ms。每次交换最多等待 650 ms，受剩余期限约束。每个 worker 最多发送 64 次查询和 32 次设置报告，最多处理 512 帧输入。每次查询最多清理 32 帧旧报告，并检查最多 32 帧候选。`hid.try_query(request, match_fn)` 只在已完整提交输出、仅输入等待超时、取消已回收且目标和总期限仍有效时返回 `nil`。同一设置和阶段只允许紧接着补询一次完全相同的请求，每 worker 最多补询三次。进入设置计划后，两种查询都禁止发送与任何冻结设置报告相同的内容，含补零等价形式。
 
 模块初始化和各回调均可用 `rigpanel.log("debug", "当前处理分支")` 记录离线诊断。等级须为小写的 `trace`、`debug`、`info`、`warn` 或 `error`，消息须为 Luau 字符串。实机不采集这些文本，仍校验参数。全局 `print` 不可用。
 
-当前已核验协议策略覆盖 PureAural `3302:4322` 的已核实 HID 集合和固件版本、设备音量、输出增益三个能力，写入只准固件 `0.5`。宿主独立验证查询、回复、目标和预编码写入报文。其他目标或能力目前可以静态声明和离线测试。[PureAural 协议证据](research/nicehck-pureaural.md#hid-请求与设备读回)
+当前已核验协议策略覆盖 PureAural `3302:4322` 的已核实 HID 集合和固件版本、设备音量、输出增益三个能力，写入只准固件 `0.5`。宿主独立验证查询、回复、目标和预编码写入报文。[PureAural 协议证据](research/nicehck-pureaural.md#hid-请求与设备读回)
 
-社区直通是后续实机路径。对于内置策略未覆盖的操作，先用离线夹具证明查询、写入序列与读回语义，再由用户确认包指纹、目标集合和操作风险。支持的 HID 拓扑可用同一份宿主构建接入，本地编辑产生的新指纹须重新确认。`hid.query` 会发送输出报告，命令语义和回包解释由插件负责，宿主核验传输和结果值约束。[直通授权与开发流程](plugin-management-design.md#双层信任与社区直通授权)
+对于内置策略未覆盖的设置，可使用社区直通。先用离线夹具证明查询、写入序列与读回语义，再由用户确认包指纹、目标集合和操作风险。支持的 HID 拓扑可用同一份宿主构建接入，本地编辑产生的新指纹须重新确认。`hid.query` 与 `hid.try_query` 都会发送输出报告，命令语义和回包解释由插件负责，宿主核验传输和结果值约束。[直通授权与开发流程](plugin-management-design.md#双层信任与社区直通授权)
 
 ### 离线开发命令
 
@@ -218,7 +222,10 @@ cargo run --locked -p rigpanel-cli -- plugin watch plugins/examples/pureaural-de
 
 桌面「插件管理」会为每个插件记住本次会话最近选定的夹具。「重载并重跑上次测试」校验当前唯一版本后用该夹具测试。「调试输出」可切换显示级别、清空记录和复制摘要。离线原文复制需要确认，其中的插件日志与报文字节按本地敏感数据处理。
 
-夹具是最多 512 KiB 的 JSON，顶层含 `version: 1` 和 `cases`。每个声明能力准备一个用例。`capability` 是能力 ID，`before` 是带标准 `Value` 类型标签的预期初值，如 `{"integer": 20}` 或 `{"choice": "low"}`。为可写能力提供一个不同于初值的 `write`，以及写后查询与回复。可在 `reject` 列出越界、错类型或无法安全编码的值。`exchanges` 按顺序列出 `{"query":{"request":"…","replies":["…"]}}` 和 `{"send":{"request":"…"}}`。十六进制串包含报告 ID，输入回复应是完整报告。一次查询可提供多个候选输入，一个发送必须与预期字节完全一致。额外、漏掉或不匹配的交换都会失败。[示例源码](../plugins/examples/pureaural-demo.rgp.luau) · [示例夹具](../plugins/examples/pureaural-demo.fixture.json)
+夹具是最多 512 KiB 的 JSON，顶层含 `version` 和 `cases`。每个声明能力准备一个用例。`before` 是带标准 `Value` 类型标签的预期初值，如 `{"integer": 20}` 或 `{"choice": "low"}`。为可写能力提供一个不同于初值的 `write`，以及写后查询与回复。`reject` 可以列出越界、错类型或无法安全编码的值，v2 可写用例须至少提供一个。十六进制串包含报告 ID，声明 ID 的输入回复应是完整报告。一次查询可提供多个候选输入。额外、漏掉或不匹配的交换都会失败。
+
+- v1 用 `capability` 指定标准能力 ID，`exchanges` 按顺序列出 `{"query":{"request":"…","replies":["…"]}}` 和 `{"send":{"request":"…"}}`。[示例源码](../plugins/examples/pureaural-demo.rgp.luau) · [示例夹具](../plugins/examples/pureaural-demo.fixture.json)
+- v2 用 `target` 指定标准能力，如 `{"standard":"audio.eq.peq"}`。假 HID 使用同一套直通约束。`send` 可添加 `after_ms` 来核对预检间隔，省略表示零。`{"clean_input_timeout":{"request":"…"}}` 模拟完整出帧后已干净回收的输入等待超时，普通 `query` 的空 `replies` 仍表示终止操作的超时。假时钟核对下一输出的发送时刻，不消耗实际等待时间。
 
 固件用例验证 `read` 后，还会在独立的假会话中调用 `inspect`。两次都须读到 `before` 指定的版本，并完全消耗各自的预期交换。`inspect` 默认复用 `exchanges`。如果它使用不同的查询，可为该固件用例单独提供 `inspect_exchanges`，格式相同。
 

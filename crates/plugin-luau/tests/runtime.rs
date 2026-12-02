@@ -147,6 +147,580 @@ fn control(source: &str, exchanges: Vec<MockExchange>) -> LuauControl<MockHidTra
 }
 
 #[test]
+fn direct_plan_waits_before_flash_readiness_and_before_the_final_setting() {
+    use rigpanel_plugin_luau::diagnostics::{DiagnosticCollector, LogLevel};
+
+    let script = Script::new(
+        r"
+        local function frame(n) return buffer.fromstring(string.char(75, n)) end
+        local function any(_) return true end
+        return {
+            read = function(hid) return buffer.readu8(hid.query(frame(1), any), 1), 7 end,
+            encode = function(_, value)
+                return {
+                    { report = frame(2), after_ms = 20 },
+                    { report = frame(3), after_ms = 20 },
+                    frame(value),
+                }
+            end,
+            write = function(hid, _, _, frames)
+                hid.send(frames[1])
+                hid.query(frame(4), any)
+                hid.send(frames[2])
+                hid.send(frames[3])
+            end,
+        }
+        ",
+    );
+    let package = load(&script.0).unwrap();
+    let query = |code, value| {
+        let mut reply = vec![0; 64];
+        reply[..2].copy_from_slice(&[75, value]);
+        MockExchange::Query {
+            request: vec![75, code],
+            replies: vec![reply],
+        }
+    };
+    let mock = MockHidTransport::new(
+        [42; 8],
+        vec![
+            query(1, 20),
+            MockExchange::TimedSend {
+                request: vec![75, 2],
+                after_ms: 20,
+            },
+            query(4, 0),
+            MockExchange::TimedSend {
+                request: vec![75, 3],
+                after_ms: 20,
+            },
+            MockExchange::TimedSend {
+                request: vec![75, 22],
+                after_ms: 0,
+            },
+            query(1, 22),
+        ],
+    );
+    let mut control = LuauControl::new_direct_offline(
+        &package,
+        mock,
+        Instant::now() + Duration::from_secs(1),
+        DiagnosticCollector::new(LogLevel::Info, false),
+    )
+    .unwrap();
+    let before = control.read(VOLUME).unwrap();
+    let desired = Setting::DeviceVolume(22);
+    control.prepare_direct_write(&before, &desired).unwrap();
+    control.write(&desired).unwrap();
+    assert_eq!(control.read_after_write(VOLUME), Ok(desired));
+    assert!(control.into_transport().into_inner().is_complete());
+}
+
+type FakeDirectControl =
+    LuauControl<rigpanel_plugin_luau::ScopedDirectHidTransport<MockHidTransport>>;
+
+fn direct_control(
+    source: &str,
+    exchanges: Vec<MockExchange>,
+    timeout_ms: u64,
+) -> FakeDirectControl {
+    let script = Script::new(source);
+    let package = load(&script.0).unwrap();
+    LuauControl::new_direct_simulated(
+        &package,
+        MockHidTransport::new([42; 8], exchanges),
+        Instant::now() + Duration::from_millis(timeout_ms),
+    )
+    .unwrap()
+}
+
+fn reply(id: u8, value: u8) -> Vec<u8> {
+    let mut frame = vec![0; 64];
+    frame[..2].copy_from_slice(&[id, value]);
+    frame
+}
+
+fn response(code: u8, value: u8) -> MockExchange {
+    MockExchange::Query {
+        request: vec![75, code],
+        replies: vec![reply(75, value)],
+    }
+}
+
+#[test]
+fn direct_query_stops_after_thirty_two_rejected_candidates() {
+    let mut control = direct_control(
+        r"
+        return {
+            read = function(hid)
+                hid.try_query(buffer.fromstring(string.char(75, 1)), function(_) return false end)
+                return 20
+            end,
+            encode = function() end,
+        }
+        ",
+        vec![MockExchange::Query {
+            request: vec![75, 1],
+            replies: vec![reply(75, 20); 32],
+        }],
+        3400,
+    );
+    assert_eq!(control.read(VOLUME), Err(CapabilityError::ResponseTooLarge));
+    assert!(control.output_may_have_submitted());
+    assert!(control.into_transport().into_inner().is_complete());
+}
+
+#[test]
+fn direct_compatibility_rejects_a_read_firmware_version_without_a_setting_report() {
+    let mut control = direct_control(
+        r"
+        local function request(code) return buffer.fromstring(string.char(75, code)) end
+        local function any(_) return true end
+        return {
+            read = function(hid) return buffer.readu8(hid.query(request(1), any), 1) end,
+            check_write_support = function(hid)
+                if buffer.readu8(hid.query(request(3), any), 1) ~= 5 then
+                    rigpanel.err('unsupported_firmware')
+                end
+                return '0.5'
+            end,
+            encode = function(_, value) return {request(value)} end,
+        }
+        ",
+        vec![response(1, 20), response(3, 6)],
+        3400,
+    );
+    let before = control.read(VOLUME).unwrap();
+    assert_eq!(
+        control.prepare_direct_write(&before, &Setting::DeviceVolume(22)),
+        Err(CapabilityError::UnsupportedFirmware)
+    );
+    assert!(control.output_may_have_submitted());
+    assert!(!control.setting_may_have_submitted());
+    assert_eq!(control.verify_direct_target(), Ok(()));
+    assert!(control.into_transport().into_inner().is_complete());
+}
+
+#[test]
+fn direct_queries_never_replay_a_frozen_plan_after_zero_padding() {
+    for attempt in [
+        "hid.query(request(22, 64), any)",
+        "hid.try_query(request(22, 64), any)",
+    ] {
+        for after_flash in [false, true] {
+            let write = if after_flash {
+                format!("hid.send(frames[1]); {attempt}")
+            } else {
+                format!("{attempt}; hid.send(frames[1])")
+            };
+            let script = format!(
+                r"
+                local function request(code, size)
+                    local frame = buffer.create(size)
+                    buffer.writeu8(frame, 0, 75)
+                    buffer.writeu8(frame, 1, code)
+                    return frame
+                end
+                local function any(_) return true end
+                return {{
+                    read = function(hid) return buffer.readu8(hid.query(request(1, 2), any), 1) end,
+                    encode = function(_, value) return {{request(2, 2), request(value, 2)}} end,
+                    write = function(hid, _, _, frames) {write}; hid.send(frames[2]) end,
+                }}
+                "
+            );
+            let mut outputs = vec![response(1, 20)];
+            if after_flash {
+                outputs.push(MockExchange::Send {
+                    request: vec![75, 2],
+                });
+            }
+            let mut control = direct_control(&script, outputs, 3400);
+            let before = control.read(VOLUME).unwrap();
+            let desired = Setting::DeviceVolume(22);
+            control.prepare_direct_write(&before, &desired).unwrap();
+            assert_eq!(control.write(&desired), Err(CapabilityError::UnsafeWrite));
+            assert_eq!(control.setting_may_have_submitted(), after_flash);
+            assert_eq!(
+                control.read_after_write(VOLUME),
+                Err(CapabilityError::UnsafeWrite)
+            );
+            assert!(control.into_transport().into_inner().is_complete());
+        }
+    }
+}
+
+#[test]
+fn direct_try_query_retries_only_a_clean_timeout_and_only_for_the_same_request() {
+    let script = |retry: u8| {
+        format!(
+            r"
+            local function request(code) return buffer.fromstring(string.char(75, code)) end
+            local function any(_) return true end
+            return {{
+                read = function(hid)
+                    local result = hid.try_query(request(1), any)
+                    if result == nil then
+                        result = hid.try_query(request({retry}), any)
+                    end
+                    if result == nil then
+                        result = hid.query(request({retry}), any)
+                    end
+                    return buffer.readu8(result, 1)
+                end,
+                encode = function() end,
+            }}
+            "
+        )
+    };
+    let clean = || MockExchange::CleanInputTimeout {
+        request: vec![75, 1],
+    };
+    for (retry, exchanges, expected) in [
+        (
+            1,
+            vec![clean(), response(1, 20)],
+            Ok(Setting::DeviceVolume(20)),
+        ),
+        (2, vec![clean()], Err(CapabilityError::InvalidResponse)),
+        (1, vec![clean(), clean()], Err(CapabilityError::TimedOut)),
+        (
+            1,
+            vec![MockExchange::Query {
+                request: vec![75, 1],
+                replies: vec![],
+            }],
+            Err(CapabilityError::TimedOut),
+        ),
+    ] {
+        let mut control = direct_control(&script(retry), exchanges, 3400);
+        assert_eq!(control.read(VOLUME), expected);
+        assert!(control.output_may_have_submitted());
+        assert!(control.into_transport().into_inner().is_complete());
+    }
+    let mut control = direct_control(&script(1), vec![clean()], 350);
+    assert_eq!(control.read(VOLUME), Err(CapabilityError::TimedOut));
+    assert!(control.into_transport().into_inner().is_complete());
+}
+
+#[test]
+fn direct_query_and_setting_budgets_are_separate_and_global() {
+    const SCOPE: &str = r"
+        local function any(_) return true end
+        local function frame(code) return buffer.fromstring(string.char(75, code)) end
+        return {
+            read = function(hid)
+                local response
+                for i = 1, 32 do response = hid.query(frame(i), any) end
+                return buffer.readu8(response, 1)
+            end,
+            encode = function(_, value)
+                local reports = {}
+                for i = 1, 32 do reports[i] = frame(value) end
+                return reports
+            end,
+        }
+        ";
+    let mut outputs = (1..=32).map(|i| response(i, 66)).collect::<Vec<_>>();
+    outputs.extend((0..32).map(|_| MockExchange::Send {
+        request: vec![75, 88],
+    }));
+    outputs.extend((1..=32).map(|i| response(i, 88)));
+    let mut control = direct_control(SCOPE, outputs, 3400);
+    let before = control.read(VOLUME).unwrap();
+    let desired = Setting::DeviceVolume(88);
+    control.prepare_direct_write(&before, &desired).unwrap();
+    control.write(&desired).unwrap();
+    assert_eq!(control.read_after_write(VOLUME), Ok(desired));
+    assert_eq!(control.read(VOLUME), Err(CapabilityError::ResponseTooLarge));
+    assert!(control.into_transport().into_inner().is_complete());
+}
+
+#[test]
+fn direct_preflight_needs_budget_for_the_readback_before_any_setting_output() {
+    let source = r"
+        local function any(_) return true end
+        local function frame(code) return buffer.fromstring(string.char(75, code)) end
+        return {
+            read = function(hid)
+                local reply
+                for i = 1, 64 do reply = hid.query(frame(i), any) end
+                return buffer.readu8(reply, 1)
+            end,
+            encode = function(_, value) return {frame(value)} end,
+        }
+        ";
+    let outputs = (1..=64).map(|i| response(i, 20)).collect();
+    let mut control = direct_control(source, outputs, 3400);
+    let before = control.read(VOLUME).unwrap();
+    assert_eq!(
+        control.prepare_direct_write(&before, &Setting::DeviceVolume(88)),
+        Err(CapabilityError::ResponseTooLarge)
+    );
+    assert!(!control.setting_may_have_submitted());
+    assert!(control.into_transport().into_inner().is_complete());
+}
+
+#[test]
+fn direct_retry_budget_is_shared_by_all_phases() {
+    let script = r"
+        local function request(code) return buffer.fromstring(string.char(75, code)) end
+        local function any(_) return true end
+        local function read_byte(hid, code)
+            local frame = request(code)
+            local reply = hid.try_query(frame, any)
+            if reply == nil then reply = hid.query(frame, any) end
+            return buffer.readu8(reply, 1)
+        end
+        return {
+            read = function(hid) return read_byte(hid, 1) end,
+            check_write_support = function(hid) return '0.' .. tostring(read_byte(hid, 2)) end,
+            encode = function(_, value) return {request(value)} end,
+            write = function(hid, _, _, frames)
+                hid.send(frames[1])
+                read_byte(hid, 3)
+            end,
+        }
+        ";
+    let timeout = |code| MockExchange::CleanInputTimeout {
+        request: vec![75, code],
+    };
+    let mut control = direct_control(
+        script,
+        vec![
+            timeout(1),
+            response(1, 20),
+            timeout(2),
+            response(2, 5),
+            MockExchange::Send {
+                request: vec![75, 22],
+            },
+            timeout(3),
+            response(3, 0),
+            timeout(1),
+        ],
+        3400,
+    );
+    let before = control.read(VOLUME).unwrap();
+    let desired = Setting::DeviceVolume(22);
+    control.prepare_direct_write(&before, &desired).unwrap();
+    control.write(&desired).unwrap();
+    assert_eq!(
+        control.read_after_write(VOLUME),
+        Err(CapabilityError::TimedOut)
+    );
+    assert!(control.into_transport().into_inner().is_complete());
+}
+
+#[test]
+fn direct_query_drop_counts_foreign_ids_against_total_input() {
+    let mut replies = vec![vec![74]; 31];
+    replies.push(reply(75, 20));
+    let outputs = vec![
+        MockExchange::Query {
+            request: vec![75, 1],
+            replies,
+        };
+        16
+    ];
+    let script = r"
+        return {
+            read = function(hid)
+                local result
+                for _ = 1, 17 do
+                    result = hid.query(buffer.fromstring(string.char(75, 1)), function(input)
+                        assert(buffer.readu8(input, 0) == 75 and buffer.len(input) == 64)
+                        return true
+                    end)
+                end
+                return buffer.readu8(result, 1)
+            end,
+            encode = function() end,
+        }
+        ";
+    let mut control = direct_control(script, outputs, 3400);
+    assert_eq!(control.read(VOLUME), Err(CapabilityError::ResponseTooLarge));
+    assert!(control.into_transport().into_inner().is_complete());
+    let mut control = direct_control(
+        script,
+        vec![MockExchange::Query {
+            request: vec![75, 1],
+            replies: vec![vec![75, 20]],
+        }],
+        3400,
+    );
+    assert_eq!(control.read(VOLUME), Err(CapabilityError::InvalidResponse));
+    assert!(control.into_transport().into_inner().is_complete());
+}
+
+#[test]
+fn direct_preflight_binds_the_snapshot_and_rejects_timings_before_setting_output() {
+    let script = |number: usize, after: u8| {
+        format!(
+            r"
+            local function frame(code) return buffer.fromstring(string.char(75, code)) end
+            return {{
+                read = function(hid)
+                    return buffer.readu8(hid.query(frame(1), function(_) return true end), 1)
+                end,
+                encode = function(_, value)
+                    local plan = {{}}
+                    for i = 1, {number} do plan[i] = {{report = frame(value), after_ms = {after}}} end
+                    return plan
+                end,
+            }}
+            "
+        )
+    };
+    for (number, after, budget, expected) in [
+        (33, 0, 3400, CapabilityError::UnsafeWrite),
+        (1, 51, 3400, CapabilityError::UnsafeWrite),
+        (11, 50, 3400, CapabilityError::UnsafeWrite),
+        (10, 50, 400, CapabilityError::TimedOut),
+    ] {
+        let mut control = direct_control(&script(number, after), vec![response(1, 20)], budget);
+        let before = control.read(VOLUME).unwrap();
+        let desired = Setting::DeviceVolume(22);
+        assert_eq!(
+            control.prepare_direct_write(&Setting::DeviceVolume(18), &desired),
+            Err(CapabilityError::UnsafeWrite)
+        );
+        assert_eq!(
+            control.prepare_direct_write(&before, &desired),
+            Err(expected)
+        );
+        assert!(!control.setting_may_have_submitted());
+        assert!(control.into_transport().into_inner().is_complete());
+    }
+    let mut control = direct_control(&script(1, 20), vec![response(1, 20)], 3400);
+    let before = control.read(VOLUME).unwrap();
+    let desired = Setting::DeviceVolume(22);
+    control.prepare_direct_write(&before, &desired).unwrap();
+    assert_eq!(
+        control.write_with_preflight(&desired, &|| Err(CapabilityError::PermissionDenied)),
+        Err(CapabilityError::PermissionDenied)
+    );
+    assert!(!control.setting_may_have_submitted());
+    assert!(control.into_transport().into_inner().is_complete());
+}
+
+#[test]
+fn direct_first_query_reproves_uniqueness_before_any_possible_output() {
+    use rigpanel_plugin_luau::MockVerification;
+
+    for query in ["query", "try_query"] {
+        let script = Script::new(&format!(
+            r"
+            return {{
+                read = function(hid)
+                    local request = buffer.fromstring(string.char(75, 1))
+                    return buffer.readu8(hid.{query}(request, function(_) return true end), 1)
+                end,
+                encode = function() end,
+            }}
+            "
+        ));
+        let package = load(&script.0).unwrap();
+        let mock = MockHidTransport::new([42; 8], Vec::new())
+            .with_verification_error(MockVerification::Unique, CapabilityError::TargetAmbiguous);
+        let mut control = LuauControl::new_direct_simulated(
+            &package,
+            mock,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(control.read(VOLUME), Err(CapabilityError::TargetAmbiguous));
+        assert!(!control.output_may_have_submitted());
+        assert!(control.into_transport().into_inner().is_complete());
+    }
+}
+
+#[test]
+fn direct_reproof_rejects_ambiguity_before_setting_and_wake_during_pacing() {
+    use rigpanel_plugin_luau::MockVerification;
+
+    let script = Script::new(
+        r"
+        local function request(code) return buffer.fromstring(string.char(75, code)) end
+        return {
+            read = function(hid)
+                return buffer.readu8(hid.query(request(1), function(_) return true end), 1)
+            end,
+            encode = function(_, value)
+                return {{report = request(3), after_ms = 20}, request(value)}
+            end,
+        }
+        ",
+    );
+    let package = load(&script.0).unwrap();
+    for (verification, error, sent) in [
+        (
+            MockVerification::UniqueAfterOutput,
+            CapabilityError::TargetAmbiguous,
+            false,
+        ),
+        (
+            MockVerification::AfterWait,
+            CapabilityError::TargetInvalid,
+            true,
+        ),
+    ] {
+        let mut exchanges = vec![response(1, 20)];
+        if sent {
+            exchanges.push(MockExchange::TimedSend {
+                request: vec![75, 3],
+                after_ms: 20,
+            });
+        }
+        let mock =
+            MockHidTransport::new([42; 8], exchanges).with_verification_error(verification, error);
+        let mut control = LuauControl::new_direct_simulated(
+            &package,
+            mock,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+        let before = control.read(VOLUME).unwrap();
+        let desired = Setting::DeviceVolume(22);
+        control.prepare_direct_write(&before, &desired).unwrap();
+        assert_eq!(control.write(&desired), Err(error));
+        assert_eq!(control.setting_may_have_submitted(), sent);
+        assert_eq!(control.read_after_write(VOLUME), Err(error));
+        assert!(control.into_transport().into_inner().is_complete());
+    }
+}
+
+#[test]
+fn direct_cleanup_pending_never_returns_nil_and_output_risk_latches() {
+    let script = r"
+        local function frame(code) return buffer.fromstring(string.char(75, code)) end
+        return {
+            read = function(hid)
+                local reply = hid.try_query(frame(1), function(_) return true end)
+                if reply == nil then hid.query(frame(1), function(_) return true end) end
+                return 20
+            end,
+            encode = function() end,
+        }
+        ";
+    for submitted in [false, true] {
+        let mut control = direct_control(
+            script,
+            vec![MockExchange::FailedQuery {
+                request: vec![75, 1],
+                error: CapabilityError::CleanupPending,
+                submitted,
+            }],
+            3400,
+        );
+        assert_eq!(control.read(VOLUME), Err(CapabilityError::CleanupPending));
+        assert_eq!(control.output_may_have_submitted(), submitted);
+        assert_eq!(control.read(VOLUME), Err(CapabilityError::CleanupPending));
+        assert!(control.into_transport().into_inner().is_complete());
+    }
+}
+
+#[test]
 fn loading_scripts_is_static_but_executing_them_observes_the_deadline() {
     for source in ["while true do end", "return function!"] {
         let script = Script::new(source);

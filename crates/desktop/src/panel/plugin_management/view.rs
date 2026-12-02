@@ -280,13 +280,16 @@ impl PluginManagement {
         let disabled = self.busy.is_some();
         let authorized = text::plugin_permissions(plugin.permissions);
         let available = text::plugin_permissions(plugin.available);
+        let direct_authorized = text::plugin_permissions(plugin.direct_permissions);
+        let direct_available = text::plugin_permissions(plugin.direct_available);
+        let has_direct = !direct_authorized.is_empty();
         let status = if plugin.authorization_error.is_some() {
             "授权状态不可用"
-        } else if available.is_empty() {
+        } else if available.is_empty() && direct_available.is_empty() {
             "仅供离线验证"
-        } else if authorized.is_empty() {
+        } else if authorized.is_empty() && direct_authorized.is_empty() {
             "待授权"
-        } else if available == authorized {
+        } else if available == authorized && direct_available == direct_authorized {
             "已授权"
         } else {
             "部分已授权"
@@ -300,6 +303,7 @@ impl PluginManagement {
         let check_plugin = plugin.clone();
         let test_plugin = plugin.clone();
         let rerun_plugin = plugin.clone();
+        let direct_plugin = plugin.clone();
         let delete_id = id.clone();
         let remembered = self.fixture_paths.read(cx).get(id).is_some();
         let file = plugin.file.clone();
@@ -348,7 +352,20 @@ impl PluginManagement {
                 cx,
             ))
             .when(!authorized.is_empty(), |row| {
-                row.child(help(format!("已允许：{}", authorized.join("、")), p))
+                row.child(help(
+                    format!("已核验协议 · 已允许：{}", authorized.join("、")),
+                    p,
+                ))
+            })
+            .when(has_direct, |row| {
+                row.child(
+                    label(
+                        format!("plugin-direct-granted:{id}"),
+                        format!("社区直通 · 已允许：{}", direct_authorized.join("、")),
+                    )
+                    .text_size(CAPTION)
+                    .text_color(p.muted),
+                )
             })
             .when(plugin.authorization_error.is_some(), |row| {
                 row.child(help("无法读取权限记录，请刷新列表后重试。", p))
@@ -399,13 +416,32 @@ impl PluginManagement {
                     })
                     .when(plugin.permissions.settings != Default::default(), |row| {
                         row.child(
-                            button(format!("plugin-revoke-settings:{id}"), "撤销设置权限")
+                            button(format!("plugin-revoke-settings:{id}"), "撤销已核验设置权限")
                                 .small()
                                 .disabled(disabled)
                                 .on_click(with_permissions(PermissionChange::RevokeSettings)),
                         )
                     })
-                    .when(!authorized.is_empty(), |row| {
+                    .when(!direct_available.is_empty(), |row| {
+                        row.child(
+                            button(
+                                format!("plugin-direct:{id}"),
+                                if has_direct {
+                                    "管理社区直通权限"
+                                } else {
+                                    "授权社区直通"
+                                },
+                            )
+                            .small()
+                            .disabled(disabled)
+                            .on_click(cx.listener(
+                                move |view, _, window, cx| {
+                                    view.choose_direct(&direct_plugin, window, cx);
+                                },
+                            )),
+                        )
+                    })
+                    .when(!authorized.is_empty() || has_direct, |row| {
                         row.child(
                             button(format!("plugin-revoke-all:{id}"), "完整撤销")
                                 .small()

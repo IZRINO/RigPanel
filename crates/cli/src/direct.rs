@@ -1,0 +1,144 @@
+use rigpanel_platform::{
+    GrantClass,
+    plugin_management::{
+        DirectGrantPreview, PluginPermissions, preview_direct_grant, set_direct_permissions,
+    },
+};
+use std::io::{self, BufRead, IsTerminal, Write};
+
+const SCOPES: &str =
+    "直通操作类别为 inspect,read,adjust,onboard。adjust 和 onboard 必须同时选 read。";
+
+fn permissions(csv: &str) -> Result<PluginPermissions, String> {
+    let mut permissions = PluginPermissions::default();
+    for name in csv.split(',') {
+        let flag = match name {
+            "inspect" => &mut permissions.inspect,
+            "read" => &mut permissions.settings.read,
+            "adjust" => &mut permissions.settings.adjust,
+            "onboard" => &mut permissions.settings.onboard,
+            _ => return Err(SCOPES.into()),
+        };
+        if *flag {
+            return Err("操作类别不可重复".into());
+        }
+        *flag = true;
+    }
+    if (permissions.settings.adjust || permissions.settings.onboard) && !permissions.settings.read {
+        return Err(SCOPES.into());
+    }
+    Ok(permissions)
+}
+
+fn confirm(mut input: impl BufRead) -> Result<(), String> {
+    // A bounded read accepts either native CRLF or LF. Any other input,
+    // including EOF before a complete line, cancels the grant.
+    let mut answer = [0; 8];
+    for index in 0..answer.len() {
+        if input.read_exact(&mut answer[index..=index]).is_err() {
+            break;
+        }
+        if answer[index] == b'\n' {
+            if matches!(&answer[..=index], b"DIRECT\n" | b"DIRECT\r\n") {
+                return Ok(());
+            }
+            break;
+        }
+    }
+    Err("已取消直通授权".into())
+}
+
+fn describe(
+    mut output: impl Write,
+    preview: &DirectGrantPreview,
+    operations: PluginPermissions,
+) -> io::Result<()> {
+    let plugin = &preview.plugin;
+    let hid = plugin.hid;
+    writeln!(output, "社区直通授权")?;
+    writeln!(output, "插件 {} · {}", plugin.plugin_id, plugin.name)?;
+    writeln!(
+        output,
+        "VID:PID {:04X}:{:04X} · MI_{:02X} · UsagePage {:04X} · Usage {:04X}",
+        plugin.vendor_id, plugin.product_id, hid.interface, hid.usage_page, hid.usage
+    )?;
+    writeln!(
+        output,
+        "输入 Report ID 0x{:02X} · {} 字节；输出 Report ID 0x{:02X} · {} 字节",
+        hid.input_report_id, hid.input_bytes, hid.output_report_id, hid.output_bytes,
+    )?;
+    writeln!(output, "SHA-256 {}", plugin.content_sha256)?;
+    if operations.inspect {
+        writeln!(output, "固定检查 · device.firmware_version")?;
+    }
+    if operations.settings.read {
+        for setting in &preview.settings {
+            let write = match setting.write {
+                Some(GrantClass::Adjust) if operations.settings.adjust => " + adjust",
+                Some(GrantClass::Onboard) if operations.settings.onboard => " + onboard",
+                _ => "",
+            };
+            writeln!(output, "{} · read{write}", setting.capability.as_str())?;
+        }
+    }
+    writeln!(
+        output,
+        "即使只是读取，hid.query 和 hid.try_query 也会发送输出报告，可能改变设备设置或板载状态。Luau 插件解释命令与回复。具有读取许可时，桌面进入设备设置页会自动读取。"
+    )?;
+    write!(output, "输入 DIRECT 后按回车确认：")?;
+    output.flush()
+}
+
+pub(super) fn grant(id: &str, sha256: &str, csv: &str) -> Result<(), String> {
+    let input = io::stdin();
+    let output = io::stdout();
+    if !input.is_terminal() || !output.is_terminal() {
+        return Err("直通授权只接受交互终端，不能通过管道或重定向确认".into());
+    }
+    let operations = permissions(csv)?;
+    let preview = preview_direct_grant(id, sha256).map_err(|error| error.to_string())?;
+    let available = preview.available;
+    if (operations.inspect && !available.inspect)
+        || (operations.settings.read && !available.settings.read)
+        || (operations.settings.adjust && !available.settings.adjust)
+        || (operations.settings.onboard && !available.settings.onboard)
+    {
+        return Err("这个插件未声明所选的直通操作".into());
+    }
+    describe(output.lock(), &preview, operations).map_err(|_| "无法显示直通授权信息")?;
+    confirm(input.lock())?;
+    set_direct_permissions(&preview, operations).map_err(|error| error.to_string())?;
+    println!("已保存社区直通授权");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consent_is_exact_and_unterminated_or_cancelled_input_cannot_confirm() {
+        for cancelled in [
+            &b""[..],
+            b"DIRECT",
+            b"direct\r\n",
+            b"DIRECT \n",
+            b"\r\n",
+            b"cancel\nDIRECT\n",
+        ] {
+            assert!(confirm(cancelled).is_err());
+        }
+        assert!(confirm(&b"DIRECT\n"[..]).is_ok());
+        assert!(confirm(&b"DIRECT\r\n"[..]).is_ok());
+    }
+
+    #[test]
+    fn operation_set_is_exact_and_requires_read_for_writes() {
+        let selected = permissions("read,onboard").unwrap();
+        assert!(selected.settings.read && selected.settings.onboard);
+        assert!(!selected.inspect && !selected.settings.adjust);
+        for invalid in ["", "onboard", "inspect,adjust", "read,read", "read, adjust"] {
+            assert!(permissions(invalid).is_err(), "{invalid}");
+        }
+    }
+}

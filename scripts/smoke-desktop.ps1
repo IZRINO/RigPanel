@@ -512,6 +512,7 @@ function Start-Smoke([switch]$Minimized) {
     $launch.EnvironmentVariables['RIGPANEL_SMOKE_IMPORT_PATH_FILE'] = $importPathFile
     $launch.EnvironmentVariables['RIGPANEL_SMOKE_FIXTURE_PATH_FILE'] = $fixturePathFile
     $launch.EnvironmentVariables['RIGPANEL_SMOKE_DEBUG_CLIPBOARD_FILE'] = $debugClipboardFile
+    $launch.EnvironmentVariables['RIGPANEL_SMOKE_DIRECT_IO_FILE'] = $directIoFile
     $launch.EnvironmentVariables['LOCALAPPDATA'] = $data
     $launch.EnvironmentVariables.Remove('RIGPANEL_SMOKE_MINIMIZED')
     if ($Minimized) { $launch.EnvironmentVariables['RIGPANEL_SMOKE_MINIMIZED'] = '1' }
@@ -715,7 +716,8 @@ function Read-DebugClipboard {
 function Assert-LivePluginDebug([string]$Operation, [string]$ErrorCode = '无') {
     [RigPanelWindow]::Scroll($handle, 20)
     Click-Element (Wait-SmokeId 'open-plugin-management' -Enabled)
-    [void](Wait-SmokeId 'plugin-external')
+    # When the list load ends, its status row above the drawer disappears.
+    [void](Wait-SmokeId 'plugin-list-refresh' -Enabled)
     Set-PluginDebugExpanded $true
     Assert-PluginDebugText 'plugin-debug-summary' "来源：实机"
     Assert-PluginDebugText 'plugin-debug-summary' "操作：$Operation"
@@ -734,6 +736,142 @@ function Assert-LivePluginDebug([string]$Operation, [string]$ErrorCode = '无') 
     Set-PluginDebugExpanded $false
     [RigPanelWindow]::Key($handle, 0x1b)
     [void](Wait-Node '我的设备')
+}
+
+function Assert-DirectConsentPreview([string]$ExpectedHash) {
+    $fields = @{
+        'direct-consent-plugin' = 'smoke.webp'
+        'direct-consent-model' = '合成 WebP 耳放'
+        'direct-consent-target' = 'F102:AA77'
+        'direct-consent-usage' = '0xFF01 / 0x0001'
+        'direct-consent-input' = '0x01 · 64 字节'
+        'direct-consent-output' = '0x01 · 64 字节'
+        'direct-consent-settings' = 'audio.eq.peq'
+        'direct-consent-risk' = 'hid.query'
+        'direct-consent-auto-read' = '自动读取'
+    }
+    foreach ($id in $fields.Keys) {
+        $name = (Wait-SmokeId $id).Current.Name
+        if (!$name.Contains($fields[$id])) {
+            throw "Direct consent omitted '$($fields[$id])' from '$id': '$name'"
+        }
+    }
+    if (!((Wait-SmokeId 'direct-consent-target').Current.Name.Contains('MI_00'))) {
+        throw 'Direct consent omitted the HID interface'
+    }
+    if (((Wait-SmokeId 'direct-consent-sha256').Current.Name -replace '\s', '') -cne $ExpectedHash) {
+        throw 'Direct consent did not display the complete plugin fingerprint'
+    }
+}
+
+function Test-DirectConsentCancellation {
+    $rowHash = Scroll-ToPluginNode 'plugin-sha256:smoke.webp' -AutomationId
+    $hash = $rowHash.Current.Name -replace '\s', ''
+    Click-Element (Scroll-ToPluginNode 'plugin-direct:smoke.webp' -AutomationId)
+    Assert-DirectConsentPreview $hash
+    Save-Shot 'plugins-direct-consent'
+    Click-Element (Wait-SmokeId 'direct-consent-read' -Enabled)
+    Click-Element (Wait-SmokeId 'direct-consent-cancel' -Enabled)
+    if (@(Find-SmokeId 'plugin-direct-granted:smoke.webp').Count -ne 0) {
+        throw 'Cancelling Direct HID consent changed permissions'
+    }
+}
+
+function Test-DirectForeground {
+    [RigPanelWindow]::Scroll($handle, 30)
+    Click-Element (Wait-SmokeId 'open-plugin-management' -Enabled)
+    [void](Wait-SmokeId 'plugin-external')
+    $hash = (Scroll-ToPluginNode 'plugin-sha256:smoke.webp' -AutomationId).Current.Name -replace '\s', ''
+    Click-Element (Scroll-ToPluginNode 'plugin-direct:smoke.webp' -AutomationId)
+    Assert-DirectConsentPreview $hash
+    if (@(Find-SmokeId 'direct-consent-inspect').Count -ne 0 -or
+        (Wait-SmokeId 'direct-consent-onboard').Current.IsEnabled -or
+        (Wait-SmokeId 'direct-consent-confirm').Current.IsEnabled) {
+        throw 'An undeclared or unselected operation was offered'
+    }
+    Invoke-NodeKey (Wait-SmokeId 'direct-consent-read' -Enabled) 0x20
+    [void](Wait-SmokeId 'direct-consent-onboard' -Enabled)
+    Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
+    Wait-PluginResult '社区直通权限已更新'
+    $grant = Scroll-ToPluginNode 'plugin-direct-granted:smoke.webp' -AutomationId
+    if ($grant.Current.Name -cne '社区直通 · 已允许：读取设备设置') {
+        throw "Read-only authorization had unexpected scope: $($grant.Current.Name)"
+    }
+    Assert-DirectIo @()
+    [RigPanelWindow]::Key($handle, 0x1b)
+    [void](Wait-Node '我的设备')
+    Assert-DirectIo @()
+
+    $card = '打开 合成 WebP 耳放 的设置'
+    Click-Element (Scroll-ToPluginNode $card)
+    [void](Wait-Node '设备曲线已读取')
+    Assert-DirectIo @('read')
+    Click-Node '合成插件曲线'
+    [void](Wait-Node '预设预览')
+    if ((Wait-SmokeId 'apply-plugin-preset').Current.IsEnabled) {
+        throw 'Read-only Direct HID enabled board writes'
+    }
+    Assert-DirectIo @('read')
+    Click-Element (Wait-SmokeId 'settings-direct' -Enabled)
+    Assert-DirectConsentPreview $hash
+    Click-Element (Wait-SmokeId 'direct-consent-onboard' -Enabled)
+    Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
+    [void](Wait-Node '社区直通权限已更新')
+    Assert-DirectIo @('read')
+    Click-Node '重新读取设备设置'
+    [void](Wait-Node '设备曲线已读取')
+    Click-Node '合成插件曲线'
+    Click-Element (Wait-SmokeId 'apply-plugin-preset' -Enabled)
+    [void](Wait-Node '无法确认是否已写入')
+    Assert-DirectIo @('read', 'read', 'apply')
+    [RigPanelWindow]::Key($handle, 0x1b)
+    [void](Wait-Node '我的设备')
+    Assert-LivePluginDebug '提交设置' 'Unconfirmed'
+    Click-Element (Scroll-ToPluginNode $card)
+    [void](Wait-Node '设备状态待确认')
+    Click-Node '合成插件曲线'
+    [void](Wait-Node '预设预览')
+    if ((Wait-SmokeId 'apply-plugin-preset').Current.IsEnabled) {
+        throw 'Device settings returned to a writable state without an explicit read'
+    }
+    Assert-DirectIo @('read', 'read', 'apply')
+    Click-Node '重新读取设备设置'
+    [void](Wait-Node '设备曲线已读取')
+    Assert-DirectIo @('read', 'read', 'apply', 'read')
+
+    Click-Element (Wait-SmokeId 'settings-direct' -Enabled)
+    Click-Element (Wait-SmokeId 'direct-consent-read' -Enabled)
+    Wait-Condition {
+        $onboard = @(Find-SmokeId 'direct-consent-onboard')
+        $onboard.Count -eq 1 -and !$onboard[0].Current.IsEnabled
+    } 'Board writes remained available after read was withdrawn'
+    Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
+    [void](Wait-Node '社区直通权限已更新')
+    if ((Wait-Node '重新读取设备设置').Current.IsEnabled) {
+        throw 'Read remained enabled after revocation'
+    }
+    Assert-DirectIo @('read', 'read', 'apply', 'read')
+    [RigPanelWindow]::Key($handle, 0x1b)
+    [void](Wait-Node '我的设备')
+    Click-Element (Scroll-ToPluginNode $card)
+    Assert-DirectConsentPreview $hash
+    Save-Shot 'settings-direct-consent'
+    [RigPanelWindow]::Resize($handle, 540, 620)
+    Save-Shot 'settings-direct-consent-narrow'
+    [RigPanelWindow]::Key($handle, 0x1b)
+    [void](Wait-SmokeId 'settings-direct' -Enabled)
+    Assert-DirectIo @('read', 'read', 'apply', 'read')
+    [RigPanelWindow]::Key($handle, 0x1b)
+    [void](Wait-Node '我的设备')
+    Write-Output 'Direct HID verified routed settings, optional scopes, staged consent, no background I/O, stopped writes and explicit recovery.'
+}
+
+function Assert-DirectIo([string[]]$Expected) {
+    Start-Sleep -Milliseconds 220
+    $actual = if (Test-Path -LiteralPath $directIoFile) { @(Get-Content -LiteralPath $directIoFile) }
+    if (($actual -join ',') -cne ($Expected -join ',')) {
+        throw "Unexpected synthetic Direct HID operations ($($actual -join ',')). Expected ($($Expected -join ','))"
+    }
 }
 
 function Test-PluginManagement {
@@ -777,6 +915,8 @@ for i = 1, 40 do rigpanel.log("debug", "budget-" .. i) end
     Click-Element (Wait-SmokeId 'open-plugin-management' -Enabled)
     [void](Wait-Node '插件管理')
     [void](Wait-SmokeId 'plugin-external')
+    Test-DirectConsentCancellation
+    [RigPanelWindow]::Scroll($handle, 30)
     Click-Element (Wait-SmokeId 'plugin-import' -Enabled)
     $firstHash = (Wait-SmokeId 'plugin-preview-sha256').Current.Name
     if (($firstHash -replace '\s', '') -cnotmatch '^[a-f0-9]{64}$') { throw 'Preview lacks the complete digest' }
@@ -836,7 +976,11 @@ for i = 1, 40 do rigpanel.log("debug", "budget-" .. i) end
     # Cancelling the fixture prompt must leave the saved choice undisturbed.
     [IO.File]::WriteAllText($fixturePathFile, '', $utf8)
     Click-Element (Wait-SmokeId 'plugin-test:example.pureaural-demo' -Enabled)
-    [void](Wait-SmokeId 'plugin-rerun:example.pureaural-demo' -Enabled)
+    Wait-Condition {
+        $rerun = @(Find-SmokeId 'plugin-rerun:example.pureaural-demo')
+        @(Find-SmokeId 'plugin-result-title').Count -eq 0 -and
+            $rerun.Count -eq 1 -and $rerun[0].Current.IsEnabled
+    } 'Fixture cancellation did not finish before rerunning'
     Click-Element (Wait-SmokeId 'plugin-rerun:example.pureaural-demo' -Enabled)
     Wait-PluginResult '重载并重跑通过'
     Set-PluginDebugExpanded $true
@@ -1003,6 +1147,7 @@ for i = 1, 40 do rigpanel.log("debug", "budget-" .. i) end
     [RigPanelWindow]::Key($handle, 0x1b)
     [void](Wait-Node '我的设备')
     Write-Output 'Plugin management verified RGP0, fixture replay, session diagnostics, both copies, immutable previews, replacement and packaged resources.'
+    Test-DirectForeground
 }
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -1032,6 +1177,7 @@ $settingsFile = Join-Path $data 'RigPanel\app-settings.json'
 $importPathFile = Join-Path $data 'plugin-import-path.txt'
 $fixturePathFile = Join-Path $data 'plugin-fixture-path.txt'
 $debugClipboardFile = Join-Path $data 'plugin-debug-clipboard.txt'
+$directIoFile = Join-Path $data 'direct-io.txt'
 $runKey = "Software\RigPanel\NativeSmoke\$runId"
 $children = [Collections.Generic.List[object]]::new()
 [void][IO.Directory]::CreateDirectory($data)

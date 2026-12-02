@@ -840,6 +840,7 @@ fn an_invalidated_binding_is_unusable_in_all_its_clones() {
         grant_revision: None,
         target: [1; 8],
         contexts: Vec::new(),
+        direct: None,
         active: Arc::new(AtomicBool::new(true)),
     };
     let clone = binding.clone();

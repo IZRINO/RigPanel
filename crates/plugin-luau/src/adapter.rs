@@ -1,7 +1,8 @@
+use crate::ScopedDirectHidTransport;
 use crate::diagnostics::DiagnosticCollector;
 use crate::loader::Package;
 use crate::runtime::{self, Context, HidCall, Runtime};
-use crate::transport::{HidTransport, MockHidTransport, hid_error};
+use crate::transport::{HidPhase, HidTransport, MockHidTransport, PlannedReport};
 use mlua::Value as LuaValue;
 use rigpanel_plugin_api::{
     CanonicalPatch, CapabilityError, CapabilityId, DeviceControl, ExternalManifest,
@@ -20,14 +21,20 @@ pub struct LuauControl<T: HidTransport> {
     transport: T,
     binding: [u64; 8],
     firmware: Option<FirmwareVersion>,
-    write_supported: bool,
-    reads: Vec<(CapabilityId, Option<Context>)>,
+    write_support: Option<Result<(), CapabilityError>>,
+    reads: Vec<ReadSample>,
     prepared: Option<PreparedWrite>,
 }
 
 struct PreparedWrite {
     setting: Setting,
-    frames: Vec<Vec<u8>>,
+    frames: Vec<PlannedReport>,
+}
+
+struct ReadSample {
+    capability: CapabilityId,
+    value: Value,
+    context: Option<Context>,
 }
 
 impl<T: HidTransport> LuauControl<T> {
@@ -53,11 +60,12 @@ impl<T: HidTransport> LuauControl<T> {
                 package.source_layout(),
                 deadline,
                 diagnostics,
+                transport.is_direct(),
             )?,
             binding: transport.binding(),
             transport,
             firmware: None,
-            write_supported: false,
+            write_support: None,
             reads: Vec::new(),
             prepared: None,
         })
@@ -67,6 +75,19 @@ impl<T: HidTransport> LuauControl<T> {
         self.transport
     }
 
+    pub fn output_may_have_submitted(&self) -> bool {
+        self.transport.output_may_have_submitted()
+    }
+
+    pub fn setting_may_have_submitted(&self) -> bool {
+        self.transport.setting_may_have_submitted()
+    }
+
+    pub fn verify_direct_target(&self) -> Result<(), CapabilityError> {
+        self.check_target()?;
+        self.transport.verify_direct_target()
+    }
+
     pub fn inspect(&mut self) -> Result<Inspection, CapabilityError> {
         self.manifest
             .view()
@@ -74,8 +95,7 @@ impl<T: HidTransport> LuauControl<T> {
         let value = if let Some(inspect) = &self.runtime.inspect {
             self.prepared = None;
             self.check_target()?;
-            self.transport.begin_read(FIRMWARE);
-            let access = self.read_access(FIRMWARE);
+            let access = self.read_access(FIRMWARE, HidPhase::Inspect);
             let value: LuaValue =
                 self.runtime
                     .call_with_hid(&mut self.transport, access, inspect, |hid| hid)?;
@@ -88,7 +108,7 @@ impl<T: HidTransport> LuauControl<T> {
             );
             value
         } else {
-            self.read_value(FIRMWARE)?
+            self.read_value_in(FIRMWARE, HidPhase::Inspect)?
         };
         Ok(Inspection {
             total: 1,
@@ -102,14 +122,33 @@ impl<T: HidTransport> LuauControl<T> {
 
     /// Canonical return value, including the read-only firmware inspection.
     pub fn read_value(&mut self, capability: CapabilityId) -> Result<Value, CapabilityError> {
+        self.read_value_in(capability, HidPhase::Read)
+    }
+
+    fn read_value_in(
+        &mut self,
+        capability: CapabilityId,
+        phase: HidPhase,
+    ) -> Result<Value, CapabilityError> {
+        let result = self.read_value_in_phase(capability, phase);
+        if let Err(error) = result {
+            self.transport.halt_hid(error);
+        }
+        result
+    }
+
+    fn read_value_in_phase(
+        &mut self,
+        capability: CapabilityId,
+        phase: HidPhase,
+    ) -> Result<Value, CapabilityError> {
         self.prepared = None;
-        self.reads.retain(|(id, _)| *id != capability);
+        self.reads.retain(|sample| sample.capability != capability);
         let manifest = self.manifest.view();
         manifest.required_grant(capability, Operation::Read)?;
         let spec = manifest.descriptor(capability)?.value;
         self.check_target()?;
-        self.transport.begin_read(capability);
-        let access = self.read_access(capability);
+        let access = self.read_access(capability, phase);
         let (value, context): (LuaValue, LuaValue) =
             self.runtime
                 .call_with_hid(&mut self.transport, access, &self.runtime.read, |hid| {
@@ -128,16 +167,22 @@ impl<T: HidTransport> LuauControl<T> {
                 FirmwareVersion::try_from(&value).map_err(|_| CapabilityError::InvalidResponse)?,
             );
         }
-        self.reads.push((capability, context));
+        self.reads.push(ReadSample {
+            capability,
+            value: value.clone(),
+            context,
+        });
         Ok(value)
     }
 
-    fn read_access(&self, capability: CapabilityId) -> HidCall<'static> {
+    fn read_access(&self, capability: CapabilityId, phase: HidPhase) -> HidCall<'static> {
         HidCall {
             capability,
+            phase,
             report: self.manifest.hid,
             binding: self.binding,
             frames: None,
+            preflight: None,
             error: CapabilityError::InvalidResponse,
         }
     }
@@ -168,7 +213,7 @@ impl<T: HidTransport> LuauControl<T> {
         Ok(())
     }
 
-    fn encode_setting(&self, setting: &Setting) -> Result<Vec<Vec<u8>>, CapabilityError> {
+    fn encode_setting(&self, setting: &Setting) -> Result<Vec<PlannedReport>, CapabilityError> {
         let capability = setting.capability();
         let value = setting.to_value();
         self.manifest.view().validate_patch(&CanonicalPatch {
@@ -189,23 +234,233 @@ impl<T: HidTransport> LuauControl<T> {
             self.runtime
                 .call(&self.runtime.encode, (capability.as_str(), value, context))
         })();
-        let frames = runtime::read_frames(
-            self.runtime
-                .result(argument, CapabilityError::UnsafeWrite)?,
-            self.manifest.hid,
-        )?;
+        let direct = self.transport.is_direct();
+        let output = self
+            .runtime
+            .result(argument, CapabilityError::UnsafeWrite)
+            .map_err(|error| {
+                if direct && error == CapabilityError::UnsupportedFirmware {
+                    CapabilityError::UnsafeWrite
+                } else {
+                    error
+                }
+            })?;
+        let frames = runtime::read_frames(output, self.manifest.hid, direct)?;
         self.check_target()?;
-        self.transport
-            .check_write(setting, context.map(Context::value), &frames)?;
+        self.transport.check_write(
+            setting,
+            context.map(Context::value),
+            &frames
+                .iter()
+                .map(|frame| frame.bytes.clone())
+                .collect::<Vec<_>>(),
+        )?;
         self.check_target()?;
         Ok(frames)
     }
 
     fn context(&self, capability: CapabilityId) -> Option<Option<Context>> {
+        self.sample(capability).map(|sample| sample.context)
+    }
+
+    fn sample(&self, capability: CapabilityId) -> Option<&ReadSample> {
         self.reads
             .iter()
-            .find(|(id, _)| *id == capability)
-            .map(|(_, context)| *context)
+            .find(|sample| sample.capability == capability)
+    }
+
+    /// Validate the current snapshot and freeze the one authorized plan.
+    /// The original value must be recoverable in the same comparison context.
+    pub fn prepare_direct_write(
+        &mut self,
+        before: &Setting,
+        desired: &Setting,
+    ) -> Result<(), CapabilityError> {
+        self.prepared = None;
+        if !self.transport.is_direct() {
+            return Err(CapabilityError::UnsupportedOperation);
+        }
+        if before.capability() != desired.capability()
+            || self
+                .sample(desired.capability())
+                .is_none_or(|sample| sample.value != before.to_value())
+        {
+            return Err(CapabilityError::UnsafeWrite);
+        }
+        self.check_write_encoding(before)?;
+        let frames = self.encode_setting(desired)?;
+        self.check_write_support_for(desired.capability())?;
+        self.transport.freeze_write_plan(&frames)?;
+        self.prepared = Some(PreparedWrite {
+            setting: desired.clone(),
+            frames,
+        });
+        Ok(())
+    }
+
+    /// For direct workers, scope the compatibility callback's retry allowance
+    /// to the setting operation rather than to standalone firmware inspection.
+    pub fn check_write_support_for(
+        &mut self,
+        capability: CapabilityId,
+    ) -> Result<(), CapabilityError> {
+        self.check_target()?;
+        if let Some(result) = self.write_support {
+            return result;
+        }
+        let result = self.check_compatibility(capability);
+        if result.is_ok()
+            || (self.transport.is_direct() && result == Err(CapabilityError::UnsupportedFirmware))
+        {
+            self.write_support = Some(result);
+        } else {
+            if let Err(error) = result {
+                self.transport.halt_hid(error);
+            }
+        }
+        result
+    }
+
+    fn check_compatibility(&mut self, capability: CapabilityId) -> Result<(), CapabilityError> {
+        if let Some(check) = &self.runtime.write_support {
+            self.manifest
+                .view()
+                .required_grant(FIRMWARE, Operation::Read)?;
+            let read_key = if self.transport.is_direct() {
+                capability
+            } else {
+                FIRMWARE
+            };
+            let access = self.read_access(read_key, HidPhase::Compatibility);
+            let version: LuaValue =
+                self.runtime
+                    .call_with_hid(&mut self.transport, access, check, |hid| hid)?;
+            if !matches!(version, LuaValue::Nil) {
+                let version = runtime::read_text(version)
+                    .and_then(|text| FirmwareVersion::parse(&text))
+                    .map_err(|_| CapabilityError::InvalidResponse)?;
+                self.transport
+                    .check_read_value(FIRMWARE, &version.clone().into(), None)?;
+                self.firmware = Some(version);
+            } else if self.transport.is_direct() {
+                return Err(CapabilityError::UnsupportedFirmware);
+            }
+        }
+        self.check_target()?;
+        let support = self.transport.check_write_support();
+        self.check_target()?;
+        support
+    }
+
+    /// Recheck the package and authorization immediately before the first
+    /// planned setting report. The scoped transport also reproves uniqueness.
+    pub fn write_with_preflight(
+        &mut self,
+        setting: &Setting,
+        recheck: &dyn Fn() -> Result<(), CapabilityError>,
+    ) -> Result<(), CapabilityError> {
+        self.execute_write(setting, Some(recheck))
+    }
+
+    fn execute_write(
+        &mut self,
+        setting: &Setting,
+        preflight: Option<&dyn Fn() -> Result<(), CapabilityError>>,
+    ) -> Result<(), CapabilityError> {
+        let result = self.execute_plan(setting, preflight);
+        if let Err(error) = result {
+            self.transport.halt_hid(error);
+        }
+        result
+    }
+
+    fn execute_plan(
+        &mut self,
+        setting: &Setting,
+        preflight: Option<&dyn Fn() -> Result<(), CapabilityError>>,
+    ) -> Result<(), CapabilityError> {
+        let prepared = self.prepared.take().ok_or(CapabilityError::UnsafeWrite)?;
+        self.check_target()?;
+        if setting != &prepared.setting {
+            return Err(CapabilityError::UnsafeWrite);
+        }
+        let capability = setting.capability();
+        let context = self.read_context(capability);
+        self.transport.check_write(
+            setting,
+            context,
+            &prepared
+                .frames
+                .iter()
+                .map(|frame| frame.bytes.clone())
+                .collect::<Vec<_>>(),
+        )?;
+        // A submitted or uncertain write must be followed by a fresh read
+        // before this adapter can encode another write for this capability.
+        self.reads.retain(|sample| sample.capability != capability);
+        if let Some(write) = &self.runtime.write {
+            let argument = (|| {
+                Ok((
+                    runtime::to_luau(&self.runtime.lua, &setting.to_value())?,
+                    runtime::write_frames(&self.runtime.lua, &prepared.frames)?,
+                ))
+            })();
+            let (value, frames) = self
+                .runtime
+                .result(argument, CapabilityError::UnsafeWrite)?;
+            self.runtime.call_with_hid::<_, _, ()>(
+                &mut self.transport,
+                HidCall {
+                    capability,
+                    phase: HidPhase::Write,
+                    report: self.manifest.hid,
+                    binding: self.binding,
+                    frames: Some(&prepared.frames),
+                    preflight,
+                    error: CapabilityError::UnsafeWrite,
+                },
+                write,
+                |hid| (hid, capability.as_str(), value, frames),
+            )?;
+        } else {
+            if self.transport.is_direct() {
+                self.transport
+                    .begin_hid_phase(capability, HidPhase::Write)?;
+            }
+            if let Some(preflight) = preflight {
+                preflight()?;
+            }
+            for frame in prepared.frames {
+                self.check_target()?;
+                self.transport.send_planned(&frame)?;
+                self.check_target()?;
+            }
+            self.transport.complete_hid_phase()?;
+        }
+        Ok(())
+    }
+}
+
+impl LuauControl<ScopedDirectHidTransport<MockHidTransport>> {
+    pub fn new_direct_offline(
+        package: &Package,
+        mock: MockHidTransport,
+        deadline: Instant,
+        diagnostics: DiagnosticCollector,
+    ) -> Result<Self, CapabilityError> {
+        let mock = mock.with_diagnostics(diagnostics.clone());
+        let transport = ScopedDirectHidTransport::offline(mock, package.manifest().hid, deadline);
+        Self::initialize(package, transport, deadline, Some(diagnostics))
+    }
+
+    /// Exercise the live diagnostic boundary with an offline fake HID session.
+    pub fn new_direct_simulated(
+        package: &Package,
+        mock: MockHidTransport,
+        deadline: Instant,
+    ) -> Result<Self, CapabilityError> {
+        let transport = ScopedDirectHidTransport::offline(mock, package.manifest().hid, deadline);
+        Self::initialize(package, transport, deadline, None)
     }
 }
 
@@ -241,39 +496,20 @@ impl<T: HidTransport> DeviceControl for LuauControl<T> {
         Setting::from_value(capability, &value).map_err(|_| CapabilityError::InvalidResponse)
     }
 
+    fn read_after_write(&mut self, capability: CapabilityId) -> Result<Setting, CapabilityError> {
+        if !capability.is_device_setting() {
+            return Err(CapabilityError::UnsupportedCapability);
+        }
+        let value = self.read_value_in(capability, HidPhase::Readback)?;
+        Setting::from_value(capability, &value).map_err(|_| CapabilityError::InvalidResponse)
+    }
+
     fn read_context(&self, capability: CapabilityId) -> Option<u64> {
         self.context(capability).flatten().map(Context::value)
     }
 
     fn check_write_support(&mut self) -> Result<(), CapabilityError> {
-        self.check_target()?;
-        if self.write_supported {
-            return Ok(());
-        }
-        if let Some(check) = &self.runtime.write_support {
-            self.manifest
-                .view()
-                .required_grant(FIRMWARE, Operation::Read)?;
-            self.transport.begin_read(FIRMWARE);
-            let access = self.read_access(FIRMWARE);
-            let version: LuaValue =
-                self.runtime
-                    .call_with_hid(&mut self.transport, access, check, |hid| hid)?;
-            if !matches!(version, LuaValue::Nil) {
-                let version = runtime::read_text(version)
-                    .and_then(|text| FirmwareVersion::parse(&text))
-                    .map_err(|_| CapabilityError::InvalidResponse)?;
-                self.transport
-                    .check_read_value(FIRMWARE, &version.clone().into(), None)?;
-                self.firmware = Some(version);
-            }
-        }
-        self.check_target()?;
-        let support = self.transport.check_write_support();
-        self.check_target()?;
-        support?;
-        self.write_supported = true;
-        Ok(())
+        self.check_write_support_for(FIRMWARE)
     }
 
     fn observed_firmware(&self) -> Option<&FirmwareVersion> {
@@ -286,6 +522,9 @@ impl<T: HidTransport> DeviceControl for LuauControl<T> {
 
     fn prepare_write(&mut self, setting: &Setting) -> Result<(), CapabilityError> {
         self.prepared = None;
+        if self.transport.is_direct() {
+            return Err(CapabilityError::UnsafeWrite);
+        }
         let frames = self.encode_setting(setting)?;
         self.check_write_support()?;
         self.prepared = Some(PreparedWrite {
@@ -296,50 +535,7 @@ impl<T: HidTransport> DeviceControl for LuauControl<T> {
     }
 
     fn write(&mut self, setting: &Setting) -> Result<(), CapabilityError> {
-        let prepared = self.prepared.take().ok_or(CapabilityError::UnsafeWrite)?;
-        self.check_target()?;
-        if setting != &prepared.setting {
-            return Err(CapabilityError::UnsafeWrite);
-        }
-        let capability = setting.capability();
-        let context = self.read_context(capability);
-        self.transport
-            .check_write(setting, context, &prepared.frames)?;
-        // A submitted or uncertain write must be followed by a fresh read
-        // before this adapter can encode another write for this capability.
-        self.reads.retain(|(id, _)| *id != capability);
-        if let Some(write) = &self.runtime.write {
-            let argument = (|| {
-                Ok((
-                    runtime::to_luau(&self.runtime.lua, &setting.to_value())?,
-                    runtime::write_frames(&self.runtime.lua, &prepared.frames)?,
-                ))
-            })();
-            let (value, frames) = self
-                .runtime
-                .result(argument, CapabilityError::UnsafeWrite)?;
-            self.transport.begin_read(capability);
-            self.runtime.call_with_hid::<_, _, ()>(
-                &mut self.transport,
-                HidCall {
-                    capability,
-                    report: self.manifest.hid,
-                    binding: self.binding,
-                    frames: Some(&prepared.frames),
-                    error: CapabilityError::UnsafeWrite,
-                },
-                write,
-                |hid| (hid, capability.as_str(), value, frames),
-            )?;
-        } else {
-            for frame in prepared.frames {
-                self.check_target()?;
-                let sent = self.transport.send(&frame);
-                self.check_target()?;
-                sent.map_err(hid_error)?;
-            }
-        }
-        Ok(())
+        self.execute_write(setting, None)
     }
 }
 

@@ -5,11 +5,29 @@ use rigpanel_devices::{HidQueryError, HidSession};
 use rigpanel_plugin_api::{CapabilityError, CapabilityId, Setting, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 #[doc(hidden)]
 pub struct LuauHidReply {
     pub(crate) bytes: Vec<u8>,
     pub(crate) trace_exchange: Option<u32>,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HidPhase {
+    Inspect,
+    Read,
+    Compatibility,
+    Write,
+    Readback,
+}
+
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct PlannedReport {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) after_ms: u8,
 }
 
 /// Transport and independent policy for one already verified device session.
@@ -71,6 +89,74 @@ pub trait HidTransport {
     ) -> Result<(), CapabilityError> {
         Err(CapabilityError::UnsafeWrite)
     }
+
+    #[doc(hidden)]
+    fn is_direct(&self) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    fn begin_hid_phase(
+        &mut self,
+        capability: CapabilityId,
+        _phase: HidPhase,
+    ) -> Result<(), CapabilityError> {
+        self.begin_read(capability);
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    fn complete_hid_phase(&mut self) -> Result<(), CapabilityError> {
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    fn halt_hid(&mut self, _error: CapabilityError) {}
+
+    #[doc(hidden)]
+    fn hid_failure(&self) -> Option<CapabilityError> {
+        None
+    }
+
+    #[doc(hidden)]
+    fn query_scoped(
+        &mut self,
+        request: &[u8],
+        matches: &dyn Fn(&[u8]) -> MatchOutcome,
+        try_query: bool,
+    ) -> Result<Option<LuauHidReply>, CapabilityError> {
+        if try_query {
+            return Err(CapabilityError::PermissionDenied);
+        }
+        self.query_luau(request, matches)
+            .map(Some)
+            .map_err(hid_error)
+    }
+
+    #[doc(hidden)]
+    fn freeze_write_plan(&mut self, _plan: &[PlannedReport]) -> Result<(), CapabilityError> {
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    fn send_planned(&mut self, report: &PlannedReport) -> Result<(), CapabilityError> {
+        self.send(&report.bytes).map_err(hid_error)
+    }
+
+    #[doc(hidden)]
+    fn output_may_have_submitted(&self) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    fn setting_may_have_submitted(&self) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    fn verify_direct_target(&self) -> Result<(), CapabilityError> {
+        Err(CapabilityError::UnsupportedOperation)
+    }
 }
 
 // The raw device implements the primitive transport. Only a host policy
@@ -118,6 +204,26 @@ pub enum MockExchange {
     Send {
         request: Vec<u8>,
     },
+    TimedSend {
+        request: Vec<u8>,
+        after_ms: u8,
+    },
+    CleanInputTimeout {
+        request: Vec<u8>,
+    },
+    FailedQuery {
+        request: Vec<u8>,
+        error: CapabilityError,
+        submitted: bool,
+    },
+}
+
+/// Where a synthetic Direct HID session should fail its physical recheck.
+#[derive(Clone, Copy)]
+pub enum MockVerification {
+    Unique,
+    UniqueAfterOutput,
+    AfterWait,
 }
 
 pub struct MockHidTransport {
@@ -125,6 +231,11 @@ pub struct MockHidTransport {
     remaining: VecDeque<MockExchange>,
     mismatch: bool,
     trace: Option<DiagnosticCollector>,
+    now: Instant,
+    earliest_output: Option<Instant>,
+    verification_error: Option<(MockVerification, CapabilityError)>,
+    has_output: bool,
+    waited: bool,
 }
 
 impl MockHidTransport {
@@ -134,11 +245,21 @@ impl MockHidTransport {
             remaining: steps.into(),
             mismatch: false,
             trace: None,
+            now: Instant::now(),
+            earliest_output: None,
+            verification_error: None,
+            has_output: false,
+            waited: false,
         }
     }
 
     pub fn with_diagnostics(mut self, diagnostics: DiagnosticCollector) -> Self {
         self.trace = diagnostics.trace_enabled().then_some(diagnostics);
+        self
+    }
+
+    pub fn with_verification_error(mut self, at: MockVerification, error: CapabilityError) -> Self {
+        self.verification_error = Some((at, error));
         self
     }
 
@@ -148,12 +269,12 @@ impl MockHidTransport {
         self.remaining.is_empty() && !self.mismatch
     }
 
-    fn unexpected<R>(&mut self) -> Result<R, HidQueryError> {
+    pub(crate) fn unexpected<R>(&mut self) -> Result<R, HidQueryError> {
         self.mismatch = true;
         Err(HidQueryError::InvalidReport)
     }
 
-    fn exchange(
+    pub(crate) fn exchange(
         &mut self,
         operation: ExchangeKind,
         request: &[u8],
@@ -204,14 +325,20 @@ impl MockHidTransport {
 impl MockExchange {
     fn kind(&self) -> ExchangeKind {
         match self {
-            Self::Query { .. } => ExchangeKind::Query,
-            Self::Send { .. } => ExchangeKind::Send,
+            Self::Query { .. } | Self::CleanInputTimeout { .. } | Self::FailedQuery { .. } => {
+                ExchangeKind::Query
+            }
+            Self::Send { .. } | Self::TimedSend { .. } => ExchangeKind::Send,
         }
     }
 
     fn request(&self) -> &[u8] {
         match self {
-            Self::Query { request, .. } | Self::Send { request } => request,
+            Self::Query { request, .. }
+            | Self::Send { request }
+            | Self::TimedSend { request, .. }
+            | Self::CleanInputTimeout { request }
+            | Self::FailedQuery { request, .. } => request,
         }
     }
 }
@@ -257,19 +384,10 @@ impl HidTransport for MockHidTransport {
     ) -> Result<LuauHidReply, HidQueryError> {
         let (expected, exchange) = self.exchange(ExchangeKind::Query, request)?;
         let MockExchange::Query { replies, .. } = expected else {
-            unreachable!("exchange type already checked")
+            return self.unexpected();
         };
         for (index, reply) in replies.into_iter().enumerate() {
-            let stamp = self.trace.as_ref().map(DiagnosticCollector::stamp);
-            let outcome = matches(&reply);
-            if let (Some(trace), Some(stamp), Some(exchange)) = (&self.trace, stamp, exchange) {
-                trace.event(stamp, exchange, Some(index as u32 + 1), false, || {
-                    TraceKind::Candidate {
-                        frame: Frame::from_bytes(&reply),
-                        outcome,
-                    }
-                });
-            }
+            let outcome = self.candidate(exchange, index, &reply, matches);
             if outcome.stops_wait() {
                 return Ok(LuauHidReply {
                     bytes: reply,
@@ -277,14 +395,16 @@ impl HidTransport for MockHidTransport {
                 });
             }
         }
-        if let (Some(trace), Some(exchange)) = (&self.trace, exchange) {
-            trace.event(trace.stamp(), exchange, None, false, || TraceKind::Timeout);
-        }
+        self.timeout(exchange);
         Err(HidQueryError::Timeout)
     }
 
     fn send(&mut self, request: &[u8]) -> Result<(), HidQueryError> {
-        self.exchange(ExchangeKind::Send, request).map(drop)
+        let (expected, _) = self.exchange(ExchangeKind::Send, request)?;
+        match expected {
+            MockExchange::Send { .. } => Ok(()),
+            _ => self.unexpected(),
+        }
     }
 
     fn check_query(
@@ -314,6 +434,79 @@ impl HidTransport for MockHidTransport {
         _context: Option<u64>,
         _frames: &[Vec<u8>],
     ) -> Result<(), CapabilityError> {
+        Ok(())
+    }
+}
+
+impl MockHidTransport {
+    pub(crate) fn candidate(
+        &self,
+        exchange: Option<u32>,
+        index: usize,
+        reply: &[u8],
+        matches: &dyn Fn(&[u8]) -> MatchOutcome,
+    ) -> MatchOutcome {
+        let stamp = self.trace.as_ref().map(DiagnosticCollector::stamp);
+        let outcome = matches(reply);
+        if let (Some(trace), Some(stamp), Some(exchange)) = (&self.trace, stamp, exchange) {
+            trace.event(stamp, exchange, Some(index as u32 + 1), false, || {
+                TraceKind::Candidate {
+                    frame: Frame::from_bytes(reply),
+                    outcome,
+                }
+            });
+        }
+        outcome
+    }
+
+    pub(crate) fn timeout(&self, exchange: Option<u32>) {
+        if let (Some(trace), Some(exchange)) = (&self.trace, exchange) {
+            trace.event(trace.stamp(), exchange, None, false, || TraceKind::Timeout);
+        }
+    }
+
+    pub(crate) fn now(&self) -> Instant {
+        self.now
+    }
+
+    pub(crate) fn advance(&mut self, duration: Duration) {
+        self.now += duration;
+        self.waited |= !duration.is_zero();
+    }
+
+    pub(crate) fn verify_current(&self) -> Result<(), CapabilityError> {
+        match self.verification_error {
+            Some((MockVerification::AfterWait, error)) if self.waited => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn verify_unique(&self) -> Result<(), CapabilityError> {
+        match self.verification_error {
+            Some((MockVerification::Unique, error)) => Err(error),
+            Some((MockVerification::UniqueAfterOutput, error)) if self.has_output => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn verify_first_output(&self) -> Result<(), CapabilityError> {
+        if !self.has_output {
+            self.verify_unique()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_output(&mut self, submitted: &mut bool, attempted: bool) {
+        self.has_output |= attempted;
+        *submitted |= attempted;
+    }
+
+    /// Independently checks the time of the next actual fake output.
+    pub(crate) fn pace(&mut self, after: Duration) -> Result<(), HidQueryError> {
+        if self.earliest_output.is_some_and(|start| self.now < start) {
+            return self.unexpected();
+        }
+        self.earliest_output = Some(self.now + after);
         Ok(())
     }
 }

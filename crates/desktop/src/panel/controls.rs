@@ -5,10 +5,17 @@ use gpui_kit::{
 };
 use rigpanel_platform::{
     ApplyResult, CapabilityError, CapabilityId, ControlPermissions, Controls, EqCurve, EqPreset,
-    FirmwareVersion, GrantClass, ModelRow, Operation, SessionBinding, Setting,
+    FirmwareVersion, GrantClass, ModelRow, Operation, SessionBinding, Setting, SettingsReadError,
+    TrustPath,
+    plugin_management::{self as plugins, DirectGrantPreview, ManagementError, PluginPermissions},
 };
 use rigpanel_presentation as text;
-use std::time::{Duration, Instant};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use crate::theme::{BODY, CAPTION, PAGE_TITLE, Palette, RADIUS_MD, RADIUS_XS, mono_font, ui_font};
 
@@ -16,7 +23,7 @@ use super::{
     Notice,
     cards::{CardTelemetry, connection_label},
     debug_output::{DebugOutput, LiveFailure, LiveOperation, LiveOutcome},
-    finish_live_debug, plugin_confirmation, start_live_debug,
+    direct_consent, finish_live_debug, plugin_confirmation, start_live_debug,
 };
 
 mod equalizer;
@@ -53,10 +60,124 @@ pub(super) struct ControlReadPermissionChanged {
     pub(super) read_confirmed: bool,
 }
 
+pub(super) struct TargetStateUnknown {
+    pub(super) vendor_id: u16,
+    pub(super) product_id: u16,
+}
+
+/// Kept for the desktop session, independently of the current settings entity
+/// and of changes to the package or connection evidence.
+#[derive(Clone, Default)]
+pub(super) struct ReadRecovery(Rc<RefCell<PendingRecovery>>);
+
+type PendingRecovery = HashMap<(u16, u16), Vec<RecoveryRequirement>>;
+
+#[derive(PartialEq, Eq)]
+enum RecoveryRequirement {
+    Verified,
+    Direct(CapabilityId),
+}
+
+impl ReadRecovery {
+    fn required(&self, row: &ModelRow) -> bool {
+        self.0
+            .borrow()
+            .contains_key(&(row.vendor_id, row.product_id))
+    }
+
+    fn observe(&self, row: &ModelRow, update: &Update, manual: bool) {
+        let target = (row.vendor_id, row.product_id);
+        let mut pending = self.0.borrow_mut();
+        let mut require = |requirement| {
+            let requirements = pending.entry(target).or_default();
+            if !requirements.contains(&requirement) {
+                requirements.push(requirement);
+            }
+        };
+        match update {
+            Update::Read(result) => match result.as_ref() {
+                Err(ReadFailure {
+                    path: Some(TrustPath::DirectHid),
+                    error,
+                }) if unclear(*error) => {
+                    for setting in &row.direct_settings {
+                        require(RecoveryRequirement::Direct(setting.capability));
+                    }
+                }
+                Err(ReadFailure {
+                    path: Some(TrustPath::Verified),
+                    error,
+                }) if unclear(*error) => require(RecoveryRequirement::Verified),
+                Ok(controls) => {
+                    for (id, reading) in &controls.readings {
+                        if reading.as_ref().is_err_and(|&error| unclear(error)) {
+                            require(RecoveryRequirement::for_setting(
+                                controls.binding.trust_path(*id),
+                                *id,
+                            ));
+                        }
+                    }
+                    if manual && let Some(requirements) = pending.get_mut(&target) {
+                        requirements.retain(|requirement| !requirement.confirmed(controls));
+                        if requirements.is_empty() {
+                            pending.remove(&target);
+                        }
+                    }
+                }
+                Err(_) => {}
+            },
+            Update::Applied { setting, path, .. } if update.state_unknown() => {
+                require(RecoveryRequirement::for_setting(
+                    *path,
+                    setting.capability(),
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl RecoveryRequirement {
+    fn for_setting(path: TrustPath, capability: CapabilityId) -> Self {
+        match path {
+            TrustPath::Verified => Self::Verified,
+            TrustPath::DirectHid => Self::Direct(capability),
+        }
+    }
+
+    fn confirmed(&self, controls: &Controls) -> bool {
+        match self {
+            Self::Verified => {
+                let mut readings = controls
+                    .readings
+                    .iter()
+                    .filter(|(id, _)| controls.binding.trust_path(*id) == TrustPath::Verified)
+                    .peekable();
+                readings.peek().is_some() && readings.all(|(_, state)| state.is_ok())
+            }
+            Self::Direct(capability) => controls.readings.iter().any(|(id, state)| {
+                id == capability
+                    && controls.binding.trust_path(*id) == TrustPath::DirectHid
+                    && state.is_ok()
+            }),
+        }
+    }
+}
+
 enum Command {
+    /// Legacy/Verified settings. The immediate read after a Verified grant
+    /// stays on its existing trust path.
     Read,
+    ReadForeground {
+        refresh_target: bool,
+    },
     SetControlPermission {
         allow: bool,
+    },
+    PreviewDirect,
+    SetDirectPermission {
+        preview: Box<DirectGrantPreview>,
+        selected: PluginPermissions,
     },
     Apply {
         binding: SessionBinding,
@@ -100,7 +221,12 @@ impl Command {
 
     fn channel(&self) -> Channel {
         match self {
-            Self::Read | Self::SetControlPermission { .. } | Self::Apply { .. } => Channel::Device,
+            Self::Read
+            | Self::ReadForeground { .. }
+            | Self::SetControlPermission { .. }
+            | Self::PreviewDirect
+            | Self::SetDirectPermission { .. }
+            | Self::Apply { .. } => Channel::Device,
             Self::LoadPresets
             | Self::RefreshPresets
             | Self::SavePreset { .. }
@@ -110,9 +236,11 @@ impl Command {
 
     fn pending(&self) -> &'static str {
         match self {
-            Self::Read => "正在读取设备设置…",
+            Self::Read | Self::ReadForeground { .. } => "正在读取设备设置…",
             Self::SetControlPermission { allow: true } => "正在授权设备…",
             Self::SetControlPermission { allow: false } => "正在撤销设备控制权限…",
+            Self::PreviewDirect => "正在核对直通授权范围…",
+            Self::SetDirectPermission { .. } => "正在更新社区直通权限…",
             Self::Apply { .. } => "正在同步设备…",
             Self::LoadPresets => "正在读取本地预设…",
             Self::RefreshPresets => "正在获取官方预设…",
@@ -121,22 +249,53 @@ impl Command {
         }
     }
 
-    fn execute(self, id: &str, expected_sha256: Option<&str>) -> Update {
+    fn execute(self, row: &ModelRow) -> Update {
         use rigpanel_platform as platform;
+        let id = &row.plugin_id;
+        let expected_sha256 = row.content_sha256.as_deref();
         match self {
-            Self::Read => Update::Read(Box::new(platform::controls_version(id, expected_sha256))),
+            Self::Read => Update::Read(Box::new(
+                platform::controls_version(id, expected_sha256).map_err(|error| ReadFailure {
+                    path: Some(TrustPath::Verified),
+                    error,
+                }),
+            )),
+            Self::ReadForeground { refresh_target } => {
+                let result = if refresh_target {
+                    refresh_device(row)
+                        .map_err(|error| ReadFailure { path: None, error })
+                        .and_then(|current| {
+                            platform::controls_for_settings(&current).map_err(ReadFailure::from)
+                        })
+                } else {
+                    platform::controls_for_settings(row).map_err(ReadFailure::from)
+                };
+                Update::Read(Box::new(result))
+            }
             Self::SetControlPermission { allow } => Update::Permission {
                 allow,
                 result: platform::set_device_control_permission(id, expected_sha256, allow),
+            },
+            Self::PreviewDirect => Update::DirectPreview(
+                expected_sha256
+                    .ok_or(ManagementError::PluginUnavailable)
+                    .and_then(|hash| plugins::preview_direct_grant(id, hash))
+                    .map(Box::new),
+            ),
+            Self::SetDirectPermission { preview, selected } => Update::DirectPermission {
+                selected,
+                result: plugins::set_direct_permissions(&preview, selected),
             },
             Self::Apply {
                 binding,
                 expected,
                 desired,
             } => {
+                let path = binding.trust_path(desired.capability());
                 let result = platform::apply_setting(&binding, expected, desired.clone());
                 Update::Applied {
                     setting: desired,
+                    path,
                     result,
                 }
             }
@@ -178,6 +337,22 @@ impl Command {
     }
 }
 
+fn refresh_device(row: &ModelRow) -> Result<ModelRow, CapabilityError> {
+    let snapshot = rigpanel_platform::refresh().map_err(|error| match error {
+        rigpanel_platform::PlatformError::Worker(error) => error,
+        _ => CapabilityError::EnumerationFailed,
+    })?;
+    let fresh = snapshot
+        .devices
+        .into_iter()
+        .find(|current| current.plugin_id == row.plugin_id)
+        .ok_or(CapabilityError::TargetInvalid)?;
+    if fresh.content_sha256 != row.content_sha256 {
+        return Err(CapabilityError::PermissionDenied);
+    }
+    Ok(fresh)
+}
+
 enum PresetChange {
     Load,
     Refresh,
@@ -185,14 +360,35 @@ enum PresetChange {
     Delete(String),
 }
 
+#[derive(Clone, Copy)]
+struct ReadFailure {
+    path: Option<TrustPath>,
+    error: CapabilityError,
+}
+
+impl From<SettingsReadError> for ReadFailure {
+    fn from(err: SettingsReadError) -> Self {
+        Self {
+            path: Some(err.path),
+            error: err.error,
+        }
+    }
+}
+
 enum Update {
-    Read(Box<Result<Controls, CapabilityError>>),
+    Read(Box<Result<Controls, ReadFailure>>),
     Permission {
         allow: bool,
         result: Result<(), CapabilityError>,
     },
+    DirectPreview(Result<Box<DirectGrantPreview>, ManagementError>),
+    DirectPermission {
+        selected: PluginPermissions,
+        result: Result<(), ManagementError>,
+    },
     Applied {
         setting: Setting,
+        path: TrustPath,
         result: Result<ApplyResult, CapabilityError>,
     },
     Presets {
@@ -201,12 +397,41 @@ enum Update {
     },
 }
 
+fn unclear(error: CapabilityError) -> bool {
+    matches!(
+        error,
+        CapabilityError::Unconfirmed | CapabilityError::CleanupPending
+    )
+}
+
 impl Update {
+    fn state_unknown(&self) -> bool {
+        match self {
+            Self::Read(result) => match result.as_ref() {
+                Err(ReadFailure {
+                    path: Some(_),
+                    error,
+                }) => unclear(*error),
+                Ok(controls) => controls
+                    .readings
+                    .iter()
+                    .any(|(_, reading)| reading.as_ref().is_err_and(|&error| unclear(error))),
+                Err(_) => false,
+            },
+            Self::Applied { result, .. } => {
+                *result == Ok(ApplyResult::Unconfirmed) || result.is_err_and(unclear)
+            }
+            _ => false,
+        }
+    }
+
     fn live_result(&self) -> Option<LiveOutcome> {
         match self {
             Self::Read(result) => Some(
                 match result.as_ref() {
-                    Ok(controls) if !controls.permissions.read => {
+                    Ok(controls)
+                        if !controls.permissions.read && !controls.direct_permissions.read =>
+                    {
                         Err(CapabilityError::PermissionDenied)
                     }
                     Ok(controls) => controls
@@ -214,7 +439,7 @@ impl Update {
                         .iter()
                         .find_map(|(_, result)| result.as_ref().err().copied())
                         .map_or(Ok(()), Err),
-                    Err(error) => Err(*error),
+                    Err(failure) => Err(failure.error),
                 }
                 .into(),
             ),
@@ -236,7 +461,7 @@ struct ApplyFailure {
 fn apply_failure(result: Result<ApplyResult, CapabilityError>) -> Option<ApplyFailure> {
     let (invalidates_readings, notice) = match result {
         Ok(ApplyResult::Applied | ApplyResult::AlreadySet) => return None,
-        Ok(ApplyResult::Unconfirmed) => (
+        Ok(ApplyResult::Unconfirmed) | Err(CapabilityError::Unconfirmed) => (
             true,
             Notice::error(
                 "无法确认是否已写入",
@@ -245,7 +470,10 @@ fn apply_failure(result: Result<ApplyResult, CapabilityError>) -> Option<ApplyFa
         ),
         Err(CapabilityError::CleanupPending) => (
             true,
-            Notice::error("设备通信未正常结束", "请重启 RigPanel 后再试。".into()),
+            Notice::error(
+                "设备通信未正常结束",
+                "请等待通信结束后手动重新读取设备设置。".into(),
+            ),
         ),
         Err(CapabilityError::TargetInvalid) => (
             true,
@@ -285,6 +513,18 @@ fn apply_failure(result: Result<ApplyResult, CapabilityError>) -> Option<ApplyFa
     })
 }
 
+fn setting_path(row: &ModelRow, capability: CapabilityId) -> TrustPath {
+    if row
+        .direct_settings
+        .iter()
+        .any(|setting| setting.capability == capability)
+    {
+        TrustPath::DirectHid
+    } else {
+        TrustPath::Verified
+    }
+}
+
 // A release or completed input can supersede an earlier value for the same
 // capability. Only the device channel can turn a staged change into a write.
 const EDIT_PAUSE: Duration = Duration::from_millis(250);
@@ -320,10 +560,7 @@ impl StagedEdits {
 }
 
 pub(super) struct SettingsPanel {
-    plugin_id: String,
-    content_sha256: Option<String>,
-    name: String,
-    declared_capabilities: Vec<CapabilityId>,
+    row: ModelRow,
     focus: FocusHandle,
     connection: &'static str,
     connected: bool,
@@ -333,14 +570,9 @@ pub(super) struct SettingsPanel {
     tab: Tab,
     device_status: OperationStatus,
     preset_status: OperationStatus,
-    permissions: ControlPermissions,
-    controls_available: bool,
-    package_presets_declared: bool,
-    adjust_available: bool,
-    onboard_available: bool,
-    eq_sample_rate_hz: Option<u32>,
     controls: Option<Controls>,
     needs_read: bool,
+    recovery: ReadRecovery,
     staged: StagedEdits,
     edit_timer: Option<Task<()>>,
     consent_open: bool,
@@ -353,6 +585,7 @@ pub(super) struct SettingsPanel {
 
 impl EventEmitter<BackToDevices> for SettingsPanel {}
 impl EventEmitter<ControlReadPermissionChanged> for SettingsPanel {}
+impl EventEmitter<TargetStateUnknown> for SettingsPanel {}
 
 impl SettingsPanel {
     pub(super) fn new(
@@ -360,10 +593,11 @@ impl SettingsPanel {
         firmware: Option<FirmwareVersion>,
         prompt_on_entry: bool,
         debug_output: Entity<DebugOutput>,
+        recovery: ReadRecovery,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut view = Self::initial_view(device, firmware, debug_output, cx);
+        let mut view = Self::initial_view(device, firmware, debug_output, recovery, cx);
         view.activate(prompt_on_entry, window, cx);
         view
     }
@@ -372,13 +606,11 @@ impl SettingsPanel {
         device: &ModelRow,
         firmware: Option<FirmwareVersion>,
         debug_output: Entity<DebugOutput>,
+        recovery: ReadRecovery,
         cx: &App,
     ) -> Self {
-        Self {
-            plugin_id: device.plugin_id.clone(),
-            content_sha256: device.content_sha256.clone(),
-            name: device.name.clone(),
-            declared_capabilities: device.declared_capabilities.clone(),
+        let mut view = Self {
+            row: device.clone(),
             focus: cx.focus_handle(),
             connection: connection_label(device),
             connected: device.connected,
@@ -386,21 +618,12 @@ impl SettingsPanel {
             connection_unverified: false,
             inspected_firmware: firmware
                 .filter(|_| device.connected && device.connected_count == 1 && device.installed),
-            tab: if device.controls_available {
-                Tab::Adjust
-            } else {
-                Tab::Equalizer
-            },
+            tab: Tab::Adjust,
             device_status: OperationStatus::default(),
             preset_status: OperationStatus::default(),
-            permissions: device.control_permissions,
-            controls_available: device.controls_available,
-            package_presets_declared: device.package_presets_declared,
-            adjust_available: device.adjust_available,
-            onboard_available: device.onboard_available,
-            eq_sample_rate_hz: device.eq_sample_rate_hz,
             controls: None,
-            needs_read: false,
+            needs_read: recovery.required(device),
+            recovery,
             staged: StagedEdits::default(),
             edit_timer: None,
             consent_open: false,
@@ -409,7 +632,11 @@ impl SettingsPanel {
             debug_output,
             #[cfg(test)]
             fixture: None,
+        };
+        if !view.has_adjust_tab() {
+            view.tab = Tab::Equalizer;
         }
+        view
     }
 
     fn activate(&mut self, prompt_on_entry: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -417,25 +644,74 @@ impl SettingsPanel {
         if self.has_equalizer() {
             self.begin(Command::LoadPresets, window, cx);
         }
-        if self.controls_available && self.permissions.read && self.single_target {
-            self.begin(Command::Read, window, cx);
+        if self.recovery.required(&self.row) {
+            self.show_recovery_notice();
+        } else if self.can_read() && self.single_target {
+            self.dispatch(
+                Command::ReadForeground {
+                    refresh_target: false,
+                },
+                self.row
+                    .direct_permissions
+                    .settings
+                    .read
+                    .then_some(LiveOperation::Read),
+                window,
+                cx,
+            );
         } else if prompt_on_entry && self.single_target {
-            cx.defer_in(window, |view, window, cx| view.ask_control(window, cx));
+            cx.defer_in(window, |view, window, cx| {
+                if view.row.direct_available.settings.read {
+                    view.ask_direct(window, cx);
+                } else {
+                    view.ask_control(window, cx);
+                }
+            });
         }
     }
 
+    fn show_recovery_notice(&mut self) {
+        self.device_status.notice = Some(Notice::error(
+            "设备状态待确认",
+            "请手动重新读取设备设置。".into(),
+        ));
+    }
+
+    fn can_read(&self) -> bool {
+        self.row.control_permissions.read || self.row.direct_permissions.settings.read
+    }
+
+    fn has_live_settings(&self) -> bool {
+        self.row.controls_available || !self.row.direct_settings.is_empty()
+    }
+
+    fn has_adjust_tab(&self) -> bool {
+        self.row.controls_available
+            || self
+                .row
+                .direct_settings
+                .iter()
+                .any(|setting| setting.capability != CapabilityId::AudioPeq)
+    }
+
     fn has_equalizer(&self) -> bool {
-        self.eq_sample_rate_hz.is_some()
-            && (self.content_sha256.is_none() || self.package_presets_declared)
+        self.row.eq_sample_rate_hz.is_some()
+            && (self.row.content_sha256.is_none()
+                || self.row.package_presets_declared
+                || self
+                    .row
+                    .declared_capabilities
+                    .contains(&CapabilityId::AudioPeq))
     }
 
     fn has_control_permission(&self) -> bool {
-        self.permissions
-            .covers(self.adjust_available, self.onboard_available)
+        self.row
+            .control_permissions
+            .covers(self.row.adjust_available, self.row.onboard_available)
     }
 
     pub(super) fn card_telemetry(&self) -> Option<CardTelemetry> {
-        if !self.permissions.read || !self.connected || self.needs_read {
+        if !self.row.control_permissions.read || !self.connected || self.needs_read {
             return None;
         }
         let controls = self.controls.as_ref()?;
@@ -443,6 +719,7 @@ impl SettingsPanel {
             controls
                 .readings
                 .iter()
+                .filter(|(id, _)| controls.binding.trust_path(*id) == TrustPath::Verified)
                 .filter_map(|(_, setting)| setting.as_ref().ok()),
             controls.firmware.as_ref(),
             &self.equalizer.presets,
@@ -455,7 +732,7 @@ impl SettingsPanel {
     }
 
     fn connection_firmware(&self) -> Option<&FirmwareVersion> {
-        if self.permissions.read
+        if self.row.control_permissions.read
             && !self.needs_read
             && let Some(firmware) = self
                 .controls
@@ -505,7 +782,10 @@ impl SettingsPanel {
         let channel = command.channel();
         if matches!(
             command,
-            Command::Read | Command::SetControlPermission { .. }
+            Command::Read
+                | Command::ReadForeground { .. }
+                | Command::SetControlPermission { .. }
+                | Command::SetDirectPermission { .. }
         ) {
             self.discard_staged();
         }
@@ -516,25 +796,39 @@ impl SettingsPanel {
             command,
             Command::SavePreset { .. } | Command::DeletePreset { .. }
         );
-        let plugin_id = self.plugin_id.clone();
-        let expected_sha256 = self.content_sha256.clone();
+        let row = self.row.clone();
+        let recovery_row = row.clone();
+        let recovery = self.recovery.clone();
+        let manual_read = matches!(
+            command,
+            Command::ReadForeground {
+                refresh_target: true,
+            }
+        );
         #[cfg(test)]
         let fixture = self.fixture.clone();
         let work = cx.background_executor().spawn(async move {
             #[cfg(test)]
             if let Some(fixture) = fixture {
-                return fixture.execute(command);
+                return fixture.execute(command, &row);
             }
-            command.execute(&plugin_id, expected_sha256.as_deref())
+            command.execute(&row)
         });
         cx.spawn_in(window, async move |view, cx| {
             let update = work.await;
+            recovery.observe(&recovery_row, &update, manual_read);
             let _ = view.update_in(cx, |view, window, cx| {
                 let status = view.status_mut(channel);
                 status.pending = None;
                 status.saving_presets = false;
                 if let (Some(ticket), Some(result)) = (ticket, update.live_result()) {
                     finish_live_debug(&view.debug_output, ticket, result, cx);
+                }
+                if update.state_unknown() {
+                    cx.emit(TargetStateUnknown {
+                        vendor_id: view.row.vendor_id,
+                        product_id: view.row.product_id,
+                    });
                 }
                 view.update_settings(update, window, cx);
                 cx.notify();
@@ -549,20 +843,29 @@ impl SettingsPanel {
             Update::Read(result) => self.receive_readings(*result, window, cx),
             Update::Permission { allow, result } => match result {
                 Ok(()) if allow => {
-                    self.permissions = ControlPermissions {
+                    self.row.control_permissions = ControlPermissions {
                         read: true,
-                        adjust: self.adjust_available,
-                        onboard: self.onboard_available,
+                        adjust: self.row.adjust_available,
+                        onboard: self.row.onboard_available,
                     };
                     cx.emit(ControlReadPermissionChanged {
                         read_confirmed: true,
                     });
-                    self.begin(Command::Read, window, cx);
+                    if self.recovery.required(&self.row) {
+                        self.show_recovery_notice();
+                    } else if self.row.direct_permissions.settings.read {
+                        self.invalidate_path(TrustPath::Verified, window, cx);
+                        self.device_status.notice = Some(Notice::info(
+                            "已允许访问已核验设置",
+                            "重新读取可更新本页的设备值。".into(),
+                        ));
+                    } else {
+                        self.begin(Command::Read, window, cx);
+                    }
                 }
                 Ok(()) => {
-                    self.permissions = ControlPermissions::default();
-                    self.invalidate_readings();
-                    self.inspected_firmware = None;
+                    self.row.control_permissions = ControlPermissions::default();
+                    self.invalidate_path(TrustPath::Verified, window, cx);
                     self.device_status.notice =
                         Some(Notice::info("已撤销设备控制权限", String::new()));
                     cx.emit(ControlReadPermissionChanged {
@@ -573,16 +876,57 @@ impl SettingsPanel {
                 Err(err) => {
                     // A storage error can occur during cleanup after the deny
                     // record is already in place. Don't use an old snapshot.
-                    self.invalidate_readings();
-                    self.inspected_firmware = None;
+                    self.row.control_permissions = ControlPermissions::default();
+                    self.invalidate_path(TrustPath::Verified, window, cx);
                     self.error("未能确认已撤销控制权限", err);
                     cx.emit(ControlReadPermissionChanged {
                         read_confirmed: false,
                     });
                 }
             },
-            Update::Applied { setting, result } => {
-                self.receive_write(setting, result, window, cx);
+            Update::DirectPreview(result) => match result {
+                Ok(preview) => self.confirm_direct(*preview, window, cx),
+                Err(err) => {
+                    self.device_status.notice =
+                        Some(Notice::error("未能核对直通授权", err.to_string()));
+                }
+            },
+            Update::DirectPermission { selected, result } => match result {
+                Ok(()) => {
+                    self.row.direct_permissions = selected;
+                    self.invalidate_path(TrustPath::DirectHid, window, cx);
+                    self.device_status.notice = Some(Notice::info(
+                        "社区直通权限已更新",
+                        if selected.settings.read {
+                            "重新读取可更新直通设置的设备值。".into()
+                        } else {
+                            String::new()
+                        },
+                    ));
+                }
+                Err(err) => {
+                    self.row.direct_permissions = PluginPermissions::default();
+                    if matches!(
+                        err,
+                        ManagementError::Changed
+                            | ManagementError::PluginUnavailable
+                            | ManagementError::Package(_)
+                    ) {
+                        self.invalidate_readings();
+                        self.inspected_firmware = None;
+                    } else {
+                        self.invalidate_path(TrustPath::DirectHid, window, cx);
+                    }
+                    self.device_status.notice =
+                        Some(Notice::error("未能更新社区直通权限", err.to_string()));
+                }
+            },
+            Update::Applied {
+                setting,
+                path,
+                result,
+            } => {
+                self.receive_write(setting, path, result, window, cx);
             }
             Update::Presets { changed, result } => {
                 let first_load = matches!(changed, PresetChange::Load);
@@ -603,7 +947,7 @@ impl SettingsPanel {
                     }
                     Err(err) => {
                         let title = match changed {
-                            PresetChange::Load if self.package_presets_declared => {
+                            PresetChange::Load if self.row.package_presets_declared => {
                                 "未能读取插件附带的预设"
                             }
                             PresetChange::Load => "未能读取本地预设",
@@ -614,7 +958,7 @@ impl SettingsPanel {
                         self.preset_error(title, err);
                     }
                 }
-                if first_load && self.content_sha256.is_none() {
+                if first_load && self.row.content_sha256.is_none() {
                     self.begin(Command::RefreshPresets, window, cx);
                 }
             }
@@ -624,13 +968,24 @@ impl SettingsPanel {
     fn receive_write(
         &mut self,
         setting: Setting,
+        path: TrustPath,
         result: Result<ApplyResult, CapabilityError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(failure) = apply_failure(result) {
             self.discard_staged();
-            if failure.invalidates_readings {
+            if result == Err(CapabilityError::PermissionDenied) {
+                match path {
+                    TrustPath::Verified => {
+                        self.row.control_permissions = ControlPermissions::default()
+                    }
+                    TrustPath::DirectHid => {
+                        self.row.direct_permissions.settings = ControlPermissions::default();
+                    }
+                }
+                self.invalidate_path(path, window, cx);
+            } else if failure.invalidates_readings {
                 self.invalidate_readings();
                 self.inspected_firmware = None;
             } else {
@@ -645,9 +1000,6 @@ impl SettingsPanel {
             ) {
                 self.connection_unverified = true;
                 self.single_target = false;
-            }
-            if result == Err(CapabilityError::PermissionDenied) {
-                self.permissions = ControlPermissions::default();
             }
             self.device_status.notice = Some(failure.notice);
             return;
@@ -680,41 +1032,98 @@ impl SettingsPanel {
 
     fn receive_readings(
         &mut self,
-        result: Result<Controls, CapabilityError>,
+        result: Result<Controls, ReadFailure>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match result {
-            Ok(controls) if controls.permissions.read => {
-                self.permissions = controls.permissions;
+            Ok(controls) if controls.permissions.read || controls.direct_permissions.read => {
+                self.row.control_permissions = controls.permissions;
+                self.row.direct_permissions.settings = controls.direct_permissions;
+                if self.recovery.required(&self.row) {
+                    let error = controls
+                        .readings
+                        .iter()
+                        .filter_map(|(_, state)| state.as_ref().err().copied())
+                        .find(|err| {
+                            matches!(
+                                err,
+                                CapabilityError::Unconfirmed | CapabilityError::CleanupPending
+                            )
+                        });
+                    if let Some(err) = error {
+                        self.read_error(err);
+                    } else {
+                        self.invalidate_readings();
+                        self.show_recovery_notice();
+                    }
+                    return;
+                }
                 if let (Some(inspected), Some(current)) =
                     (&self.inspected_firmware, &controls.firmware)
                     && inspected != current
                 {
                     self.inspected_firmware = None;
                 }
-                self.scalars.refresh_from(&controls, window, cx);
-                if let Some((_, Ok(Setting::Peq(curve)))) = controls
-                    .readings
-                    .iter()
-                    .find(|(id, _)| *id == CapabilityId::AudioPeq)
-                {
-                    self.equalizer.use_device(curve.clone(), window, cx);
-                } else {
-                    self.equalizer.clear_device();
-                }
-                self.controls = Some(controls);
+                self.replace_readings(controls, window, cx);
                 self.connected = true;
                 self.single_target = true;
                 self.connection_unverified = false;
-                self.needs_read = false;
                 self.device_status.notice = None;
             }
             Ok(controls) => {
-                self.permissions = controls.permissions;
+                self.row.control_permissions = controls.permissions;
+                self.row.direct_permissions.settings = controls.direct_permissions;
                 self.read_error(CapabilityError::PermissionDenied);
             }
-            Err(err) => self.read_error(err),
+            Err(failure) => self.read_error(failure.error),
+        }
+    }
+
+    fn replace_readings(
+        &mut self,
+        controls: Controls,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scalars.refresh_from(&controls, window, cx);
+        if let Some((_, Ok(Setting::Peq(curve)))) = controls
+            .readings
+            .iter()
+            .find(|(id, _)| *id == CapabilityId::AudioPeq)
+        {
+            self.equalizer.use_device(curve.clone(), window, cx);
+        } else {
+            self.equalizer.clear_device();
+        }
+        self.controls = Some(controls);
+        self.needs_read = false;
+    }
+
+    fn invalidate_path(&mut self, path: TrustPath, window: &mut Window, cx: &mut Context<Self>) {
+        self.discard_staged();
+        let Some(mut controls) = self.controls.take() else {
+            return;
+        };
+        let keep = |id| controls.binding.trust_path(id) != path;
+        controls.readings.retain(|(id, _)| keep(*id));
+        controls
+            .descriptors
+            .retain(|descriptor| keep(descriptor.id));
+        controls.writable.retain(|id| keep(*id));
+        match path {
+            TrustPath::Verified => {
+                controls.permissions = self.row.control_permissions;
+                controls.firmware = None;
+            }
+            TrustPath::DirectHid => {
+                controls.direct_permissions = self.row.direct_permissions.settings
+            }
+        }
+        if controls.readings.is_empty() {
+            self.invalidate_readings();
+        } else {
+            self.replace_readings(controls, window, cx);
         }
     }
 
@@ -735,13 +1144,11 @@ impl SettingsPanel {
             self.connection_unverified = true;
             self.single_target = false;
         }
-        if err == CapabilityError::PermissionDenied {
-            self.permissions = ControlPermissions::default();
-        }
         if matches!(
             err,
             CapabilityError::PermissionDenied
                 | CapabilityError::GrantUnavailable
+                | CapabilityError::Unconfirmed
                 | CapabilityError::CleanupPending
                 | CapabilityError::TargetInvalid
                 | CapabilityError::TargetAmbiguous
@@ -778,15 +1185,37 @@ impl SettingsPanel {
             .is_some_and(|controls| controls.writable.contains(&id))
     }
 
+    fn path_for(&self, capability: CapabilityId) -> TrustPath {
+        setting_path(&self.row, capability)
+    }
+
+    fn permissions_for(&self, capability: CapabilityId) -> ControlPermissions {
+        match self.path_for(capability) {
+            TrustPath::Verified => self.row.control_permissions,
+            TrustPath::DirectHid => self.row.direct_permissions.settings,
+        }
+    }
+
+    fn trust_label(&self, capability: CapabilityId) -> Option<&'static str> {
+        self.row.content_sha256.as_ref()?;
+        Some(match self.path_for(capability) {
+            TrustPath::Verified => "已核验协议",
+            TrustPath::DirectHid => "社区直通",
+        })
+    }
+
     fn can_apply(&self, capability: CapabilityId) -> bool {
+        let permissions = self.permissions_for(capability);
         !self.device_busy()
+            && !self.consent_open
             && !self.needs_read
-            && self.permissions.read
+            && !self.recovery.required(&self.row)
+            && permissions.read
             && self
                 .write_grant(capability)
                 .is_some_and(|class| match class {
-                    GrantClass::Adjust => self.permissions.adjust,
-                    GrantClass::Onboard => self.permissions.onboard,
+                    GrantClass::Adjust => permissions.adjust,
+                    GrantClass::Onboard => permissions.onboard,
                     _ => false,
                 })
             && self.writable(capability)
@@ -967,7 +1396,7 @@ impl SettingsPanel {
     }
 
     fn ask_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.controls_available
+        if !self.row.controls_available
             || self.has_control_permission()
             || !self.single_target
             || self.device_busy()
@@ -975,20 +1404,20 @@ impl SettingsPanel {
         {
             return;
         }
-        let scope = if self.onboard_available {
+        let scope = if self.row.onboard_available {
             "允许读取和调节此型号的设置，包括将均衡器设置保存到设备。修改后会自动应用。"
-        } else if self.adjust_available {
+        } else if self.row.adjust_available {
             "允许读取和调节此型号的设置。修改后会自动应用。"
         } else {
             "允许读取此型号的设备设置。"
         };
-        let mut detail = format!("{}\n\n{scope}", self.name);
-        if let Some(hash) = &self.content_sha256 {
+        let mut detail = format!("{}\n\n{scope}", self.row.name);
+        if let Some(hash) = &self.row.content_sha256 {
             detail.push_str("\n\n");
             detail.push_str(&plugin_confirmation(
-                &self.plugin_id,
+                &self.row.plugin_id,
                 hash,
-                &self.declared_capabilities,
+                &self.row.declared_capabilities,
             ));
         }
         self.consent_open = true;
@@ -1012,6 +1441,46 @@ impl SettingsPanel {
         .detach();
     }
 
+    fn ask_direct(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.row.direct_available.settings.read && !self.finishing_settings() {
+            self.begin(Command::PreviewDirect, window, cx);
+        }
+    }
+
+    fn confirm_direct(
+        &mut self,
+        preview: DirectGrantPreview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.consent_open = true;
+        let view = cx.weak_entity();
+        let grant = preview.clone();
+        direct_consent::open(
+            preview,
+            move |selected, window, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    view.consent_open = false;
+                    if let Some(selected) = selected {
+                        view.begin(
+                            Command::SetDirectPermission {
+                                preview: Box::new(grant.clone()),
+                                selected,
+                            },
+                            window,
+                            cx,
+                        );
+                    } else if view.recovery.required(&view.row) {
+                        view.show_recovery_notice();
+                    }
+                    cx.notify();
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
     fn finishing_settings(&self) -> bool {
         self.device_busy() || self.staged.deadline().is_some() || self.consent_open
     }
@@ -1024,8 +1493,15 @@ impl SettingsPanel {
     }
 
     fn read_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.finishing_settings() && self.permissions.read {
-            self.dispatch(Command::Read, Some(LiveOperation::Read), window, cx);
+        if !self.finishing_settings() && self.can_read() {
+            self.dispatch(
+                Command::ReadForeground {
+                    refresh_target: true,
+                },
+                Some(LiveOperation::Read),
+                window,
+                cx,
+            );
         }
     }
 
@@ -1034,8 +1510,14 @@ impl SettingsPanel {
             "设备离线"
         } else if !self.single_target {
             "未能确认唯一设备"
-        } else if self.permissions.read {
-            "尚未允许完整操控"
+        } else if self.row.control_permissions.read {
+            if self.row.content_sha256.is_some() {
+                "已核验设置的权限不完整"
+            } else {
+                "尚未允许完整操控"
+            }
+        } else if self.row.content_sha256.is_some() {
+            "尚未授权已核验设置"
         } else {
             "尚未授权设备"
         };
@@ -1077,11 +1559,69 @@ impl SettingsPanel {
                     Button::new("allow-device-control")
                         .small()
                         .primary()
-                        .label("允许操控设备")
+                        .label(if self.row.content_sha256.is_some() {
+                            "授权已核验设置"
+                        } else {
+                            "允许操控设备"
+                        })
                         .disabled(self.finishing_settings())
                         .on_click(cx.listener(|view, _, window, cx| view.ask_control(window, cx))),
                 )
             })
+    }
+
+    fn direct_permission_hint(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::new(cx);
+        let selected = self.row.direct_permissions;
+        let operations = text::plugin_permissions(selected);
+        let action = if operations.is_empty() {
+            "授权社区直通"
+        } else {
+            "管理社区直通权限"
+        };
+        div()
+            .id("settings-direct-access")
+            .bg(p.raised)
+            .rounded(RADIUS_MD)
+            .border_1()
+            .border_color(p.border)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .p_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(150.))
+                    .gap_1()
+                    .child(
+                        Label::new("社区直通")
+                            .text_size(BODY)
+                            .font_weight(FontWeight::MEDIUM),
+                    )
+                    .child(
+                        Label::new(if operations.is_empty() {
+                            "尚未授权此插件通过社区直通访问设备。".into()
+                        } else {
+                            format!("已允许：{}", operations.join("、"))
+                        })
+                        .text_size(CAPTION)
+                        .text_color(p.muted)
+                        .whitespace_normal(),
+                    ),
+            )
+            .child(
+                Button::new("settings-direct")
+                    .accessibility_id("settings-direct")
+                    .small()
+                    .label(action)
+                    .disabled(self.finishing_settings())
+                    .on_click(cx.listener(|view, _, window, cx| view.ask_direct(window, cx))),
+            )
     }
 
     fn connection_summary(&self, cx: &App) -> impl IntoElement {
@@ -1158,9 +1698,12 @@ impl Render for SettingsPanel {
                 1040.
             }))
             .mx_auto();
+        if self.row.direct_available.settings.read {
+            body = body.child(self.direct_permission_hint(cx));
+        }
         body = match active {
             Tab::Adjust => {
-                if !self.has_control_permission() {
+                if self.row.controls_available && !self.has_control_permission() {
                     body = body.child(self.permission_hint(cx));
                 }
                 body.child(self.render_scalars(cx))
@@ -1170,11 +1713,11 @@ impl Render for SettingsPanel {
             }
             Tab::Equalizer => body
                 .when(
-                    self.controls_available && !self.has_control_permission(),
+                    self.row.controls_available && !self.has_control_permission(),
                     |body| body.child(self.permission_hint(cx)),
                 )
                 .when(
-                    self.package_presets_declared && !self.onboard_available,
+                    self.row.package_presets_declared && !self.peq_write_available(),
                     |body| {
                         body.child(
                             Label::new("此插件的均衡器预设当前仅供本机预览。")
@@ -1242,7 +1785,7 @@ impl Render for SettingsPanel {
                             .gap_x_3()
                             .gap_y_1()
                             .child(
-                                Label::new(self.name.clone())
+                                Label::new(self.row.name.clone())
                                     .text_size(PAGE_TITLE)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .max_w_full()
@@ -1250,14 +1793,14 @@ impl Render for SettingsPanel {
                             )
                             .child(self.connection_summary(cx)),
                     )
-                    .when(self.controls_available, |bar| {
+                    .when(self.has_live_settings(), |bar| {
                         bar.child(
                             Button::new("read-device-settings")
                                 .icon(IconName::RefreshCw)
                                 .label("重新读取")
                                 .accessibility_label("重新读取设备设置")
                                 .tooltip("重新读取设备设置（F5 / Ctrl+R）")
-                                .disabled(self.finishing_settings() || !self.permissions.read)
+                                .disabled(self.finishing_settings() || !self.can_read())
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.read_settings(window, cx);
                                 })),
@@ -1281,7 +1824,7 @@ impl Render for SettingsPanel {
                         ]
                         .into_iter()
                         .filter(|(_, tab, _)| match tab {
-                            Tab::Adjust => self.controls_available,
+                            Tab::Adjust => self.has_adjust_tab(),
                             Tab::Equalizer => self.has_equalizer(),
                         })
                         .map(|(id, tab, label)| {
@@ -1297,15 +1840,17 @@ impl Render for SettingsPanel {
                         }),
                     )
                     .when(
-                        self.permissions.read
-                            || self.permissions.adjust
-                            || self.permissions.onboard,
+                        self.row.control_permissions != ControlPermissions::default(),
                         |bar| {
                             bar.child(div().flex_1()).child(
                                 Button::new("revoke-device-control")
                                     .ghost()
                                     .small()
-                                    .label("撤销控制权限")
+                                    .label(if self.row.content_sha256.is_some() {
+                                        "撤销已核验设置权限"
+                                    } else {
+                                        "撤销控制权限"
+                                    })
                                     .disabled(self.finishing_settings())
                                     .on_click(cx.listener(|view, _, window, cx| {
                                         view.begin(
@@ -1395,15 +1940,20 @@ impl Render for SettingsPanel {
 mod tests {
     use super::{
         ApplyResult, CapabilityError, CapabilityId, Command, Duration, Instant, LiveFailure,
-        LiveOutcome, OperationStatus, Setting, StagedEdits, Update, apply_failure,
+        LiveOutcome, OperationStatus, ReadFailure, ReadRecovery, Setting, StagedEdits, TrustPath,
+        Update, apply_failure,
     };
-    use rigpanel_platform::{ControlPermissions, Controls};
+    use crate::panel::smoke::model;
+    use rigpanel_platform::{
+        ControlPermissions, Controls, DeviceCategory, DirectSetting, PowerSource,
+    };
 
     #[test]
     fn live_summary_distinguishes_unconfirmed_write_from_mismatched_readback() {
         let apply = |result| {
             Update::Applied {
                 setting: Setting::DeviceVolume(21),
+                path: TrustPath::Verified,
                 result,
             }
             .live_result()
@@ -1433,6 +1983,38 @@ mod tests {
                 CapabilityError::PermissionDenied
             )))
         );
+    }
+
+    #[test]
+    fn verified_only_cleanup_can_be_recovered_without_direct_read_authority() {
+        let mut row = model(
+            "fixture.two-routes",
+            "Synthetic",
+            DeviceCategory::DacAmp,
+            PowerSource::WiredOnly,
+            1,
+            true,
+        );
+        row.direct_settings = vec![DirectSetting {
+            capability: CapabilityId::AudioPeq,
+            write: None,
+        }];
+        row.control_permissions.read = true;
+        let recovery = ReadRecovery::default();
+        let failed = Update::Read(Box::new(Err(ReadFailure {
+            path: Some(TrustPath::Verified),
+            error: CapabilityError::CleanupPending,
+        })));
+        recovery.observe(&row, &failed, false);
+        assert!(recovery.required(&row));
+
+        let manual_read = Update::Read(Box::new(Ok(Controls::fixture(
+            row.control_permissions,
+            vec![Setting::DeviceVolume(21)],
+            None,
+        ))));
+        recovery.observe(&row, &manual_read, true);
+        assert!(!recovery.required(&row));
     }
 
     #[test]

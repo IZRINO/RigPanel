@@ -1,3 +1,4 @@
+mod direct;
 mod hid;
 mod plugin;
 
@@ -15,7 +16,9 @@ const HELP: &str = "RigPanel · Windows 11 外设诊断\n\
     install <插件 ID> --sha256 <内容指纹>  选装已确认指纹的外部插件\n\
     inspect <插件 ID>    运行已选装插件的只读检查\n\
     grant-read <插件 ID> 授权读取设备设置\n\
+    grant-direct <插件 ID> --sha256 <完整指纹> --allow <类别,类别>  交互确认社区直通授权\n\
     settings <插件 ID>   读取当前设备设置\n\
+    inspect|settings <插件 ID> --direct-hid --sha256 <完整指纹>  显式使用已授权社区直通\n\
     remove <插件 ID>     撤销授权，无须连接设备\n\
     plugin check <路径> [--log-level <级别>]  离线检查 Luau 插件\n\
     plugin test <路径> --fixture <JSON 路径> [--trace] [--log-level <级别>]  离线验证插件编解码\n\
@@ -112,25 +115,52 @@ fn run(args: &[OsString]) -> Result<(), String> {
         }
         [cmd, id] if cmd == "settings" => {
             let id = id.to_str().ok_or(HELP)?;
-            let controls = rigpanel_platform::controls(id).map_err(text::error)?;
-            let mut incomplete = false;
-            for (id, reading) in controls.readings {
-                let label = text::capability(id);
-                match reading {
-                    Ok(value) => println!("{label}：{}", text::setting(&value)),
-                    Err(err) => {
-                        incomplete = true;
-                        println!("{label}：{}", text::error(err));
-                    }
-                }
-            }
-            if incomplete {
-                return Err("部分设备设置未能读取".into());
+            show_settings(rigpanel_platform::controls(id).map_err(text::error)?)?;
+        }
+        [cmd, id, hash_flag, sha, allow_flag, allow]
+            if cmd == "grant-direct" && hash_flag == "--sha256" && allow_flag == "--allow" =>
+        {
+            direct::grant(
+                id.to_str().ok_or(HELP)?,
+                sha.to_str().ok_or(HELP)?,
+                allow.to_str().ok_or(HELP)?,
+            )?;
+        }
+        [cmd, id, direct_flag, hash_flag, sha]
+            if (cmd == "inspect" || cmd == "settings")
+                && direct_flag == "--direct-hid"
+                && hash_flag == "--sha256" =>
+        {
+            let (id, sha) = (id.to_str().ok_or(HELP)?, sha.to_str().ok_or(HELP)?);
+            if cmd == "inspect" {
+                let result = rigpanel_platform::inspect_direct(id, sha)
+                    .and_then(|report| text::inspection(&report));
+                println!("{}", result.map_err(text::error)?);
+            } else {
+                show_settings(rigpanel_platform::controls_direct(id, sha).map_err(text::error)?)?;
             }
         }
         [cmd, args @ ..] if cmd == "plugin" => plugin::run(args)?,
         [cmd, args @ ..] if cmd == "hid" => hid::run(args)?,
         _ => return Err(HELP.into()),
+    }
+    Ok(())
+}
+
+fn show_settings(controls: rigpanel_platform::Controls) -> Result<(), String> {
+    let mut incomplete = false;
+    for (id, reading) in controls.readings {
+        let label = text::capability(id);
+        match reading {
+            Ok(value) => println!("{label}：{}", text::setting(&value)),
+            Err(error) => {
+                incomplete = true;
+                println!("{label}：{}", text::error(error));
+            }
+        }
+    }
+    if incomplete {
+        return Err("部分设备设置未能读取".into());
     }
     Ok(())
 }

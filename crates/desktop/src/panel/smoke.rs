@@ -28,6 +28,8 @@ pub(super) fn model(
     let controls_available = category == DeviceCategory::DacAmp;
     ModelRow {
         name: name.into(),
+        vendor_id: 0xf103,
+        product_id: category as u16 + 1,
         connection: match category {
             DeviceCategory::DacAmp => Connection::UsbTypeC,
             DeviceCategory::AudioBox => Connection::UsbTypeCAudioBox,
@@ -59,6 +61,9 @@ pub(super) fn model(
             read: matches!(category, DeviceCategory::Mouse),
             ..Default::default()
         },
+        direct_permissions: Default::default(),
+        direct_available: Default::default(),
+        direct_settings: Vec::new(),
         eq_sample_rate_hz: controls_available.then_some(96_000),
     }
 }
@@ -167,7 +172,18 @@ impl Panel {
                     .background_executor()
                     .spawn(async { rigpanel_platform::offline_fixture_dashboard() });
                 cx.spawn(async move |view, cx| {
-                    if let Ok(dashboard) = work.await {
+                    if let Ok(mut dashboard) = work.await {
+                        // A real temporary package and grant store, an entirely
+                        // synthetic connected device and settings transport.
+                        if let Some(row) = dashboard
+                            .devices
+                            .iter_mut()
+                            .find(|row| row.plugin_id == "smoke.webp")
+                        {
+                            row.connected = true;
+                            row.connected_count = 1;
+                            row.connection_epoch = Some(ConnectionEpoch::fixture(2));
+                        }
                         let _ = view.update(cx, |view, cx| {
                             if let Some(current) = &mut view.dashboard {
                                 current

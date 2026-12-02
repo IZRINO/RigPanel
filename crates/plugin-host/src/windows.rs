@@ -1,6 +1,9 @@
 use crate::{
-    HEADER, HostError, MAX_REPLY_BYTES, OfflineCancellation, Operation, WORKER_ARG, reply_length,
+    DeviceWorkerKey, HEADER, HostError, MAX_REPLY_BYTES, OfflineCancellation, Operation,
+    WORKER_ARG, reply_length,
 };
+mod worker_fence;
+
 use std::{
     io::{self, Read, Write},
     os::windows::{
@@ -13,32 +16,78 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED, WAIT_FAILED, WAIT_OBJECT_0},
+    Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED,
+        GetLastError, SetLastError, WAIT_FAILED, WAIT_OBJECT_0,
+    },
     System::{
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
             JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
             JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+            TerminateJobObject,
         },
         Pipes::{PIPE_NOWAIT, PeekNamedPipe, SetNamedPipeHandleState},
         Threading::{CREATE_NO_WINDOW, WaitForSingleObject},
     },
 };
+use worker_fence::WorkerFence;
+
+#[test]
+fn an_expired_device_request_is_proven_not_dispatched() {
+    let model = DeviceWorkerKey::new(0xfffe, 0x7690, Path::new(""));
+    let operation = Operation::ControlExternal;
+    let error = run(
+        operation,
+        &operation.request(b"synthetic control request"),
+        Duration::ZERO,
+        None,
+        None,
+        Some(model),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, HostError::BeforeDispatch(cause) if matches!(*cause, HostError::TimedOut)),
+        "no dispatch is possible before starting a process"
+    );
+}
 
 const WORKER_LIMIT_FLAGS: u32 = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
     | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
 
-/// The job handle is unnamed and not inheritable; only this host owns it.
-fn single_worker_job() -> io::Result<OwnedHandle> {
-    // SAFETY: null security attributes use the caller's default security descriptor.
-    let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+/// The job handle uses the creator's default ACL and is never inherited.
+fn single_worker_job(device: Option<DeviceWorkerKey<'_>>) -> Result<OwnedHandle, HostError> {
+    let name = device.map(|key| {
+        format!(r"Global\RigPanel.Hid.{:04x}.{:04x}", key.vid, key.pid)
+            .encode_utf16()
+            .chain(Some(0))
+            .collect::<Vec<_>>()
+    });
+    // SAFETY: the optional name is terminated by NUL, lives through the
+    // call, and null security attributes select a non-inheritable handle.
+    let (raw, error) = unsafe {
+        SetLastError(0);
+        let raw = CreateJobObjectW(
+            ptr::null(),
+            name.as_ref().map_or(ptr::null(), |name| name.as_ptr()),
+        );
+        (raw, GetLastError())
+    };
     if raw.is_null() {
-        return Err(io::Error::last_os_error());
+        // A live job created by another account can have a different ACL.
+        return if device.is_some() && error == ERROR_ACCESS_DENIED {
+            Err(HostError::CleanupPending)
+        } else {
+            Err(io::Error::from_raw_os_error(error as i32).into())
+        };
     }
-    // SAFETY: CreateJobObjectW returned a new, owned kernel handle.
+    // SAFETY: CreateJobObjectW returned an owned kernel handle.
     let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+    if device.is_some() && error == ERROR_ALREADY_EXISTS {
+        return Err(HostError::CleanupPending);
+    }
     let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
         BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
             ActiveProcessLimit: 1,
@@ -57,7 +106,7 @@ fn single_worker_job() -> io::Result<OwnedHandle> {
         )
     };
     if ok == 0 {
-        return Err(io::Error::last_os_error());
+        return Err(io::Error::last_os_error().into());
     }
     Ok(job)
 }
@@ -85,38 +134,65 @@ pub(super) fn run(
     timeout: Duration,
     executable: Option<&Path>,
     cancellation: Option<&OfflineCancellation>,
+    device: Option<DeviceWorkerKey<'_>>,
 ) -> Result<Vec<u8>, HostError> {
+    let before_dispatch = |error| {
+        if device.is_some() && !matches!(error, HostError::CleanupPending) {
+            HostError::BeforeDispatch(Box::new(error))
+        } else {
+            error
+        }
+    };
     let budget = WaitBudget {
         start: Instant::now(),
         timeout,
         cancellation,
     };
-    budget.remaining()?;
-    let job = single_worker_job()?;
-    let executable =
-        executable.map_or_else(std::env::current_exe, |path| Ok(PathBuf::from(path)))?;
+    budget.remaining().map_err(before_dispatch)?;
+    let fence = device
+        .map(WorkerFence::acquire)
+        .transpose()
+        .map_err(before_dispatch)?;
+    let job = single_worker_job(device).map_err(before_dispatch)?;
+    let executable = executable
+        .map_or_else(std::env::current_exe, |path| Ok(PathBuf::from(path)))
+        .map_err(|error| before_dispatch(error.into()))?;
+    budget.remaining().map_err(before_dispatch)?;
     let mut child = Command::new(executable)
         .arg(WORKER_ARG)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()?;
+        .spawn()
+        .map_err(|error| before_dispatch(error.into()))?;
+    let mut recorded = false;
+    let mut dispatched = false;
     let result = (|| {
         // SAFETY: both owning handles live through assignment. No callback is
         // dispatched before the request is sent. Refuse an incompatible outer job.
         if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
             return Err(io::Error::last_os_error().into());
         }
+        if let Some(fence) = &fence {
+            // Closing the final Job handle can remove its name while the
+            // process still drains I/O. Persist proof before delivering IPC.
+            fence.remember(&child)?;
+            recorded = true;
+        }
         let input = child.stdin.take().expect("piped stdin");
         write_request(input, &mut child, request, &budget)?;
+        // The worker requires the complete frame and EOF before dispatch.
+        dispatched = true;
         read_reply(&mut child, operation, &budget)
     })();
 
     if result.is_err() {
         // Also covers errors before job assignment; never kill by name or enumerate PIDs.
         drop(child.stdin.take());
-        drop(job);
+        // SAFETY: this host owns the job and assigned only its own child.
+        // Keep the handle alive during the wait so the name remains reserved.
+        unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
         let _ = child.kill();
         // SAFETY: the process handle from Command is valid until `child` drops.
         let wait = unsafe { WaitForSingleObject(child.as_raw_handle(), 1_000) };
@@ -124,7 +200,16 @@ pub(super) fn run(
             return Err(HostError::CleanupPending);
         }
     }
-    result
+    if recorded && let Some(fence) = &fence {
+        // A normal result or a signaled process proves I/O cleanup. A failed
+        // removal leaves the evidence available to the next host.
+        fence.clear_after_exit();
+    }
+    if dispatched {
+        result
+    } else {
+        result.map_err(before_dispatch)
+    }
 }
 
 fn write_request(

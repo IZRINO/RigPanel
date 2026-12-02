@@ -39,7 +39,9 @@ stdout 专用于协议。宿主核对版本、操作、槽号、状态、长度�
 
 操作 `6` 的长度覆盖外部路由字段和控制正文。控制正文使用紧凑 JSON，携带绑定、批量读取请求或单项设置。设备路由只传插件 ID 和指纹，worker 以固定插件目录为查找范围。平台在派发前验证当前包和操作授权，worker 静态重读并比对 `expected_sha256`，随后核验同一版本及指纹的授权。提交前再检查包和授权。包或授权缺失及版本或指纹不符均返回 `PermissionDenied`。授权范围与设备策略见[写操作生命周期](../../docs/architecture.md#写操作生命周期)。
 
-外部授权文件位于当前用户的 `%LOCALAPPDATA%\RigPanel\grants`，文件名为 `<id>.external.<scope>.grant`。宿主按字节核对完整记录，依次为 `RigPanel-Luau-Grant-1`、插件 ID、授权版本 `grant_version`、内容指纹及授权范围，每项以 LF 结尾。
+旧外部控制正文使用 `Verified`。`scoped` v1 正文使用信任路径、按清单顺序排列的类型化标准能力键、授权代次和命令。命令可携带连接代次、原目标、单项设置的预期值和目标值，以及比较标记。回复回显版本、路径、键和授权代次。绑定与比较标记限于本地 IPC，实机状态和诊断只显示宿主生成的白名单字段。[3A 契约](../../docs/milestone3-direct-hid-and-custom-settings.md#3a-社区直通)
+
+授权文件位于当前用户的 `%LOCALAPPDATA%\RigPanel\grants`。历史检查和单项设置的文本记录为 `<id>.external.<scope>.grant`，由 `Verified` 路径解释。直通使用独立的 `<id>.external.direct-hid.json` 版本化记录，原子保存所选权限和代次。
 
 ## IPC v0 离线开发
 
@@ -53,7 +55,7 @@ stdout 专用于协议。宿主核对版本、操作、槽号、状态、长度�
 | 最低日志级别 | `u8`，`0` 至 `4` 依次对应 `trace`、`debug`、`info`、`warn`、`error` |
 | 选项 | `u8`，第 `0` 位启用假 HID Trace，仅测试模式可置位。其余位为零 |
 | 包长度及字节 | `u32` 小端长度，随后为最多 **4 MiB** 的原始包 |
-| JSON 夹具字节 | 仅测试模式使用，最多 **512 KiB**，夹具版本仍为 `1` |
+| JSON 夹具字节 | 仅测试模式使用，最多 **512 KiB**，接受夹具 JSON `version: 1` 或 `2` |
 
 状态 `0` 的回复是带 `version: 2`、`result` 和 `diagnostics` 的 JSON。`result` 为 `checked`、`tested` 或 `failed`。状态 `1` 和 `2` 的正文为空。**32 KiB** 的回复正文上限包含 JSON 转义。日志和 VM 错误各限 **4 KiB**，假 HID Trace 限 **16 KiB**，各区及整包均有 `truncated` 标记。[诊断详细规则](../../docs/plugin-debugging-design.md#第一批-cli-与沙箱诊断)
 
@@ -61,7 +63,7 @@ stdout 专用于协议。宿主核对版本、操作、槽号、状态、长度�
 
 ## 回收和限制
 
-- 宿主创建无名且不可继承的 Windows Job Object，保留唯一的 Job 句柄，分配成功后才发送请求。分配前宿主消失会使 worker 读到 EOF 并退出。Job 分配失败时终止该调用。[Windows Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
+- 宿主创建不可继承的 Windows Job Object，保留唯一的 Job 句柄，分配成功后才发送请求。分配前宿主消失会使 worker 读到 EOF 并退出。Job 分配失败时终止该调用。实机调用按 VID:PID 共用启动门禁和命名 Job。宿主在放行请求前原子记录进程和创建时间。后继宿主核实旧进程已退出后才能放行同型号操作。记录只用于本地回收检查。[Windows Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects) · [对象生命周期](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/life-cycle-of-an-object)
 - 外部检查、外部控制和离线 worker 读取前 6 字节后查询当前进程的直接 Job。只有 `ActiveProcessLimit = 1` 且 `LimitFlags` 恰为 `ACTIVE_PROCESS`、`KILL_ON_JOB_CLOSE` 和 `DIE_ON_UNHANDLED_EXCEPTION` 时才接收正文。核验证明的是当前 Job 的限制配置。Job 负责约束进程并回收故障，当前用户权限下的脚本访问由 Luau 沙箱和 Rust 宿主 API 限定。[Job 限制](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_limit_information) · [QueryInformationJobObject](https://learn.microsoft.com/en-us/windows/win32/api/jobapi2/nf-jobapi2-queryinformationjobobject)
 - 宿主独占 stdout 读句柄，用 `PeekNamedPipe` 计数，只读取已排队的字节。等待进程使用有截止时间的短等待，每次调用结束即回收 worker。[PeekNamedPipe](https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-peeknamedpipe)
 - 超时或协议失败时，仅终止自己启动的进程，另等最多 1 秒确认退出。若挂起的内核 I/O 延迟退出，返回 `CleanupPending`。Windows 进程创建仍为同步系统调用。[TerminateProcess](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-terminateprocess)

@@ -2,14 +2,17 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use gpui_kit::{component::input::InputState, *};
 use rigpanel_platform::plugin_management::{
-    self as plugins, ImportDisposition, ImportPreview, ManagedPlugin, ManagementError,
-    OfflineOptions, OfflineReport, OfflineResult, OfflineSnapshot, PermissionChange, PluginFile,
-    PluginList, TemplateRequest,
+    self as plugins, DirectGrantPreview, ImportDisposition, ImportPreview, ManagedPlugin,
+    ManagementError, OfflineOptions, OfflineReport, OfflineResult, OfflineSnapshot,
+    PermissionChange, PluginFile, PluginList, TemplateRequest,
 };
 use rigpanel_platform::{DeviceCategory, PowerSource};
 use rigpanel_presentation as text;
 
-use super::debug_output::{DebugOutput, DebugTicket, OfflineOperation};
+use super::{
+    debug_output::{DebugOutput, DebugTicket, OfflineOperation},
+    direct_consent,
+};
 
 mod native;
 mod view;
@@ -167,6 +170,7 @@ impl Feedback {
 enum Outcome {
     Listed(PluginList),
     Preview(ImportPreview),
+    DirectPreview(Box<DirectGrantPreview>),
     Changed(Feedback, Result<PluginList, ManagementError>),
     Deleted(
         PluginFile,
@@ -346,6 +350,9 @@ impl PluginManagement {
                     Ok(Outcome::Preview(preview)) => {
                         view.show(Screen::Import(Arc::new(preview)), window, cx);
                     }
+                    Ok(Outcome::DirectPreview(preview)) => {
+                        view.confirm_direct(*preview, window, cx);
+                    }
                     Ok(Outcome::Changed(feedback, list)) => {
                         view.catalog_changed(feedback, list, window, cx);
                     }
@@ -476,6 +483,61 @@ impl PluginManagement {
             move || {
                 plugins::set_permissions(&plugin, change).map_err(message)?;
                 Ok(Outcome::changed(Feedback::success(done, "")))
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn choose_direct(
+        &mut self,
+        plugin: &ManagedPlugin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = plugin.info.plugin_id.clone();
+        let hash = plugin.info.content_sha256.clone();
+        self.start(
+            "正在核对直通授权范围…",
+            "未能核对直通授权",
+            move || {
+                plugins::preview_direct_grant(&id, &hash)
+                    .map(|preview| Outcome::DirectPreview(Box::new(preview)))
+                    .map_err(message)
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn confirm_direct(
+        &mut self,
+        preview: DirectGrantPreview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let page = cx.weak_entity();
+        let grant = preview.clone();
+        direct_consent::open(
+            preview,
+            move |selected, window, cx| {
+                let Some(selected) = selected else { return };
+                let grant = grant.clone();
+                let _ = page.update(cx, |view, cx| {
+                    view.start(
+                        "正在更新社区直通权限…",
+                        "未能更新社区直通权限",
+                        move || {
+                            plugins::set_direct_permissions(&grant, selected).map_err(message)?;
+                            Ok(Outcome::changed(Feedback::success(
+                                "社区直通权限已更新",
+                                "",
+                            )))
+                        },
+                        window,
+                        cx,
+                    );
+                });
             },
             window,
             cx,

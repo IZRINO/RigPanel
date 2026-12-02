@@ -281,6 +281,7 @@ fn footer(
         .pt_2();
     if row.content_sha256.is_some()
         && !row.inspect_available
+        && row.direct_settings.is_empty()
         && !row.controls_available
         && !row.installed
     {
@@ -345,7 +346,11 @@ fn footer(
     match data {
         Some(data) => bottom.child(readouts(data, p, cx)),
         None => {
-            let hint = match (row.connected, row.controls_available, row.inspect_available) {
+            let hint = match (
+                row.connected,
+                row.settings_available(),
+                row.inspect_available,
+            ) {
                 (true, true, _) => "打开设置",
                 (false, true, _) => "打开本地设置",
                 (true, false, true) => "检测设备状态",

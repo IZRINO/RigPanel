@@ -8,7 +8,7 @@ use rigpanel_plugin_api::{
 pub use rigpanel_plugin_host::OfflineCancellation;
 use rigpanel_plugin_host::{self as host, HostError};
 use rigpanel_plugin_luau::{
-    DEVICE_BUDGET, LuauControl, MockExchange, MockHidTransport,
+    DEVICE_BUDGET, HidTransport, LuauControl, MockExchange, MockHidTransport,
     diagnostics::{DiagnosticCollector, Diagnostics, LogLevel},
     loader::{self, LoadError, Package, PackageFormat, ResourcePreflightError},
 };
@@ -305,8 +305,8 @@ fn evaluate(
         return Err(OfflineFailure::Package(LoadError::ReservedPluginId));
     }
     if let Some(fixture) = fixture {
-        let fixture = serde_json::from_slice(fixture).map_err(|_| OfflineFailure::Fixture)?;
-        let cases = run_fixture(&package, fixture, deadline, diagnostics)?;
+        let (version, cases) = parse_fixture(fixture)?;
+        let cases = run_fixture(&package, version, cases, deadline, diagnostics)?;
         return Ok(OfflineResult::Tested(OfflineTest {
             plugin_id: plugin_id.clone(),
             cases,
@@ -440,14 +440,14 @@ impl std::fmt::Display for OfflineFailure {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Fixture {
+struct Fixture<C> {
     version: u8,
-    cases: Vec<Case>,
+    cases: Vec<C>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Case {
+struct LegacyCase {
     capability: CapabilityId,
     before: Value,
     write: Option<Value>,
@@ -458,6 +458,77 @@ struct Case {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectCase {
+    target: FixtureTarget,
+    before: Value,
+    write: Option<Value>,
+    #[serde(default)]
+    reject: Vec<Value>,
+    exchanges: Vec<DirectExchange>,
+    inspect_exchanges: Option<Vec<DirectExchange>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FixtureTarget {
+    Standard(CapabilityId),
+}
+
+struct Case {
+    capability: CapabilityId,
+    before: Value,
+    write: Option<Value>,
+    reject: Vec<Value>,
+    exchanges: Vec<MockExchange>,
+    inspect_exchanges: Option<Vec<MockExchange>>,
+}
+
+fn parse_fixture(bytes: &[u8]) -> Result<(u8, Vec<Case>), OfflineFailure> {
+    #[derive(Deserialize)]
+    struct Version {
+        version: u8,
+    }
+    let header = serde_json::from_slice::<Version>(bytes).map_err(|_| OfflineFailure::Fixture)?;
+    match header.version {
+        1 => {
+            let fixture = serde_json::from_slice::<Fixture<LegacyCase>>(bytes)
+                .map_err(|_| OfflineFailure::Fixture)?;
+            let cases = fixture.cases.into_iter().map(|case| Case {
+                capability: case.capability,
+                before: case.before,
+                write: case.write,
+                reject: case.reject,
+                exchanges: mock_exchanges(case.exchanges),
+                inspect_exchanges: case.inspect_exchanges.map(mock_exchanges),
+            });
+            Ok((fixture.version, cases.collect()))
+        }
+        2 => {
+            let fixture = serde_json::from_slice::<Fixture<DirectCase>>(bytes)
+                .map_err(|_| OfflineFailure::Fixture)?;
+            let cases = fixture.cases.into_iter().map(|case| {
+                let FixtureTarget::Standard(capability) = case.target;
+                Case {
+                    capability,
+                    before: case.before,
+                    write: case.write,
+                    reject: case.reject,
+                    exchanges: mock_exchanges(case.exchanges),
+                    inspect_exchanges: case.inspect_exchanges.map(mock_exchanges),
+                }
+            });
+            Ok((fixture.version, cases.collect()))
+        }
+        _ => Err(OfflineFailure::Fixture),
+    }
+}
+
+fn mock_exchanges(exchanges: Vec<impl Into<MockExchange>>) -> Vec<MockExchange> {
+    exchanges.into_iter().map(Into::into).collect()
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Exchange {
     Query {
@@ -465,6 +536,23 @@ enum Exchange {
         replies: Vec<Report>,
     },
     Send {
+        request: Report,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum DirectExchange {
+    Query {
+        request: Report,
+        replies: Vec<Report>,
+    },
+    Send {
+        request: Report,
+        #[serde(default)]
+        after_ms: u8,
+    },
+    CleanInputTimeout {
         request: Report,
     },
 }
@@ -499,6 +587,23 @@ impl From<Exchange> for MockExchange {
                 replies: replies.into_iter().map(|report| report.0).collect(),
             },
             Exchange::Send { request } => Self::Send { request: request.0 },
+        }
+    }
+}
+
+impl From<DirectExchange> for MockExchange {
+    fn from(exchange: DirectExchange) -> Self {
+        match exchange {
+            DirectExchange::Query { request, replies } => {
+                Exchange::Query { request, replies }.into()
+            }
+            DirectExchange::Send { request, after_ms } => Self::TimedSend {
+                request: request.0,
+                after_ms,
+            },
+            DirectExchange::CleanInputTimeout { request } => {
+                Self::CleanInputTimeout { request: request.0 }
+            }
         }
     }
 }
@@ -566,19 +671,18 @@ impl OfflinePhase {
 
 fn run_fixture(
     package: &Package,
-    mut fixture: Fixture,
+    version: u8,
+    mut cases: Vec<Case>,
     deadline: Instant,
     diagnostics: &DiagnosticCollector,
 ) -> Result<Vec<OfflineCaseResult>, OfflineFailure> {
     let view = package.manifest().view();
-    if fixture.version != 1
-        || fixture.cases.iter().enumerate().any(|(i, case)| {
-            view.descriptor(case.capability).is_err()
-                || fixture.cases[..i]
-                    .iter()
-                    .any(|other| other.capability == case.capability)
-        })
-    {
+    if cases.iter().enumerate().any(|(i, case)| {
+        view.descriptor(case.capability).is_err()
+            || cases[..i]
+                .iter()
+                .any(|other| other.capability == case.capability)
+    }) {
         return Err(OfflineFailure::Fixture);
     }
 
@@ -586,13 +690,45 @@ fn run_fixture(
         .descriptors()
         .map(|descriptor| {
             let capability = descriptor.id;
-            let outcome = fixture
-                .cases
+            let outcome = cases
                 .iter()
                 .position(|case| case.capability == capability)
                 .ok_or_else(|| OfflinePhase::Fixture.failure(CapabilityError::InvalidDescriptor))
                 .and_then(|i| {
-                    run_case(package, fixture.cases.swap_remove(i), deadline, diagnostics)
+                    let case = cases.swap_remove(i);
+                    if version == 2 {
+                        run_case(
+                            package,
+                            case,
+                            diagnostics,
+                            true,
+                            |mock| {
+                                LuauControl::new_direct_offline(
+                                    package,
+                                    mock,
+                                    deadline,
+                                    diagnostics.clone(),
+                                )
+                            },
+                            |transport| transport.into_inner().is_complete(),
+                        )
+                    } else {
+                        run_case(
+                            package,
+                            case,
+                            diagnostics,
+                            false,
+                            |mock| {
+                                LuauControl::new_offline(
+                                    package,
+                                    mock,
+                                    deadline,
+                                    diagnostics.clone(),
+                                )
+                            },
+                            |transport| transport.is_complete(),
+                        )
+                    }
                 });
             OfflineCaseResult {
                 capability,
@@ -606,11 +742,13 @@ fn mock(exchanges: Vec<MockExchange>) -> MockHidTransport {
     MockHidTransport::new([1; 8], exchanges)
 }
 
-fn run_case(
+fn run_case<T: HidTransport>(
     package: &Package,
     case: Case,
-    deadline: Instant,
     diagnostics: &DiagnosticCollector,
+    direct: bool,
+    start: impl Fn(MockHidTransport) -> Result<LuauControl<T>, CapabilityError>,
+    complete: impl Fn(T) -> bool,
 ) -> Result<(), OfflineCaseFailure> {
     use CapabilityError::{ConstraintViolation, InvalidResponse, ReadbackMismatch, UnsafeWrite};
     use OfflinePhase as Phase;
@@ -626,22 +764,19 @@ fn run_case(
     if writable != case.write.is_some()
         || case.write.as_ref() == Some(&case.before)
         || (!firmware && case.inspect_exchanges.is_some())
+        || (direct && writable && case.reject.is_empty())
     {
         return Err(Phase::Fixture.failure(ConstraintViolation));
     }
     spec.validate(&case.before)
         .map_err(|error| Phase::Fixture.failure(error))?;
 
-    let steps: Vec<_> = case.exchanges.into_iter().map(MockExchange::from).collect();
-    let inspect_steps = firmware.then(|| {
-        case.inspect_exchanges
-            .map(|exchanges| exchanges.into_iter().map(MockExchange::from).collect())
-            .unwrap_or_else(|| steps.clone())
-    });
+    let steps = case.exchanges;
+    let inspect_steps = firmware.then(|| case.inspect_exchanges.unwrap_or_else(|| steps.clone()));
+    let new_control = start;
     let start = |steps| {
         phase(Phase::Module);
-        LuauControl::new_offline(package, mock(steps), deadline, diagnostics.clone())
-            .map_err(|error| Phase::Module.failure(error))
+        new_control(mock(steps)).map_err(|error| Phase::Module.failure(error))
     };
     {
         let mut control = start(steps)?;
@@ -678,14 +813,20 @@ fn run_case(
             let before = setting(&before).map_err(|error| Phase::Fixture.failure(error))?;
             let desired = setting(desired).map_err(|error| Phase::Fixture.failure(error))?;
             phase(Phase::Encode);
-            control
-                .check_write_encoding(&before)
-                .and_then(|()| control.check_write_encoding(&desired))
-                .map_err(|error| Phase::Encode.failure(error))?;
-            control
-                .prepare_write(&before)
-                .and_then(|()| control.prepare_write(&desired))
-                .map_err(|error| Phase::Encode.failure(error))?;
+            if direct {
+                control
+                    .prepare_direct_write(&before, &desired)
+                    .map_err(|error| Phase::Encode.failure(error))?;
+            } else {
+                control
+                    .check_write_encoding(&before)
+                    .and_then(|()| control.check_write_encoding(&desired))
+                    .map_err(|error| Phase::Encode.failure(error))?;
+                control
+                    .prepare_write(&before)
+                    .and_then(|()| control.prepare_write(&desired))
+                    .map_err(|error| Phase::Encode.failure(error))?;
+            }
             phase(Phase::Write);
             control
                 .write(&desired)
@@ -700,7 +841,7 @@ fn run_case(
         }
 
         phase(Phase::Exchange);
-        if !control.into_transport().is_complete() {
+        if !complete(control.into_transport()) {
             return Err(Phase::Exchange.failure(InvalidResponse));
         }
     }
@@ -722,7 +863,7 @@ fn run_case(
         {
             return Err(Phase::Inspect.failure(ReadbackMismatch));
         }
-        if !control.into_transport().is_complete() {
+        if !complete(control.into_transport()) {
             return Err(Phase::Inspect.failure(InvalidResponse));
         }
     }

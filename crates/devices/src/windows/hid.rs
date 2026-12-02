@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     CM_DRP_HARDWAREID, CM_Get_DevNode_PropertyW, CM_Get_DevNode_Registry_PropertyW,
-    CM_Get_DevNode_Status, CM_Get_Device_Interface_PropertyW, CM_Locate_DevNodeW,
+    CM_Get_DevNode_Status, CM_Get_Device_Interface_PropertyW, CM_Get_Parent, CM_Locate_DevNodeW,
     CM_MapCrToWin32Err, CR_NO_SUCH_DEVINST, CR_SUCCESS, DN_STARTED, SP_DEVICE_INTERFACE_DATA,
     SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SetupDiEnumDeviceInterfaces,
     SetupDiGetDeviceInterfaceDetailW,
@@ -47,6 +47,9 @@ use crate::{DiscoveryError, HidCollection, HidQueryError, HidQueryResults, Inven
 
 mod metadata;
 pub(crate) use metadata::list_hid_collections;
+
+mod direct;
+pub(crate) use direct::{DirectHidSession, open_direct_hid};
 
 #[cfg(test)]
 mod probe;
@@ -173,18 +176,26 @@ fn select_owner(
     Ok(owner)
 }
 
+fn select_direct_owner(
+    owners: impl IntoIterator<Item = u32>,
+    target: Option<[u64; 8]>,
+) -> Result<u32, HidQueryError> {
+    let owner = select_owner(owners, None)?;
+    if target.is_some_and(|target| u64::from(owner) != target[0]) {
+        return Err(HidQueryError::Disconnected);
+    }
+    Ok(owner)
+}
+
 fn select_path(
     candidates: Option<Vec<Result<CollectionPath, HidQueryError>>>,
     model: UsbId,
     collection: HidCollection,
     deadline: Instant,
 ) -> Result<CollectionPath, HidQueryError> {
-    unique_collection(
-        candidates
-            .into_iter()
-            .flatten()
-            .map(|candidate| confirm_descriptor(candidate?, model, collection, deadline)),
-    )
+    unique_collection(candidates.into_iter().flatten().map(|candidate| {
+        confirm_descriptor(candidate?, model, collection, deadline, matches_descriptor)
+    }))
 }
 
 fn discovery_error(error: DiscoveryError) -> HidQueryError {
@@ -216,6 +227,18 @@ fn collection_paths(
     collection: HidCollection,
     deadline: Instant,
 ) -> Result<Candidates, HidQueryError> {
+    collection_paths_with(owners, model, collection, deadline, |node| {
+        Ok(inventory.composite_hid_owner(node, model, parent))
+    })
+}
+
+fn collection_paths_with(
+    owners: &BTreeMap<u32, Result<u64, HidQueryError>>,
+    model: UsbId,
+    collection: HidCollection,
+    deadline: Instant,
+    owner_of: impl Fn(u32) -> Result<Option<(u32, u32)>, HidQueryError>,
+) -> Result<Candidates, HidQueryError> {
     let mut guid = GUID::default();
     // SAFETY: Windows writes the HID class GUID into our output buffer.
     unsafe { HidD_GetHidGuid(&mut guid) };
@@ -243,7 +266,7 @@ fn collection_paths(
             return Err(win_error("SetupDiEnumDeviceInterfaces", code));
         }
         let (device, bytes) = interface_device(&set, &entry)?;
-        let Some((owner, interface)) = inventory.composite_hid_owner(device, model, parent) else {
+        let Some((owner, interface)) = owner_of(device)? else {
             continue;
         };
         let Some(&Ok(owner_arrival)) = owners.get(&owner) else {
@@ -266,6 +289,16 @@ fn collection_paths(
         candidates.entry(owner).or_default().push(path);
     }
     unreachable!()
+}
+
+fn proven_parent(node: u32) -> Result<u32, HidQueryError> {
+    let mut parent = 0;
+    // SAFETY: node is local, and the out pointer is valid for one DEVINST.
+    let status = unsafe { CM_Get_Parent(&mut parent, node, 0) };
+    if status != CR_SUCCESS {
+        return Err(config_error("CM_Get_Parent", status));
+    }
+    Ok(parent)
 }
 
 fn interface_device(
@@ -483,11 +516,12 @@ fn confirm_descriptor(
     model: UsbId,
     collection: HidCollection,
     deadline: Instant,
+    matches: DescriptorMatch,
 ) -> Result<Option<CollectionPath>, HidQueryError> {
     check_deadline(deadline)?;
     candidate.verify_attachment()?;
     let descriptor = Handle::open(&candidate.path, 0, 0)?;
-    Ok(matches_descriptor(&descriptor, model, collection)?.then_some(candidate))
+    Ok(matches(&descriptor, model, collection)?.then_some(candidate))
 }
 
 impl CollectionPath {
@@ -503,13 +537,24 @@ impl CollectionPath {
         binding: Option<[u64; 8]>,
         deadline: Instant,
     ) -> Result<HidSession, HidQueryError> {
+        self.open_with(model, collection, binding, deadline, matches_descriptor)
+    }
+
+    fn open_with(
+        self,
+        model: UsbId,
+        collection: HidCollection,
+        binding: Option<[u64; 8]>,
+        deadline: Instant,
+        matches: DescriptorMatch,
+    ) -> Result<HidSession, HidQueryError> {
         check_deadline(deadline)?;
         let handle = Handle::open(
             &self.path,
             GENERIC_READ | GENERIC_WRITE,
             FILE_FLAG_OVERLAPPED,
         )?;
-        if !matches_descriptor(&handle, model, collection)? {
+        if !matches(&handle, model, collection)? {
             return Err(HidQueryError::NoMatchingCollection);
         }
         let opened = HidSession {
@@ -729,10 +774,33 @@ fn device_node(path: &[u16]) -> Result<u32, HidQueryError> {
     Ok(node)
 }
 
+type DescriptorMatch = fn(&Handle, UsbId, HidCollection) -> Result<bool, HidQueryError>;
+
 fn matches_descriptor(
     handle: &Handle,
     model: UsbId,
     expected: HidCollection,
+) -> Result<bool, HidQueryError> {
+    matches_descriptor_with(handle, model, expected, |preparsed, caps| {
+        Ok(preparsed.supports_report(
+            HidP_Input,
+            expected.input_report_id,
+            caps.NumberInputButtonCaps,
+            caps.NumberInputValueCaps,
+        )? && preparsed.supports_report(
+            HidP_Output,
+            expected.output_report_id,
+            caps.NumberOutputButtonCaps,
+            caps.NumberOutputValueCaps,
+        )?)
+    })
+}
+
+fn matches_descriptor_with(
+    handle: &Handle,
+    model: UsbId,
+    expected: HidCollection,
+    ids_match: impl FnOnce(&PreparsedData, &HIDP_CAPS) -> Result<bool, HidQueryError>,
 ) -> Result<bool, HidQueryError> {
     let mut attributes = HIDD_ATTRIBUTES {
         Size: size_of::<HIDD_ATTRIBUTES>() as u32,
@@ -749,6 +817,9 @@ fn matches_descriptor(
     // SAFETY: Windows writes an opaque owned descriptor into preparsed.
     if !unsafe { HidD_GetPreparsedData(handle.0, &mut preparsed) } {
         return Err(last_win_error("HidD_GetPreparsedData"));
+    }
+    if preparsed == 0 {
+        return Err(HidQueryError::NoMatchingCollection);
     }
     let preparsed = PreparsedData(preparsed);
     let mut caps = HIDP_CAPS::default();
@@ -770,17 +841,7 @@ fn matches_descriptor(
     ) {
         return Ok(false);
     }
-    Ok(preparsed.supports_report(
-        HidP_Input,
-        expected.input_report_id,
-        caps.NumberInputButtonCaps,
-        caps.NumberInputValueCaps,
-    )? && preparsed.supports_report(
-        HidP_Output,
-        expected.output_report_id,
-        caps.NumberOutputButtonCaps,
-        caps.NumberOutputValueCaps,
-    )?)
+    ids_match(&preparsed, &caps)
 }
 
 struct PreparsedData(PHIDP_PREPARSED_DATA);
@@ -1016,6 +1077,30 @@ mod tests {
         assert_eq!(
             second.verify_binding(power, token),
             Err(HidQueryError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn direct_reopen_rejects_a_second_physical_device_even_when_the_expected_one_is_online() {
+        let target = Attachment {
+            owner: (10, 101),
+            interface: (11, 102),
+            collection: (12, 103),
+        }
+        .binding([500, 600]);
+
+        assert_eq!(select_direct_owner([10], Some(target)), Ok(10));
+        assert_eq!(
+            select_direct_owner([10, 20], Some(target)),
+            Err(HidQueryError::AmbiguousCollection)
+        );
+        assert_eq!(
+            select_direct_owner([20], Some(target)),
+            Err(HidQueryError::Disconnected)
+        );
+        assert_eq!(
+            select_direct_owner([10, 20], None),
+            Err(HidQueryError::AmbiguousCollection)
         );
     }
 

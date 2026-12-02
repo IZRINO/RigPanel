@@ -18,7 +18,9 @@ use windows_sys::core::GUID;
 use super::{DiscoveryError, Flow, Inventory, UsbDevice, UsbId, UsbPresence};
 
 mod hid;
-pub(super) use hid::{HidSession, list_hid_collections, open_hid, query_hid};
+pub(super) use hid::{
+    DirectHidSession, HidSession, list_hid_collections, open_direct_hid, open_hid, query_hid,
+};
 
 pub(super) fn connected_usb(models: &[UsbId]) -> Result<Vec<UsbId>, DiscoveryError> {
     Ok(scan_usb(models)?
@@ -41,10 +43,27 @@ pub(super) fn usb_presence(models: &[UsbId]) -> Result<Vec<UsbPresence>, Discove
 }
 
 fn scan_usb(models: &[UsbId]) -> Result<Inventory, DiscoveryError> {
+    scan_usb_with_evidence(models, false)
+}
+
+fn scan_usb_strict(model: UsbId) -> Result<Inventory, DiscoveryError> {
+    scan_usb_with_evidence(&[model], true)
+}
+
+fn scan_usb_with_evidence(
+    models: &[UsbId],
+    require_all_ids: bool,
+) -> Result<Inventory, DiscoveryError> {
     let mut inventory = Inventory::new(models);
     let usb = DeviceSet::present(&GUID_DEVINTERFACE_USB_DEVICE)?;
     usb.visit(|info| {
         let ids = usb.hardware_ids(info)?;
+        if require_all_ids && ids.is_empty() {
+            return Err(DiscoveryError::Windows {
+                operation: "read physical USB model IDs",
+                code: ERROR_INVALID_DATA,
+            });
+        }
         inventory.usb(info.DevInst, ids.iter().map(String::as_str));
         Ok(())
     })?;

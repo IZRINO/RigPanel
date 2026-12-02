@@ -1,13 +1,13 @@
 #[cfg(windows)]
 mod suite {
     use rigpanel_plugin_host::{
-        BuiltinPlugin, ExternalTarget, HostError, MAX_OFFLINE_REQUEST_BYTES, MAX_REPLY_BYTES,
-        MAX_REQUEST_BYTES, OfflineCancellation, control, control_external, discover, health_check,
-        inspect, inspect_external, offline, offline_cancellable, worker_entry_with,
-        worker_entry_with_control, worker_entry_with_routes,
+        BuiltinPlugin, DeviceWorkerKey, ExternalTarget, HostError, MAX_OFFLINE_REQUEST_BYTES,
+        MAX_REPLY_BYTES, MAX_REQUEST_BYTES, OfflineCancellation, control, control_external,
+        discover, health_check, inspect, inspect_external, offline, offline_cancellable,
+        worker_entry_with, worker_entry_with_control, worker_entry_with_routes,
     };
     use std::{
-        fs,
+        fs::{self, OpenOptions},
         io::{self, Read, Write},
         os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
         path::PathBuf,
@@ -37,6 +37,37 @@ mod suite {
     const HASH: &str = "072c49bf23f38412c450cb125e861ebb68cea367f76325ed19f707bc66a6857b";
 
     fn worker(case: &str) -> ExitCode {
+        if case == "model-fence" {
+            let marker = PathBuf::from(std::env::var_os(MARKER).unwrap());
+            writeln!(
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&marker)
+                    .unwrap(),
+                "{}",
+                std::process::id(),
+            )
+            .unwrap();
+            return worker_entry_with_routes(
+                || Ok("discovered".into()),
+                |_| Ok("inspected".into()),
+                |_, body| {
+                    if body == "hold" {
+                        let start = Instant::now();
+                        let release = marker.with_extension("release");
+                        while !release.exists() && start.elapsed() < PLAIN {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                    Ok("controlled".into())
+                },
+                |_| Ok("external inspection".into()),
+                |_, _| Ok("external control".into()),
+                Some(|_: &[u8]| Ok("offline".into())),
+            )
+            .unwrap();
+        }
         if matches!(
             case,
             "routes"
@@ -216,6 +247,58 @@ mod suite {
 
     fn run_case(case: &str) {
         match case {
+            "model-fence" => {
+                let marker = PathBuf::from(std::env::var_os(MARKER).unwrap());
+                let locks = marker.with_extension("locks");
+                let separate_locks = marker.with_extension("other-locks");
+                let release = marker.with_extension("release");
+                let model = DeviceWorkerKey::new(0xfffe, std::process::id() as u16, &locks);
+                let other = DeviceWorkerKey::new(0xfffd, std::process::id() as u16, &locks);
+                let same_model =
+                    DeviceWorkerKey::new(0xfffe, std::process::id() as u16, &separate_locks);
+                let target = ExternalTarget::new(ID, HASH).unwrap();
+                thread::scope(|scope| {
+                    let first = scope.spawn(|| model.control(PLUGIN, "hold", PLAIN));
+                    let start = Instant::now();
+                    while !marker.exists() {
+                        assert!(start.elapsed() < PLAIN, "the first worker did not start");
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    assert!(matches!(
+                        model.inspect(SECOND, PLAIN),
+                        Err(HostError::CleanupPending)
+                    ));
+                    assert!(matches!(
+                        model.control_external(target, "same model", PLAIN),
+                        Err(HostError::CleanupPending)
+                    ));
+                    assert!(matches!(
+                        model.inspect_external(target, PLAIN),
+                        Err(HostError::CleanupPending)
+                    ));
+                    assert!(matches!(
+                        same_model.inspect(SECOND, PLAIN),
+                        Err(HostError::CleanupPending)
+                    ));
+                    assert_eq!(other.inspect(SECOND, PLAIN).unwrap(), "inspected");
+                    let spawns = fs::read_to_string(&marker).unwrap().lines().count();
+                    assert_eq!(spawns, 2, "a competing call spawned a worker");
+                    fs::write(&release, []).unwrap();
+                    assert_eq!(first.join().unwrap().unwrap(), "controlled");
+                });
+                assert_eq!(
+                    model.inspect_external(target, PLAIN).unwrap(),
+                    "external inspection"
+                );
+                assert_eq!(offline(b"", PLAIN).unwrap(), "offline");
+                fs::remove_file(release).unwrap();
+                for dir in [locks, separate_locks] {
+                    for entry in fs::read_dir(&dir).unwrap() {
+                        fs::remove_file(entry.unwrap().path()).unwrap();
+                    }
+                    fs::remove_dir(dir).unwrap();
+                }
+            }
             "offline-result-too-large" => assert!(matches!(
                 offline(b"", PLAIN),
                 Err(HostError::ResponseTooLarge)
@@ -555,6 +638,7 @@ mod suite {
             "offline-cancel",
             "offline-exit",
             "routes",
+            "model-fence",
         ] {
             let marker = Marker::unique(scenario);
             let result = Command::new(std::env::current_exe().unwrap())

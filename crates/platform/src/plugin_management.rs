@@ -1,13 +1,14 @@
 //! Blocking plugin management APIs. Discovery and import only parse inert data.
 use super::{
-    CATALOG, Platform, PlatformError, Windows, controls, external, grant_root, is_bundled_plugin,
-    plugin_dir, registry::Entry,
+    CATALOG, Platform, PlatformError, Registry, Windows, controls, external, grant_root,
+    host_error, is_bundled_plugin, plugin_dir, registry::Entry,
 };
 use rigpanel_plugin_api::{
     CapabilityError, CapabilityId, Connection, DeviceCategory, GrantClass, PowerSource,
 };
 use rigpanel_plugin_host::{self as host, HostError};
 use rigpanel_plugin_luau::loader::{self, Package, PackageFormat, Scan};
+use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsStr,
     fs::{self, File},
@@ -216,7 +217,8 @@ impl PluginFile {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PluginPermissions {
     pub inspect: bool,
     pub settings: super::ControlPermissions,
@@ -228,7 +230,22 @@ pub struct ManagedPlugin {
     pub info: PluginInfo,
     pub permissions: PluginPermissions,
     pub available: PluginPermissions,
+    pub direct_permissions: PluginPermissions,
+    pub direct_available: PluginPermissions,
+    pub direct_settings: Vec<super::DirectSetting>,
     pub authorization_error: Option<CapabilityError>,
+}
+
+#[derive(Clone)]
+pub struct DirectGrantPreview {
+    pub plugin: PluginInfo,
+    pub settings: Vec<super::DirectSetting>,
+    pub available: PluginPermissions,
+    pub selected: PluginPermissions,
+    // Keep the consent's identity independent of display fields and do not
+    // expose local paths or generations through debug output.
+    target: (String, String, PathBuf),
+    generation: super::direct_grants::Generation,
 }
 
 #[derive(Clone, Debug)]
@@ -322,6 +339,18 @@ pub fn set_permissions(
     change: PermissionChange,
 ) -> Result<(), ManagementError> {
     manager()?.set_permissions(plugin, change)
+}
+
+pub fn preview_direct_grant(id: &str, sha256: &str) -> Result<DirectGrantPreview, ManagementError> {
+    manager()?.preview_direct_grant(id, sha256)
+}
+
+/// Atomically replaces the selected DirectHid operation set after consent.
+pub fn set_direct_permissions(
+    preview: &DirectGrantPreview,
+    permissions: PluginPermissions,
+) -> Result<(), ManagementError> {
+    manager()?.set_direct_permissions(preview, permissions)
 }
 
 pub fn delete(file: &PluginFile) -> Result<(), ManagementError> {
@@ -486,6 +515,9 @@ impl Manager {
                         settings: controls::permissions(&self.grants, entry, inspect)?.1,
                     })
                 });
+            let support = super::direct_grants::support(package);
+            let direct = super::direct_grants::current(&self.grants, package);
+            let direct_permissions = direct.as_ref().map(|(_, p)| *p).unwrap_or_default();
             list.external.push(ManagedPlugin {
                 file: PluginFile {
                     path: path.into(),
@@ -501,7 +533,12 @@ impl Manager {
                         onboard: controls::supports_scope(entry, GrantClass::Onboard),
                     },
                 },
-                authorization_error: permissions.err(),
+                direct_permissions,
+                direct_available: support.operations,
+                direct_settings: support.settings,
+                authorization_error: permissions
+                    .err()
+                    .or_else(|| direct.err().map(|_| CapabilityError::GrantUnavailable)),
             });
         }
         list.rejected = scan
@@ -706,6 +743,47 @@ impl Manager {
         Ok(())
     }
 
+    fn preview_direct_grant(
+        &self,
+        id: &str,
+        sha256: &str,
+    ) -> Result<DirectGrantPreview, ManagementError> {
+        let target = host::ExternalTarget::new(id, sha256).map_err(host_error)?;
+        let registry = Registry::scan(&self.plugins);
+        let package = registry.verify(target)?;
+        let support = super::direct_grants::support(package);
+        if support.operations == PluginPermissions::default() {
+            return Err(CapabilityError::UnsupportedCapability.into());
+        }
+        let (generation, selected) = super::direct_grants::current(&self.grants, package)?;
+        let path = package.path().ok_or(ManagementError::Changed)?;
+        Ok(DirectGrantPreview {
+            plugin: PluginInfo::from_package(package),
+            settings: support.settings,
+            available: support.operations,
+            selected,
+            target: (id.into(), sha256.into(), path.into()),
+            generation,
+        })
+    }
+
+    fn set_direct_permissions(
+        &self,
+        preview: &DirectGrantPreview,
+        permissions: PluginPermissions,
+    ) -> Result<(), ManagementError> {
+        let (id, sha256, path) = &preview.target;
+        let _directory = controls::lock_plugin_management(&self.grants)?;
+        let _id = self.lock_id(id)?;
+        let target = host::ExternalTarget::new(id, sha256).map_err(host_error)?;
+        let registry = Registry::scan(&self.plugins);
+        let package = registry.verify(target)?;
+        if package.path() != Some(path) {
+            return Err(ManagementError::Changed);
+        }
+        super::direct_grants::save(&self.grants, package, preview.generation, permissions)?;
+        Ok(())
+    }
     fn check(
         &self,
         plugin: &ManagedPlugin,

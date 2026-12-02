@@ -32,10 +32,18 @@ export type RigPanelErrorCode =
 
 export type HidHandle = {
     --- The report ID is the first byte. `matches` only examines the input report.
+    --- Queries send one output report.
     query: (request: buffer, matches: (buffer) -> boolean) -> buffer,
+    --- Direct HID only. Nil proves a clean input wait timeout after the output
+    --- completed. The same request may be retried once in this setting and phase.
+    try_query: ((request: buffer, matches: (buffer) -> boolean) -> buffer?)?,
     --- During `write`, sends the next prechecked report in order.
     send: (request: buffer) -> (),
 }
+
+--- Direct HID only. The host enforces the delay before the next output.
+--- Each delay is an integer between 0 and 50 ms, with at most 500 ms per plan.
+export type RigPanelPlannedReport = buffer | { report: buffer, after_ms: number? }
 
 export type RigPanelPlugin = {
     --- The firmware check falls back to `read` when omitted.
@@ -43,7 +51,7 @@ export type RigPanelPlugin = {
     --- Requires declared firmware read access. Return a compatible version or nil.
     check_write_support: ((hid: HidHandle) -> string?)?,
     read: (hid: HidHandle, capability: string) -> (RigPanelValue, RigPanelReadContext?),
-    encode: (capability: string, value: RigPanelSettingValue, context: RigPanelReadContext?) -> { buffer },
+    encode: (capability: string, value: RigPanelSettingValue, context: RigPanelReadContext?) -> { RigPanelPlannedReport },
     --- Optional. The host sends all prechecked reports in order when omitted.
     write: ((hid: HidHandle, capability: string, value: RigPanelSettingValue, frames: { buffer }) -> ())?,
 }

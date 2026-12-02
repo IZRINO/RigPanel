@@ -1,7 +1,10 @@
 //! Discover present USB hardware and perform bounded HID queries.
 
 mod hid;
-pub use hid::{HidCollection, HidQueryError, HidQueryResults, HidSession, open_hid, query_hid};
+pub use hid::{
+    DirectHidError, DirectHidQuery, DirectHidSession, HidCollection, HidQueryError,
+    HidQueryResults, HidSession, open_direct_hid, open_hid, query_hid,
+};
 
 mod hid_metadata;
 pub use hid_metadata::{

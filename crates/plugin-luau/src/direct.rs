@@ -1,0 +1,591 @@
+//! Frame, timing, and retry limits for one explicitly authorized HID session.
+
+use crate::{
+    DEVICE_BUDGET,
+    diagnostics::{ExchangeKind, MatchOutcome},
+    transport::{
+        HidPhase, HidTransport, LuauHidReply, MockExchange, MockHidTransport, PlannedReport,
+        hid_error,
+    },
+};
+use rigpanel_devices::{DirectHidError, DirectHidQuery, DirectHidSession, HidQueryError};
+use rigpanel_plugin_api::{CapabilityError, CapabilityId, HidCollectionSpec, Setting, Value};
+use std::time::{Duration, Instant};
+
+const QUERY_LIMIT: usize = 64;
+const SETTING_LIMIT: usize = 32;
+const OUTPUT_LIMIT: usize = 96;
+const INPUT_LIMIT: usize = 512;
+const CANDIDATE_LIMIT: usize = 32;
+const RETRY_LIMIT: usize = 3;
+const EXCHANGE_BUDGET: Duration = Duration::from_millis(650);
+
+/// The device backend proves handle identity and accounts for each observed
+/// input frame, including cleanup. This layer limits the Luau entry points
+/// and freezes the only reports that may be sent in the setting phase.
+pub struct ScopedDirectHidTransport<B = DirectHidSession> {
+    backend: B,
+    report: HidCollectionSpec,
+    binding: [u64; 8],
+    deadline: Instant,
+    phase: Option<(CapabilityId, HidPhase)>,
+    stopped: Option<CapabilityError>,
+    matched_in_phase: bool,
+    next_output: Option<Instant>,
+    queries: usize,
+    sends: usize,
+    input_remaining: usize,
+    output_may_have_submitted: bool,
+    setting_may_have_submitted: bool,
+    timed_out: Option<Vec<u8>>,
+    retry_phases: Vec<(CapabilityId, HidPhase)>,
+    plan: Option<WritePlan>,
+}
+
+struct WritePlan {
+    reports: Vec<PlannedReport>,
+    wait: Duration,
+}
+
+pub trait ScopedBackend {
+    fn binding(&self) -> [u64; 8];
+    fn now(&self) -> Instant;
+    fn wait_until(&mut self, until: Instant);
+    fn verify_current(&self) -> Result<(), CapabilityError>;
+    fn verify_unique(&self) -> Result<(), CapabilityError>;
+    // Output entry points must prove uniqueness immediately before the
+    // session's first actual output. A query proves it after draining input.
+    fn query(
+        &mut self,
+        request: &[u8],
+        deadline: Instant,
+        remaining: &mut usize,
+        submitted: &mut bool,
+        matches: &dyn Fn(&[u8]) -> MatchOutcome,
+    ) -> Result<Option<LuauHidReply>, CapabilityError>;
+    fn send(
+        &mut self,
+        report: &PlannedReport,
+        deadline: Instant,
+        submitted: &mut bool,
+    ) -> Result<(), CapabilityError>;
+}
+
+impl ScopedDirectHidTransport {
+    pub fn new(session: DirectHidSession, report: HidCollectionSpec, deadline: Instant) -> Self {
+        Self::initialize(session, report, deadline)
+    }
+}
+
+impl ScopedDirectHidTransport<MockHidTransport> {
+    pub(crate) fn offline(
+        mock: MockHidTransport,
+        report: HidCollectionSpec,
+        deadline: Instant,
+    ) -> Self {
+        Self::initialize(mock, report, deadline)
+    }
+}
+
+impl<B> ScopedDirectHidTransport<B> {
+    pub fn into_inner(self) -> B {
+        self.backend
+    }
+}
+
+impl<B: ScopedBackend> ScopedDirectHidTransport<B> {
+    fn initialize(backend: B, report: HidCollectionSpec, deadline: Instant) -> Self {
+        Self {
+            deadline: deadline.min(backend.now() + DEVICE_BUDGET),
+            binding: backend.binding(),
+            backend,
+            report,
+            phase: None,
+            stopped: None,
+            matched_in_phase: false,
+            next_output: None,
+            queries: 0,
+            sends: 0,
+            input_remaining: INPUT_LIMIT,
+            output_may_have_submitted: false,
+            setting_may_have_submitted: false,
+            timed_out: None,
+            retry_phases: Vec::new(),
+            plan: None,
+        }
+    }
+
+    fn verify_current(&self) -> Result<(), CapabilityError> {
+        if let Some(error) = self.stopped {
+            return Err(error);
+        }
+        if self.backend.now() >= self.deadline {
+            return Err(CapabilityError::TimedOut);
+        }
+        if self.backend.binding() != self.binding {
+            return Err(CapabilityError::TargetInvalid);
+        }
+        self.backend.verify_current()?;
+        if self.backend.now() >= self.deadline {
+            return Err(CapabilityError::TimedOut);
+        }
+        Ok(())
+    }
+
+    fn before_output(&mut self) -> Result<Instant, CapabilityError> {
+        self.verify_current()?;
+        if let Some(until) = self.next_output.take() {
+            if until >= self.deadline {
+                return Err(CapabilityError::TimedOut);
+            }
+            if until > self.backend.now() {
+                self.backend.wait_until(until);
+                self.verify_current()?;
+            }
+        }
+        Ok(self.deadline.min(self.backend.now() + EXCHANGE_BUDGET))
+    }
+
+    fn verify_output(&self, bytes: &[u8]) -> Result<(), CapabilityError> {
+        if bytes.first() != Some(&self.report.output_report_id)
+            || bytes.len() > usize::from(self.report.output_bytes)
+        {
+            return Err(CapabilityError::UnsafeWrite);
+        }
+        Ok(())
+    }
+
+    fn reserve_wait(&self, wait: Duration) -> Result<(), CapabilityError> {
+        if self.backend.now() + wait >= self.deadline {
+            return Err(CapabilityError::TimedOut);
+        }
+        Ok(())
+    }
+
+    fn query_once(
+        &mut self,
+        request: &[u8],
+        matches: &dyn Fn(&[u8]) -> MatchOutcome,
+        try_query: bool,
+    ) -> Result<Option<LuauHidReply>, CapabilityError> {
+        let phase = self.phase.ok_or(CapabilityError::PermissionDenied)?;
+        self.verify_output(request)
+            .map_err(|_| CapabilityError::InvalidResponse)?;
+        self.check_query_budget()?;
+        if self.plan.as_ref().is_some_and(|plan| {
+            plan.reports
+                .iter()
+                .any(|report| zero_padded(&report.bytes) == zero_padded(request))
+        }) {
+            return Err(CapabilityError::UnsafeWrite);
+        }
+        let retry = if let Some(pending) = self.timed_out.take() {
+            if pending != request {
+                return Err(CapabilityError::InvalidResponse);
+            }
+            true
+        } else {
+            false
+        };
+        let deadline = self.before_output()?;
+        self.queries += 1;
+        let result = self.backend.query(
+            request,
+            deadline,
+            &mut self.input_remaining,
+            &mut self.output_may_have_submitted,
+            matches,
+        )?;
+        self.verify_current()?;
+        match result {
+            Some(reply) => {
+                self.matched_in_phase = true;
+                Ok(Some(reply))
+            }
+            None if try_query
+                && !retry
+                && self.input_remaining > 0
+                && self.queries < QUERY_LIMIT
+                && self.queries + self.sends < OUTPUT_LIMIT
+                && self.retry_phases.len() < RETRY_LIMIT
+                && !self.retry_phases.contains(&phase) =>
+            {
+                self.retry_phases.push(phase);
+                self.timed_out = Some(request.to_vec());
+                Ok(None)
+            }
+            None => Err(CapabilityError::TimedOut),
+        }
+    }
+
+    fn send_once(&mut self, report: &PlannedReport) -> Result<(), CapabilityError> {
+        if self.phase.map(|(_, phase)| phase) != Some(HidPhase::Write) {
+            return Err(CapabilityError::PermissionDenied);
+        }
+        if self.timed_out.is_some() {
+            return Err(CapabilityError::TimedOut);
+        }
+        let plan = self.plan.as_ref().ok_or(CapabilityError::UnsafeWrite)?;
+        let planned = plan
+            .reports
+            .get(self.sends)
+            .ok_or(CapabilityError::UnsafeWrite)?;
+        if planned.bytes != report.bytes || planned.after_ms != report.after_ms {
+            return Err(CapabilityError::UnsafeWrite);
+        }
+        if self.sends == 0 {
+            self.verify_direct_target()?;
+            self.reserve_wait(plan.wait)?;
+        }
+        // Every setting report still needs at least one input and one
+        // query for confirmation. Never write when readback is impossible.
+        self.check_query_budget()?;
+        if self.sends >= SETTING_LIMIT || self.queries + self.sends >= OUTPUT_LIMIT {
+            return Err(CapabilityError::UnsafeWrite);
+        }
+        let deadline = self.before_output()?;
+        self.sends += 1;
+        let mut submitted = false;
+        let result = self.backend.send(report, deadline, &mut submitted);
+        self.output_may_have_submitted |= submitted;
+        self.setting_may_have_submitted |= submitted;
+        result?;
+        self.next_output = Some(self.backend.now() + Duration::from_millis(report.after_ms.into()));
+        self.verify_current()
+    }
+
+    fn check_query_budget(&self) -> Result<(), CapabilityError> {
+        if self.queries >= QUERY_LIMIT
+            || self.queries + self.sends >= OUTPUT_LIMIT
+            || self.input_remaining == 0
+        {
+            Err(CapabilityError::ResponseTooLarge)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn zero_padded(bytes: &[u8]) -> &[u8] {
+    let length = bytes
+        .iter()
+        .rposition(|byte| *byte != 0)
+        .map_or(1, |i| i + 1);
+    &bytes[..length]
+}
+
+impl<B: ScopedBackend> HidTransport for ScopedDirectHidTransport<B> {
+    fn binding(&self) -> [u64; 8] {
+        self.binding
+    }
+
+    fn query(
+        &mut self,
+        _request: &[u8],
+        _accepts: &dyn Fn(&[u8]) -> bool,
+    ) -> Result<Vec<u8>, HidQueryError> {
+        Err(HidQueryError::InvalidReport)
+    }
+
+    fn send(&mut self, _request: &[u8]) -> Result<(), HidQueryError> {
+        Err(HidQueryError::InvalidReport)
+    }
+
+    fn is_direct(&self) -> bool {
+        true
+    }
+
+    fn begin_hid_phase(
+        &mut self,
+        capability: CapabilityId,
+        phase: HidPhase,
+    ) -> Result<(), CapabilityError> {
+        self.verify_current()?;
+        if self.phase.is_some() || self.timed_out.is_some() {
+            return Err(CapabilityError::UnsafeWrite);
+        }
+        self.phase = Some((capability, phase));
+        self.matched_in_phase = false;
+        Ok(())
+    }
+
+    fn complete_hid_phase(&mut self) -> Result<(), CapabilityError> {
+        self.verify_current()?;
+        if self.timed_out.is_some() {
+            self.halt_hid(CapabilityError::TimedOut);
+            return Err(CapabilityError::TimedOut);
+        }
+        if self.phase.map(|(_, phase)| phase) != Some(HidPhase::Write) && !self.matched_in_phase {
+            self.halt_hid(CapabilityError::InvalidResponse);
+            return Err(CapabilityError::InvalidResponse);
+        }
+        self.phase = None;
+        Ok(())
+    }
+
+    fn halt_hid(&mut self, error: CapabilityError) {
+        self.stopped.get_or_insert(error);
+    }
+
+    fn hid_failure(&self) -> Option<CapabilityError> {
+        self.stopped
+    }
+
+    fn query_scoped(
+        &mut self,
+        request: &[u8],
+        matches: &dyn Fn(&[u8]) -> MatchOutcome,
+        try_query: bool,
+    ) -> Result<Option<LuauHidReply>, CapabilityError> {
+        let result = self.query_once(request, matches, try_query);
+        if let Err(error) = result {
+            self.halt_hid(error);
+        }
+        result
+    }
+
+    fn check_query(
+        &self,
+        _capability: CapabilityId,
+        _request: &[u8],
+    ) -> Result<(), CapabilityError> {
+        self.verify_current()
+    }
+
+    fn check_read_value(
+        &self,
+        _capability: CapabilityId,
+        _value: &Value,
+        _context: Option<u64>,
+    ) -> Result<(), CapabilityError> {
+        self.verify_current()
+    }
+
+    fn check_write_support(&mut self) -> Result<(), CapabilityError> {
+        self.verify_current()
+    }
+
+    fn check_write(
+        &self,
+        _setting: &Setting,
+        _context: Option<u64>,
+        _frames: &[Vec<u8>],
+    ) -> Result<(), CapabilityError> {
+        self.verify_current()
+    }
+
+    fn freeze_write_plan(&mut self, reports: &[PlannedReport]) -> Result<(), CapabilityError> {
+        self.verify_current()?;
+        self.check_query_budget()?;
+        if self.plan.is_some()
+            || reports.is_empty()
+            || reports.len() > SETTING_LIMIT
+            || self.queries + reports.len() > OUTPUT_LIMIT
+        {
+            return Err(CapabilityError::UnsafeWrite);
+        }
+        let mut wait = Duration::ZERO;
+        for report in reports {
+            self.verify_output(&report.bytes)?;
+            if report.after_ms > 50 {
+                return Err(CapabilityError::UnsafeWrite);
+            }
+            wait += Duration::from_millis(report.after_ms.into());
+        }
+        if wait > Duration::from_millis(500) {
+            return Err(CapabilityError::UnsafeWrite);
+        }
+        self.reserve_wait(wait)?;
+        self.plan = Some(WritePlan {
+            reports: reports.to_vec(),
+            wait,
+        });
+        Ok(())
+    }
+
+    fn send_planned(&mut self, report: &PlannedReport) -> Result<(), CapabilityError> {
+        let result = self.send_once(report);
+        if let Err(error) = result {
+            self.halt_hid(error);
+        }
+        result
+    }
+
+    fn output_may_have_submitted(&self) -> bool {
+        self.output_may_have_submitted
+    }
+
+    fn setting_may_have_submitted(&self) -> bool {
+        self.setting_may_have_submitted
+    }
+
+    fn verify_direct_target(&self) -> Result<(), CapabilityError> {
+        self.verify_current()?;
+        self.backend.verify_unique()?;
+        self.verify_current()
+    }
+}
+
+pub fn direct_hid_error(error: DirectHidError) -> CapabilityError {
+    match error {
+        DirectHidError::Transport(error) => hid_error(error),
+        DirectHidError::CleanupPending => CapabilityError::CleanupPending,
+        DirectHidError::InputBudgetExceeded => CapabilityError::ResponseTooLarge,
+    }
+}
+
+impl ScopedBackend for DirectHidSession {
+    fn binding(&self) -> [u64; 8] {
+        self.binding()
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn wait_until(&mut self, until: Instant) {
+        std::thread::sleep(until.saturating_duration_since(Instant::now()));
+    }
+
+    fn verify_current(&self) -> Result<(), CapabilityError> {
+        self.verify_current().map_err(direct_hid_error)
+    }
+
+    fn verify_unique(&self) -> Result<(), CapabilityError> {
+        self.verify_unique().map_err(direct_hid_error)
+    }
+
+    fn query(
+        &mut self,
+        request: &[u8],
+        deadline: Instant,
+        remaining: &mut usize,
+        submitted: &mut bool,
+        matches: &dyn Fn(&[u8]) -> MatchOutcome,
+    ) -> Result<Option<LuauHidReply>, CapabilityError> {
+        let result = self
+            .query(request, deadline, remaining, submitted, &mut |frame| {
+                matches(frame).stops_wait()
+            })
+            .map_err(direct_hid_error)?;
+        Ok(match result {
+            DirectHidQuery::Matched(bytes) => Some(LuauHidReply {
+                bytes,
+                trace_exchange: None,
+            }),
+            DirectHidQuery::CleanInputTimeout => None,
+        })
+    }
+
+    fn send(
+        &mut self,
+        report: &PlannedReport,
+        deadline: Instant,
+        submitted: &mut bool,
+    ) -> Result<(), CapabilityError> {
+        self.send(&report.bytes, deadline, submitted)
+            .map_err(direct_hid_error)
+    }
+}
+
+impl ScopedBackend for MockHidTransport {
+    fn binding(&self) -> [u64; 8] {
+        HidTransport::binding(self)
+    }
+
+    fn now(&self) -> Instant {
+        self.now()
+    }
+
+    fn wait_until(&mut self, until: Instant) {
+        self.advance(until.saturating_duration_since(self.now()));
+    }
+
+    fn verify_current(&self) -> Result<(), CapabilityError> {
+        self.verify_current()
+    }
+
+    fn verify_unique(&self) -> Result<(), CapabilityError> {
+        self.verify_unique()
+    }
+
+    fn query(
+        &mut self,
+        request: &[u8],
+        deadline: Instant,
+        remaining: &mut usize,
+        submitted: &mut bool,
+        matches: &dyn Fn(&[u8]) -> MatchOutcome,
+    ) -> Result<Option<LuauHidReply>, CapabilityError> {
+        self.verify_first_output()?;
+        self.pace(Duration::ZERO).map_err(hid_error)?;
+        let (step, exchange) = self
+            .exchange(ExchangeKind::Query, request)
+            .map_err(hid_error)?;
+        match step {
+            MockExchange::Query { replies, .. } => {
+                self.record_output(submitted, true);
+                let candidate_count = replies.len().min(CANDIDATE_LIMIT);
+                for (index, reply) in replies.into_iter().enumerate() {
+                    if index == CANDIDATE_LIMIT || *remaining == 0 {
+                        return Err(CapabilityError::ResponseTooLarge);
+                    }
+                    *remaining -= 1;
+                    if self
+                        .candidate(exchange, index, &reply, matches)
+                        .stops_wait()
+                    {
+                        return Ok(Some(LuauHidReply {
+                            bytes: reply,
+                            trace_exchange: exchange,
+                        }));
+                    }
+                }
+                if candidate_count == CANDIDATE_LIMIT || *remaining == 0 {
+                    return Err(CapabilityError::ResponseTooLarge);
+                }
+                self.timeout(exchange);
+                Err(CapabilityError::TimedOut)
+            }
+            MockExchange::CleanInputTimeout { .. } => {
+                self.record_output(submitted, true);
+                self.wait_until(deadline);
+                self.timeout(exchange);
+                Ok(None)
+            }
+            MockExchange::FailedQuery {
+                error,
+                submitted: attempted,
+                ..
+            } => {
+                self.record_output(submitted, attempted);
+                Err(error)
+            }
+            MockExchange::Send { .. } | MockExchange::TimedSend { .. } => unreachable!(),
+        }
+    }
+
+    fn send(
+        &mut self,
+        report: &PlannedReport,
+        _deadline: Instant,
+        submitted: &mut bool,
+    ) -> Result<(), CapabilityError> {
+        self.verify_first_output()?;
+        let (step, _) = self
+            .exchange(ExchangeKind::Send, &report.bytes)
+            .map_err(hid_error)?;
+        let after = match step {
+            MockExchange::TimedSend { after_ms, .. } => after_ms,
+            MockExchange::Send { .. } => 0,
+            _ => unreachable!(),
+        };
+        if report.after_ms != after {
+            return self.unexpected().map_err(hid_error);
+        }
+        self.pace(Duration::from_millis(after.into()))
+            .map_err(hid_error)?;
+        self.record_output(submitted, true);
+        Ok(())
+    }
+}

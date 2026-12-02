@@ -14,7 +14,39 @@ pub(super) enum Entry<'a> {
     External(&'a Package),
 }
 
-pub(super) fn external_hid_policy(package: &Package) -> Option<ExternalHidPolicy> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustPath {
+    Verified,
+    DirectHid,
+}
+
+#[derive(Clone, Copy)]
+enum PolicyMatch {
+    None,
+    Unique(ExternalHidPolicy),
+    Ambiguous,
+}
+
+impl PolicyMatch {
+    fn route(self, id: CapabilityId) -> Result<(TrustPath, bool), CapabilityError> {
+        match self {
+            Self::None => Ok((TrustPath::DirectHid, true)),
+            Self::Ambiguous => Err(CapabilityError::TargetAmbiguous),
+            Self::Unique(policy) => {
+                let reads = (policy.read_request)(id).is_some();
+                let writes = (policy.supports_write)(id);
+                match (reads, writes) {
+                    (true, _) => Ok((TrustPath::Verified, writes)),
+                    (false, true) => Err(CapabilityError::UnsupportedOperation),
+                    (false, false) => Ok((TrustPath::DirectHid, true)),
+                }
+            }
+        }
+    }
+}
+
+fn policy_match(package: &Package) -> PolicyMatch {
     let m = package.manifest();
     let collection = HidCollection::from(m.hid);
     let mut policies = CATALOG.iter().filter_map(|(_, plugin)| {
@@ -23,8 +55,25 @@ pub(super) fn external_hid_policy(package: &Package) -> Option<ExternalHidPolicy
             .external_hid
             .filter(|policy| (policy.matches_collection)(m.matches.usb(), collection))
     });
-    let policy = policies.next()?;
-    policies.next().is_none().then_some(policy)
+    match (policies.next(), policies.next()) {
+        (None, _) => PolicyMatch::None,
+        (Some(policy), None) => PolicyMatch::Unique(policy),
+        (Some(_), Some(_)) => PolicyMatch::Ambiguous,
+    }
+}
+
+pub(super) fn external_hid_policy(package: &Package) -> Option<ExternalHidPolicy> {
+    match policy_match(package) {
+        PolicyMatch::Unique(policy) => Some(policy),
+        PolicyMatch::None | PolicyMatch::Ambiguous => None,
+    }
+}
+
+pub(super) fn external_route(
+    package: &Package,
+    id: CapabilityId,
+) -> Result<(TrustPath, bool), CapabilityError> {
+    policy_match(package).route(id)
 }
 
 #[derive(Default)]
@@ -134,9 +183,9 @@ impl<'a> Entry<'a> {
     }
 
     pub(super) fn setting_ids(self) -> impl Iterator<Item = CapabilityId> + 'a {
-        let (scopes, policy) = match self {
-            Self::Bundled((_, p)) => (p.controls.map_or(&[][..], |c| c.scopes), None),
-            Self::External(p) => (&[][..], external_hid_policy(p)),
+        let (scopes, external) = match self {
+            Self::Bundled((_, p)) => (p.controls.map_or(&[][..], |c| c.scopes), false),
+            Self::External(_) => (&[][..], true),
         };
         scopes
             .iter()
@@ -146,8 +195,10 @@ impl<'a> Entry<'a> {
                     .descriptors()
                     .map(|d| d.id)
                     .filter(move |&id| {
-                        id.is_device_setting()
-                            && policy.is_some_and(|p| (p.read_request)(id).is_some())
+                        external
+                            && id.is_device_setting()
+                            && matches!(self, Self::External(p)
+                                if matches!(external_route(p, id), Ok((TrustPath::Verified, _))))
                     }),
             )
     }
@@ -187,5 +238,49 @@ impl<'a> Entry<'a> {
             return Err(CapabilityError::PermissionDenied);
         }
         Ok(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trust_path_is_decided_per_setting_without_fallback() {
+        let known = CapabilityId::AudioDeviceVolume;
+        let uncovered = CapabilityId::AudioPeq;
+        let archive = loader::parse(
+            loader::PackageFormat::SingleFile,
+            include_bytes!("../../../plugins/examples/pureaural-demo.rgp.luau"),
+        )
+        .unwrap();
+        let policy = external_hid_policy(&archive).unwrap();
+        assert_eq!(
+            PolicyMatch::Unique(policy).route(known).unwrap(),
+            (TrustPath::Verified, true)
+        );
+        assert_eq!(
+            PolicyMatch::Unique(policy).route(uncovered).unwrap(),
+            (TrustPath::DirectHid, true)
+        );
+        for (reads, writes, expected) in [
+            (true, false, Ok((TrustPath::Verified, false))),
+            (false, true, Err(CapabilityError::UnsupportedOperation)),
+        ] {
+            let half = ExternalHidPolicy {
+                read_request: if reads { |_| Some(vec![1]) } else { |_| None },
+                supports_write: if writes { |_| true } else { |_| false },
+                ..policy
+            };
+            assert_eq!(PolicyMatch::Unique(half).route(known), expected);
+        }
+        assert_eq!(
+            PolicyMatch::None.route(known).unwrap(),
+            (TrustPath::DirectHid, true)
+        );
+        assert_eq!(
+            PolicyMatch::Ambiguous.route(known),
+            Err(CapabilityError::TargetAmbiguous)
+        );
     }
 }

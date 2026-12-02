@@ -32,7 +32,11 @@ impl Backend for Fake {
         })
     }
 
-    fn inspect(&self, key: BuiltinPlugin) -> Result<String, CapabilityError> {
+    fn inspect(
+        &self,
+        _: host::DeviceWorkerKey<'_>,
+        key: BuiltinPlugin,
+    ) -> Result<String, CapabilityError> {
         self.inspections.set(self.inspections.get() + 1);
         if key.get() == 2 {
             return Ok(self.pureaural_reply.borrow().clone());
@@ -50,7 +54,11 @@ impl Backend for Fake {
         )
     }
 
-    fn inspect_external(&self, _: host::ExternalTarget<'_>) -> Result<String, CapabilityError> {
+    fn inspect_external(
+        &self,
+        _: host::DeviceWorkerKey<'_>,
+        _: host::ExternalTarget<'_>,
+    ) -> Result<String, CapabilityError> {
         self.inspections.set(self.inspections.get() + 1);
         Err(CapabilityError::TargetInvalid)
     }

@@ -17,6 +17,12 @@ pub(super) struct Revision {
     pub(super) package: u64,
     pub(super) settings: u64,
     pub(super) session: u64,
+    #[serde(default, skip_serializing_if = "is_initial")]
+    pub(super) direct_sequence: u64,
+}
+
+fn is_initial(sequence: &u64) -> bool {
+    *sequence == 0
 }
 
 impl Revision {
@@ -125,6 +131,18 @@ pub(super) fn invalidate_session(root: &Path, id: &str) -> Result<(), PlatformEr
     restore_revision(root, id, revision(root, id)?.advanced(false, false)?)
 }
 
+/// Reserve a number before publishing the atomic DirectHid record. If
+/// publication fails the old grant remains active and the number is skipped.
+pub(super) fn reserve_direct_grant(root: &Path, id: &str) -> Result<u64, PlatformError> {
+    let mut record = revision(root, id)?;
+    record.direct_sequence = record
+        .direct_sequence
+        .checked_add(1)
+        .ok_or(PlatformError::InvalidGrant)?;
+    restore_revision(root, id, record)?;
+    Ok(record.direct_sequence)
+}
+
 pub(super) fn installed(root: &Path, package: &Package) -> bool {
     is_permitted(root, package, INSPECT)
 }
@@ -158,8 +176,10 @@ pub(super) fn set_permission(
 
 pub(super) fn revoke(root: &Path, id: &str) -> Result<(), PlatformError> {
     restore_revision(root, id, revision(root, id)?.advanced(true, true)?)?;
-    remove_grant(grant_path(root, id, INSPECT)?)?;
-    remove_control_grants(root, id)
+    let inspect = remove_grant(grant_path(root, id, INSPECT)?);
+    let control = remove_control_grants(root, id);
+    let direct = direct_grants::remove_after_package_revoked(root, id);
+    inspect.and(control).and(direct)
 }
 
 pub(super) fn revoke_legacy_control(root: &Path, id: &str) -> Result<(), PlatformError> {
@@ -188,14 +208,15 @@ pub(super) fn combined_path(root: &Path, id: &str) -> Result<PathBuf, PlatformEr
 }
 
 pub(super) fn has_grant_record(root: &Path, id: &str) -> bool {
-    SCOPES.iter().copied().chain([CONTROL]).any(|scope| {
-        grant_path(root, id, scope).is_ok_and(|path| fs::symlink_metadata(path).is_ok())
-    })
+    direct_grants::exists(root, id)
+        || SCOPES.iter().copied().chain([CONTROL]).any(|scope| {
+            grant_path(root, id, scope).is_ok_and(|path| fs::symlink_metadata(path).is_ok())
+        })
 }
 
 pub(super) fn install(root: &Path, package: &Package) -> Result<(), PlatformError> {
     if !installed(root, package) {
-        revoke(root, &package.manifest().plugin_id)?;
+        revoke_control(root, &package.manifest().plugin_id)?;
         enable_inspection(root, package)?;
     }
     Ok(())

@@ -407,6 +407,24 @@ mod tests {
     }
 
     #[test]
+    fn every_half_db_tick_is_readable_but_only_recoverable_mic_steps_can_be_written() {
+        for ticks in -24_i8..=24 {
+            let [lo, hi] = (i16::from(ticks) * 128).to_le_bytes();
+            let gain = read_mic_gain(&reply(0x02, &[lo, hi])).unwrap();
+            assert_eq!(gain, ticks);
+            let output = encode_write(&Setting::MicGainHalfDb(gain), None);
+            if ticks % 3 == 0 {
+                assert_eq!(
+                    output.unwrap(),
+                    [vec![0x4b, 1, 2, 2, lo, hi], vec![0x4b, 1, 4]]
+                );
+            } else {
+                assert_eq!(output, Err(CapabilityError::ConstraintViolation));
+            }
+        }
+    }
+
+    #[test]
     fn scalar_readback_accepts_zero_and_rejects_wrong_or_fractional_values() {
         assert_eq!(read_byte(&reply(0x85, &[0, 0]), 0x85), Some(0));
         assert_eq!(read_byte(&reply(0x85, &[0]), 0x85), None);

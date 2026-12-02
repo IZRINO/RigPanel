@@ -35,6 +35,22 @@ cargo run --locked -p rigpanel-cli -- plugin watch plugins/examples/pureaural-de
 
 监听集成测试使用隔离临时文件，覆盖初次运行、两类文件的变更、原子保存、防抖、失败后恢复、报文诊断和停止。`offline_worker` 通过修改磁盘文件验证两步使用同一份快照，Worker 监督测试用所启动的 PID 核对取消回收。
 
+## 3A 社区直通
+
+```powershell
+cargo test --locked -p rigpanel-cli --test direct_hid
+cargo test --locked -p rigpanel-platform --lib
+cargo test --locked -p rigpanel-platform --test offline_worker
+cargo test --locked -p rigpanel-plugin-luau
+cargo test --locked -p rigpanel-devices
+cargo test --locked -p rigpanel-plugin-host
+cargo run --locked -p rigpanel-cli -- plugin test plugins/examples/pureaural-peq-direct.rgp --fixture plugins/examples/pureaural-peq-direct.fixture.json --trace
+```
+
+平台与 CLI 测试核对信任分路、权限依赖、版本和指纹、撤权重授的旧绑定失效，以及无内置策略的合成设备准入。设备、Luau 与监督测试核对唯一性、输入和输出额度、物理变化、超时后的回收门禁。假时钟验证 PEQ 的 13 个 `20 ms` 间隔、Flash 后就绪查询早于 DAC 写入，以及补询和读回不一致时停发。功放和麦克风各有写后补询与失败停发用例。实机路由的诊断测试注入标记，验证脚本、报告和设备标识留在白名单输出之外。
+
+试点的版本化包与 JSON v2 夹具可用 `python plugins/examples/pureaural-peq-direct/build-fixture.py` 从仓库内的合成预设和 Luau 源码重新生成。桌面烟测验证两处风险确认入口、取消与实际勾选、进入设置页自动读取、结果不明后手动重读、独立撤权和剪贴板摘要。实物的断电保留、人工恢复、双机、休眠、独立播放和独立采集均另行验收。[批次 3A 矩阵](milestone3-direct-hid-and-custom-settings.md#批次-3a) · [三种桌面烟测](#windows-桌面合成烟测)
+
 ## HID 集合只读复验
 
 ```powershell

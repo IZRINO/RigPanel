@@ -570,7 +570,7 @@ impl SettingsPanel {
     }
 
     fn can_start_local_eq(&self) -> bool {
-        self.content_sha256.is_none()
+        self.row.content_sha256.is_none()
             && self.equalizer.follows_device()
             && !self.finishing_settings()
             && !self.can_apply(CapabilityId::AudioPeq)
@@ -603,7 +603,7 @@ impl SettingsPanel {
     }
 
     fn device_curve(&self) -> Option<&EqCurve> {
-        if !self.permissions.read || self.needs_read {
+        if !self.permissions_for(CapabilityId::AudioPeq).read || self.needs_read {
             return None;
         }
         match self.reading(CapabilityId::AudioPeq) {
@@ -641,7 +641,7 @@ impl SettingsPanel {
             return None;
         }
         let curve = draft.curve(cx).ok()?;
-        editor.device_change(&self.plugin_id, curve, self.device_curve())
+        editor.device_change(&self.row.plugin_id, curve, self.device_curve())
     }
 
     fn apply_eq_preset(
@@ -669,7 +669,11 @@ impl SettingsPanel {
         else {
             return;
         };
-        let desired = device_change(&self.plugin_id, preset.curve.clone(), self.device_curve());
+        let desired = device_change(
+            &self.row.plugin_id,
+            preset.curve.clone(),
+            self.device_curve(),
+        );
         let selected = desired
             .or_else(|| (self.device_curve() == Some(&preset.curve)).then(|| preset.curve.clone()));
         if let Some(curve) = selected {
@@ -733,7 +737,7 @@ impl SettingsPanel {
     }
 
     fn can_open_preset_form(&self) -> bool {
-        self.content_sha256.is_none()
+        self.row.content_sha256.is_none()
             && !self.preset_busy()
             && !self.finishing_settings()
             && self.equalizer.form.is_none()
@@ -807,7 +811,7 @@ impl SettingsPanel {
         let package_preview = editor.target == EditTarget::PluginPreview;
         let curve = draft.curve(cx);
         let bands = std::array::from_fn(|index| draft.band(index, cx).ok());
-        let unstable = unstable_bands(&self.plugin_id, bands);
+        let unstable = unstable_bands(&self.row.plugin_id, bands);
         let warning = encoding_warning(&unstable);
         let unconfirmed = editor.follows_device()
             && curve
@@ -977,7 +981,7 @@ impl SettingsPanel {
                                 .when(self.can_start_local_eq(), |d| {
                                     d.child(self.new_local_curve_button(cx))
                                 })
-                                .when(self.content_sha256.is_none(), |d| {
+                                .when(self.row.content_sha256.is_none(), |d| {
                                     d.child(
                                         eq_button("eq-save-as")
                                             .label("另存为")
@@ -1058,6 +1062,9 @@ impl SettingsPanel {
                             .text_size(SECTION_TITLE)
                             .font_weight(FontWeight::SEMIBOLD),
                     )
+                    .when_some(self.trust_label(CapabilityId::AudioPeq), |d, trust| {
+                        d.child(Label::new(trust).text_size(CAPTION).text_color(muted))
+                    })
                     .when(quick, |d| {
                         d.child(
                             eq_button("open-advanced-eq")
@@ -1080,7 +1087,7 @@ impl SettingsPanel {
                     ]
                     .into_iter()
                     .filter(|(_, _, tab)| {
-                        (*tab == PresetGroup::Plugin) == self.package_presets_declared
+                        (*tab == PresetGroup::Plugin) == self.row.package_presets_declared
                     })
                     .map(|(id, name, tab)| {
                         eq_button(id)
@@ -1106,7 +1113,15 @@ impl SettingsPanel {
             .when_some(self.device_curve(), |d, _| {
                 d.child(
                     Label::new(current.map_or_else(
-                        || "设备当前：未匹配预设".into(),
+                        || {
+                            if self.path_for(CapabilityId::AudioPeq)
+                                == rigpanel_platform::TrustPath::DirectHid
+                            {
+                                "设备曲线已读取".into()
+                            } else {
+                                "设备当前：未匹配预设".into()
+                            }
+                        },
                         |preset| format!("设备当前预设：{}", preset.name),
                     ))
                     .text_size(CAPTION)
@@ -1182,7 +1197,7 @@ impl SettingsPanel {
         let group = preset.group;
         let preview_only = group == PresetGroup::Plugin;
         let unsafe_curve =
-            unstable_bands(&self.plugin_id, preset.curve.bands.map(Some)).contains(&true);
+            unstable_bands(&self.row.plugin_id, preset.curve.bands.map(Some)).contains(&true);
         let badge = if active {
             Some("设备当前")
         } else if unconfirmed && preview_only {
@@ -1398,22 +1413,30 @@ impl SettingsPanel {
             )
     }
 
+    pub(super) fn peq_write_available(&self) -> bool {
+        self.row.onboard_available
+            || self.row.direct_settings.iter().any(|setting| {
+                setting.capability == CapabilityId::AudioPeq
+                    && setting.write == Some(rigpanel_platform::GrantClass::Onboard)
+            })
+    }
+
     fn eq_status(&self) -> Option<&'static str> {
-        if self.package_presets_declared && !self.onboard_available {
+        if self.row.package_presets_declared && !self.peq_write_available() {
             return None;
         }
         match (
             self.connected,
-            self.permissions.onboard,
+            self.permissions_for(CapabilityId::AudioPeq).onboard,
             self.device_curve(),
             self.writable(CapabilityId::AudioPeq),
         ) {
             (false, _, _, _) => Some("设备未连接"),
-            (_, false, _, _) => Some("未授权控制"),
             (_, _, None, _) if self.controls.is_none() || self.needs_read => {
                 Some("尚未读取设备设置")
             }
             (_, _, None, _) => Some("设备曲线不可用"),
+            (_, false, _, _) => Some("当前项仅支持查看"),
             (_, _, _, false) => Some("当前固件只读"),
             _ => None,
         }

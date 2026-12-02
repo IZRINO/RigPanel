@@ -1,4 +1,5 @@
 use super::*;
+use crate::ControlPermissions;
 
 const DEMO: &[u8] = include_bytes!("../../../../plugins/examples/pureaural-demo.rgp.luau");
 const DEMO_FIXTURE: &str = concat!(
@@ -395,5 +396,114 @@ fn template_prefills_requested_fields_and_supplies_types() {
     assert_eq!(
         fs::read(first.with_file_name("rigpanel.d.luau")).unwrap(),
         include_bytes!("../../../../docs/rigpanel.d.luau")
+    );
+}
+#[test]
+fn direct_grants_are_independent_atomic_and_advance_even_for_same_fingerprint() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path().join("grants");
+    let manager = Manager::new(root.clone());
+    let source = std::str::from_utf8(DEMO)
+        .unwrap()
+        .replace("0x3302", "0x7777");
+    let id = "example.pureaural-demo";
+    let path = manager.plugins.join("direct.rgp.luau");
+    fs::create_dir_all(&manager.plugins).unwrap();
+    fs::write(&path, &source).unwrap();
+    let entry = manager.list().unwrap().external.pop().unwrap();
+    let sha = entry.info.content_sha256.as_str();
+    let preview = manager.preview_direct_grant(id, sha).unwrap();
+    assert!(preview.available.inspect && preview.available.settings.read);
+    assert!(!preview.selected.settings.read && !preview.selected.inspect);
+    let verified = manager.scan().unwrap();
+    let package = &verified.packages[0];
+    external::enable_inspection(&root, package).unwrap();
+    let partial = PluginPermissions {
+        inspect: true,
+        settings: ControlPermissions {
+            adjust: true,
+            ..ControlPermissions::default()
+        },
+    };
+    assert!(manager.set_direct_permissions(&preview, partial).is_err());
+    let first = manager.preview_direct_grant(id, sha).unwrap();
+    assert_eq!(first.selected, PluginPermissions::default());
+    manager
+        .set_direct_permissions(&first, first.available)
+        .unwrap();
+    let allowed = manager.preview_direct_grant(id, sha).unwrap();
+    assert_eq!(allowed.selected, allowed.available);
+    assert!(external::installed(&root, package));
+    manager
+        .set_direct_permissions(
+            &allowed,
+            PluginPermissions {
+                inspect: true,
+                ..PluginPermissions::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        manager
+            .set_direct_permissions(&allowed, allowed.available)
+            .is_err()
+    );
+    let revoked = manager.preview_direct_grant(id, sha).unwrap();
+    assert!(revoked.selected.inspect && !revoked.selected.settings.adjust);
+    external::revoke_control(&root, id).unwrap();
+    assert!(
+        manager
+            .preview_direct_grant(id, sha)
+            .unwrap()
+            .selected
+            .inspect
+    );
+    external::revoke(&root, id).unwrap();
+    assert_eq!(
+        manager.preview_direct_grant(id, sha).unwrap().selected,
+        PluginPermissions::default()
+    );
+    assert!(
+        manager
+            .set_direct_permissions(&revoked, revoked.available)
+            .is_err()
+    );
+}
+
+#[test]
+fn missing_direct_record_cannot_reuse_a_live_binding_generation() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path().join("grants");
+    let manager = Manager::new(root.clone());
+    let source = std::str::from_utf8(DEMO)
+        .unwrap()
+        .replace("0x3302", "0x7777");
+    let import = pick(&manager, source.as_bytes(), "synthetic.rgp.luau");
+    manager.commit_import(&import).unwrap();
+    let preview = manager
+        .preview_direct_grant(ID, &import.info.content_sha256)
+        .unwrap();
+    manager
+        .set_direct_permissions(&preview, preview.available)
+        .unwrap();
+    let first = manager
+        .preview_direct_grant(ID, &import.info.content_sha256)
+        .unwrap();
+    fs::remove_file(root.join(format!("{ID}.external.direct-hid.json"))).unwrap();
+    let missing = manager
+        .preview_direct_grant(ID, &import.info.content_sha256)
+        .unwrap();
+    assert_eq!(missing.selected, PluginPermissions::default());
+    manager
+        .set_direct_permissions(&missing, missing.available)
+        .unwrap();
+    let regranted = manager
+        .preview_direct_grant(ID, &import.info.content_sha256)
+        .unwrap();
+    assert_ne!(first.generation, regranted.generation);
+    assert!(
+        manager
+            .set_direct_permissions(&first, first.available)
+            .is_err()
     );
 }

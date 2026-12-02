@@ -201,7 +201,7 @@ impl SettingsPanel {
             .filter(|descriptor| descriptor.id != CapabilityId::AudioPeq)
             .peekable();
         if descriptors.peek().is_none() {
-            let status = if !self.permissions.read {
+            let status = if !self.can_read() {
                 "尚未读取设备设置"
             } else if self.device_busy() {
                 "等待读取设备设置…"
@@ -280,9 +280,23 @@ impl SettingsPanel {
                     .justify_between()
                     .gap_2()
                     .child(
-                        Label::new(name)
-                            .text_size(BODY)
-                            .font_weight(FontWeight::MEDIUM),
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Label::new(name)
+                                    .text_size(BODY)
+                                    .font_weight(FontWeight::MEDIUM),
+                            )
+                            .when_some(self.trust_label(id), |area, trust| {
+                                area.child(
+                                    Label::new(trust)
+                                        .text_size(CAPTION)
+                                        .text_color(palette.muted),
+                                )
+                            }),
                     )
                     .child(readout),
             );
@@ -327,7 +341,7 @@ impl SettingsPanel {
             }
         }
         row.when(
-            !self.writable(id) && current.is_some_and(Result::is_ok),
+            !can_edit && !self.device_busy() && current.is_some_and(Result::is_ok),
             |row| {
                 row.child(
                     Label::new("当前项仅支持查看")

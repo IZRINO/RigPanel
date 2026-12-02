@@ -250,6 +250,172 @@ return {{
         assert!(tested.cases.iter().all(|case| case.outcome.is_ok()));
     }
 
+    fn direct_fixture_uses_standard_targets_timing_and_clean_timeout() {
+        let (manifest, _) = std::str::from_utf8(DEMO).unwrap().split_once("]]").unwrap();
+        let manifest = manifest.replacen(
+            "]\n",
+            r#"
+    { id = "audio.amplifier.mode", type = "choice", values = ["class_h", "class_ab"], access = "adjust", readback = "exact" },
+    { id = "audio.mic.gain", type = "integer", unit = "decibel", min = -12, max = 12, step = 3, access = "adjust", readback = "exact" },
+]
+"#,
+            1,
+        );
+        let fixture_source = format!(
+            r#"{manifest}]]
+local function frame(...) return buffer.fromstring(string.char(75, ...)) end
+local function read_report(hid, report, matches)
+    local result = hid.try_query(report, matches)
+    if result == nil then
+        result = hid.query(report, matches)
+        if buffer.tostring(result) ~= buffer.tostring(hid.query(report, matches)) then
+            rigpanel.err("invalid_response")
+        end
+    end
+    return result
+end
+local function matches(_) return true end
+local function read_byte(hid, report)
+    return buffer.readu8(read_report(hid, report, matches), 1)
+end
+local function read_scalar(hid, opcode, size)
+    return read_report(hid, frame(128, opcode), function(result)
+        return buffer.readu8(result, 1) == 128
+            and buffer.readu8(result, 2) == opcode
+            and buffer.readu8(result, 3) == size
+    end)
+end
+return {{
+    read = function(hid, id)
+        if id == "device.firmware_version" then
+            return "0." .. tostring(read_byte(hid, frame(1)))
+        end
+        if id == "audio.device.volume" then
+            return read_byte(hid, frame(2))
+        end
+        if id == "audio.amplifier.mode" then
+            local value = buffer.readu8(read_scalar(hid, 0x1d, 0), 4)
+            return value == 0 and "class_h" or "class_ab"
+        end
+        if id == "audio.mic.gain" then
+            local word = buffer.readi16(read_scalar(hid, 0x02, 2), 4)
+            if word % 256 ~= 0 then rigpanel.err("invalid_response") end
+            return word / 256
+        end
+        return read_byte(hid, frame(3)) == 0 and "low" or "high"
+    end,
+    encode = function(id, value)
+        if id == "audio.amplifier.mode" then
+            return {{frame(1, 0x1d, 1, value == "class_ab" and 1 or 0)}}
+        end
+        if id == "audio.mic.gain" then
+            local word = value * 256
+            local report = frame(1, 0x02, 2, 0, 0)
+            buffer.writei16(report, 4, word)
+            return {{report, frame(1, 0x04)}}
+        end
+        local code = id == "audio.device.volume" and value or (value == "low" and 90 or 91)
+        return {{{{ report = frame(code), after_ms = 20 }}}}
+    end,
+}}
+"#
+        );
+        let response = |code: u8| format!("4b{code:02x}{}", "00".repeat(62));
+        let query =
+            |request, code| json!({"query": {"request": request, "replies": [response(code)]}});
+        let steps = |request, initial, desired, written| {
+            vec![
+                query(request, initial),
+                json!({"send": {"request": written, "after_ms": 20}}),
+                json!({"clean_input_timeout": {"request": request}}),
+                query(request, desired),
+                query(request, desired),
+            ]
+        };
+        let scalar = |request, prefix: &str| {
+            json!({
+                "query": {"request": request, "replies": [format!(
+                    "{prefix}{}", "00".repeat(64 - prefix.len() / 2)
+                )]}
+            })
+        };
+        let amplifier = vec![
+            scalar("4b801d", "4b801d0000"),
+            json!({"send":{"request":"4b011d0101"}}),
+            json!({"clean_input_timeout":{"request":"4b801d"}}),
+            scalar("4b801d", "4b801d0001"),
+            scalar("4b801d", "4b801d0001"),
+        ];
+        let microphone = vec![
+            scalar("4b8002", "4b8002020000"),
+            json!({"send":{"request":"4b01020200fd"}}),
+            json!({"send":{"request":"4b0104"}}),
+            json!({"clean_input_timeout":{"request":"4b8002"}}),
+            scalar("4b8002", "4b80020200fd"),
+            scalar("4b8002", "4b80020200fd"),
+        ];
+        let mut fixture = json!({
+            "version": 2,
+            "cases": [
+                {"target": {"standard": "device.firmware_version"}, "before": {"firmware_version": "0.5"}, "exchanges": [query("4b01", 5)]},
+                {"target": {"standard": "audio.device.volume"}, "before": {"integer": 20}, "write": {"integer": 25}, "reject": [{"integer": -1}], "exchanges": steps("4b02", 20, 25, "4b19")},
+                {"target": {"standard": "audio.output.gain"}, "before": {"choice": "low"}, "write": {"choice": "high"}, "reject": [{"choice": "wrong"}], "exchanges": steps("4b03", 0, 1, "4b5b")},
+                {"target": {"standard": "audio.amplifier.mode"}, "before": {"choice": "class_h"}, "write": {"choice": "class_ab"}, "reject": [{"choice": "wrong"}], "exchanges": amplifier},
+                {"target": {"standard": "audio.mic.gain"}, "before": {"integer": 0}, "write": {"integer": -3}, "reject": [{"integer": -1}], "exchanges": microphone},
+            ],
+        });
+        let run = |fixture: &Value| {
+            reply(&request(
+                [2, 1, 0, 2, 1],
+                fixture_source.as_bytes(),
+                &serde_json::to_vec(fixture).unwrap(),
+            ))
+        };
+        let passed = run(&fixture);
+        let cases = passed["result"]["tested"]["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 5);
+        assert!(
+            cases
+                .iter()
+                .all(|case| case["outcome"] == json!({"Ok":null}))
+        );
+        assert!(
+            passed["diagnostics"]["trace"]["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["kind"]["event"] == "timeout")
+        );
+        let mut inconsistent = fixture.clone();
+        inconsistent["cases"][3]["exchanges"][4] = scalar("4b801d", "4b801d00010001");
+        inconsistent["cases"][4]["exchanges"][5] = scalar("4b8002", "4b80020200fa");
+        let report = run(&inconsistent);
+        for (index, id, expected) in [(3, "audio.amplifier.mode", 1), (4, "audio.mic.gain", 2)] {
+            assert_eq!(
+                report["result"]["tested"]["cases"][index]["outcome"],
+                json!({"Err":{"phase":"readback", "error":"invalid_response"}})
+            );
+            let sends = report["diagnostics"]["trace"]["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|entry| {
+                    entry["capability"] == id
+                        && entry["kind"]["operation"] == "send"
+                        && entry["kind"]["submitted"] == true
+                })
+                .count();
+            assert_eq!(sends, expected);
+        }
+        fixture["cases"][1]["exchanges"][1]["send"]["after_ms"] = json!(19);
+        assert_eq!(
+            run(&fixture)["result"]["tested"]["cases"][1]["outcome"]["Err"]["phase"],
+            "write"
+        );
+        fixture["cases"][1]["target"] = json!({"plugin_setting": "gain"});
+        assert_eq!(run(&fixture)["result"]["failed"], "fixture");
+    }
+
     pub fn main() -> ExitCode {
         if let Some(code) = rigpanel_platform::worker_entry() {
             return code;
@@ -264,6 +430,8 @@ return {{
         println!("passed: RGP0 max-shaped result and bounded diagnostics");
         check_and_test_keep_both_files_frozen();
         println!("passed: RGP0 check and test keep the package and fixture frozen");
+        direct_fixture_uses_standard_targets_timing_and_clean_timeout();
+        println!("passed: RGP0 standard direct targets, fake timing and clean timeout");
         ExitCode::SUCCESS
     }
 }
