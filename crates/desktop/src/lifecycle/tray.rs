@@ -209,7 +209,10 @@ impl Host {
         if !hwnd.is_null() {
             self.state.remove_tray();
             self.state.hwnd.set(null_mut());
-            unsafe { DestroyWindow(hwnd) };
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                DestroyWindow(hwnd);
+            }
         }
     }
 }
