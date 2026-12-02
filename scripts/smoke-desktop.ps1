@@ -1,6 +1,6 @@
 ﻿param(
     [string]$OutputDir = (Join-Path $env:TEMP ('rigpanel-ui-' + [guid]::NewGuid().ToString('N'))),
-    [ValidateSet('system', 'dark')][string]$Theme = 'system'
+    [ValidateSet('system', 'dark', 'light')][string]$Theme = 'system'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -152,7 +152,7 @@ public static class RigPanelWindow {
         Post(w, 0x101, code, new IntPtr(unchecked((int)0xc0000001)));
     }
 
-    public static string Capture(IntPtr w, string file, bool requireDark) {
+    public static string Capture(IntPtr w, string file, string theme) {
         var old = SetThreadDpiAwarenessContext(new IntPtr(-4));
         try {
             Rect r;
@@ -168,10 +168,17 @@ public static class RigPanelWindow {
                     for (int x = 16; x < bitmap.Width - 16; x += 7) colors.Add(bitmap.GetPixel(x, y).ToArgb());
                 if (colors.Count < 8) throw new InvalidOperationException("Screenshot is blank");
                 bitmap.Save(file, ImageFormat.Png);
-                if (requireDark) {
-                    var canvas = bitmap.GetPixel(bitmap.Width / 2, 44);
-                    if (canvas.GetBrightness() > 0.25)
+                if (theme != "system") {
+                    Rect client;
+                    var origin = new Point();
+                    if (!GetClientRect(w, out client) || !ClientToScreen(w, ref origin))
+                        throw new InvalidOperationException("Could not locate the application canvas");
+                    var brightness = bitmap.GetPixel(origin.X - r.Left + client.Right / 2,
+                        origin.Y - r.Top + (int)(GetDpiForWindow(w) * 12 / 96)).GetBrightness();
+                    if (theme == "dark" && brightness > 0.25)
                         throw new InvalidOperationException("Dark smoke displayed a light canvas");
+                    if (theme == "light" && brightness < 0.75)
+                        throw new InvalidOperationException("Light smoke displayed a dark canvas");
                 }
                 return bitmap.Width + "x" + bitmap.Height + ", " + colors.Count + " colors sampled";
             }
@@ -293,8 +300,9 @@ function Key-Ctrl([string]$Keys) {
 
 function Save-Shot([string]$Name, [IntPtr]$Window = $handle) {
     Start-Sleep -Milliseconds 220
+    $canvasTheme = if ($Window -eq $handle) { $Theme } else { 'system' }
     Write-Output ("{0}: {1}" -f $Name, [RigPanelWindow]::Capture(
-        $Window, (Join-Path $OutputDir "$Name.png"), ($Theme -eq 'dark' -and $Window -eq $handle)))
+        $Window, (Join-Path $OutputDir "$Name.png"), $canvasTheme))
 }
 
 function Wait-Condition([scriptblock]$Test, [string]$Failure) {

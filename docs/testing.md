@@ -28,7 +28,7 @@ cargo run --locked -p rigpanel-cli -- plugin test plugins/examples/pureaural-dem
 
 ## Windows 桌面合成烟测
 
-在交互式 Windows 桌面中从仓库根目录运行。默认跟随系统外观，复验暗色时可加 `-Theme dark`。
+在交互式 Windows 桌面中从仓库根目录运行。默认跟随系统外观。可在测试进程中指定 `-Theme dark` 或 `-Theme light`，复验两种配色。
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.ps1

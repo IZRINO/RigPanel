@@ -210,7 +210,11 @@ fn native_desktop_smoke() {
         Some(OsStr::new("1")),
         "launch with the isolated native smoke script"
     );
-    let dark = std::env::var_os("RIGPANEL_SMOKE_THEME").as_deref() == Some(OsStr::new("dark"));
+    let theme = match std::env::var("RIGPANEL_SMOKE_THEME").as_deref() {
+        Ok("dark") => Some(ThemeMode::Dark),
+        Ok("light") => Some(ThemeMode::Light),
+        _ => None,
+    };
     let minimized =
         std::env::var_os("RIGPANEL_SMOKE_MINIMIZED").as_deref() == Some(OsStr::new("1"));
     let Some(primary) =
@@ -228,7 +232,7 @@ fn native_desktop_smoke() {
                 panel.preferences = Some(Preferences::new(store, loaded));
                 panel
             },
-            dark.then_some(ThemeMode::Dark),
+            theme,
             &primary,
             settings,
             minimized,
