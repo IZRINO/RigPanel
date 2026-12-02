@@ -48,6 +48,10 @@ enum Tab {
 
 pub(super) struct BackToDevices;
 
+pub(super) struct ControlReadPermissionChanged {
+    pub(super) read_confirmed: bool,
+}
+
 enum Command {
     Read,
     SetControlPermission {
@@ -313,6 +317,7 @@ pub(super) struct SettingsPanel {
 }
 
 impl EventEmitter<BackToDevices> for SettingsPanel {}
+impl EventEmitter<ControlReadPermissionChanged> for SettingsPanel {}
 
 impl SettingsPanel {
     pub(super) fn new(
@@ -485,6 +490,9 @@ impl SettingsPanel {
                         adjust: self.adjust_available,
                         onboard: self.onboard_available,
                     };
+                    cx.emit(ControlReadPermissionChanged {
+                        read_confirmed: true,
+                    });
                     self.begin(Command::Read, window, cx);
                 }
                 Ok(()) => {
@@ -493,6 +501,9 @@ impl SettingsPanel {
                     self.inspected_firmware = None;
                     self.device_status.notice =
                         Some(Notice::info("已撤销设备控制权限", String::new()));
+                    cx.emit(ControlReadPermissionChanged {
+                        read_confirmed: false,
+                    });
                 }
                 Err(err) if allow => self.error("未能授权设备", err),
                 Err(err) => {
@@ -501,6 +512,9 @@ impl SettingsPanel {
                     self.invalidate_readings();
                     self.inspected_firmware = None;
                     self.error("未能确认已撤销控制权限", err);
+                    cx.emit(ControlReadPermissionChanged {
+                        read_confirmed: false,
+                    });
                 }
             },
             Update::Applied { setting, result } => {

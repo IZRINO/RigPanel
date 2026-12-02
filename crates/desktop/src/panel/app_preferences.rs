@@ -236,20 +236,26 @@ impl Panel {
                 battery::Status::NoSupportedDevice => {
                     "当前未连接支持电量读取的无线设备，接入后自动显示。".into()
                 }
-                battery::Status::AwaitingReading => {
-                    "已连接支持电量读取的无线设备，正在等待有效读数。".into()
+                battery::Status::DiscoveryUnavailable => {
+                    "暂时无法检测设备连接，稍后自动重试。".into()
                 }
-                battery::Status::Available(reading) => format!(
-                    "托盘显示 {} · {}% · {}",
-                    reading.device,
-                    reading.percent,
-                    if reading.charging {
-                        "充电中"
-                    } else {
-                        "未充电"
-                    },
-                )
-                .into(),
+                battery::Status::AwaitingReading => {
+                    "支持电量读取的设备已连接，暂未读取到电量。".into()
+                }
+                battery::Status::Available(sample) => {
+                    let reading = &sample.readout;
+                    format!(
+                        "托盘显示 {} · {}% · {}",
+                        reading.device,
+                        reading.percent,
+                        if reading.charging {
+                            "充电中"
+                        } else {
+                            "未充电"
+                        },
+                    )
+                    .into()
+                }
             }
         };
         div()

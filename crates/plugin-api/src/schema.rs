@@ -116,7 +116,7 @@ impl TryFrom<&Value> for FirmwareVersion {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ValueSpec {
     Bool,
     Integer {
