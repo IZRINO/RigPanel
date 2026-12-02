@@ -5,6 +5,7 @@
 1. **已交付。** 应用设置、系统托盘、关于页与第三方开源合规已合入 `main` 并通过 Windows 门禁。真实登录自启、交互卸载和电量实物读取各有独立验收。[Issue #7](https://github.com/IZRINO/RigPanel/issues/7) · [测试指南](testing.md)
 2. **已实现。** 桌面插件管理及包内资源使用 PureAural 示例和合成 `.rgp` 验收。通过测试指南可复现离线校验、替换、图片呈现与预设预览。[测试指南](testing.md#windows-桌面合成烟测)
 3. **3A 已实现，实物待验。** 社区直通与 PureAural `0.5` 外部完整 PEQ 使用合成 HID 验收，免编译接入还需用此前未内置支持的新实物验收。3B 插件专属设置待实施，PureAural 试点项为只读 PEQ 预设编号。[里程碑 3 规格与验收矩阵](milestone3-direct-hid-and-custom-settings.md#验收矩阵) · [ADR 0006](adr/0006-scoped-direct-hid-for-luau-plugins.md) · [ADR 0005](adr/0005-plugin-specific-device-settings.md)
+4. **设计已确认，待实施。** 4A 独立验收静态插件源、分发校验、镜像及安装包离线快照。4B 在 3A、3B 验收与厂商预设再分发条件齐备后，将 PureAural 切换为官方 Luau 包，保留宿主对已覆盖操作的独立核验。 [里程碑 4 规格与验收矩阵](milestone4-plugin-registry-and-decoupling.md#验收矩阵) · [ADR 0008](adr/0008-static-plugin-sources-and-local-consent.md)
 
 ## 插件调试路线图
 
