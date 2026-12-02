@@ -5329,7 +5329,11 @@ dependencies = [
  "raw-window-handle",
  "rigpanel-platform",
  "rigpanel-presentation",
+ "serde",
+ "serde_json",
+ "tempfile",
  "windows-sys 0.61.2",
+ "winreg",
 ]
 
 [[package]]
