@@ -6,6 +6,14 @@
 2. **已实现。** 桌面插件管理及包内资源使用 PureAural 示例和合成 `.rgp` 验收。通过测试指南可复现离线校验、替换、图片呈现与预设预览。[测试指南](testing.md#windows-桌面合成烟测)
 3. **待实施。** 社区直通与插件专属设置。实现限域传输、直通风险确认和通用控件，先在 PureAural `0.5` 上试点外部完整 PEQ 和专属设置，再用此前未内置支持的新实物验收免编译接入。[ADR 0006](adr/0006-scoped-direct-hid-for-luau-plugins.md) · [ADR 0005](adr/0005-plugin-specific-device-settings.md)
 
+## 插件调试路线图
+
+两批开发体验工作均待实施，可独立于里程碑 3 推进和验收。
+
+- 第一批交付 RGP0 分级日志、假 HID Trace、Luau 源码定位和包内资源预检。[CLI 与沙箱诊断](plugin-debugging-design.md#第一批-cli-与沙箱诊断)
+- 第二批交付 CLI 热重跑、桌面上次测试快捷操作、调试输出抽屉和只读 HID 集合枚举。[热重跑与桌面诊断](plugin-debugging-design.md#第二批-热重跑与桌面诊断)
+- 实机交互录为夹具模板归入里程碑 3 之后的独立评审。[后续边界](plugin-debugging-design.md#范围与后续) · [ADR 0007](adr/0007-offline-plugin-diagnostics.md)
+
 ## 插件管理
 
 「我的设备」顶栏提供「插件」入口。管理页沿用 [DESIGN.md](../DESIGN.md)，支持返回和 `Esc`。外部包显示插件名、ID、目标型号、加载结果及操作授权状态。分发版本由包声明，格式版本和授权版本各有独立用途。用户可查看或复制完整 SHA-256。随附插件以只读列表展示。
