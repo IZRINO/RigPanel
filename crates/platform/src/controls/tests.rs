@@ -19,7 +19,7 @@ fn reading(capability: CapabilityId) -> Setting {
         CapabilityId::AudioOutputGain => Setting::OutputGain(OutputGain::Medium),
         CapabilityId::AudioAmplifierMode => Setting::AmplifierMode(AmplifierMode::ClassAb),
         CapabilityId::AudioDigitalFilter => Setting::DigitalFilter(DigitalFilter::NonOversampling),
-        CapabilityId::AudioMicGain => Setting::MicGain(-12),
+        CapabilityId::AudioMicGain => Setting::MicGainHalfDb(-24),
         CapabilityId::AudioChannelBalance => Setting::ChannelBalance(-50),
         CapabilityId::AudioPeq => Setting::Peq(EqCurve {
             bands: [EqBand {
@@ -31,6 +31,22 @@ fn reading(capability: CapabilityId) -> Setting {
         }),
         _ => panic!("unexpected capability"),
     }
+}
+
+#[test]
+fn an_off_step_builtin_microphone_value_can_be_read_but_not_submitted() {
+    let (_, plugin) = lookup(PUREAURAL_ID).unwrap();
+    let entry = Entry::Bundled(plugin);
+    let capability = CapabilityId::AudioMicGain;
+    let observed = Setting::MicGainHalfDb(-2);
+    assert_eq!(
+        validate_setting(entry, capability, &observed, Operation::Read),
+        Ok(())
+    );
+    assert_eq!(
+        validate_setting(entry, capability, &observed, Operation::Write),
+        Err(CapabilityError::ConstraintViolation)
+    );
 }
 
 #[derive(Default)]
@@ -399,7 +415,7 @@ fn read_all_uses_device_read_only_recovery() {
     assert!(
         controls
             .readings
-            .contains(&(capability, Ok(Setting::MicGain(-12))))
+            .contains(&(capability, Ok(Setting::MicGainHalfDb(-24))))
     );
     assert_eq!((trace.workers, trace.opens), (1, 1));
 }

@@ -117,6 +117,7 @@ pub fn setting(value: &Setting) -> String {
         }
         .into(),
         Setting::MicGain(db) => format!("{db} dB"),
+        Setting::MicGainHalfDb(ticks) => format!("{:+} dB", f32::from(*ticks) / 2.0),
         Setting::ChannelBalance(0) => "居中".into(),
         Setting::ChannelBalance(position) => {
             let side = if *position < 0 { "左" } else { "右" };
@@ -234,6 +235,13 @@ pub fn platform_error(err: rigpanel_platform::PlatformError) -> &'static str {
 mod tests {
     use super::*;
     use rigpanel_platform::ObservedState;
+
+    #[test]
+    fn microphone_gain_readback_displays_half_decibels_exactly() {
+        assert_eq!(setting(&Setting::MicGainHalfDb(-3)), "-1.5 dB");
+        assert_eq!(setting(&Setting::MicGainHalfDb(6)), "+3 dB");
+        assert_eq!(setting(&Setting::MicGain(-3)), "-3 dB");
+    }
 
     #[test]
     fn fixed_inspection_remains_visible_when_settings_are_revoked() {

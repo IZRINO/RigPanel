@@ -60,7 +60,7 @@ impl Fixture {
             Setting::OutputGain(OutputGain::Low),
             Setting::AmplifierMode(AmplifierMode::ClassH),
             Setting::DigitalFilter(DigitalFilter::FastLl),
-            Setting::MicGain(0),
+            Setting::MicGainHalfDb(0),
             Setting::ChannelBalance(0),
             Setting::Peq(curve.clone()),
         ];

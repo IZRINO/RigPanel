@@ -718,15 +718,17 @@ fn validate_setting(
     entry: Entry<'_>,
     capability: CapabilityId,
     setting: &Setting,
+    operation: Operation,
 ) -> Result<(), CapabilityError> {
     if setting.capability() != capability {
         return Err(CapabilityError::InvalidResponse);
     }
-    entry
-        .manifest()
-        .descriptor(capability)?
-        .value
-        .validate(&setting.to_value())
+    let spec = entry.manifest().descriptor(capability)?.value;
+    if operation == Operation::Read {
+        spec.validate_reading(&setting.to_value())
+    } else {
+        spec.validate(&setting.to_value())
+    }
 }
 
 fn write_scope(entry: Entry<'_>, capability: CapabilityId) -> Result<GrantClass, CapabilityError> {
@@ -907,7 +909,7 @@ fn controls_in(
             return Err(error);
         }
         let reading = reply.and_then(|readback| {
-            validate_setting(entry, capability, &readback.value)?;
+            validate_setting(entry, capability, &readback.value, Operation::Read)?;
             if readback.writable {
                 write_scope(entry, capability)?;
                 writable.push(capability);
@@ -945,7 +947,7 @@ fn read(
     let Reply::Read(readback) = exchange(entry, &Request::Read { target, capability })?? else {
         return Err(CapabilityError::InvalidResponse);
     };
-    validate_setting(entry, capability, &readback.value)?;
+    validate_setting(entry, capability, &readback.value, Operation::Read)?;
     Ok(readback)
 }
 
@@ -979,8 +981,8 @@ fn apply_setting_in(
         require_installed(root, entry)?;
     }
     let capability = desired.capability();
-    validate_setting(entry, capability, &expected)?;
-    validate_setting(entry, capability, &desired)?;
+    validate_setting(entry, capability, &expected, Operation::Read)?;
+    validate_setting(entry, capability, &desired, Operation::Write)?;
     let scope = write_scope(entry, capability)?;
     authorize(root, entry, scope)?;
     let _lock = lock(root, entry, false)?;
@@ -1158,8 +1160,8 @@ fn handle<'a>(
         } => {
             let capability = desired.capability();
             let class = write_scope(entry, capability)?;
-            validate_setting(entry, capability, &before)?;
-            validate_setting(entry, capability, &desired)?;
+            validate_setting(entry, capability, &before, Operation::Read)?;
+            validate_setting(entry, capability, &desired, Operation::Write)?;
             authorize(root, entry, class)?;
             let mut device = open(Some(target))?;
             let result = commit(&mut *device, &before, &desired, context, || {
@@ -1233,7 +1235,7 @@ fn readback(
     value: Setting,
     check_encoding: impl FnOnce(&mut dyn DeviceControl, &Setting) -> Result<(), CapabilityError>,
 ) -> Result<Readback, CapabilityError> {
-    validate_setting(entry, capability, &value)?;
+    validate_setting(entry, capability, &value, Operation::Read)?;
     let context = device.read_context(capability);
     let writable = write_scope(entry, capability).is_ok() && check_encoding(device, &value).is_ok();
     Ok(Readback {

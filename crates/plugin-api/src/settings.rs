@@ -141,6 +141,8 @@ pub enum Setting {
     AmplifierMode(AmplifierMode),
     DigitalFilter(DigitalFilter),
     MicGain(i8),
+    /// Microphone gain measured in half-decibel units.
+    MicGainHalfDb(i8),
     ChannelBalance(i8),
     Peq(EqCurve),
 }
@@ -153,7 +155,7 @@ impl Setting {
             Self::OutputGain(_) => CapabilityId::AudioOutputGain,
             Self::AmplifierMode(_) => CapabilityId::AudioAmplifierMode,
             Self::DigitalFilter(_) => CapabilityId::AudioDigitalFilter,
-            Self::MicGain(_) => CapabilityId::AudioMicGain,
+            Self::MicGain(_) | Self::MicGainHalfDb(_) => CapabilityId::AudioMicGain,
             Self::ChannelBalance(_) => CapabilityId::AudioChannelBalance,
             Self::Peq(_) => CapabilityId::AudioPeq,
         }
@@ -164,7 +166,10 @@ impl Setting {
         let choice = match self {
             Self::DeviceVolume(volume) => return Value::Integer(i64::from(*volume)),
             Self::DeviceMute(mute) => return Value::Bool(*mute),
-            Self::MicGain(db) | Self::ChannelBalance(db) => return Value::Integer(i64::from(*db)),
+            Self::MicGain(db) | Self::ChannelBalance(db) => {
+                return Value::Integer(i64::from(*db));
+            }
+            Self::MicGainHalfDb(ticks) => return Value::HalfDecibel(*ticks),
             Self::Peq(curve) => return Value::Peq(curve.clone()),
             Self::OutputGain(Low) => "low",
             Self::OutputGain(Medium) => "medium",
@@ -197,6 +202,9 @@ impl Setting {
             (AudioMicGain, Value::Integer(db)) if in_range(db) => Ok(Self::MicGain(
                 i8::try_from(*db).map_err(|_| CapabilityError::ConstraintViolation)?,
             )),
+            (AudioMicGain, Value::HalfDecibel(ticks)) if (-24..=24).contains(ticks) => {
+                Ok(Self::MicGainHalfDb(*ticks))
+            }
             (AudioChannelBalance, Value::Integer(balance)) if in_range(balance) => {
                 Ok(Self::ChannelBalance(
                     i8::try_from(*balance).map_err(|_| CapabilityError::ConstraintViolation)?,
@@ -303,4 +311,39 @@ pub trait DeviceControl {
         self.check_write_support()
     }
     fn write(&mut self, setting: &Setting) -> Result<(), CapabilityError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn microphone_gain_round_trips_without_changing_the_value_unit() {
+        let capability = CapabilityId::AudioMicGain;
+        for ticks in -24..=24 {
+            let setting = Setting::MicGainHalfDb(ticks);
+            let value = setting.to_value();
+            assert_eq!(value, Value::HalfDecibel(ticks));
+            assert_eq!(Setting::from_value(capability, &value), Ok(setting));
+        }
+        assert_eq!(Setting::MicGain(-3).to_value(), Value::Integer(-3));
+        assert_eq!(
+            Setting::from_value(capability, &Value::Integer(-3)),
+            Ok(Setting::MicGain(-3))
+        );
+        for value in [
+            Value::HalfDecibel(-25),
+            Value::HalfDecibel(25),
+            Value::Integer(13),
+        ] {
+            assert_eq!(
+                Setting::from_value(capability, &value),
+                Err(CapabilityError::ConstraintViolation)
+            );
+        }
+        assert_eq!(
+            Setting::from_value(CapabilityId::AudioChannelBalance, &Value::HalfDecibel(0)),
+            Err(CapabilityError::ConstraintViolation)
+        );
+    }
 }

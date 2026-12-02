@@ -102,7 +102,13 @@ impl DeviceControl for PureAuralControl {
                 Setting::DigitalFilter(decode_filter(self.read_byte(ttgk::FILTER)?)?),
                 None,
             ),
-            CapabilityId::AudioMicGain => (Setting::MicGain(self.read_db(ttgk::MIC_GAIN)?), None),
+            CapabilityId::AudioMicGain => (
+                Setting::MicGainHalfDb(
+                    ttgk::read_mic_gain(&self.query(ttgk::MIC_GAIN)?)
+                        .ok_or(CapabilityError::InvalidResponse)?,
+                ),
+                None,
+            ),
             CapabilityId::AudioChannelBalance => {
                 let left = self.read_channel_db(0)?;
                 let right = self.read_channel_db(1)?;
@@ -124,7 +130,7 @@ impl DeviceControl for PureAuralControl {
             .manifest
             .descriptor(capability)?
             .value
-            .validate(&setting.to_value())
+            .validate_reading(&setting.to_value())
             .map_err(|_| CapabilityError::InvalidResponse)?;
         if let Some(active) = active_peq {
             if self
@@ -147,11 +153,7 @@ impl DeviceControl for PureAuralControl {
     }
 
     fn read_after_write(&mut self, capability: CapabilityId) -> Result<Setting, CapabilityError> {
-        // A mode change can drop the first query even when the write took effect.
-        if capability == CapabilityId::AudioAmplifierMode {
-            return confirm_scalar_read(|| self.read(capability));
-        }
-        self.read(capability)
+        confirm_write_readback(capability, || self.read(capability))
     }
 
     fn check_write_encoding(&self, setting: &Setting) -> Result<(), CapabilityError> {
@@ -178,15 +180,12 @@ impl DeviceControl for PureAuralControl {
         if matches!(setting, Setting::Peq(_)) {
             self.written_peq = Some(self.active_peq.take().ok_or(CapabilityError::UnsafeWrite)?);
         }
-        let last = prepared.reports.len() - 1;
-        for (index, report) in prepared.reports.into_iter().enumerate() {
-            self.session.send(&report).map_err(hid_error)?;
-            if index != last {
-                // The vendor's send queue spaces reports within one operation.
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-        Ok(())
+        send_reports(
+            &mut self.session,
+            &prepared.reports,
+            |session, report| session.send(report).map_err(hid_error),
+            |session| confirm_peq_snapshot(|retry| query_dac_gain(session, retry)).map(drop),
+        )
     }
 }
 
@@ -207,11 +206,6 @@ impl PureAuralControl {
     fn read_byte(&mut self, opcode: u8) -> Result<u8, CapabilityError> {
         let report = self.query(opcode)?;
         ttgk::read_byte(&report, opcode).ok_or(CapabilityError::InvalidResponse)
-    }
-
-    fn read_db(&mut self, opcode: u8) -> Result<i8, CapabilityError> {
-        let report = self.query(opcode)?;
-        ttgk::read_db(&report, opcode).ok_or(CapabilityError::InvalidResponse)
     }
 
     fn query(&mut self, opcode: u8) -> Result<Vec<u8>, CapabilityError> {
@@ -253,18 +247,43 @@ impl PureAuralControl {
             })?;
             *band = Some(ttgk::read_band(&report, index).ok_or(CapabilityError::InvalidResponse)?);
         }
-        let request = ttgk::query(ttgk::DAC_GAIN);
-        let report = query_peq(retry_available, || {
-            self.session
-                .query(&request, |report| ttgk::is_reply(report, ttgk::DAC_GAIN))
-        })?;
-        let preamp_db =
-            ttgk::read_db(&report, ttgk::DAC_GAIN).ok_or(CapabilityError::InvalidResponse)?;
+        let preamp_db = query_dac_gain(&mut self.session, retry_available)?;
         Ok(PeqSnapshot {
             bands: bands.map(|band| band.expect("every PEQ band was read")),
             preamp_db,
         })
     }
+}
+
+fn send_reports<T>(
+    transport: &mut T,
+    reports: &[Vec<u8>],
+    mut send: impl FnMut(&mut T, &[u8]) -> Result<(), CapabilityError>,
+    mut wait_after_flash: impl FnMut(&mut T) -> Result<(), CapabilityError>,
+) -> Result<(), CapabilityError> {
+    for (index, report) in reports.iter().enumerate() {
+        send(transport, report)?;
+        if index + 1 < reports.len() {
+            // The vendor's send queue spaces reports within one operation.
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if report.starts_with(&ttgk::EQ_FLASH_REPORT) {
+            // The Flash request can still occupy the device after HID send completes.
+            wait_after_flash(transport)?;
+        }
+    }
+    Ok(())
+}
+
+fn query_dac_gain(
+    session: &mut HidSession,
+    retry_available: &mut bool,
+) -> Result<i8, CapabilityError> {
+    let request = ttgk::query(ttgk::DAC_GAIN);
+    let report = query_peq(retry_available, || {
+        session.query(&request, |report| ttgk::is_reply(report, ttgk::DAC_GAIN))
+    })?;
+    ttgk::read_db(&report, ttgk::DAC_GAIN).ok_or(CapabilityError::InvalidResponse)
 }
 
 fn query_peq<T>(
@@ -309,6 +328,20 @@ fn confirm_scalar_read(
         }
         result => result,
     }
+}
+
+fn confirm_write_readback(
+    capability: CapabilityId,
+    mut read: impl FnMut() -> Result<Setting, CapabilityError>,
+) -> Result<Setting, CapabilityError> {
+    // These changes can drop the first query even when the write took effect.
+    if matches!(
+        capability,
+        CapabilityId::AudioAmplifierMode | CapabilityId::AudioMicGain
+    ) {
+        return confirm_scalar_read(read);
+    }
+    read()
 }
 
 pub fn supported_firmware(version: &FirmwareVersion) -> bool {
@@ -361,8 +394,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn peq_waits_for_the_device_to_answer_before_sending_dac_gain_after_flash() {
+        let reports = [
+            vec![0x4b, 1, 1, 0],
+            vec![0x4b, 1, 3, 2, 0, 0xfd],
+            vec![0x4b, 1, 4],
+        ];
+        let mut events = Vec::new();
+        send_reports(
+            &mut events,
+            &reports,
+            |events, report| {
+                events.push(report[2]);
+                Ok(())
+            },
+            |events| {
+                events.push(0x80);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(events, [1, 0x80, 3, 4]);
+
+        events.clear();
+        assert_eq!(
+            send_reports(
+                &mut events,
+                &reports,
+                |events, report| {
+                    events.push(report[2]);
+                    Ok(())
+                },
+                |_| Err(CapabilityError::TimedOut),
+            ),
+            Err(CapabilityError::TimedOut)
+        );
+        assert_eq!(events, [1]);
+    }
+
+    #[test]
+    fn microphone_post_write_timeout_can_be_confirmed_by_two_matching_reads() {
+        let expected = Setting::MicGainHalfDb(-3);
+        let mut reads = [
+            Err(CapabilityError::TimedOut),
+            Ok(expected.clone()),
+            Ok(expected.clone()),
+        ]
+        .into_iter();
+        assert_eq!(
+            confirm_write_readback(CapabilityId::AudioMicGain, || {
+                reads.next().expect("only the prescribed reads")
+            }),
+            Ok(expected)
+        );
+        assert_eq!(reads.next(), None);
+    }
+
+    #[test]
     fn scalar_batch_read_accepts_a_timed_out_mic_only_after_two_matching_reads() {
-        let value = Setting::MicGain(0);
+        let value = Setting::MicGainHalfDb(0);
         let mut reads = [
             Err(CapabilityError::TimedOut),
             Ok(value.clone()),

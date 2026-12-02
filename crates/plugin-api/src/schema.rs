@@ -9,6 +9,7 @@ pub enum Unit {
     Permille,
     Percent,
     Decibel,
+    HalfDecibel,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -55,6 +56,8 @@ impl std::error::Error for CapabilityError {}
 pub enum Value {
     Bool(bool),
     Integer(i64),
+    /// Signed count of half-decibel ticks.
+    HalfDecibel(i8),
     Choice(String),
     FirmwareVersion(String),
     Peq(EqCurve),
@@ -164,6 +167,10 @@ impl ValueSpec {
 
     pub fn validate(&self, value: &Value) -> Result<(), CapabilityError> {
         self.view().validate(value)
+    }
+
+    pub fn validate_reading(&self, value: &Value) -> Result<(), CapabilityError> {
+        self.view().validate_reading(value)
     }
 }
 
@@ -286,17 +293,47 @@ impl ValueSpecView<'_> {
     }
 
     pub fn validate(&self, value: &Value) -> Result<(), CapabilityError> {
+        self.validate_value(value, true)
+    }
+
+    /// Accepts in-range half-decibel readings between writable steps.
+    pub fn validate_reading(&self, value: &Value) -> Result<(), CapabilityError> {
+        self.validate_value(value, false)
+    }
+
+    fn validate_value(
+        &self,
+        value: &Value,
+        check_half_decibel_step: bool,
+    ) -> Result<(), CapabilityError> {
         self.validate_descriptor()?;
-        self.accepts(value)
+        self.accepts(value, check_half_decibel_step)
             .then_some(())
             .ok_or(CapabilityError::ConstraintViolation)
     }
 
-    fn accepts(&self, value: &Value) -> bool {
+    fn accepts(&self, value: &Value, check_half_decibel_step: bool) -> bool {
         match (self, value) {
             (Self::Bool, Value::Bool(_)) => true,
-            (Self::Integer { min, max, step, .. }, Value::Integer(n)) => {
-                n >= min && n <= max && (i128::from(*n) - i128::from(*min)) % i128::from(*step) == 0
+            (
+                Self::Integer {
+                    unit,
+                    min,
+                    max,
+                    step,
+                },
+                value,
+            ) => {
+                let (number, check_step) = match (*unit, value) {
+                    (Unit::HalfDecibel, Value::HalfDecibel(ticks)) => {
+                        (i64::from(*ticks), check_half_decibel_step)
+                    }
+                    (unit, Value::Integer(number)) if unit != Unit::HalfDecibel => (*number, true),
+                    _ => return false,
+                };
+                (*min..=*max).contains(&number)
+                    && (!check_step
+                        || (i128::from(number) - i128::from(*min)) % i128::from(*step) == 0)
             }
             (Self::Choice(items), Value::Choice(s)) => items.items().any(|item| item == s),
             (Self::FirmwareVersion, Value::FirmwareVersion(text)) => {
@@ -305,13 +342,17 @@ impl ValueSpecView<'_> {
             (Self::Peq, Value::Peq(curve)) => curve.validate().is_ok(),
             (Self::List { item, max_items }, Value::List(values)) => {
                 values.len() <= usize::from(*max_items)
-                    && values.iter().all(|v| item.view().accepts(v))
+                    && values
+                        .iter()
+                        .all(|v| item.view().accepts(v, check_half_decibel_step))
             }
             (Self::Record(fields), Value::Record(values)) => {
                 fields.len() == values.len()
-                    && fields
-                        .iter()
-                        .all(|(k, spec)| values.get(*k).is_some_and(|v| spec.view().accepts(v)))
+                    && fields.iter().all(|(k, spec)| {
+                        values
+                            .get(*k)
+                            .is_some_and(|v| spec.view().accepts(v, check_half_decibel_step))
+                    })
             }
             _ => false,
         }
@@ -341,4 +382,56 @@ fn unique_fields<'de, D: serde::Deserializer<'de>>(
         }
     }
     de.deserialize_map(Fields)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_decibel_readings_may_be_off_grid_but_writes_must_match_the_step() {
+        let half_db = ValueSpec::Integer {
+            unit: Unit::HalfDecibel,
+            min: -24,
+            max: 24,
+            step: 3,
+        };
+        let whole_db = ValueSpec::Integer {
+            unit: Unit::Decibel,
+            min: -12,
+            max: 12,
+            step: 3,
+        };
+        let invalid = Err(CapabilityError::ConstraintViolation);
+        for ticks in [-24, -3, 0, 24] {
+            let value = Value::HalfDecibel(ticks);
+            assert_eq!(half_db.validate(&value), Ok(()));
+            assert_eq!(half_db.validate_reading(&value), Ok(()));
+        }
+        assert_eq!(half_db.validate_reading(&Value::HalfDecibel(-2)), Ok(()));
+        assert_eq!(half_db.validate(&Value::HalfDecibel(-2)), invalid);
+        for value in [
+            Value::HalfDecibel(-25),
+            Value::HalfDecibel(25),
+            Value::Integer(-3),
+        ] {
+            assert_eq!(half_db.validate(&value), invalid);
+            assert_eq!(half_db.validate_reading(&value), invalid);
+        }
+        assert_eq!(whole_db.validate(&Value::Integer(-3)), Ok(()));
+        assert_eq!(whole_db.validate(&Value::HalfDecibel(-3)), invalid);
+        assert_eq!(whole_db.validate_reading(&Value::HalfDecibel(-3)), invalid);
+        assert_eq!(whole_db.validate_reading(&Value::Integer(-2)), invalid);
+
+        let invalid_spec = ValueSpec::Integer {
+            unit: Unit::HalfDecibel,
+            min: -24,
+            max: 24,
+            step: 0,
+        };
+        assert_eq!(
+            invalid_spec.validate_reading(&Value::HalfDecibel(0)),
+            Err(CapabilityError::InvalidDescriptor)
+        );
+    }
 }

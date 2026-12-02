@@ -31,7 +31,7 @@ pub use rigpanel_plugin_api::{
     AmplifierMode, BatteryReading, CapabilityDescriptor, CapabilityError, CapabilityId, Connection,
     DeviceCategory, DigitalFilter, EndpointCounts, EqBand, EqCurve, FirmwareVersion, GrantClass,
     Inspection, Observation, ObservedState, Operation, OutputGain, OwnedCapabilityDescriptor,
-    PowerSource, Reason, Setting, ValueSpec, ValueSpecView,
+    PowerSource, Reason, Setting, Unit, ValueSpec, ValueSpecView,
 };
 use rigpanel_plugin_api::{BundledPlugin, CapabilityManifest};
 use rigpanel_plugin_host::{self as host, BuiltinPlugin, HostError};

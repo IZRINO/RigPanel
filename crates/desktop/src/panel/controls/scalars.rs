@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 use rigpanel_platform::{
     AmplifierMode, CapabilityId, Controls, DigitalFilter, OutputGain, OwnedCapabilityDescriptor,
-    Setting, ValueSpecView,
+    Setting, Unit, ValueSpecView,
 };
 use rigpanel_presentation as text;
 
@@ -51,7 +51,13 @@ impl ScalarDrafts {
         self.sliders.clear();
         for descriptor in &controls.descriptors {
             let id = descriptor.id;
-            let ValueSpecView::Integer { min, max, step, .. } = descriptor.value.view() else {
+            let ValueSpecView::Integer {
+                unit,
+                min,
+                max,
+                step,
+            } = descriptor.value.view()
+            else {
                 continue;
             };
             let Some((_, Ok(current))) = controls.readings.iter().find(|(known, _)| *known == id)
@@ -61,11 +67,12 @@ impl ScalarDrafts {
             let Some(confirmed) = numeric_value(current) else {
                 continue;
             };
+            let scale = if unit == Unit::HalfDecibel { 0.5 } else { 1.0 };
             let state = cx.new(|_| {
                 SliderState::new()
-                    .min(min as f32)
-                    .max(max as f32)
-                    .step(step as f32)
+                    .min(min as f32 * scale)
+                    .max(max as f32 * scale)
+                    .step(step as f32 * scale)
                     .default_value(confirmed)
             });
             let spec = descriptor.value.clone();
@@ -134,7 +141,24 @@ fn released_slider_setting(
     let SliderEvent::Release(SliderValue::Single(value)) = event else {
         return None;
     };
-    slider_setting(id, *value).filter(|setting| spec.validate(&setting.to_value()).is_ok())
+    let setting = if id == CapabilityId::AudioMicGain
+        && matches!(
+            spec,
+            ValueSpecView::Integer {
+                unit: Unit::HalfDecibel,
+                ..
+            }
+        ) {
+        let ticks = value * 2.0;
+        if !ticks.is_finite() || ticks.fract() != 0.0 {
+            return None;
+        }
+        Setting::MicGainHalfDb(i8::try_from(ticks as i64).ok()?)
+    } else {
+        slider_setting(id, *value)?
+    };
+    spec.validate(&setting.to_value()).ok()?;
+    Some(setting)
 }
 
 fn slider_setting(id: CapabilityId, value: f32) -> Option<Setting> {
@@ -342,6 +366,7 @@ fn numeric_value(setting: &Setting) -> Option<f32> {
     match *setting {
         Setting::DeviceVolume(value) => Some(f32::from(value)),
         Setting::MicGain(value) | Setting::ChannelBalance(value) => Some(f32::from(value)),
+        Setting::MicGainHalfDb(ticks) => Some(f32::from(ticks) / 2.0),
         _ => None,
     }
 }
@@ -375,6 +400,7 @@ fn setting_value(setting: &Setting) -> String {
         Setting::DeviceMute(false) => "未静音",
         Setting::DeviceMute(true) => "静音",
         Setting::MicGain(value) => return format!("{value:+} dB"),
+        Setting::MicGainHalfDb(_) => return text::setting(setting),
         Setting::ChannelBalance(0) => "居中",
         Setting::ChannelBalance(value) if value < 0 => return format!("左 {}", value.abs()),
         Setting::ChannelBalance(value) => return format!("右 {value}"),
@@ -396,7 +422,7 @@ fn setting_value(setting: &Setting) -> String {
 #[cfg(test)]
 mod tests {
     use gpui_kit::component::slider::{SliderEvent, SliderValue};
-    use rigpanel_platform::{ControlPermissions, Controls, ValueSpecView};
+    use rigpanel_platform::{ControlPermissions, Controls, Unit, ValueSpecView};
 
     use super::{CapabilityId, Setting, released_slider_setting, slider_setting};
 
@@ -440,6 +466,58 @@ mod tests {
                 released_slider_setting(
                     id,
                     &spec,
+                    &SliderEvent::Release(SliderValue::Single(value))
+                ),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn microphone_slider_uses_physical_decibels_for_half_decibel_settings() {
+        let id = CapabilityId::AudioMicGain;
+        let half_db = ValueSpecView::Integer {
+            unit: Unit::HalfDecibel,
+            min: -24,
+            max: 24,
+            step: 3,
+        };
+        let legacy = ValueSpecView::Integer {
+            unit: Unit::Decibel,
+            min: -12,
+            max: 12,
+            step: 1,
+        };
+        let value = SliderValue::Single(-1.5);
+        assert_eq!(
+            released_slider_setting(id, &half_db, &SliderEvent::Change(value)),
+            None
+        );
+        assert_eq!(
+            released_slider_setting(id, &half_db, &SliderEvent::Release(value)),
+            Some(Setting::MicGainHalfDb(-3))
+        );
+        assert_eq!(
+            released_slider_setting(
+                id,
+                &legacy,
+                &SliderEvent::Release(SliderValue::Single(-3.0))
+            ),
+            Some(Setting::MicGain(-3))
+        );
+        assert_eq!(
+            super::numeric_value(&Setting::MicGainHalfDb(-3)),
+            Some(-1.5)
+        );
+        assert_eq!(super::setting_value(&Setting::MicGainHalfDb(-3)), "-1.5 dB");
+        let off_grid = Setting::MicGainHalfDb(-1);
+        assert_eq!(super::numeric_value(&off_grid), Some(-0.5));
+        assert_eq!(super::setting_value(&off_grid), "-0.5 dB");
+        for value in [-13.5, -1.25, -0.5, f32::NAN] {
+            assert_eq!(
+                released_slider_setting(
+                    id,
+                    &half_db,
                     &SliderEvent::Release(SliderValue::Single(value))
                 ),
                 None

@@ -126,7 +126,12 @@ pub const PLUGIN: BundledPlugin = BundledPlugin::new(
             ),
             control_descriptor(
                 CapabilityId::AudioMicGain,
-                integers(Unit::Decibel, -12, 12),
+                ValueSpec::Integer {
+                    unit: Unit::HalfDecibel,
+                    min: -24,
+                    max: 24,
+                    step: 3,
+                },
                 READ_ADJUST,
             ),
             control_descriptor(

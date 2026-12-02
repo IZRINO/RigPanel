@@ -7,7 +7,7 @@ pub(super) const REPORT_ID: u8 = 0x4b;
 pub(super) const INPUT_REPORT_BYTES: u16 = 64;
 const READ: u8 = 0x80;
 const WRITE: u8 = 0x01;
-const EQ_FLASH: u8 = 0x01;
+pub(super) const EQ_FLASH_REPORT: [u8; 3] = [REPORT_ID, WRITE, 0x01];
 pub(super) const MIC_GAIN: u8 = 0x02;
 pub(super) const DAC_GAIN: u8 = 0x03;
 const DAC_DONE: u8 = 0x04;
@@ -61,10 +61,19 @@ pub(super) fn read_byte(report: &[u8], opcode: u8) -> Option<u8> {
 
 pub(super) fn read_db(report: &[u8], opcode: u8) -> Option<i8> {
     let report = checked_reply(report, opcode)?;
-    if !matches!(opcode, MIC_GAIN | DAC_GAIN) || report[3] != 2 {
+    if opcode != DAC_GAIN || report[3] != 2 {
         return None;
     }
-    whole_db([report[4], report[5]])
+    whole_db([report[4], report[5]]).filter(|gain| (-12..=8).contains(gain))
+}
+
+pub(super) fn read_mic_gain(report: &[u8]) -> Option<i8> {
+    let report = checked_reply(report, MIC_GAIN)?;
+    let gain = i16::from_le_bytes([report[4], report[5]]);
+    if report[3] != 2 || gain % 128 != 0 {
+        return None;
+    }
+    i8::try_from(gain / 128).ok()
 }
 
 pub(super) fn read_channel_db(report: &[u8], channel: u8) -> Option<i8> {
@@ -212,9 +221,10 @@ pub(super) fn encode_write(
                 DigitalFilter::NonOversampling => 5,
             },
         )],
-        Setting::MicGain(db @ -12..=12) => {
-            vec![encode_db(MIC_GAIN, *db), vec![REPORT_ID, WRITE, DAC_DONE]]
-        }
+        Setting::MicGainHalfDb(gain @ -24..=24) if gain % 3 == 0 => vec![
+            encode_gain(MIC_GAIN, i16::from(*gain) * 128),
+            vec![REPORT_ID, WRITE, DAC_DONE],
+        ],
         Setting::ChannelBalance(balance @ -50..=50) => {
             let left = -(*balance).max(0);
             let right = (*balance).min(0);
@@ -235,8 +245,8 @@ fn encode_byte(opcode: u8, value: u8) -> Vec<u8> {
     vec![REPORT_ID, WRITE, opcode, 1, value]
 }
 
-fn encode_db(opcode: u8, value: i8) -> Vec<u8> {
-    let bytes = (i16::from(value) * 256).to_le_bytes();
+fn encode_gain(opcode: u8, value_q8: i16) -> Vec<u8> {
+    let bytes = value_q8.to_le_bytes();
     vec![REPORT_ID, WRITE, opcode, 2, bytes[0], bytes[1]]
 }
 
@@ -263,8 +273,8 @@ fn encode_peq(curve: &EqCurve, preset_index: u8) -> Result<Vec<Vec<u8>>, Capabil
     }
     reports.extend([
         vec![REPORT_ID, WRITE, EQ_DONE, 4, 0, 0, 255, 255],
-        vec![REPORT_ID, WRITE, EQ_FLASH],
-        encode_db(DAC_GAIN, curve.preamp_db),
+        EQ_FLASH_REPORT.to_vec(),
+        encode_gain(DAC_GAIN, i16::from(curve.preamp_db) * 256),
         vec![REPORT_ID, WRITE, DAC_DONE],
     ]);
     Ok(reports)
@@ -387,6 +397,16 @@ mod tests {
     }
 
     #[test]
+    fn microphone_readback_preserves_the_measured_fractional_gain() {
+        let report = reply(MIC_GAIN, &[0x80, 0xfe]);
+        let half_db = read_mic_gain(&report).unwrap();
+        assert_eq!(half_db, -3);
+        let reports = encode_write(&Setting::MicGainHalfDb(half_db), None).unwrap();
+        assert_eq!(reports[0], [0x4b, 1, MIC_GAIN, 2, 0x80, 0xfe]);
+        assert_eq!(reports[1], [0x4b, 1, DAC_DONE]);
+    }
+
+    #[test]
     fn scalar_readback_accepts_zero_and_rejects_wrong_or_fractional_values() {
         assert_eq!(read_byte(&reply(0x85, &[0, 0]), 0x85), Some(0));
         assert_eq!(read_byte(&reply(0x85, &[0]), 0x85), None);
@@ -397,10 +417,12 @@ mod tests {
         assert_eq!(read_byte(&gain, 0x19), Some(2));
         assert_eq!(read_byte(&gain, 0x85), None);
 
-        assert_eq!(read_db(&reply(0x02, &[0, 0xfa]), 0x02), Some(-6));
-        assert_eq!(read_db(&reply(0x02, &[1, 0xfa]), 0x02), None);
+        assert_eq!(read_mic_gain(&reply(0x02, &[0, 0xfa])), Some(-12));
+        assert_eq!(read_mic_gain(&reply(0x02, &[1, 0xfa])), None);
         assert_eq!(read_db(&reply(0x03, &[0, 0]), 0x03), Some(0));
         assert_eq!(read_db(&reply(0x03, &[]), 0x03), None);
+        assert_eq!(read_db(&reply(0x03, &[0x80, 0xfe]), 0x03), None);
+        assert_eq!(read_db(&reply(0x03, &[0, 9]), 0x03), None);
     }
 
     #[test]
@@ -451,7 +473,7 @@ mod tests {
         assert_eq!(&output[0][..5], &[0x4b, 1, 0x19, 1, 2]);
         assert_eq!(output.len(), 1);
 
-        let mic = encode_write(&Setting::MicGain(-6), None).unwrap();
+        let mic = encode_write(&Setting::MicGainHalfDb(-12), None).unwrap();
         assert_eq!(&mic[0][..6], &[0x4b, 1, 2, 2, 0, 0xfa]);
         assert_eq!(&mic[1][..3], &[0x4b, 1, 4]);
         assert_eq!(mic.len(), 2);
@@ -466,7 +488,8 @@ mod tests {
             assert_eq!(read_balance(left, right), Some(balance));
         }
         assert!(encode_write(&Setting::DeviceVolume(101), None).is_err());
-        assert!(encode_write(&Setting::MicGain(-13), None).is_err());
+        assert!(encode_write(&Setting::MicGainHalfDb(-27), None).is_err());
+        assert!(encode_write(&Setting::MicGainHalfDb(-2), None).is_err());
         assert!(encode_write(&Setting::ChannelBalance(51), None).is_err());
         assert!(encode_write(&Setting::ChannelBalance(i8::MIN), None).is_err());
     }
