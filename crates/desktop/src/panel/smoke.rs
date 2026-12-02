@@ -42,6 +42,7 @@ pub(super) fn model(
             _ => CapabilityId::DeviceFirmwareVersion,
         },
         inspect_available: true,
+        battery_available: power_source == PowerSource::Battery,
         content_sha256: None,
         declared_capabilities: Vec::new(),
         installed,

@@ -14,8 +14,8 @@ mod presets;
 mod registry;
 pub use controls::{
     ApplyResult, ControlPermissions, Controls, SessionBinding, apply_setting,
-    check_eq_band_encoding, controls, controls_version, set_control_permission,
-    set_control_permission_version,
+    check_eq_band_encoding, controls, controls_version, read_device_battery,
+    set_control_permission, set_control_permission_version,
 };
 pub use presets::{
     EqPreset, PresetGroup, delete_user_preset, load_presets, refresh_official_presets,
@@ -23,10 +23,10 @@ pub use presets::{
 };
 use registry::{Entry, Registry};
 pub use rigpanel_plugin_api::{
-    AmplifierMode, CapabilityDescriptor, CapabilityError, CapabilityId, Connection, DeviceCategory,
-    DigitalFilter, EndpointCounts, EqBand, EqCurve, FirmwareVersion, GrantClass, Inspection,
-    Observation, ObservedState, Operation, OutputGain, OwnedCapabilityDescriptor, PowerSource,
-    Reason, Setting, ValueSpec, ValueSpecView,
+    AmplifierMode, BatteryReading, CapabilityDescriptor, CapabilityError, CapabilityId, Connection,
+    DeviceCategory, DigitalFilter, EndpointCounts, EqBand, EqCurve, FirmwareVersion, GrantClass,
+    Inspection, Observation, ObservedState, Operation, OutputGain, OwnedCapabilityDescriptor,
+    PowerSource, Reason, Setting, ValueSpec, ValueSpecView,
 };
 use rigpanel_plugin_api::{BundledPlugin, CapabilityManifest};
 use rigpanel_plugin_host::{self as host, BuiltinPlugin, HostError};
@@ -66,6 +66,8 @@ pub struct ModelRow {
     pub short_name: String,
     pub inspect_capability: CapabilityId,
     pub inspect_available: bool,
+    /// A battery adapter and any required trusted report policy are available.
+    pub battery_available: bool,
     /// The exact package the user was offered, if this is a shareable plugin.
     pub content_sha256: Option<String>,
     pub declared_capabilities: Vec<CapabilityId>,
@@ -91,6 +93,15 @@ struct DiscoveryEvidence {
 }
 
 impl DiscoveryEvidence {
+    fn matches_hid_target(&self, target: [u64; 8]) -> bool {
+        let Ok(owner) = u32::try_from(target[0]) else {
+            return false;
+        };
+        self.valid_for(1)
+            && self.arrivals.as_slice() == [(owner, target[1])]
+            && self.power == [target[6], target[7]]
+    }
+
     fn valid_for(&self, count: usize) -> bool {
         (1..=rigpanel_devices::MAX_CONNECTION_EVIDENCE_DEVICES).contains(&count)
             && self.arrivals.len() == count
@@ -465,6 +476,7 @@ impl<B: Backend> Platform<B> {
                 short_name: m.short_name().into(),
                 inspect_capability,
                 inspect_available,
+                battery_available: entry.battery_available(),
                 content_sha256: entry.fingerprint().map(str::to_owned),
                 declared_capabilities: m.descriptors().map(|d| d.id).collect(),
                 installed,

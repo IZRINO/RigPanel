@@ -16,6 +16,7 @@ fn row(category: DeviceCategory, power_source: PowerSource) -> ModelRow {
         short_name: "Fixture".into(),
         inspect_capability: CapabilityId::DeviceFirmwareVersion,
         inspect_available: true,
+        battery_available: power_source == PowerSource::Battery,
         content_sha256: None,
         declared_capabilities: Vec::new(),
         installed: true,

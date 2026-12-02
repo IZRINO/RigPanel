@@ -123,6 +123,123 @@ fn permit_reads(root: &Path, entry: &CatalogEntry) {
 }
 
 #[test]
+fn battery_worker_requires_read_grant_and_only_reads_the_observation() {
+    use rigpanel_plugin_api::{
+        AtomicUnit, BATTERY_STATUS, BundledControl, EvidenceRef, MatchRule, ReadbackRule,
+        TargetRole,
+    };
+
+    struct Meter;
+    const BATTERY_TARGET: [u64; 8] = [2, 10, 3, 11, 4, 12, 13, 14];
+    impl DeviceControl for Meter {
+        fn binding(&self) -> [u64; 8] {
+            BATTERY_TARGET
+        }
+        fn read(&mut self, _: CapabilityId) -> Result<Setting, CapabilityError> {
+            panic!("battery polling does not read settings")
+        }
+        fn read_battery(&mut self) -> Result<BatteryReading, CapabilityError> {
+            BatteryReading::new(16, true)
+        }
+        fn write(&mut self, _: &Setting) -> Result<(), CapabilityError> {
+            panic!("battery polling does not write")
+        }
+    }
+
+    let catalog = (
+        BuiltinPlugin::new(88).unwrap(),
+        BundledPlugin::new(
+            CapabilityManifest {
+                plugin_id: "test.battery",
+                device: "Battery fixture",
+                short_name: "Battery",
+                category: DeviceCategory::Mouse,
+                power_source: PowerSource::Battery,
+                image_asset: None,
+                matches: MatchRule {
+                    usb: rigpanel_devices::UsbId { vid: 1, pid: 2 },
+                    connection: Connection::Usb,
+                },
+                schema_version: 1,
+                grant_version: 1,
+                capabilities: &[CapabilityDescriptor {
+                    id: CapabilityId::PowerBattery,
+                    scope: TargetRole::PhysicalDevice,
+                    value: BATTERY_STATUS,
+                    access: &[(Operation::Read, GrantClass::Inspect)],
+                    atomic_unit: AtomicUnit::PhysicalDevice,
+                    readback: ReadbackRule::Exact,
+                    evidence: EvidenceRef("synthetic fixture"),
+                }],
+            },
+            CapabilityId::PowerBattery,
+            || panic!("battery polling must use its bound control path"),
+        )
+        .with_controls(BundledControl {
+            grant_version: 1,
+            scopes: &[],
+            eq_sample_rate_hz: None,
+            open: |_, _| panic!("use the synthetic meter"),
+            external_hid: None,
+        }),
+    );
+    let entry = Entry::Bundled(&catalog);
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("grants");
+    let epoch = DiscoveryEvidence {
+        power: [13, 14],
+        arrivals: vec![(2, 10)],
+    };
+    let request = || Request::ReadBattery {
+        epoch: epoch.clone(),
+    };
+    assert!(matches!(
+        handle(
+            &root,
+            entry,
+            request(),
+            |_| panic!("no device open without a grant"),
+            |_| Ok(()),
+        ),
+        Err(CapabilityError::PermissionDenied)
+    ));
+
+    permit_reads(&root, &catalog);
+    let reading = battery_in(&root, entry, &epoch, |wire| {
+        let result = handle(
+            &root,
+            entry,
+            decode(wire)?,
+            |target| {
+                assert!(target.is_none());
+                Ok(Box::new(Meter))
+            },
+            |_| Ok(()),
+        );
+        encode(&result)
+    })
+    .unwrap();
+    assert_eq!(reading, BatteryReading::new(16, true).unwrap());
+    let replaced = DiscoveryEvidence {
+        arrivals: vec![(2, 9)],
+        ..epoch
+    };
+    assert!(matches!(
+        handle(
+            &root,
+            entry,
+            Request::ReadBattery { epoch: replaced },
+            |_| Ok(Box::new(Meter)),
+            |_| panic!("a changed physical target cannot finish this read"),
+        ),
+        Err(CapabilityError::TargetInvalid)
+    ));
+
+    let (_, wired) = lookup(PUREAURAL_ID).unwrap();
+    assert!(!Entry::Bundled(wired).battery_available());
+}
+
+#[test]
 fn granular_permissions_do_not_silently_grant_the_remaining_scopes() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("grants");

@@ -132,6 +132,11 @@ impl ExternalManifest {
                 return Err(CapabilityError::InvalidDescriptor);
             }
             capability.validate()?;
+            if capability.id == CapabilityId::PowerBattery
+                && self.power_source != PowerSource::Battery
+            {
+                return Err(CapabilityError::InvalidDescriptor);
+            }
         }
         Ok(())
     }
@@ -157,6 +162,7 @@ enum ValueKind {
     Integer,
     Choice,
     FirmwareVersion,
+    BatteryStatus,
     Peq,
 }
 
@@ -218,6 +224,9 @@ impl TryFrom<CapabilityFields> for ExternalCapability {
             (FirmwareVersion, None, None, None, None, None) => {
                 OwnedValueSpec::Static(ValueSpec::FirmwareVersion)
             }
+            (BatteryStatus, None, None, None, None, None) => {
+                OwnedValueSpec::Static(crate::BATTERY_STATUS)
+            }
             (Peq, None, None, None, None, None) => OwnedValueSpec::Static(ValueSpec::Peq),
             _ => return Err(CapabilityError::InvalidDescriptor),
         };
@@ -271,6 +280,9 @@ impl ExternalCapability {
         spec.validate_descriptor()?;
         let canonical = match (self.id, spec) {
             (DeviceFirmwareVersion, ValueSpecView::FirmwareVersion) => self.access.len() == 1,
+            (PowerBattery, ValueSpecView::Record(_)) => {
+                self.access.len() == 1 && self.readback == ReadbackRule::Exact
+            }
             (AudioDeviceMute, ValueSpecView::Bool) | (AudioPeq, ValueSpecView::Peq) => true,
             (id, ValueSpecView::Integer { unit, min, max, .. }) => id
                 .integer_setting_limits()

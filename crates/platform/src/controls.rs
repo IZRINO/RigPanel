@@ -154,6 +154,9 @@ pub enum ApplyResult {
 enum Request {
     Bind,
     ReadAll,
+    ReadBattery {
+        epoch: DiscoveryEvidence,
+    },
     Read {
         target: [u64; 8],
         capability: CapabilityId,
@@ -184,11 +187,19 @@ struct BatchReadback {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatteryReadback {
+    target: [u64; 8],
+    reading: BatteryReading,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Reply {
     Binding([u64; 8]),
     Read(Readback),
     ReadAll(BatchReadback),
+    Battery(BatteryReadback),
     Committed(ApplyResult),
 }
 
@@ -754,6 +765,67 @@ pub fn controls_version(
     controls_in(&root, entry, |body| call_worker(entry, body))
 }
 
+/// Reads one connected, uniquely identified battery device in the control worker.
+/// The discovery generation must still identify the returned HID target.
+pub fn read_device_battery(row: &ModelRow) -> Result<BatteryReading, CapabilityError> {
+    if !row.battery_available || row.power_source != PowerSource::Battery {
+        return Err(CapabilityError::UnsupportedCapability);
+    }
+    if !row.installed || !row.control_permissions.read {
+        return Err(CapabilityError::PermissionDenied);
+    }
+    if !row.connected || row.connected_count == 0 {
+        return Err(CapabilityError::TargetInvalid);
+    }
+    if row.connected_count != 1 {
+        return Err(CapabilityError::TargetAmbiguous);
+    }
+    let epoch = row
+        .connection_epoch
+        .as_ref()
+        .ok_or(CapabilityError::TargetInvalid)?;
+    let root = root()?;
+    let registry = Registry::for_id(&plugin_dir(&root), &row.plugin_id);
+    let entry = control_entry(
+        &root,
+        &registry,
+        &row.plugin_id,
+        row.content_sha256.as_deref(),
+    )?;
+    if row.content_sha256.as_deref() != entry.fingerprint() {
+        return Err(CapabilityError::PermissionDenied);
+    }
+    battery_in(&root, entry, &epoch.0, |body| call_worker(entry, body))
+}
+
+fn battery_in(
+    root: &Path,
+    entry: Entry<'_>,
+    epoch: &DiscoveryEvidence,
+    call: impl FnOnce(&str) -> Result<String, CapabilityError>,
+) -> Result<BatteryReading, CapabilityError> {
+    if !entry.battery_available() {
+        return Err(CapabilityError::UnsupportedCapability);
+    }
+    if !epoch.valid_for(1) {
+        return Err(CapabilityError::TargetInvalid);
+    }
+    authorize(root, entry, GrantClass::Inspect)?;
+    let _lock = lock(root, entry, false)?;
+    authorize(root, entry, GrantClass::Inspect)?;
+    let request = Request::ReadBattery {
+        epoch: epoch.clone(),
+    };
+    let Reply::Battery(sample) = exchange_with(&request, call)?? else {
+        return Err(CapabilityError::InvalidResponse);
+    };
+    if !epoch.matches_hid_target(sample.target) {
+        return Err(CapabilityError::TargetInvalid);
+    }
+    authorize(root, entry, GrantClass::Inspect)?;
+    Ok(sample.reading)
+}
+
 fn controls_in(
     root: &Path,
     entry: Entry<'_>,
@@ -990,6 +1062,26 @@ fn handle<'a>(
         Request::ReadAll => {
             let mut device = open(None)?;
             read_all(entry, &mut *device).map(Reply::ReadAll)
+        }
+        Request::ReadBattery { epoch } => {
+            if !entry.battery_available() {
+                return Err(CapabilityError::UnsupportedCapability);
+            }
+            if !epoch.valid_for(1) {
+                return Err(CapabilityError::TargetInvalid);
+            }
+            let mut device = open(None)?;
+            let target = device.binding();
+            if !epoch.matches_hid_target(target) {
+                return Err(CapabilityError::TargetInvalid);
+            }
+            let reading = device.read_battery()?;
+            if device.binding() != target {
+                return Err(CapabilityError::TargetInvalid);
+            }
+            preflight(GrantClass::Inspect)?;
+            authorize(root, entry, GrantClass::Inspect)?;
+            Ok(Reply::Battery(BatteryReadback { target, reading }))
         }
         Request::Read { target, capability } => {
             let class = write_scope(entry, capability)?;

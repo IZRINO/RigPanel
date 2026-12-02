@@ -100,7 +100,12 @@ impl<T: HidTransport> LuauControl<T> {
                 .call_with_hid(&mut self.transport, access, &self.runtime.read, |hid| {
                     (hid, capability.as_str())
                 })?;
-        let value = read_value(spec, value).map_err(|_| CapabilityError::InvalidResponse)?;
+        let value = if capability == CapabilityId::PowerBattery {
+            runtime::read_battery(value).map(Value::from)
+        } else {
+            read_value(spec, value)
+        }
+        .map_err(|_| CapabilityError::InvalidResponse)?;
         let context = Context::read(context).map_err(|_| CapabilityError::InvalidResponse)?;
         self.validate_readback(capability, &value, context)?;
         if capability == FIRMWARE {
@@ -193,6 +198,12 @@ impl<T: HidTransport> LuauControl<T> {
 impl<T: HidTransport> DeviceControl for LuauControl<T> {
     fn binding(&self) -> [u64; 8] {
         self.binding
+    }
+
+    fn read_battery(&mut self) -> Result<rigpanel_plugin_api::BatteryReading, CapabilityError> {
+        let value = self.read_value(CapabilityId::PowerBattery)?;
+        rigpanel_plugin_api::BatteryReading::try_from(&value)
+            .map_err(|_| CapabilityError::InvalidResponse)
     }
 
     fn read(&mut self, capability: CapabilityId) -> Result<Setting, CapabilityError> {

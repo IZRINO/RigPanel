@@ -265,6 +265,10 @@ impl CapabilityId {
 pub trait DeviceControl {
     fn binding(&self) -> [u64; 8];
     fn read(&mut self, capability: CapabilityId) -> Result<Setting, CapabilityError>;
+    /// Polls the current target for a read-only telemetry observation.
+    fn read_battery(&mut self) -> Result<crate::BatteryReading, CapabilityError> {
+        Err(CapabilityError::UnsupportedCapability)
+    }
     /// Read for a read-only batch. Any protocol-level confirmation must stay
     /// within the same connection and deadline, and must not send a write.
     fn read_in_batch(&mut self, capability: CapabilityId) -> Result<Setting, CapabilityError> {

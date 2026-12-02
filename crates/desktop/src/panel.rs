@@ -14,6 +14,7 @@ use rigpanel_presentation as text;
 
 use crate::theme::{self, BODY, CAPTION, PAGE_TITLE, Palette, RADIUS_MD, SECTION_TITLE};
 
+pub(crate) mod battery;
 mod cards;
 mod controls;
 mod illustrations;
@@ -330,6 +331,7 @@ struct Panel {
     busy: Option<&'static str>,
     notice: Option<Notice>,
     telemetry: HashMap<String, CardTelemetry>,
+    battery: battery::Monitor,
     prompted_controls: HashSet<(String, Option<String>)>,
     focus: FocusHandle,
     settings: Option<Entity<SettingsPanel>>,
@@ -412,6 +414,7 @@ impl Panel {
             busy: None,
             notice: None,
             telemetry: HashMap::new(),
+            battery: battery::Monitor::default(),
             prompted_controls: HashSet::new(),
             focus,
             settings: None,
