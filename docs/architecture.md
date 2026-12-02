@@ -47,6 +47,12 @@ PureAural 桌面调节走单项设置的路径。未来的应用联动与 CLI �
 
 外部插件的真实 HID 操作目前限于已核验的 PureAural 控制集合。Rust 策略检查固件、音量和输出增益查询的完整发送字节，并独立解码相应的报告作为标准读数的证据。固件 `0.5` 上的音量和输出增益可用 `adjust` 范围提交，发送报文须和内置编码器为目标值生成的完整报文一致，允许 Windows 报告的标准补零。统一注册表按 VID/PID 和整组 HID 集合字段选择唯一适用的可信策略。其他能力或型号可以静态发现和离线测试，开放真实操作需要先补充经审阅的设备协议校验规则。[PureAural 协议策略](../plugins/nicehck-pureaural/src/shareable.rs)
 
+## 应用设置与托盘
+
+桌面宿主将用户偏好原子保存到 `%LOCALAPPDATA%\RigPanel\app-settings.json`，在后台同步当前用户的自启动命令并反馈实际结果。已有窗口由当前用户会话内的单实例机制恢复。托盘与窗口共享生命周期，托盘不可用时保留可访问的主窗口。主程序先处理固定 worker 入口，再处理桌面启动。
+
+启用托盘电量后，桌面在后台检查支持标准 `power.battery` 的电池供电设备。平台仅对有读取授权、可唯一绑定且协议已核验的目标发出 RGP2 电量读取，并核对连接代次。桌面按同一条读数显示设备名、整数百分比和充电状态。检测到设备、授权或读数失效时撤下旧值。有线供电设备沿用普通 RigPanel 图标。
+
 ## 工作进程与能力调用
 
 `BundledPlugin` 随应用编译，`CATALOG` 分配永不复用的非零槽号。每次调用启动 `current_exe()` 的固定 worker 入口，加入宿主独占的单进程 Windows Job Object 后才发送请求。外部路由在接收正文前复查当前 Job 的限制。Job 负责进程隔离和回收，Luau VM 的 16 MiB 堆内存上限、截止时间中断和经过审核的宿主接口共同限制脚本行为。脚本只得到当前回调的 `rigpanel.hid`、`rigpanel.err` 和 `rigpanel.dsp` 等白名单接口。当前用户拥有的文件、网络、进程和其他设备句柄位于其访问范围之外。[内置 worker 架构决策](adr/0002-bundled-workers-and-consent.md) · [外部 Luau 插件架构决策](adr/0004-shareable-luau-device-plugins.md) · [插件开发说明](plugin-development.md#可分享-luau-插件)

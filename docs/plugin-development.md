@@ -63,7 +63,7 @@ enum Observation { Known(Value), Unknown(Reason), Unavailable(Reason) }
 | `keyboard.actuation`、`keyboard.rapid_trigger`、`keyboard.socd`、`keyboard.polling_rate` | 磁轴触发行程用整数 µm；Rapid Trigger（RT）含启用和按下/抬起行程；SOCD 为相反方向键的处理规则；回报率 Hz。 | 每键或整组、有效行程与精度、RT 是否分方向、SOCD 允许的配对/模式；各项独立声明。 |
 | `macro.onboard` | 用下述 Macro IR 表达板载宏，按归属槽编译。 | 支持的事件、触发模式、事件数、时长、槽容量，是否可覆盖后读回并恢复。主软件托管执行是另一种权限和运行方式。 |
 | `lighting.effect`、`lighting.brightness` | 基础原语如关闭、常亮、呼吸；颜色、周期只在该原语支持时出现；亮度为整数千分比。 | 分区/单灯/整机、原语枚举、亮度范围及步进。灯效是可选声明。 |
-| `power.battery`、`power.sleep_timeout`；`device.slots`、`device.active_slot`、`device.firmware_version` | 电量为只读百分比或未知，休眠以秒或明确枚举表示；板载槽信息、固件版本只读，切换活动槽是另一项操作。 | 不把未知电量显示为零。切槽若隐含修改多项且不能完整验证、恢复，就不开放写入。固件信息不授予升级权限。 |
+| `power.battery`、`power.sleep_timeout`；`device.slots`、`device.active_slot`、`device.firmware_version` | 电量为只读百分比及充电态，休眠以秒或明确枚举表示。板载槽信息、固件版本只读，切换活动槽是另一项操作。 | 不把未知电量显示为零。切槽若隐含修改多项且不能完整验证、恢复，就不开放写入。固件信息不授予升级权限。 |
 
 ### 约束怎样变成控件
 
@@ -167,7 +167,8 @@ GPUI 对布尔值画开关，对 `choice` 的稳定枚举 ID 画选项，对定�
 - `.rgp.luau` 从 `--[[rigpanel` 和换行开始，到独立的 `]]` 行结束清单，剩余 UTF-8 内容是 Luau 源码。`capabilities = [{ … }, …]` 可让编辑器把清单识别为一段长注释。清单解析器也支持 TOML 的 `[[capabilities]]` 写法。
 - `.rgp` 是单卷 ZIP。根目录须有 `manifest.toml` 与 `plugin.luau`，可附 `assets/device.webp` 或 `assets/device.png` 以及 `presets/<名称>.json`。原始包和解压后总计各限 4 MiB，清单限 64 KiB。压缩包限制在 128 个条目以内，禁止目录穿越、绝对路径、重名、链接和未定义的条目。加载器直接将条目读入内存。
 - 两种形态用同一 TOML 清单。`schema_version` 当前为 `1`，`grant_version` 为正整数。`plugin_id` 最长 80 字节，只允许小写 ASCII 字母、数字、点、下划线、连字符，并排除首尾点和 Windows 保留文件名。`[match]` 定义 `vid`、`pid` 和 `connection`，`[hid]` 定义接口号、usage page、usage、输入输出报告长度及报告 ID。清单可提供 `eq_sample_rate_hz`。
-- 每个能力使用既有 ID，声明 `type`、`access` 和 `readback`。支持 `bool`、`integer`、`choice`、`firmware_version`、`peq`。整数需给出 `unit`、`min`、`max`、`step`，单选需给出 `values`。`access` 可写 `read`、`adjust`、`onboard`，后两项同时声明读取能力，也可用 `["read", "adjust"]` 或 `["read", "onboard"]` 表示。写能力要求 `readback = "exact"`。清单受核心定义的值域、单位和权限类别约束。
+- 每个能力使用既有 ID，声明 `type`、`access` 和 `readback`。支持 `bool`、`integer`、`choice`、`firmware_version`、`peq`、`battery_status`。整数需给出 `unit`、`min`、`max`、`step`，单选需给出 `values`。`access` 可写 `read`、`adjust`、`onboard`，后两项同时声明读取能力，也可用 `["read", "adjust"]` 或 `["read", "onboard"]` 表示。写能力要求 `readback = "exact"`。清单受核心定义的值域、单位和权限类别约束。
+- `power.battery` 使用 `type = "battery_status"`、`access = "read"`、`readback = "exact"`，并要求清单的 `power_source = "battery"`。`read` 返回 `{ percent: number, charging: boolean }`，百分比为 0–100 的整数。实物调用须有匹配的宿主协议校验及独立解码，当前可用离线夹具验证。
 
 指纹使用 SHA-256。宿主以定界字段纳入换行规范化的清单、主脚本、按路径排序的附加内容、格式和原始包字节，输出 64 个小写十六进制字符。授权绑定插件 ID、`grant_version` 和指纹。任何文件字节变化都要求重新授权，包括更改 ZIP 元数据。宿主派发前核对授权，worker 按 ID 从固定目录重新加载并核对指纹及授权。
 

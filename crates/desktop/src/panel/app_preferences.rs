@@ -390,6 +390,7 @@ impl Panel {
                                 .href(REPOSITORY)
                                 .open_with(|url, _, _, cx| cx.open_url(url))
                                 .accessibility_label("项目仓库")
+                                .aria_description(REPOSITORY)
                                 .cursor_pointer()
                                 .rounded(RADIUS_SM)
                                 .border_2()
@@ -433,6 +434,7 @@ impl Panel {
                             Textarea::new(text)
                                 .accessibility_id("full-third-party-notices")
                                 .aria_label("完整第三方许可声明")
+                                .role(Role::Document)
                                 .readonly(true)
                                 .h(px(216.))
                                 .text_size(CAPTION)
@@ -490,7 +492,11 @@ fn setting_row(
                 .flex_1()
                 .min_w_0()
                 .gap_1()
-                .child(Label::new(label).font_weight(FontWeight::SEMIBOLD))
+                .child(
+                    Label::new(label)
+                        .id(label)
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
                 .child(
                     div()
                         .text_color(p.muted)

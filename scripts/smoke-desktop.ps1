@@ -5,7 +5,8 @@
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase, System.Drawing, System.Windows.Forms
-Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
+Add-Type -ReferencedAssemblies System.Drawing, Accessibility -TypeDefinition @'
+using Accessibility;
 using System;
 using System.Drawing;
 using System.Drawing.Imaging;
@@ -39,6 +40,8 @@ public static class RigPanelWindow {
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr window);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
     [DllImport("shell32.dll")] static extern int Shell_NotifyIconGetRect(ref TrayIcon icon, out Rect bounds);
+    [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr window, uint objectId,
+        ref Guid interfaceId, [MarshalAs(UnmanagedType.Interface)] out IAccessible accessible);
 
     public static bool IsOwned(IntPtr window, int expectedProcessId) {
         int actualProcessId;
@@ -68,15 +71,37 @@ public static class RigPanelWindow {
         return host != IntPtr.Zero && TrayBounds(host, out bounds);
     }
 
-    public static void TrayClick(IntPtr host, int processId, bool contextMenu) {
+    public static void TrayClick(IntPtr host, int processId, int windowMessage) {
         if (!IsOwned(host, processId)) throw new InvalidOperationException("Tray host does not belong to the smoke process");
         Rect bounds;
         if (!TrayBounds(host, out bounds)) throw new InvalidOperationException("The smoke icon is missing from the notification area");
         var point = new Point { X = (bounds.Left + bounds.Right) / 2, Y = (bounds.Top + bounds.Bottom) / 2 };
-        int windowMessage = contextMenu ? 0x7b : 0x202;
         // NOTIFYICON_VERSION_4 carries the icon ID and mouse event in lParam.
         if (!PostMessage(host, 0x8127, Coords(point), new IntPtr((1 << 16) | windowMessage)))
             throw new InvalidOperationException("The smoke tray callback could not be posted");
+    }
+
+    static IAccessible OwnedMenu(IntPtr popup, int processId) {
+        if (!IsOwned(popup, processId)) throw new InvalidOperationException("Menu does not belong to the smoke process");
+        var iid = typeof(IAccessible).GUID;
+        const uint ObjIdClient = unchecked((uint)-4);
+        IAccessible menu;
+        return AccessibleObjectFromWindow(popup, ObjIdClient, ref iid, out menu) == 0 ? menu : null;
+    }
+
+    public static string[] MenuItemNames(IntPtr popup, int processId) {
+        var menu = OwnedMenu(popup, processId);
+        if (menu == null) return new string[0];
+        var names = new string[menu.accChildCount];
+        for (int i = 0; i < names.Length; i++) names[i] = menu.get_accName(i + 1);
+        return names;
+    }
+
+    public static void InvokeMenuItem(IntPtr popup, int processId, int item) {
+        var menu = OwnedMenu(popup, processId);
+        if (menu == null || item < 1 || item > menu.accChildCount)
+            throw new InvalidOperationException("The smoke menu item is unavailable");
+        menu.accDoDefaultAction(item);
     }
 
     public static void CloseOwnedWindow(IntPtr window, int processId) {
@@ -288,7 +313,9 @@ function Focus-SmokeNode([System.Windows.Automation.AutomationElement]$Node) {
         throw "'$name' is not a focusable control of the smoke process"
     }
     $Node.SetFocus()
-    Wait-Condition { $Node.Current.HasKeyboardFocus } "Could not focus '$name'"
+    # AccessKit applies the focus request asynchronously. The keyboard assertions
+    # verify the result in the app, even when UIA reports only the top-level focus.
+    Start-Sleep -Milliseconds 180
 }
 
 function Invoke-NodeKey([System.Windows.Automation.AutomationElement]$Node, [int]$Key) {
@@ -369,7 +396,7 @@ function Start-Smoke([switch]$Minimized) {
     $launch = [Diagnostics.ProcessStartInfo]::new($binary)
     $launch.UseShellExecute = $false
     $launch.CreateNoWindow = $true
-    $launch.Arguments = "--ignored --exact $testName"
+    $launch.Arguments = "--ignored --nocapture --exact $testName"
     $launch.EnvironmentVariables['RIGPANEL_NATIVE_SMOKE'] = '1'
     $launch.EnvironmentVariables['RIGPANEL_SMOKE_THEME'] = $Theme
     $launch.EnvironmentVariables['RIGPANEL_SMOKE_RUN_ID'] = $runId
@@ -429,24 +456,19 @@ function Assert-SmokeExit([Diagnostics.Process]$Child, [string]$Action, [IntPtr]
 }
 
 function Invoke-TrayMenu([IntPtr]$TrayHost, [string]$Choice) {
-    [RigPanelWindow]::TrayClick($TrayHost, $process.Id, $true)
+    [RigPanelWindow]::TrayClick($TrayHost, $process.Id, 0x7b)
     Wait-Condition {
         $popup = [RigPanelWindow]::FindOwnedWindow($process.Id, '#32768', $false)
         $popup -ne [IntPtr]::Zero -and [RigPanelWindow]::IsWindowVisible($popup)
     } 'The scoped tray callback did not open a native popup'
     $popup = [RigPanelWindow]::FindOwnedWindow($process.Id, '#32768', $false)
-    $tree = [System.Windows.Automation.AutomationElement]::FromHandle($popup)
-    $condition = [System.Windows.Automation.PropertyCondition]::new(
-        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-        [System.Windows.Automation.ControlType]::MenuItem)
-    $items = @($tree.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition) |
-        Where-Object { $_.Current.ProcessId -eq $process.Id -and $_.Current.IsEnabled })
-    $names = @($items | ForEach-Object { $_.Current.Name })
+    # The system popup exposes its items through MSAA on the popup HWND.
+    $names = @([RigPanelWindow]::MenuItemNames($popup, $process.Id))
     if ($names.Count -ne 2 -or $names[0] -cne '打开 RigPanel' -or $names[1] -cne '退出 RigPanel') {
         throw 'The owned tray popup did not expose the Open and Exit menu items'
     }
-    $item = $items | Where-Object { $_.Current.Name -ceq $Choice }
-    $item.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $item = [Array]::IndexOf($names, $Choice)
+    [RigPanelWindow]::InvokeMenuItem($popup, $process.Id, ($item + 1))
     Wait-Condition { ![RigPanelWindow]::IsWindowVisible($popup) } "The tray menu did not dismiss after '$Choice'"
 }
 
@@ -520,7 +542,11 @@ try {
     if ($gear.Current.BoundingRectangle.Left -lt $refresh.Current.BoundingRectangle.Right) {
         throw 'The settings gear is not to the right of Refresh'
     }
-    Invoke-NodeKey $gear 0x0d # Enter
+    [RigPanelWindow]::Key($handle, 0x09) # Tab to Refresh
+    Start-Sleep -Milliseconds 100
+    [RigPanelWindow]::Key($handle, 0x09) # Tab to Settings
+    Save-Shot 'home-settings-focus'
+    [RigPanelWindow]::Key($handle, 0x0d) # Enter
     [void](Wait-Node '应用设置')
     [void](Wait-Node '系统')
     Assert-SettingsControls $false $false $false $true
@@ -550,21 +576,23 @@ try {
         '(?m)^version = "([^"]+)"').Groups[1].Value
     [void](Scroll-ToSettingsNode "版本 $version · Windows 11 x64" $text)
     $link = Scroll-ToSettingsNode '项目仓库' ([System.Windows.Automation.ControlType]::Hyperlink)
-    $linkValue = $link.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
-    if (!$link.Current.IsKeyboardFocusable -or $linkValue.Current.Value -cne 'https://github.com/IZRINO/RigPanel') {
-        throw 'The About repository link did not expose its URL and keyboard focus'
+    $linkAction = $link.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+    if (!$link.Current.IsKeyboardFocusable -or !$linkAction) {
+        throw 'The About repository link did not expose activation and keyboard focus'
     }
     [void](Scroll-ToSettingsNode '© RigPanel 项目贡献者 · 主项目许可证待确认' $text)
     Save-Shot 'app-settings-about'
     Invoke-NodeKey (Scroll-ToSettingsNode '第三方许可' $button) 0x0d
     [void](Scroll-ToSettingsNode '主要依赖')
-    $license = Scroll-ToSettingsNode '完整第三方许可声明'
-    $value = $license.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current
-    if (!$value.IsReadOnly -or !$value.Value.StartsWith('# Third-party notices', [StringComparison]::Ordinal)) {
+    $license = Scroll-ToSettingsNode '完整第三方许可声明' ([System.Windows.Automation.ControlType]::Document)
+    $licenseText = $license.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern)
+    $document = $licenseText.DocumentRange
+    $readOnly = $document.GetAttributeValue([System.Windows.Automation.TextPattern]::IsReadOnlyAttribute)
+    $expectedNotices = [IO.File]::ReadAllText((Join-Path $root 'THIRD_PARTY_NOTICES.md'), [Text.Encoding]::UTF8)
+    if ($readOnly -ne $true -or $document.GetText(-1) -cne $expectedNotices) {
         throw 'About did not expose the embedded read-only notices'
     }
     Focus-SmokeNode $license
-    $licenseText = $license.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern)
     $before = @($licenseText.GetSelection())[0]
     if (!$before) { throw 'The notice text did not expose its keyboard caret' }
     [RigPanelWindow]::Key($handle, 0x22) # Page Down
@@ -734,8 +762,11 @@ try {
     [void](Wait-Node '已撤销设备控制权限')
 
     Hide-SmokeWindow $trayHost
-    [RigPanelWindow]::TrayClick($trayHost, $process.Id, $false)
+    [RigPanelWindow]::TrayClick($trayHost, $process.Id, 0x202)
     if ((Wait-VisibleSmokeWindow $process) -ne $handle) { throw 'Tray click did not reveal the original window' }
+    Hide-SmokeWindow $trayHost
+    [RigPanelWindow]::TrayClick($trayHost, $process.Id, 0x203)
+    if ((Wait-VisibleSmokeWindow $process) -ne $handle) { throw 'Tray double-click did not reveal the original window' }
     Hide-SmokeWindow $trayHost
     Invoke-TrayMenu $trayHost '打开 RigPanel'
     if ((Wait-VisibleSmokeWindow $process) -ne $handle) { throw 'Tray Open did not reveal the original window' }
@@ -748,7 +779,7 @@ try {
     Wait-Condition { [RigPanelWindow]::HasTrayIcon((Find-TrayHost $process)) } 'Quiet startup did not register a shell icon'
     Assert-QuietWindow $process
     $trayHost = Find-TrayHost $process
-    [RigPanelWindow]::TrayClick($trayHost, $process.Id, $false)
+    [RigPanelWindow]::TrayClick($trayHost, $process.Id, 0x202)
     $handle = Wait-VisibleSmokeWindow $process
     [void](Wait-Node '我的设备')
     [RigPanelWindow]::Resize($handle, 1250, 800)

@@ -37,7 +37,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.
 
 脚本用 Windows UI Automation 查找原生窗口中的可见节点，检查一、二、三列卡片网格及合成设备的电池、未启用和离线状态。详情流程核对一次授权、自动读取、八套预设、改值与读回、未确认时停写及重新读取、离线曲线另存和撤销授权。也核对卡片菜单检测、返回后的工况摘要及频响图点击选段。
 
-通过时脚本会输出 `Native smoke passed` 和截图目录。默认目录为系统临时文件夹下的新 `rigpanel-ui-*`，也可用 `-OutputDir` 指定。查看 `home-*.png`、`settings-*.png` 和 `equalizer-*.png`，检查文字裁切、对齐和纵轴留白。合成设备操作只存在于测试进程内，测试进程使用独立的 `LOCALAPPDATA`。PureAural 实物读写、断电恢复、播放和采集各有独立验收步骤。
+应用设置流程检查键盘导航、开关和单选项的即时保存、关于信息及完整声明翻页。脚本用隔离的 `HKCU\Software\RigPanel\NativeSmoke\<id>` 核对自启动命令的启用、参数更新和撤销，再检查关闭到托盘、重复与静默启动、托盘打开和退出。合成设备操作只存在于测试进程内，测试进程使用独立的 `LOCALAPPDATA`。真实登录自启和电量实物读取需要独立验收。
+
+通过时脚本会输出 `Native smoke passed` 和截图目录。默认目录为系统临时文件夹下的新 `rigpanel-ui-*`，也可用 `-OutputDir` 指定。查看 `home-*.png`、`app-settings-*.png`、`settings-*.png` 和 `equalizer-*.png`，检查文字裁切、对齐和纵轴留白。PureAural 实物读写、断电恢复、播放和采集各有独立验收步骤。
 
 ## Windows 安装器与第三方许可
 
