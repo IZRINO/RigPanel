@@ -21,6 +21,9 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component rustfmt --component clippy
 
+      - name: Verify Windows release notices
+        run: python scripts/generate-third-party-notices.py --check
+
       - name: Check formatting
         run: cargo fmt --all --check
 

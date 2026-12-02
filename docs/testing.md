@@ -39,6 +39,20 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.
 
 通过时脚本会输出 `Native smoke passed` 和截图目录。默认目录为系统临时文件夹下的新 `rigpanel-ui-*`，也可用 `-OutputDir` 指定。查看 `home-*.png`、`settings-*.png` 和 `equalizer-*.png`，检查文字裁切、对齐和纵轴留白。合成设备操作只存在于测试进程内，测试进程使用独立的 `LOCALAPPDATA`。PureAural 实物读写、断电恢复、播放和采集各有独立验收步骤。
 
+## Windows 安装器与第三方许可
+
+在仓库根目录用 Python 3.9 及以上版本生成和核对 Windows x64 发布声明。Cargo 缓存齐全时可以给生成器加 `--offline`。
+
+```powershell
+python scripts/generate-third-party-notices.py
+python scripts/generate-third-party-notices.py --check
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
+```
+
+生成器读取锁定的 Cargo 元数据和桌面、CLI 发布构建的默认 feature 依赖图。检查会比较声明和关于区摘要的完整字节。升级依赖时核对对应版本的版权、许可、NOTICE 和嵌入内容。源包缺失的许可与手工核对的资源在 `third-party/evidence.json` 中记录来源，原文副本放在同目录的 `evidence` 下。安装目录随附 `THIRD_PARTY_NOTICES.md`，仓库根目录存在 `LICENSE` 时也一并随附。[第三方许可声明](../THIRD_PARTY_NOTICES.md) · [证据索引](../third-party/evidence.json)
+
+发布工作流在一次性 Windows 环境核对安装文件的 SHA-256、卸载时自启值的归属和静默卸载后设置保留。交互卸载在独立普通用户环境验证。先保存应用设置并选保留，确认 `%LOCALAPPDATA%\RigPanel\app-settings.json` 仍存在。重新安装后再选清理，确认该文件删除。
+
 ## PureAural 实物只读
 
 在普通用户环境连接一台已知固件为 `0.5` 的 PureAural：
