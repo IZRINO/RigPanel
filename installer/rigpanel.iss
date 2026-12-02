@@ -52,14 +52,20 @@ chinesesimplified.AddUserPath=将 rigpanel-cli 添加到当前用户的 PATH
 english.AddUserPath=Add rigpanel-cli to the current user's PATH
 chinesesimplified.PathUpdateFailed=无法安全更新当前用户的 PATH，未应用此更改。
 english.PathUpdateFailed=The current user's PATH could not be updated safely. The change was not applied.
-chinesesimplified.RemoveLocalData=是否同时删除 RigPanel 的本地设备授权与自定义均衡器预设？
-english.RemoveLocalData=Also delete RigPanel's local device permissions and custom equalizer presets?
-chinesesimplified.LocalDataRemovalFailed=未能删除全部本地设备授权与自定义均衡器预设，部分数据可能仍保留在本地。
-english.LocalDataRemovalFailed=Some local device permissions or custom equalizer presets could not be deleted and may still be on this computer.
+chinesesimplified.RunRemovalFailed=无法移除本安装的开机自启动项。
+english.RunRemovalFailed=The startup entry for this installation could not be removed.
+chinesesimplified.RemoveLocalData=是否同时删除 RigPanel 的本地应用设置、设备授权和均衡器预设？
+english.RemoveLocalData=Also delete RigPanel's local app settings, device permissions, and equalizer presets?
+chinesesimplified.LocalDataRemovalFailed=部分应用设置、设备授权或均衡器预设未能删除。
+english.LocalDataRemovalFailed=Some local app settings, device permissions, or equalizer presets could not be deleted.
 
 [Files]
 Source: "..\target\release\rigpanel-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\rigpanel-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
+#if FileExists(AddBackslash(SourcePath) + "..\LICENSE")
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+#endif
 
 [Icons]
 Name: "{userprograms}\RigPanel"; Filename: "{app}\rigpanel-desktop.exe"; WorkingDir: "{app}"
@@ -71,10 +77,14 @@ const
   PathName = 'Path';
   InstallerState = 'Software\RigPanelInstaller';
   OwnedPathName = 'OwnedPath';
+  UserRunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  RunName = 'RigPanel';
   RawHkcu = $FFFFFFFF80000001;
   MissingValue = 0;
   StringValue = 1;
   ExpandStringValue = 2;
+  ErrorFileNotFound = 2;
+  ErrorUnsupportedType = 1630;
   // RRF_NOEXPAND | RRF_RT_REG_EXPAND_SZ | RRF_RT_REG_SZ.
   RawStringFlags = $10000006;
   DirectoryAttribute = $10;
@@ -87,6 +97,45 @@ function ExpandEnvironmentStringsW(Source, Destination: String; Size: Cardinal):
   external 'ExpandEnvironmentStringsW@kernel32.dll stdcall';
 function GetFileAttributesW(Name: String): Cardinal;
   external 'GetFileAttributesW@kernel32.dll stdcall';
+function CompareStringOrdinal(Left: String; LeftLength: Integer; Right: String;
+  RightLength, IgnoreCase: Integer): Integer;
+  external 'CompareStringOrdinal@kernel32.dll stdcall';
+
+function ReadRunCommand(var Command: String): Boolean;
+var
+  Size, Kind: Cardinal;
+  Status: Integer;
+begin
+  Command := '';
+  Size := 0;
+  Status := RegGetValueW(RawHkcu, UserRunKey, RunName, RawStringFlags, Kind, 0, Size);
+  if (Status = ErrorFileNotFound) or (Status = ErrorUnsupportedType) or
+     ((Status = 0) and (Kind <> StringValue)) then
+    Result := True
+  else
+    Result := (Status = 0) and RegQueryStringValue(HKCU, UserRunKey, RunName, Command);
+end;
+
+function RemoveOwnedRunCommand(const Executable: String): Boolean;
+var
+  Command, QuotedPath, Tail, Current: String;
+begin
+  Result := ReadRunCommand(Command);
+  if not Result or (Command = '') then
+    Exit;
+  QuotedPath := '"' + Executable + '"';
+  if Length(Command) < Length(QuotedPath) then
+    Exit;
+  if CompareStringOrdinal(Command, Length(QuotedPath), QuotedPath, Length(QuotedPath), 1) <> 2 then
+    Exit;
+  Tail := Copy(Command, Length(QuotedPath) + 1, Length(Command));
+  if (Tail <> '') and (not SameStr(Tail, ' --minimized')) then
+    Exit;
+  // Check that the same value is still present immediately before deleting it.
+  Result := ReadRunCommand(Current);
+  if Result and SameStr(Current, Command) then
+    Result := RegDeleteValue(HKCU, UserRunKey, RunName);
+end;
 
 function ReadUserPath(var Value: String; var Kind: Cardinal): Boolean;
 var
@@ -313,7 +362,7 @@ begin
   RemoveDir(Directory);
 end;
 
-function RemoveLocalDeviceData(const Root: String): Boolean;
+function RemoveLocalData(const Root: String): Boolean;
 begin
   Result := False;
   if not IsPlainDirectory(Root) then
@@ -325,7 +374,8 @@ begin
     Result := False;
   if not RemoveLocalPresets(Root + '\presets') then
     Result := False;
-  RemoveDir(Root);
+  if not RemoveLocalFiles(Root, ['app-settings.json']) then
+    Result := False;
 end;
 
 procedure CurUninstallStepChanged(Step: TUninstallStep);
@@ -333,13 +383,15 @@ var
   DataRoot: String;
 begin
   if Step = usUninstall then begin
+    if not RemoveOwnedRunCommand(ExpandConstant('{app}\rigpanel-desktop.exe')) then
+      ReportWarning('RunRemovalFailed', UninstallSilent);
     if not RemoveOwnedPath then
       ReportWarning('PathUpdateFailed', UninstallSilent);
   end else if (Step = usPostUninstall) and (not UninstallSilent) then begin
     DataRoot := ExpandConstant('{localappdata}\RigPanel');
     if DirExists(DataRoot) and
        (MsgBox(CustomMessage('RemoveLocalData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES) then
-      if not RemoveLocalDeviceData(DataRoot) then
+      if not RemoveLocalData(DataRoot) then
         ReportWarning('LocalDataRemovalFailed', False);
   end;
 end;
