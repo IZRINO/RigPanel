@@ -2,6 +2,12 @@
 
 use std::process::ExitCode;
 
+#[cfg(windows)]
+mod app_settings;
+
+#[cfg(windows)]
+mod lifecycle;
+
 #[cfg(any(windows, test))]
 mod numeric;
 
@@ -17,7 +23,15 @@ fn main() -> ExitCode {
     }
     #[cfg(windows)]
     {
-        panel::open()
+        let minimized = std::env::args_os().skip(1).any(|arg| arg == "--minimized");
+        match lifecycle::PrimaryInstance::acquire(minimized) {
+            Ok(Some(primary)) => panel::open(primary, minimized),
+            Ok(None) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("未能启动 RigPanel：{err}");
+                ExitCode::FAILURE
+            }
+        }
     }
     #[cfg(not(windows))]
     {

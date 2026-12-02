@@ -12,8 +12,13 @@ use gpui_kit::{prelude::*, *};
 use rigpanel_platform::{CapabilityId, Dashboard, Inspection, ModelRow, PlatformError};
 use rigpanel_presentation as text;
 
-use crate::theme::{self, BODY, CAPTION, PAGE_TITLE, Palette, RADIUS_MD, SECTION_TITLE};
+use crate::{
+    app_settings::{AppSettings, AppSettingsStore},
+    lifecycle::{Lifecycle, PrimaryInstance},
+    theme::{self, BODY, CAPTION, PAGE_TITLE, Palette, RADIUS_MD, SECTION_TITLE},
+};
 
+pub(crate) mod app_preferences;
 pub(crate) mod battery;
 mod cards;
 mod controls;
@@ -21,69 +26,101 @@ mod illustrations;
 #[cfg(test)]
 mod smoke;
 
+use app_preferences::Preferences;
 use cards::CardTelemetry;
 use controls::{BackToDevices, SettingsPanel};
 
 actions!(rigpanel, [RefreshDevices]);
 
-pub(crate) fn open() -> ExitCode {
-    run(Panel::new, None)
+pub(crate) fn open(primary: PrimaryInstance, minimized: bool) -> ExitCode {
+    let store = AppSettingsStore::current_user();
+    let loaded = store.load();
+    let settings = loaded.settings;
+    run(
+        move |window, cx| Panel::new(window, cx, Preferences::new(store, loaded)),
+        None,
+        &primary,
+        settings,
+        minimized,
+    )
 }
 
 fn run(
     make_panel: impl FnOnce(&mut Window, &mut Context<Panel>) -> Panel + 'static,
     forced_theme: Option<ThemeMode>,
+    primary: &PrimaryInstance,
+    settings: AppSettings,
+    requested_minimized: bool,
 ) -> ExitCode {
     let failed = Rc::new(Cell::new(false));
     let failed_on_start = Rc::clone(&failed);
-    gpui_kit::application()
-        .with_assets(illustrations::DeviceAssets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            theme::install(cx);
-            if let Some(mode) = forced_theme {
-                Theme::change(mode, None, cx);
-            }
-            cx.bind_keys([
-                KeyBinding::new("f5", RefreshDevices, Some("RigPanelDevices")),
-                KeyBinding::new("ctrl-r", RefreshDevices, Some("RigPanelDevices")),
-            ]);
-            controls::bind_keys(cx);
-            let options = WindowOptions {
-                titlebar: Some(TitlebarOptions {
-                    title: Some("RigPanel".into()),
-                    ..Default::default()
-                }),
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(960.), px(700.)),
-                    cx,
-                ))),
-                window_min_size: Some(size(px(520.), px(400.))),
+    let app = gpui_kit::application().with_assets(illustrations::DeviceAssets);
+    let lifecycle = Lifecycle::new(primary, settings);
+    let window_lifecycle = lifecycle.clone();
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        theme::install(cx);
+        if let Some(mode) = forced_theme {
+            Theme::change(mode, None, cx);
+        }
+        cx.bind_keys([
+            KeyBinding::new("f5", RefreshDevices, Some("RigPanelDevices")),
+            KeyBinding::new("ctrl-r", RefreshDevices, Some("RigPanelDevices")),
+        ]);
+        controls::bind_keys(cx);
+        app_preferences::bind_keys(cx);
+        let starts_hidden = window_lifecycle.starts_hidden(requested_minimized);
+        let options = WindowOptions {
+            show: !starts_hidden,
+            focus: !starts_hidden,
+            titlebar: Some(TitlebarOptions {
+                title: Some("RigPanel".into()),
                 ..Default::default()
-            };
-            if let Err(err) = gpui_kit::open_window(options, cx, move |window, cx| {
-                if forced_theme.is_none() {
-                    window
-                        .observe_window_appearance(|window, cx| {
-                            Theme::sync_system_appearance(Some(window), cx);
-                        })
-                        .detach();
-                }
-                cx.new(move |cx| make_panel(window, cx))
-            }) {
-                eprintln!("未能打开 RigPanel 窗口：{err}");
-                failed_on_start.set(true);
-                cx.quit();
-                return;
+            }),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(960.), px(700.)),
+                cx,
+            ))),
+            window_min_size: Some(size(px(520.), px(400.))),
+            ..Default::default()
+        };
+        if let Err(err) = gpui_kit::open_window(options, cx, move |window, cx| {
+            window_lifecycle.attach_window(window, cx, starts_hidden);
+            if forced_theme.is_none() {
+                window
+                    .observe_window_appearance(|window, cx| {
+                        Theme::sync_system_appearance(Some(window), cx);
+                    })
+                    .detach();
             }
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
+            cx.new(move |cx| {
+                let mut panel = make_panel(window, cx);
+                if window_lifecycle.tray_unavailable() {
+                    panel.notice = Some(Notice::error(
+                        "系统托盘不可用",
+                        "Windows 未能显示 RigPanel 托盘图标。应用保留在任务栏，关闭窗口将退出。"
+                            .into(),
+                    ));
                 }
+                panel.lifecycle = Some(window_lifecycle);
+                panel.sync_tray_battery(cx);
+                panel
             })
-            .detach();
-        });
+        }) {
+            eprintln!("未能打开 RigPanel 窗口：{err}");
+            failed_on_start.set(true);
+            cx.quit();
+            return;
+        }
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+    });
+    lifecycle.shutdown();
     if failed.get() {
         ExitCode::FAILURE
     } else {
@@ -336,6 +373,11 @@ struct Panel {
     focus: FocusHandle,
     settings: Option<Entity<SettingsPanel>>,
     _settings_events: Option<Subscription>,
+    lifecycle: Option<Lifecycle>,
+    preferences: Option<Preferences>,
+    app_settings_open: bool,
+    app_settings_focus: FocusHandle,
+    license_details: Option<Entity<app_preferences::LicenseText>>,
     #[cfg(test)]
     synthetic: bool,
 }
@@ -363,6 +405,30 @@ fn plugin_confirmation(id: &str, hash: &str, capabilities: &[CapabilityId]) -> S
 }
 
 impl Panel {
+    fn set_lifecycle_settings(&self, settings: AppSettings) {
+        if let Some(lifecycle) = &self.lifecycle {
+            lifecycle.set_settings(settings);
+        }
+    }
+
+    fn set_lifecycle_settings_saving(&self, saving: bool) {
+        if let Some(lifecycle) = &self.lifecycle {
+            lifecycle.set_settings_saving(saving);
+        }
+    }
+
+    fn tray_unavailable(&self) -> bool {
+        self.lifecycle
+            .as_ref()
+            .is_some_and(Lifecycle::tray_unavailable)
+    }
+
+    fn set_tray_battery(&self, readout: Option<&battery::Readout>) {
+        if let Some(lifecycle) = &self.lifecycle {
+            lifecycle.set_battery(readout);
+        }
+    }
+
     fn enable_device(
         &mut self,
         id: &str,
@@ -419,15 +485,27 @@ impl Panel {
             focus,
             settings: None,
             _settings_events: None,
+            lifecycle: None,
+            preferences: None,
+            app_settings_open: false,
+            app_settings_focus: cx.focus_handle(),
+            license_details: None,
             #[cfg(test)]
             synthetic: false,
         }
     }
 
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>, preferences: Preferences) -> Self {
         let mut panel = Self::empty(window, cx);
+        panel.preferences = Some(preferences);
         panel.begin(Command::Refresh, cx);
         panel
+    }
+
+    fn app_settings(&self) -> AppSettings {
+        self.preferences
+            .as_ref()
+            .map_or_else(AppSettings::default, Preferences::settings)
     }
 
     fn begin(&mut self, command: Command, cx: &mut Context<Self>) {
@@ -556,7 +634,7 @@ impl Panel {
                 view.busy = None;
                 let available = snapshot.is_ok();
                 view.receive(Update::Snapshot(snapshot, None));
-                if available {
+                if available && !view.app_settings_open {
                     view.show_settings(&id, expected_sha256.as_deref(), window, cx);
                 }
                 cx.notify();
@@ -686,6 +764,9 @@ impl Render for Panel {
         if let Some(settings) = &self.settings {
             return settings.clone().into_any_element();
         }
+        if self.app_settings_open {
+            return self.render_app_preferences(cx).into_any_element();
+        }
         let p = Palette::new(cx);
         let inventory = self
             .dashboard
@@ -696,6 +777,7 @@ impl Render for Panel {
             .id("devices")
             .key_context("RigPanelDevices")
             .track_focus(&self.focus)
+            .tab_group()
             .on_action(
                 cx.listener(|view, _: &RefreshDevices, _, cx| view.begin(Command::Refresh, cx)),
             )
@@ -756,6 +838,16 @@ impl Render for Panel {
                                     .disabled(self.busy.is_some())
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.begin(Command::Refresh, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("open-app-settings")
+                                    .accessibility_id("open-app-settings")
+                                    .accessibility_label("打开应用设置")
+                                    .icon(IconName::Settings)
+                                    .label("设置")
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.open_app_preferences(window, cx);
                                     })),
                             ),
                     ),
