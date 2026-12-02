@@ -7,3 +7,5 @@
 代价是核心要维护有版本的模型、单能力写入与读回契约；某些设备在能证明目标、参数和恢复方法前只能只读。这比把每个厂商的设置原样暴露给用户更受限，但能让桌面、CLI 和自动化对同一输入作出相同判断。
 
 本决定补充 [ADR 0001：音频旁路](0001-keep-control-off-the-audio-path.md) 和 [ADR 0002：随附插件与隔离](0002-bundled-workers-and-consent.md)，不取代它们。[架构](../architecture.md)说明写入流程；[插件开发说明](../plugin-development.md)定义规划中的接口。接受设计不等于接口或硬件能力已经实现。
+
+设备设置页可使用插件专属设置的后续决定见 [ADR 0005](0005-plugin-specific-device-settings.md)。
