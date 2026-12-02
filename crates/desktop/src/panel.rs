@@ -28,7 +28,7 @@ mod smoke;
 
 use app_preferences::Preferences;
 use cards::CardTelemetry;
-use controls::{BackToDevices, SettingsPanel};
+use controls::{BackToDevices, ControlReadPermissionChanged, SettingsPanel};
 
 actions!(rigpanel, [RefreshDevices]);
 
@@ -372,7 +372,7 @@ struct Panel {
     prompted_controls: HashSet<(String, Option<String>)>,
     focus: FocusHandle,
     settings: Option<Entity<SettingsPanel>>,
-    _settings_events: Option<Subscription>,
+    _settings_events: Option<[Subscription; 2]>,
     lifecycle: Option<Lifecycle>,
     preferences: Option<Preferences>,
     app_settings_open: bool,
@@ -528,7 +528,7 @@ impl Panel {
             let update = work.await;
             let _ = view.update(cx, |view, cx| {
                 view.busy = None;
-                view.receive(update);
+                view.receive(update, cx);
                 cx.notify();
             });
         })
@@ -536,10 +536,11 @@ impl Panel {
         cx.notify();
     }
 
-    fn receive(&mut self, update: Update) {
+    fn receive(&mut self, update: Update, cx: &mut Context<Self>) {
         match update {
             Update::Snapshot(Ok(dashboard), done) => {
                 retain_connected(&mut self.telemetry, self.dashboard.as_ref(), &dashboard);
+                self.battery_dashboard_changed(Some(&dashboard), cx);
                 self.dashboard = Some(dashboard);
                 if let Some(title) = done {
                     self.notice = Some(Notice::info(title, String::new()));
@@ -548,6 +549,7 @@ impl Panel {
             Update::Snapshot(Err(err), done) => {
                 self.dashboard = None;
                 self.telemetry.clear();
+                self.battery_dashboard_changed(None, cx);
                 let err = text::platform_error(err);
                 let detail = match done {
                     Some(done) => format!("{done}，但未能刷新设备列表：{err}"),
@@ -574,7 +576,7 @@ impl Panel {
                 });
                 let still_available =
                     !changed && current.is_some_and(|row| row.connected && row.installed);
-                self.receive(Update::Snapshot(dashboard, None));
+                self.receive(Update::Snapshot(dashboard, None), cx);
                 self.record_inspection(id, result, verified, still_available);
             }
             Update::Notice(notice) => self.notice = Some(notice),
@@ -633,7 +635,7 @@ impl Panel {
             let _ = view.update_in(cx, |view, window, cx| {
                 view.busy = None;
                 let available = snapshot.is_ok();
-                view.receive(Update::Snapshot(snapshot, None));
+                view.receive(Update::Snapshot(snapshot, None), cx);
                 if available && !view.app_settings_open {
                     view.show_settings(&id, expected_sha256.as_deref(), window, cx);
                 }
@@ -683,7 +685,23 @@ impl Panel {
             SettingsPanel::new(device, firmware, prompt_on_entry, window, cx)
         });
         let id = id.to_owned();
-        self._settings_events = Some(cx.subscribe_in(
+        let permission_id = id.clone();
+        let fingerprint = device.content_sha256.clone();
+        let battery_available = device.battery_available;
+        let permission = cx.subscribe(
+            &settings,
+            move |view, _, event: &ControlReadPermissionChanged, cx| {
+                if battery_available {
+                    view.battery_permission_changed(
+                        &permission_id,
+                        fingerprint.as_deref(),
+                        event.read_confirmed,
+                        cx,
+                    );
+                }
+            },
+        );
+        let back = cx.subscribe_in(
             &settings,
             window,
             move |view, source, _: &BackToDevices, window, cx| {
@@ -703,7 +721,8 @@ impl Panel {
                 view.begin(Command::Refresh, cx);
                 cx.notify();
             },
-        ));
+        );
+        self._settings_events = Some([back, permission]);
         self.settings = Some(settings);
         cx.notify();
     }

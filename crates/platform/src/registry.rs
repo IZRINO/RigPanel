@@ -2,7 +2,8 @@
 use super::*;
 use rigpanel_devices::HidCollection;
 use rigpanel_plugin_api::{
-    AtomicUnit, DeviceControl, ExternalHidPolicy, ManifestView, ReadbackRule, TargetRole, Unit,
+    AtomicUnit, BATTERY_STATUS, DeviceControl, ExternalHidPolicy, ManifestView, ReadbackRule,
+    TargetRole,
 };
 use rigpanel_plugin_luau::loader::{self, Package};
 use std::time::Instant;
@@ -117,19 +118,8 @@ impl<'a> Entry<'a> {
             && descriptor.access == [(Operation::Read, GrantClass::Inspect)]
             && descriptor.readback == ReadbackRule::Exact
             && matches!(
-                descriptor.value,
-                ValueSpecView::Record([
-                    (
-                        "percent",
-                        ValueSpec::Integer {
-                            unit: Unit::Percent,
-                            min: 0,
-                            max: 100,
-                            step: 1
-                        }
-                    ),
-                    ("charging", ValueSpec::Bool),
-                ])
+                (descriptor.value, BATTERY_STATUS),
+                (ValueSpecView::Record(actual), ValueSpec::Record(expected)) if actual == expected
             )
             && match self {
                 Self::Bundled((_, plugin)) => plugin.controls.is_some(),
