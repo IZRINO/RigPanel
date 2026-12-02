@@ -5328,6 +5328,10 @@ dependencies = [
  "gpui-kit",
  "rigpanel-platform",
  "rigpanel-presentation",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "winreg",
 ]
 
 [[package]]

@@ -2,6 +2,9 @@
 
 use std::process::ExitCode;
 
+#[cfg(windows)]
+mod app_settings;
+
 #[cfg(any(windows, test))]
 mod numeric;
 

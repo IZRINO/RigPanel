@@ -12,21 +12,29 @@ use gpui_kit::{prelude::*, *};
 use rigpanel_platform::{CapabilityId, Dashboard, Inspection, ModelRow, PlatformError};
 use rigpanel_presentation as text;
 
+use crate::app_settings::{AppSettings, AppSettingsStore};
 use crate::theme::{self, BODY, CAPTION, PAGE_TITLE, Palette, RADIUS_MD, SECTION_TITLE};
 
+pub(crate) mod app_preferences;
 mod cards;
 mod controls;
 mod illustrations;
 #[cfg(test)]
 mod smoke;
 
+use app_preferences::Preferences;
 use cards::CardTelemetry;
 use controls::{BackToDevices, SettingsPanel};
 
 actions!(rigpanel, [RefreshDevices]);
 
 pub(crate) fn open() -> ExitCode {
-    run(Panel::new, None)
+    let store = AppSettingsStore::current_user();
+    let loaded = store.load();
+    run(
+        move |window, cx| Panel::new(window, cx, Preferences::new(store, loaded)),
+        None,
+    )
 }
 
 fn run(
@@ -48,6 +56,7 @@ fn run(
                 KeyBinding::new("ctrl-r", RefreshDevices, Some("RigPanelDevices")),
             ]);
             controls::bind_keys(cx);
+            app_preferences::bind_keys(cx);
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some("RigPanel".into()),
@@ -334,6 +343,10 @@ struct Panel {
     focus: FocusHandle,
     settings: Option<Entity<SettingsPanel>>,
     _settings_events: Option<Subscription>,
+    preferences: Option<Preferences>,
+    app_settings_open: bool,
+    app_settings_focus: FocusHandle,
+    license_details: Option<Entity<app_preferences::LicenseText>>,
     #[cfg(test)]
     synthetic: bool,
 }
@@ -416,15 +429,26 @@ impl Panel {
             focus,
             settings: None,
             _settings_events: None,
+            preferences: None,
+            app_settings_open: false,
+            app_settings_focus: cx.focus_handle(),
+            license_details: None,
             #[cfg(test)]
             synthetic: false,
         }
     }
 
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>, preferences: Preferences) -> Self {
         let mut panel = Self::empty(window, cx);
+        panel.preferences = Some(preferences);
         panel.begin(Command::Refresh, cx);
         panel
+    }
+
+    fn app_settings(&self) -> AppSettings {
+        self.preferences
+            .as_ref()
+            .map_or_else(AppSettings::default, Preferences::settings)
     }
 
     fn begin(&mut self, command: Command, cx: &mut Context<Self>) {
@@ -553,7 +577,7 @@ impl Panel {
                 view.busy = None;
                 let available = snapshot.is_ok();
                 view.receive(Update::Snapshot(snapshot, None));
-                if available {
+                if available && !view.app_settings_open {
                     view.show_settings(&id, expected_sha256.as_deref(), window, cx);
                 }
                 cx.notify();
@@ -683,6 +707,9 @@ impl Render for Panel {
         if let Some(settings) = &self.settings {
             return settings.clone().into_any_element();
         }
+        if self.app_settings_open {
+            return self.render_app_preferences(cx).into_any_element();
+        }
         let p = Palette::new(cx);
         let inventory = self
             .dashboard
@@ -693,6 +720,7 @@ impl Render for Panel {
             .id("devices")
             .key_context("RigPanelDevices")
             .track_focus(&self.focus)
+            .tab_group()
             .on_action(
                 cx.listener(|view, _: &RefreshDevices, _, cx| view.begin(Command::Refresh, cx)),
             )
@@ -753,6 +781,16 @@ impl Render for Panel {
                                     .disabled(self.busy.is_some())
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.begin(Command::Refresh, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("open-app-settings")
+                                    .accessibility_id("open-app-settings")
+                                    .accessibility_label("打开应用设置")
+                                    .icon(IconName::Settings)
+                                    .label("设置")
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.open_app_preferences(window, cx);
                                     })),
                             ),
                     ),
