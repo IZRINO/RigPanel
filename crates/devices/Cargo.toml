@@ -2,6 +2,7 @@
 name = "rigpanel-devices"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 publish = false
 description = "Local USB discovery, audio endpoint inventory, and HID transport for RigPanel"
 

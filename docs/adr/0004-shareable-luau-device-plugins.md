@@ -6,4 +6,4 @@ Luau 脚本在 Windows Job Object 监督的短命 worker 内运行。内存、�
 
 本决定扩展 [ADR 0002](0002-bundled-workers-and-consent.md) 的运行形式，并沿用 [ADR 0003](0003-canonical-capabilities-and-protocol-adapters.md) 的职责划分。可信策略和随附插件使用静态注册。用户本地确认的指纹用于同意该内容，发布者身份认证仍待独立设计。基础播放和采集继续按 [ADR 0001](0001-keep-control-off-the-audio-path.md) 独立验收。
 
-可信协议规则可独立分发的后续决定见 [ADR 0006](0006-distributable-hid-protocol-rules.md)。
+上述实机准入描述当前的已核验路径。后续增加由用户确认风险、由宿主限定传输范围的社区直通路径。[ADR 0006](0006-scoped-direct-hid-for-luau-plugins.md)

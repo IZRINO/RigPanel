@@ -68,6 +68,10 @@ $previousWriteTime = if ($previousInstaller) { $previousInstaller.LastWriteTimeU
 
 Push-Location -LiteralPath $repoRoot
 try {
+    & python scripts/generate-third-party-notices.py --check
+    if ($LASTEXITCODE -ne 0) {
+        throw "Third-party notice verification failed (exit $LASTEXITCODE)."
+    }
     & cargo build --release --locked -p rigpanel-desktop -p rigpanel-cli --target-dir target
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build failed (exit $LASTEXITCODE)."

@@ -43,6 +43,87 @@ pub struct Inspection {
 
 pub const MAX_DISPLAY_DEVICES: usize = 16;
 
+pub const BATTERY_STATUS: ValueSpec = ValueSpec::Record(&[
+    (
+        "percent",
+        ValueSpec::Integer {
+            unit: Unit::Percent,
+            min: 0,
+            max: 100,
+            step: 1,
+        },
+    ),
+    ("charging", ValueSpec::Bool),
+]);
+
+/// A confirmed device report. Unknown state has no reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct BatteryReading {
+    percent: u8,
+    charging: bool,
+}
+
+impl BatteryReading {
+    pub fn new(percent: u8, charging: bool) -> Result<Self, CapabilityError> {
+        if percent > 100 {
+            return Err(CapabilityError::ConstraintViolation);
+        }
+        Ok(Self { percent, charging })
+    }
+
+    pub const fn percent(self) -> u8 {
+        self.percent
+    }
+
+    pub const fn charging(self) -> bool {
+        self.charging
+    }
+}
+
+impl<'de> Deserialize<'de> for BatteryReading {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            percent: u8,
+            charging: bool,
+        }
+        let Fields { percent, charging } = Fields::deserialize(deserializer)?;
+        Self::new(percent, charging).map_err(serde::de::Error::custom)
+    }
+}
+
+impl From<BatteryReading> for Value {
+    fn from(reading: BatteryReading) -> Self {
+        Value::Record(
+            [
+                ("percent".into(), Value::Integer(reading.percent.into())),
+                ("charging".into(), Value::Bool(reading.charging)),
+            ]
+            .into(),
+        )
+    }
+}
+
+impl TryFrom<&Value> for BatteryReading {
+    type Error = CapabilityError;
+
+    fn try_from(value: &Value) -> Result<Self, Self::Error> {
+        let Value::Record(fields) = value else {
+            return Err(CapabilityError::ConstraintViolation);
+        };
+        match (fields.len(), fields.get("percent"), fields.get("charging")) {
+            (2, Some(Value::Integer(percent)), Some(Value::Bool(charging))) => Self::new(
+                (*percent)
+                    .try_into()
+                    .map_err(|_| CapabilityError::ConstraintViolation)?,
+                *charging,
+            ),
+            _ => Err(CapabilityError::ConstraintViolation),
+        }
+    }
+}
+
 impl Inspection {
     pub fn validate(
         &self,

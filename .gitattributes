@@ -1,3 +1,6 @@
 * text=auto eol=lf
 *.png binary
 *.ico binary
+# Keep whitespace from the reproduced license and notice texts.
+THIRD_PARTY_NOTICES.md -whitespace
+third-party/evidence/** -whitespace

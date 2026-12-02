@@ -1,7 +1,10 @@
 //! Merges the static catalog and inert packages. No adapter is opened here.
 use super::*;
 use rigpanel_devices::HidCollection;
-use rigpanel_plugin_api::{DeviceControl, ExternalHidPolicy, ManifestView};
+use rigpanel_plugin_api::{
+    AtomicUnit, BATTERY_STATUS, DeviceControl, ExternalHidPolicy, ManifestView, ReadbackRule,
+    TargetRole,
+};
 use rigpanel_plugin_luau::loader::{self, Package};
 use std::time::Instant;
 
@@ -100,8 +103,30 @@ impl<'a> Entry<'a> {
     pub(super) fn controls_available(self) -> bool {
         match self {
             Self::Bundled((_, plugin)) => plugin.controls.is_some(),
-            Self::External(_) => self.setting_ids().next().is_some(),
+            Self::External(_) => self.battery_available() || self.setting_ids().next().is_some(),
         }
+    }
+
+    pub(super) fn battery_available(self) -> bool {
+        let manifest = self.manifest();
+        let Ok(descriptor) = manifest.descriptor(CapabilityId::PowerBattery) else {
+            return false;
+        };
+        manifest.power_source() == PowerSource::Battery
+            && descriptor.scope == TargetRole::PhysicalDevice
+            && descriptor.atomic_unit == AtomicUnit::PhysicalDevice
+            && descriptor.access == [(Operation::Read, GrantClass::Inspect)]
+            && descriptor.readback == ReadbackRule::Exact
+            && matches!(
+                (descriptor.value, BATTERY_STATUS),
+                (ValueSpecView::Record(actual), ValueSpec::Record(expected)) if actual == expected
+            )
+            && match self {
+                Self::Bundled((_, plugin)) => plugin.controls.is_some(),
+                Self::External(package) => external_hid_policy(package).is_some_and(|policy| {
+                    (policy.read_request)(CapabilityId::PowerBattery).is_some()
+                }),
+            }
     }
 
     pub(super) fn setting_ids(self) -> impl Iterator<Item = CapabilityId> + 'a {

@@ -17,6 +17,8 @@ pub enum CapabilityId {
     AudioEndpointInventory,
     #[serde(rename = "device.firmware_version")]
     DeviceFirmwareVersion,
+    #[serde(rename = "power.battery")]
+    PowerBattery,
     #[serde(rename = "audio.device.volume")]
     AudioDeviceVolume,
     #[serde(rename = "audio.device.mute")]
@@ -45,6 +47,7 @@ impl CapabilityId {
         match self {
             Self::AudioEndpointInventory => "audio.endpoint_inventory",
             Self::DeviceFirmwareVersion => "device.firmware_version",
+            Self::PowerBattery => "power.battery",
             Self::AudioDeviceVolume => "audio.device.volume",
             Self::AudioDeviceMute => "audio.device.mute",
             Self::AudioOutputGain => "audio.output.gain",

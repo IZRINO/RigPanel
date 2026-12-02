@@ -541,6 +541,16 @@ pub(crate) fn read_curve(value: LuaValue) -> Result<EqCurve, CapabilityError> {
     })
 }
 
+pub(crate) fn read_battery(
+    value: LuaValue,
+) -> Result<rigpanel_plugin_api::BatteryReading, CapabilityError> {
+    let [percent, charging] = record(value, ["percent", "charging"])?;
+    let LuaValue::Boolean(charging) = charging else {
+        return Err(CapabilityError::ConstraintViolation);
+    };
+    rigpanel_plugin_api::BatteryReading::new(integer(percent)?, charging)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Context {
     Number(u64),

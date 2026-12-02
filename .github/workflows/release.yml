@@ -102,6 +102,9 @@ jobs:
           if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($smokeDir)) -ne $tempRoot -or
               (Test-Path -LiteralPath $smokeDir)) { throw 'Unsafe smoke-test directory.' }
           $appDir = Join-Path $smokeDir 'app'
+          $dataRoot = Join-Path $env:LOCALAPPDATA 'RigPanel'
+          $settingsPath = Join-Path $dataRoot 'app-settings.json'
+          if (Test-Path -LiteralPath $dataRoot) { throw 'Refusing to use an existing RigPanel data directory.' }
           $links = foreach ($folder in @('DesktopDirectory', 'Programs')) {
             $knownFolder = [Environment]::GetFolderPath($folder, 'DoNotVerify')
             if (-not $knownFolder) { throw "Missing user shell folder: $folder." }
@@ -136,49 +139,99 @@ jobs:
             if ($process.ExitCode -ne 0) { throw "RigPanel $operation failed." }
           }
 
-          [IO.Directory]::CreateDirectory($smokeDir) | Out-Null
-          try {
-            Invoke-InnoSmokeProcess $installer 'install' @("/DIR=`"$appDir`"", '/TASKS=desktopicon')
+          function Remove-SmokeInstallation([string]$operation) {
+            $uninstallers = @(Get-ChildItem -LiteralPath $appDir -Filter 'unins*.exe' -File -ErrorAction SilentlyContinue)
+            if ($uninstallers.Count -ne 1) { throw 'Expected exactly one RigPanel uninstaller.' }
+            Invoke-InnoSmokeProcess $uninstallers[0].FullName $operation @()
             Assert-UserPathUnchanged
-            $log = Join-Path $smokeDir 'install.log'
-            if (-not (Select-String -LiteralPath $log -SimpleMatch 'Administrative install mode: No' -Quiet) -or
-                -not (Select-String -LiteralPath $log -SimpleMatch '64-bit install mode: Yes' -Quiet)) {
-              throw 'The installer did not use per-user 64-bit install mode.'
-            }
-            foreach ($exe in @('rigpanel-desktop.exe', 'rigpanel-cli.exe')) {
-              $installed = Get-FileHash -LiteralPath (Join-Path $appDir $exe) -Algorithm SHA256
-              $original = Get-FileHash -LiteralPath "target/release/$exe" -Algorithm SHA256
-              if ($installed.Hash -ne $original.Hash) { throw "Unexpected installed payload: $exe." }
-            }
-            $shell = New-Object -ComObject WScript.Shell
+            if (Test-Path -LiteralPath $appDir) { throw 'Uninstall left the installation directory behind.' }
             foreach ($link in $links) {
-              if (-not (Test-Path -LiteralPath $link -PathType Leaf)) { throw 'An expected shortcut is missing.' }
-              $shortcut = $shell.CreateShortcut($link)
-              if ($shortcut.TargetPath -ne (Join-Path $appDir 'rigpanel-desktop.exe') -or
-                  $shortcut.WorkingDirectory -ne $appDir) { throw 'Unexpected RigPanel shortcut target or working directory.' }
+              if (Test-Path -LiteralPath $link) { throw 'Uninstall left a RigPanel shortcut behind.' }
             }
-            & (Join-Path $appDir 'rigpanel-cli.exe') --help
-            Write-Host "RigPanel CLI --help exit code: $LASTEXITCODE"
-            if ($LASTEXITCODE -ne 0) { throw 'The installed CLI could not run.' }
-          } finally {
+          }
+
+          [IO.Directory]::CreateDirectory($smokeDir) | Out-Null
+          $runKey = $null
+          $ownsRunFixtures = $false
+          $ownsDataFixture = $false
+          $unrelatedName = 'RigPanelInstallerSmokeCompanion'
+          $ownedCommand = "`"$(Join-Path $appDir 'rigpanel-desktop.exe')`" --minimized"
+          $foreignCommand = "`"$(Join-Path $smokeDir 'another installation\rigpanel-desktop.exe')`""
+          $settings = '{"version":1,"launch_on_startup":true}'
+          try {
+            $runKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\Microsoft\Windows\CurrentVersion\Run')
+            $runNames = $runKey.GetValueNames()
+            if ($runNames -contains 'RigPanel' -or $runNames -contains $unrelatedName) {
+              throw 'Refusing to replace an existing startup value.'
+            }
+            $ownsRunFixtures = $true
+            $runKey.SetValue('RigPanel', $ownedCommand, 'String')
+            $runKey.SetValue($unrelatedName, $ownedCommand, 'String')
+            [IO.Directory]::CreateDirectory($dataRoot) | Out-Null
+            $ownsDataFixture = $true
+            [IO.File]::WriteAllText($settingsPath, $settings)
+
+            Invoke-InnoSmokeProcess $installer 'install' @("/DIR=`"$appDir`"", '/TASKS=desktopicon')
             try {
-              $uninstallers = @(Get-ChildItem -LiteralPath $appDir -Filter 'unins*.exe' -File -ErrorAction SilentlyContinue)
-              if ($uninstallers.Count -ne 1) { throw 'Expected exactly one RigPanel uninstaller.' }
-              Invoke-InnoSmokeProcess $uninstallers[0].FullName 'uninstall' @()
               Assert-UserPathUnchanged
-              if (Test-Path -LiteralPath $appDir) { throw 'Uninstall left the installation directory behind.' }
+              $log = Join-Path $smokeDir 'install.log'
+              if (-not (Select-String -LiteralPath $log -SimpleMatch 'Administrative install mode: No' -Quiet) -or
+                  -not (Select-String -LiteralPath $log -SimpleMatch '64-bit install mode: Yes' -Quiet)) {
+                throw 'The installer did not use per-user 64-bit install mode.'
+              }
+              foreach ($exe in @('rigpanel-desktop.exe', 'rigpanel-cli.exe')) {
+                $installed = Get-FileHash -LiteralPath (Join-Path $appDir $exe) -Algorithm SHA256
+                $original = Get-FileHash -LiteralPath "target/release/$exe" -Algorithm SHA256
+                if ($installed.Hash -ne $original.Hash) { throw "Unexpected installed payload: $exe." }
+              }
+              $legalFiles = @('THIRD_PARTY_NOTICES.md')
+              if (Test-Path -LiteralPath 'LICENSE' -PathType Leaf) { $legalFiles += 'LICENSE' }
+              foreach ($legalFile in $legalFiles) {
+                $installed = Get-FileHash -LiteralPath (Join-Path $appDir $legalFile) -Algorithm SHA256
+                $original = Get-FileHash -LiteralPath $legalFile -Algorithm SHA256
+                if ($installed.Hash -ne $original.Hash) { throw "Unexpected installed payload: $legalFile." }
+              }
+              $shell = New-Object -ComObject WScript.Shell
               foreach ($link in $links) {
-                if (Test-Path -LiteralPath $link) { throw 'Uninstall left a RigPanel shortcut behind.' }
+                if (-not (Test-Path -LiteralPath $link -PathType Leaf)) { throw 'An expected shortcut is missing.' }
+                $shortcut = $shell.CreateShortcut($link)
+                if ($shortcut.TargetPath -ne (Join-Path $appDir 'rigpanel-desktop.exe') -or
+                    $shortcut.WorkingDirectory -ne $appDir) { throw 'Unexpected RigPanel shortcut target or working directory.' }
               }
+              & (Join-Path $appDir 'rigpanel-cli.exe') --help
+              Write-Host "RigPanel CLI --help exit code: $LASTEXITCODE"
+              if ($LASTEXITCODE -ne 0) { throw 'The installed CLI could not run.' }
             } finally {
-              $resolved = Get-Item -LiteralPath $smokeDir
-              if (-not $resolved.PSIsContainer -or $resolved.Parent.FullName.TrimEnd('\') -ne $tempRoot -or
-                  $resolved.Name -notmatch '^rigpanel-smoke-[0-9a-f]{32}$' -or
-                  ($resolved.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                throw 'Refusing to clean an unexpected directory.'
-              }
-              Remove-Item -LiteralPath $resolved.FullName -Recurse
+              Remove-SmokeInstallation 'uninstall-own-run'
             }
+            if ($runKey.GetValueNames() -contains 'RigPanel') { throw 'Uninstall retained its own startup value.' }
+            if ($runKey.GetValue($unrelatedName) -cne $ownedCommand) { throw 'Uninstall changed an unrelated startup value.' }
+            if ([IO.File]::ReadAllText($settingsPath) -cne $settings) { throw 'Silent uninstall changed app settings.' }
+
+            $runKey.SetValue('RigPanel', $foreignCommand, 'String')
+            Invoke-InnoSmokeProcess $installer 'reinstall' @("/DIR=`"$appDir`"", '/TASKS=desktopicon')
+            Remove-SmokeInstallation 'uninstall-foreign-run'
+            if ($runKey.GetValue('RigPanel') -cne $foreignCommand) { throw 'Uninstall changed the startup value for another installation.' }
+            if ([IO.File]::ReadAllText($settingsPath) -cne $settings) { throw 'Silent uninstall changed app settings.' }
+          } finally {
+            if ($runKey) {
+              if ($ownsRunFixtures) {
+                $runKey.DeleteValue('RigPanel', $false)
+                $runKey.DeleteValue($unrelatedName, $false)
+              }
+              $runKey.Dispose()
+            }
+            if ($ownsDataFixture) {
+              [IO.File]::Delete($settingsPath)
+              [IO.Directory]::Delete($dataRoot)
+            }
+            $resolved = Get-Item -LiteralPath $smokeDir
+            if (-not $resolved.PSIsContainer -or $resolved.Parent.FullName.TrimEnd('\') -ne $tempRoot -or
+                $resolved.Name -notmatch '^rigpanel-smoke-[0-9a-f]{32}$' -or
+                ($resolved.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+              throw 'Refusing to clean an unexpected directory.'
+            }
+            Remove-Item -LiteralPath $resolved.FullName -Recurse
           }
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

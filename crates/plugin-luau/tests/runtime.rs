@@ -1,4 +1,6 @@
-use rigpanel_plugin_api::{CapabilityError, CapabilityId, DeviceControl, Setting, Value};
+use rigpanel_plugin_api::{
+    BatteryReading, CapabilityError, CapabilityId, DeviceControl, Setting, Value,
+};
 use rigpanel_plugin_luau::{
     HidTransport, LuauControl, MockExchange, MockHidTransport, loader::load,
 };
@@ -50,17 +52,79 @@ readback = "exact"
 const FIRMWARE: CapabilityId = CapabilityId::DeviceFirmwareVersion;
 const VOLUME: CapabilityId = CapabilityId::AudioDeviceVolume;
 
+#[test]
+fn battery_manifest_and_mock_readback_require_both_typed_fields() {
+    let manifest = format!(
+        "{}\n[[capabilities]]\nid = \"power.battery\"\ntype = \"battery_status\"\naccess = \"read\"\nreadback = \"exact\"\n]]\n",
+        MANIFEST.strip_suffix("]]\n").unwrap().replace(
+            "power_source = \"wired_only\"",
+            "power_source = \"battery\""
+        ),
+    );
+    for (fields, expected) in [
+        (
+            "{ percent = buffer.readu8(reply, 1), charging = buffer.readu8(reply, 2) == 1 }",
+            Ok(BatteryReading::new(18, true).unwrap().into()),
+        ),
+        (
+            "{ percent = 18, charging = 1 }",
+            Err(CapabilityError::InvalidResponse),
+        ),
+        (
+            "{ percent = 18, charging = false, extra = true }",
+            Err(CapabilityError::InvalidResponse),
+        ),
+    ] {
+        let script = Script::full(&format!(
+            "{manifest}return {{ read = function(hid) \
+             local reply = hid.query(buffer.fromstring(string.char(75)), function(_) return true end) \
+             return {fields} end, encode = function() end }}"
+        ));
+        let package = load(&script.0).unwrap();
+        let mut reply = vec![0; 64];
+        reply[..3].copy_from_slice(&[75, 18, 1]);
+        let mut adapter = LuauControl::new(
+            &package,
+            MockHidTransport::new(
+                [42; 8],
+                vec![MockExchange::Query {
+                    request: vec![75],
+                    replies: vec![reply],
+                }],
+            ),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(adapter.read_value(CapabilityId::PowerBattery), expected);
+        assert!(adapter.into_transport().is_complete());
+    }
+    let wired = Script::full(&manifest.replace(
+        "power_source = \"battery\"",
+        "power_source = \"wired_only\"",
+    ));
+    assert!(load(&wired.0).is_err());
+    let writable = Script::full(&manifest.replace(
+        "type = \"battery_status\"\naccess = \"read\"",
+        "type = \"battery_status\"\naccess = \"adjust\"",
+    ));
+    assert!(load(&writable.0).is_err());
+}
+
 struct Script(PathBuf);
 
 impl Script {
     fn new(source: &str) -> Self {
+        Self::full(&format!("{MANIFEST}{source}"))
+    }
+
+    fn full(source: &str) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
             "rigpanel-luau-runtime-{}-{}.rgp.luau",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::write(&path, format!("{MANIFEST}{source}")).unwrap();
+        std::fs::write(&path, source).unwrap();
         Self(path)
     }
 }

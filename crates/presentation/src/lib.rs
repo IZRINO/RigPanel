@@ -26,6 +26,7 @@ pub fn capability(id: CapabilityId) -> &'static str {
     match id {
         CapabilityId::AudioEndpointInventory => "播放与麦克风",
         CapabilityId::DeviceFirmwareVersion => "固件版本",
+        CapabilityId::PowerBattery => "设备电量",
         CapabilityId::AudioDeviceVolume => "设备音量",
         CapabilityId::AudioDeviceMute => "设备静音",
         CapabilityId::AudioOutputGain => "输出增益",

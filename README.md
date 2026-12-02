@@ -31,7 +31,7 @@ CLI 的 `install` 授予固定检查权限，`grant-read` 单独授予设置读�
 
 外部 Luau 插件放在 `%LOCALAPPDATA%\RigPanel\plugins`，选装时核对内容指纹。目前仅为 PureAural 的固件版本、设备音量和输出增益提供外部插件的真机校验策略。示例插件与离线检查命令见[插件开发说明](docs/plugin-development.md#可分享-luau-插件)。
 
-构建 Windows 11 x64 安装包：安装 [Inno Setup 7.1.1](https://github.com/jrsoftware/issrc/releases/tag/is-7_1_1) 后在仓库根目录运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1`，产物和 SHA-256 校验文件位于 `target\installer`。
+构建 Windows 11 x64 安装包需要 Python 3.9 及以上版本和 Inno Setup 7.1.1。在仓库根目录运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1`，产物和 SHA-256 校验文件位于 `target\installer`。[Inno Setup 7.1.1](https://github.com/jrsoftware/issrc/releases/tag/is-7_1_1) · [第三方声明生成与安装验证](docs/testing.md#windows-安装器与第三方许可)
 
 ### H6 Air 原定一期验收（已暂停）
 
@@ -50,3 +50,7 @@ CLI 的 `install` 授予固定检查权限，`grant-read` 单独授予设置读�
 | [术语表](GLOSSARY.md) / [决策记录](docs/adr) / [Issues](https://github.com/IZRINO/RigPanel/issues) | 同一份项目范围与待办 |
 
 本项目独立开发，未获相关厂商背书；仓库不包含厂商软件、专有音效、预设数据包或签名驱动。
+
+### 开源许可
+
+RigPanel 源代码采用 Mozilla Public License 2.0（MPL-2.0）。[项目许可证](LICENSE) · [第三方许可声明](THIRD_PARTY_NOTICES.md)

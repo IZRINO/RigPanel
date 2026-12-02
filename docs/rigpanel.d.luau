@@ -11,8 +11,14 @@ export type RigPanelEqCurve = {
     preamp_db: number,
 }
 
+export type RigPanelBattery = {
+    percent: number, -- Integer 0..100.
+    charging: boolean,
+}
+
 -- Integers, choice keys and version text retain their canonical types and bounds.
-export type RigPanelValue = boolean | number | string | RigPanelEqCurve
+export type RigPanelSettingValue = boolean | number | string | RigPanelEqCurve
+export type RigPanelValue = RigPanelSettingValue | RigPanelBattery
 -- Integer 0..2^53-1 or opaque 8-byte little-endian u64.
 export type RigPanelReadContext = number | buffer
 export type RigPanelErrorCode =
@@ -36,9 +42,9 @@ export type RigPanelPlugin = {
     --- Requires declared firmware read access. Return a compatible version or nil.
     check_write_support: ((hid: HidHandle) -> string?)?,
     read: (hid: HidHandle, capability: string) -> (RigPanelValue, RigPanelReadContext?),
-    encode: (capability: string, value: RigPanelValue, context: RigPanelReadContext?) -> { buffer },
+    encode: (capability: string, value: RigPanelSettingValue, context: RigPanelReadContext?) -> { buffer },
     --- Optional. The host sends all prechecked reports in order when omitted.
-    write: ((hid: HidHandle, capability: string, value: RigPanelValue, frames: { buffer }) -> ())?,
+    write: ((hid: HidHandle, capability: string, value: RigPanelSettingValue, frames: { buffer }) -> ())?,
 }
 
 declare rigpanel: {

@@ -8,8 +8,11 @@ use rigpanel_platform::{
     EndpointCounts, FirmwareVersion, Inspection, ModelRow, Observation, ObservedState, PowerSource,
 };
 
+use crate::{app_settings::AppSettingsStore, lifecycle::PrimaryInstance};
+
 use super::{
     CardTelemetry, Command, Notice, Panel,
+    app_preferences::Preferences,
     cards::{BatteryTelemetry, MouseTelemetry},
     run,
 };
@@ -42,6 +45,7 @@ pub(super) fn model(
             _ => CapabilityId::DeviceFirmwareVersion,
         },
         inspect_available: true,
+        battery_available: power_source == PowerSource::Battery,
         content_sha256: None,
         declared_capabilities: Vec::new(),
         installed,
@@ -206,9 +210,33 @@ fn native_desktop_smoke() {
         Some(OsStr::new("1")),
         "launch with the isolated native smoke script"
     );
-    let dark = std::env::var_os("RIGPANEL_SMOKE_THEME").as_deref() == Some(OsStr::new("dark"));
+    let theme = match std::env::var("RIGPANEL_SMOKE_THEME").as_deref() {
+        Ok("dark") => Some(ThemeMode::Dark),
+        Ok("light") => Some(ThemeMode::Light),
+        _ => None,
+    };
+    let minimized =
+        std::env::var_os("RIGPANEL_SMOKE_MINIMIZED").as_deref() == Some(OsStr::new("1"));
+    let Some(primary) =
+        PrimaryInstance::for_smoke(minimized).expect("acquire isolated native desktop instance")
+    else {
+        return;
+    };
+    let store = AppSettingsStore::for_smoke().expect("isolated native smoke settings and Run key");
+    let loaded = store.load();
+    let settings = loaded.settings;
     assert_eq!(
-        run(Panel::smoke, dark.then_some(ThemeMode::Dark)),
+        run(
+            move |window, cx| {
+                let mut panel = Panel::smoke(window, cx);
+                panel.preferences = Some(Preferences::new(store, loaded));
+                panel
+            },
+            theme,
+            &primary,
+            settings,
+            minimized,
+        ),
         ExitCode::SUCCESS
     );
 }

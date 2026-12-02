@@ -1,0 +1,717 @@
+use std::{
+    cell::{Cell, RefCell},
+    ptr::{null, null_mut, without_provenance},
+    rc::Rc,
+};
+
+use gpui_kit::{App, Window};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use windows_sys::Win32::{
+    Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
+    Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
+        DeleteObject,
+    },
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{
+        Shell::{
+            NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+            NIM_SETVERSION, NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
+            Shell_NotifyIconW,
+        },
+        WindowsAndMessaging::{
+            AppendMenuW, CREATESTRUCTW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
+            DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, FLASHW_ALL, FLASHWINFO,
+            FlashWindowEx, GWLP_USERDATA, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, HICON,
+            ICONINFO, IMAGE_ICON, IsIconic, IsWindowVisible, LR_DEFAULTCOLOR, LoadImageW,
+            MB_ICONWARNING, MB_OK, MF_STRING, MessageBoxW, PostMessageW, RegisterClassW,
+            RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOW,
+            SW_SHOWNA, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TPM_NONOTIFY,
+            TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, UnregisterClassW, WM_APP, WM_CLOSE,
+            WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_NULL,
+            WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+        },
+    },
+};
+
+use crate::{
+    app_settings::{AppSettings, CloseAction},
+    panel::battery::Readout,
+};
+
+use super::{
+    acknowledge_wake, hide_if_tray_reachable, hides_on_close,
+    instance::{PrimaryInstance, REQUEST_WAKE, SHOW_WINDOW, wide},
+    starts_hidden,
+};
+
+const TRAY_CALLBACK: u32 = WM_APP + 0x127;
+const HIDE_WINDOW: u32 = WM_APP + 0x129;
+const ICON_ID: u32 = 1;
+const OPEN_ITEM: usize = 1;
+const EXIT_ITEM: usize = 2;
+const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
+
+#[derive(Clone)]
+pub(crate) struct Lifecycle(Rc<Host>);
+
+impl Lifecycle {
+    pub(crate) fn new(primary: &PrimaryInstance, settings: AppSettings) -> Self {
+        Self(Rc::new(Host::new(primary.class(), settings)))
+    }
+
+    pub(crate) fn tray_unavailable(&self) -> bool {
+        !self.0.state.tray_available.get()
+    }
+
+    pub(crate) fn shutdown(&self) {
+        self.0.destroy_window();
+    }
+
+    pub(crate) fn starts_hidden(&self, requested: bool) -> bool {
+        let settings = self.0.state.settings.get();
+        starts_hidden(
+            requested,
+            settings.launch_on_startup,
+            settings.start_minimized_to_tray,
+            !self.tray_unavailable(),
+        )
+    }
+
+    pub(crate) fn attach_window(&self, window: &Window, cx: &App, starts_hidden: bool) {
+        let state = &self.0.state;
+        if let Ok(raw) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::Win32(raw) = raw.as_raw()
+        {
+            state.main_window.set(raw.hwnd.get() as HWND);
+        }
+        if state.main_window.get().is_null() {
+            state.remove_tray();
+            if starts_hidden {
+                window.activate_window();
+            }
+        }
+        // GPUI retains the requested bounds until the first activation of a window
+        // created with show=false. Let it apply those bounds on that first reveal.
+        if starts_hidden {
+            let handle = window.window_handle();
+            let mut app = cx.to_async();
+            let executor = cx.foreground_executor().clone();
+            state.first_reveal.replace(Some(Box::new(move || {
+                executor
+                    .spawn(async move {
+                        let _ = handle.update(&mut app, |_, window, _| window.activate_window());
+                    })
+                    .detach();
+            })));
+        }
+        let host = self.clone();
+        window.on_window_should_close(cx, move |_, _| host.0.state.should_close());
+        if state.exiting.get() {
+            state.exit();
+        } else if state.pending_open.replace(false) {
+            unsafe { PostMessageW(state.hwnd.get(), SHOW_WINDOW, 0, 0) };
+        }
+    }
+
+    pub(crate) fn set_settings(&self, settings: AppSettings) {
+        let state = &self.0.state;
+        let previous = state.settings.replace(settings);
+        if previous.show_battery_in_taskbar != settings.show_battery_in_taskbar {
+            state.update_tray();
+        }
+    }
+
+    pub(crate) fn set_settings_saving(&self, saving: bool) {
+        let state = &self.0.state;
+        if state.settings_saving.replace(saving) && !saving && state.pending_close.get() {
+            state.request_close();
+        }
+    }
+
+    pub(crate) fn set_battery(&self, readout: Option<&Readout>) {
+        let state = &self.0.state;
+        let readout = readout.filter(|reading| reading.percent <= 100);
+        if state.readout.borrow().as_ref() != readout {
+            state.readout.replace(readout.cloned());
+            if state.settings.get().show_battery_in_taskbar {
+                state.update_tray();
+            }
+        }
+    }
+}
+
+struct Host {
+    module: HINSTANCE,
+    class: Vec<u16>,
+    state: Box<State>,
+}
+
+impl Host {
+    fn new(class: &[u16], settings: AppSettings) -> Self {
+        let module = unsafe { GetModuleHandleW(null()) };
+        let state = Box::new(State {
+            hwnd: Cell::new(null_mut()),
+            main_window: Cell::new(null_mut()),
+            taskbar_created: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
+            settings: Cell::new(settings),
+            main_icon: Icon::application(module),
+            readout: RefCell::new(None),
+            tray_available: Cell::new(false),
+            pending_open: Cell::new(false),
+            pending_close: Cell::new(false),
+            settings_saving: Cell::new(false),
+            exiting: Cell::new(false),
+            menu_open: Cell::new(false),
+            first_reveal: RefCell::new(None),
+        });
+        let mut host = Self {
+            module,
+            class: Vec::new(),
+            state,
+        };
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: module,
+            lpszClassName: class.as_ptr(),
+            ..Default::default()
+        };
+        if unsafe { RegisterClassW(&wc) } == 0 {
+            return host;
+        }
+        host.class = class.to_vec();
+        // An invisible top-level window also receives Explorer's TaskbarCreated broadcast.
+        // State is boxed at a stable address until DestroyWindow returns.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class.as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                module,
+                (&raw const *host.state).cast(),
+            )
+        };
+        host.state.hwnd.set(hwnd);
+        host.state.register_tray();
+        host
+    }
+
+    fn destroy_window(&self) {
+        let hwnd = self.state.hwnd.get();
+        if !hwnd.is_null() {
+            self.state.remove_tray();
+            self.state.hwnd.set(null_mut());
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                DestroyWindow(hwnd);
+            }
+        }
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.destroy_window();
+        if !self.class.is_empty() {
+            unsafe { UnregisterClassW(self.class.as_ptr(), self.module) };
+        }
+    }
+}
+
+struct State {
+    hwnd: Cell<HWND>,
+    main_window: Cell<HWND>,
+    taskbar_created: u32,
+    settings: Cell<AppSettings>,
+    main_icon: Option<Icon>,
+    readout: RefCell<Option<Readout>>,
+    tray_available: Cell<bool>,
+    pending_open: Cell<bool>,
+    pending_close: Cell<bool>,
+    settings_saving: Cell<bool>,
+    exiting: Cell<bool>,
+    menu_open: Cell<bool>,
+    first_reveal: RefCell<Option<Box<dyn FnOnce()>>>,
+}
+
+impl State {
+    fn notify_data(&self) -> NOTIFYICONDATAW {
+        NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd.get(),
+            uID: ICON_ID,
+            ..Default::default()
+        }
+    }
+
+    fn presentation(&self) -> Option<(NOTIFYICONDATAW, Option<Icon>)> {
+        let base = self.main_icon.as_ref()?;
+        let mut data = self.notify_data();
+        let readout = self.readout.borrow();
+        let battery = readout
+            .as_ref()
+            .filter(|_| self.settings.get().show_battery_in_taskbar);
+        let icon = battery.and_then(Icon::battery);
+        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        data.uCallbackMessage = TRAY_CALLBACK;
+        data.hIcon = icon.as_ref().unwrap_or(base).0;
+        data.szTip = tooltip(battery);
+        Some((data, icon))
+    }
+
+    fn register_tray(&self) {
+        if self.hwnd.get().is_null() {
+            return;
+        }
+        let Some((mut data, _icon)) = self.presentation() else {
+            return;
+        };
+        if unsafe { Shell_NotifyIconW(NIM_ADD, &data) } == 0 {
+            return;
+        }
+        data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        if unsafe { Shell_NotifyIconW(NIM_SETVERSION, &data) } == 0 {
+            self.remove_tray();
+            return;
+        }
+        self.tray_available.set(true);
+    }
+
+    fn remove_tray(&self) {
+        self.tray_available.set(false);
+        if !self.hwnd.get().is_null() {
+            unsafe { Shell_NotifyIconW(NIM_DELETE, &self.notify_data()) };
+        }
+    }
+
+    fn update_tray(&self) -> bool {
+        // Keep the generated icon alive until the Shell has copied it.
+        if self.tray_available.get()
+            && let Some((data, _icon)) = self.presentation()
+            && unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } == 0
+        {
+            self.tray_available.set(false);
+            self.register_tray();
+            self.recover_hidden_window();
+        }
+        self.tray_available.get()
+    }
+
+    fn recover_hidden_window(&self) {
+        let window = self.main_window.get();
+        if !self.tray_available.get()
+            && !window.is_null()
+            && unsafe { IsWindowVisible(window) } == 0
+        {
+            // A failed tray registration leaves the taskbar window as the recovery path.
+            unsafe { PostMessageW(self.hwnd.get(), SHOW_WINDOW, 1, 0) };
+        }
+    }
+
+    fn should_close(&self) -> bool {
+        // A quiet close still gives the settings and Run commit time to finish.
+        if self.settings_saving.get() {
+            self.pending_close.set(true);
+            return false;
+        }
+        self.pending_close.set(false);
+        if !self.exiting.get()
+            && hides_on_close(
+                self.settings.get().close_action == CloseAction::MinimizeToTray,
+                self.tray_available.get(),
+            )
+            && unsafe { PostMessageW(self.hwnd.get(), HIDE_WINDOW, 0, 0) } != 0
+        {
+            return false;
+        }
+        self.exiting.set(true);
+        self.main_window.set(null_mut());
+        true
+    }
+
+    fn accept_wake(&self) -> bool {
+        // Only acknowledge from a live window. Defer changing visibility to the usual
+        // posted message to avoid reentering GPUI during a synchronous cross-process call.
+        acknowledge_wake(
+            self.exiting.get() || self.pending_close.get(),
+            !self.main_window.get().is_null(),
+            || unsafe { PostMessageW(self.hwnd.get(), SHOW_WINDOW, 0, 0) != 0 },
+        )
+    }
+
+    fn open(&self, activate: bool) {
+        if self.exiting.get() {
+            return;
+        }
+        let window = self.main_window.get();
+        if window.is_null() {
+            self.pending_open.set(true);
+            return;
+        }
+        let first_reveal = self.first_reveal.take();
+        if let Some(reveal) = first_reveal {
+            reveal();
+            return;
+        }
+        unsafe {
+            if IsIconic(window) != 0 {
+                ShowWindow(window, SW_RESTORE);
+            } else if IsWindowVisible(window) == 0 {
+                ShowWindow(window, if activate { SW_SHOW } else { SW_SHOWNA });
+            }
+            if activate && SetForegroundWindow(window) == 0 {
+                FlashWindowEx(&FLASHWINFO {
+                    cbSize: size_of::<FLASHWINFO>() as u32,
+                    hwnd: window,
+                    dwFlags: FLASHW_ALL,
+                    uCount: 1,
+                    dwTimeout: 0,
+                });
+            }
+        }
+    }
+
+    fn hide(&self) {
+        let window = self.main_window.get();
+        if window.is_null() || self.exiting.get() {
+            return;
+        }
+        let still_open = || self.main_window.get() == window && !self.exiting.get();
+        // Verify the icon is still registered immediately before removing the taskbar window.
+        // Updating the existing presentation also attempts to re-register after Explorer loss.
+        let hidden = hide_if_tray_reachable(
+            || self.update_tray(),
+            || {
+                if still_open() {
+                    unsafe { ShowWindow(window, SW_HIDE) };
+                }
+            },
+        );
+        if !hidden && still_open() {
+            self.recover_hidden_window();
+            unsafe {
+                MessageBoxW(
+                    window,
+                    wide("Windows 无法显示 RigPanel 托盘图标，窗口已保留。").as_ptr(),
+                    wide("系统托盘不可用").as_ptr(),
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
+        }
+    }
+
+    fn exit(&self) {
+        self.exiting.set(true);
+        self.request_close();
+    }
+
+    fn request_close(&self) {
+        let window = self.main_window.get();
+        if !window.is_null() {
+            // Through GPUI's usual close path, including the last-window quit callback.
+            unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+        }
+    }
+
+    fn menu(&self, coords: WPARAM) {
+        if self.menu_open.replace(true) {
+            return;
+        }
+        let menu = unsafe { CreatePopupMenu() };
+        let hwnd = self.hwnd.get();
+        let mut selected = 0;
+        if !menu.is_null() {
+            let mut point = POINT {
+                x: i32::from(coords as i16),
+                y: i32::from((coords >> 16) as i16),
+            };
+            unsafe {
+                if point.x == -1 && point.y == -1 {
+                    GetCursorPos(&mut point);
+                }
+                let open = AppendMenuW(menu, MF_STRING, OPEN_ITEM, wide("打开 RigPanel").as_ptr());
+                let exit = AppendMenuW(menu, MF_STRING, EXIT_ITEM, wide("退出 RigPanel").as_ptr());
+                if open != 0 && exit != 0 {
+                    SetForegroundWindow(hwnd);
+                    selected = TrackPopupMenu(
+                        menu,
+                        TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD,
+                        point.x,
+                        point.y,
+                        0,
+                        hwnd,
+                        null(),
+                    ) as usize;
+                    PostMessageW(hwnd, WM_NULL, 0, 0);
+                }
+                DestroyMenu(menu);
+            }
+        }
+        self.menu_open.set(false);
+        match selected {
+            OPEN_ITEM => self.open(true),
+            EXIT_ITEM => self.exit(),
+            _ => {}
+        }
+    }
+}
+
+unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == WM_NCCREATE {
+        let creation = unsafe { &*(lparam as *const CREATESTRUCTW) };
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, creation.lpCreateParams as isize) };
+    }
+    // SAFETY: Pointer comes from Host::new, and Host destroys the HWND before
+    // freeing State. All messages run on the owning desktop thread.
+    let state = unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State).as_ref() };
+    match (message, state) {
+        (WM_NCDESTROY, _) => {
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+        }
+        (WM_CLOSE, Some(state)) => {
+            state.exit();
+            return 0;
+        }
+        (REQUEST_WAKE, Some(state)) => return state.accept_wake() as LRESULT,
+        (SHOW_WINDOW, Some(state)) => {
+            state.open(wparam == 0);
+            return 0;
+        }
+        (HIDE_WINDOW, Some(state)) => {
+            state.hide();
+            return 0;
+        }
+        (TRAY_CALLBACK, Some(state)) => {
+            // With NOTIFYICON_VERSION_4, the event is the low word of lParam
+            // and the 16-bit notification icon ID is the high word.
+            if state.tray_available.get() && ((lparam as u32) >> 16) == ICON_ID {
+                match lparam as u16 as u32 {
+                    NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                        state.open(true);
+                    }
+                    WM_CONTEXTMENU => state.menu(wparam),
+                    _ => {}
+                }
+            }
+            return 0;
+        }
+        (message, Some(state)) if message != 0 && message == state.taskbar_created => {
+            state.tray_available.set(false);
+            state.register_tray();
+            state.recover_hidden_window();
+            return 0;
+        }
+        _ => {}
+    }
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+fn tooltip(battery: Option<&Readout>) -> [u16; 128] {
+    let mut tip = [0; 128];
+    if let Some(battery) = battery {
+        let status = if battery.charging {
+            "充电中"
+        } else {
+            "未充电"
+        };
+        let tail = format!(" · {}% · {status}", battery.percent);
+        let tail_length = tail.encode_utf16().count();
+        let mut cursor = 0;
+        for letter in battery.device.chars().filter(|letter| !letter.is_control()) {
+            let length = letter.len_utf16();
+            if cursor + length + tail_length >= tip.len() {
+                break;
+            }
+            letter.encode_utf16(&mut tip[cursor..cursor + length]);
+            cursor += length;
+        }
+        for (cell, letter) in tip[cursor..].iter_mut().zip(tail.encode_utf16()) {
+            *cell = letter;
+        }
+    } else {
+        for (cell, letter) in tip.iter_mut().zip("RigPanel".encode_utf16()) {
+            *cell = letter;
+        }
+    }
+    tip
+}
+
+struct Icon(HICON);
+
+fn battery_fill(percent: u8, charging: bool) -> u32 {
+    if charging {
+        0xff54_c78b
+    } else if percent <= 10 {
+        0xffe0_4f5f
+    } else if percent <= 20 {
+        0xffe5_9a24
+    } else {
+        0xff54_a6f6
+    }
+}
+
+impl Icon {
+    fn application(module: HINSTANCE) -> Option<Self> {
+        // The same executable resource is used by GPUI's Windows window class.
+        let handle = unsafe {
+            LoadImageW(
+                module,
+                without_provenance(1),
+                IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON),
+                GetSystemMetrics(SM_CYSMICON),
+                LR_DEFAULTCOLOR,
+            )
+        };
+        if handle.is_null() {
+            None
+        } else {
+            Some(Self(handle))
+        }
+    }
+
+    fn battery(battery: &Readout) -> Option<Self> {
+        const SIZE: i32 = 32;
+        let bitmap = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: SIZE,
+                biHeight: -SIZE,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = null_mut();
+        let color = unsafe {
+            CreateDIBSection(
+                null_mut(),
+                &bitmap,
+                DIB_RGB_COLORS,
+                &mut bits,
+                null_mut(),
+                0,
+            )
+        };
+        if color.is_null() {
+            return None;
+        }
+        // The 32-bit top-down DIB has no row padding. Packed colors are AARRGGBB.
+        let pixels = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u32>(), 32 * 32) };
+        pixels.fill(0);
+        let fill_end = 6 + (usize::from(battery.percent) * 19).div_ceil(100);
+        let fill = battery_fill(battery.percent, battery.charging);
+        let outline = if battery.percent == 0 {
+            fill
+        } else {
+            0xffee_f1f5
+        };
+        let rect = |x: usize, y: usize, w: usize, h: usize| (x..x + w, y..y + h);
+        for (color, (xs, ys)) in [
+            (0xff18_1b20, rect(1, 6, 28, 20)),
+            (0xff18_1b20, rect(28, 10, 4, 12)),
+            (outline, rect(3, 8, 24, 16)),
+            (outline, rect(27, 12, 3, 8)),
+            (0xff18_1b20, rect(5, 10, 20, 12)),
+            (fill, rect(6, 11, fill_end - 6, 10)),
+        ] {
+            for y in ys {
+                pixels[y * 32 + xs.start..y * 32 + xs.end].fill(color);
+            }
+        }
+        if battery.charging {
+            for (x, y, width) in [(16, 9, 3), (14, 12, 4), (12, 15, 8), (15, 18, 3)] {
+                for row in y..y + 3 {
+                    pixels[row * 32 + x..row * 32 + x + width].fill(0xffee_f1f5);
+                }
+            }
+        }
+        let mask_bits = [0u8; 128];
+        let mask = unsafe { CreateBitmap(SIZE, SIZE, 1, 1, mask_bits.as_ptr().cast()) };
+        let icon = if mask.is_null() {
+            null_mut()
+        } else {
+            let icon = unsafe {
+                CreateIconIndirect(&ICONINFO {
+                    fIcon: 1,
+                    hbmMask: mask,
+                    hbmColor: color,
+                    ..Default::default()
+                })
+            };
+            unsafe { DeleteObject(mask) };
+            icon
+        };
+        unsafe { DeleteObject(color) };
+        if icon.is_null() {
+            None
+        } else {
+            Some(Self(icon))
+        }
+    }
+}
+
+impl Drop for Icon {
+    fn drop(&mut self) {
+        unsafe { DestroyIcon(self.0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tip_text(reading: Option<&Readout>) -> String {
+        let tip = tooltip(reading);
+        String::from_utf16(tip.split(|unit| *unit == 0).next().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn battery_colors_distinguish_warning_danger_and_charging() {
+        assert_eq!(battery_fill(0, false), 0xffe0_4f5f);
+        assert_eq!(battery_fill(10, false), 0xffe0_4f5f);
+        assert_eq!(battery_fill(11, false), 0xffe5_9a24);
+        assert_eq!(battery_fill(20, false), 0xffe5_9a24);
+        assert_eq!(battery_fill(21, false), 0xff54_a6f6);
+        assert_eq!(battery_fill(10, true), 0xff54_c78b);
+    }
+
+    #[test]
+    fn tray_tooltip_names_the_device_and_charging_state_or_returns_to_brand() {
+        let mut battery = Readout {
+            device: "测试无线鼠标".into(),
+            percent: 18,
+            charging: false,
+        };
+        assert_eq!(tip_text(Some(&battery)), "测试无线鼠标 · 18% · 未充电");
+        battery.charging = true;
+        assert_eq!(tip_text(Some(&battery)), "测试无线鼠标 · 18% · 充电中");
+        assert_eq!(tip_text(None), "RigPanel");
+    }
+
+    #[test]
+    fn tray_tooltip_preserves_a_complete_percentage_with_long_unicode_names() {
+        let battery = Readout {
+            device: "🔋".repeat(100),
+            percent: 100,
+            charging: true,
+        };
+        let text = tip_text(Some(&battery));
+        assert!(text.ends_with(" · 100% · 充电中"));
+        assert!(text.encode_utf16().count() < 128);
+    }
+}
