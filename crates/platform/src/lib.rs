@@ -13,6 +13,7 @@ mod external;
 mod inspect_wire;
 mod package_resources;
 pub mod plugin_management;
+pub mod plugin_sources;
 mod presets;
 mod registry;
 pub use controls::{
@@ -60,6 +61,8 @@ const DISCOVERY_VERSION: u8 = 1;
 
 pub struct Dashboard {
     pub devices: Vec<ModelRow>,
+    /// Only physical model IDs; used locally for uninstalled source candidates.
+    pub connected_models: Vec<(u16, u16)>,
 }
 
 /// One candidate per model, not per USB interface. The grant covers the model.
@@ -177,6 +180,8 @@ struct Discovery {
     models: Vec<ConnectedModel>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     external: Vec<(u16, u16, ConnectedModel)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    connected_models: Vec<(u16, u16)>,
 }
 
 fn decode_discovery(wire: &str) -> Result<Discovery, PlatformError> {
@@ -186,6 +191,8 @@ fn decode_discovery(wire: &str) -> Result<Discovery, PlatformError> {
     let value: Discovery =
         serde_json::from_str(wire).map_err(|_| PlatformError::DiscoveryFormat)?;
     if value.version != DISCOVERY_VERSION
+        || value.connected_models.iter().any(|&(vid, _)| vid == 0)
+        || value.connected_models.windows(2).any(|p| p[0] >= p[1])
         || value
             .external
             .windows(2)
@@ -208,12 +215,13 @@ fn decode_discovery(wire: &str) -> Result<Discovery, PlatformError> {
 
 #[cfg(test)]
 fn encode_discovery(presence: Vec<rigpanel_devices::UsbPresence>) -> Result<String, String> {
-    encode_discovery_with(presence, &[])
+    encode_discovery_with(presence, &[], &[])
 }
 
 fn encode_discovery_with(
     presence: Vec<rigpanel_devices::UsbPresence>,
     external_models: &[rigpanel_devices::UsbId],
+    present_models: &[rigpanel_devices::UsbId],
 ) -> Result<String, String> {
     let mut models = presence.into_iter().map(|model| ConnectedModel {
         count: model.count,
@@ -233,21 +241,33 @@ fn encode_discovery_with(
             .zip(models)
             .map(|(id, result)| (id.vid, id.pid, result))
             .collect(),
+        connected_models: Vec::new(),
     };
     let encode = |value: &Discovery| serde_json::to_string(value).map_err(|_| String::new());
-    let wire = encode(&discovery)?;
-    if wire.len() <= host::MAX_REPLY_BYTES {
-        return Ok(wire);
+    let mut wire = encode(&discovery)?;
+    if wire.len() > host::MAX_REPLY_BYTES {
+        // Avoid claiming partial physical evidence if the catalog grows.
+        for model in discovery
+            .models
+            .iter_mut()
+            .chain(discovery.external.iter_mut().map(|(_, _, model)| model))
+        {
+            model.epoch = None;
+        }
+        wire = encode(&discovery)?;
     }
-    // Avoid claiming partial physical evidence if the catalog grows.
-    for model in discovery
-        .models
-        .iter_mut()
-        .chain(discovery.external.iter_mut().map(|(_, _, model)| model))
-    {
-        model.epoch = None;
+    // Recommendations must never displace evidence for an active session.
+    discovery.connected_models = present_models
+        .iter()
+        .take(256)
+        .map(|id| (id.vid, id.pid))
+        .collect();
+    let with_recommendations = encode(&discovery)?;
+    if with_recommendations.len() <= host::MAX_REPLY_BYTES {
+        Ok(with_recommendations)
+    } else {
+        Ok(wire)
     }
-    encode(&discovery)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -569,7 +589,19 @@ impl<B: Backend> Platform<B> {
                 eq_sample_rate_hz: entry.eq_sample_rate(),
             });
         }
-        Ok(Dashboard { devices })
+        let mut connected_models = connected.connected_models;
+        connected_models.extend(
+            devices
+                .iter()
+                .filter(|device| device.connected)
+                .map(|device| (device.vendor_id, device.product_id)),
+        );
+        connected_models.sort_unstable();
+        connected_models.dedup();
+        Ok(Dashboard {
+            devices,
+            connected_models,
+        })
     }
 
     fn inspect(&self, id: &str) -> Result<Inspection, CapabilityError> {
@@ -781,6 +813,7 @@ pub fn offline_fixture_dashboard() -> Result<Dashboard, PlatformError> {
         version: DISCOVERY_VERSION,
         models,
         external: Vec::new(),
+        connected_models: Vec::new(),
     })
 }
 
@@ -846,8 +879,9 @@ pub fn worker_entry() -> Option<ExitCode> {
                 .map(|root| Registry::scan(&plugin_dir(&root)).external_models())
                 .unwrap_or_default();
             ids.extend(&external);
-            let presence = rigpanel_devices::usb_presence(&ids).map_err(|_| String::new())?;
-            encode_discovery_with(presence, &external)
+            let (presence, present_models) =
+                rigpanel_devices::usb_presence_and_models(&ids).map_err(|_| String::new())?;
+            encode_discovery_with(presence, &external, &present_models)
         },
         |key| {
             let entry = CATALOG

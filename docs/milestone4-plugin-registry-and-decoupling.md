@@ -1,6 +1,6 @@
 # 里程碑 4：独立插件源与内置设备插件化
 
-设计已确认，待实施。4A 交付插件源和离线分发。4B 在 3A、3B 通过验收后切换 PureAural。现有 3A 软件验收和内置 PureAural 单台实物记录各自有效，外部试点及 3B 的实物结果仍待取得。 [插件管理路线图](plugin-management-design.md) · [里程碑 3 验收](milestone3-direct-hid-and-custom-settings.md#验收矩阵) · [内置 PureAural 实测](pureaural-development.md#2026-12-02-实机验收)
+4A 已实现插件源和离线分发，正式官方源及安装快照待发布配置。4B 未实施，在 3A、3B 通过验收后再切换 PureAural。现有 3A 软件验收和内置 PureAural 单台实物记录各自有效，外部试点及 3B 的实物结果仍待取得。 [插件管理路线图](plugin-management-design.md) · [里程碑 3 验收](milestone3-direct-hid-and-custom-settings.md#验收矩阵) · [内置 PureAural 实测](pureaural-development.md#2026-12-02-实机验收)
 
 ## 问题
 

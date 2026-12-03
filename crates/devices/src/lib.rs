@@ -90,12 +90,21 @@ pub fn usb_presence(models: &[UsbId]) -> Result<Vec<UsbPresence>, DiscoveryError
     if models.is_empty() {
         return Ok(Vec::new());
     }
+    usb_presence_and_models(models).map(|(presence, _)| presence)
+}
+
+/// One PnP scan for existing plugin presence and model-only recommendations.
+/// The second result contains no per-instance information and opens no HID handles.
+pub fn usb_presence_and_models(
+    models: &[UsbId],
+) -> Result<(Vec<UsbPresence>, Vec<UsbId>), DiscoveryError> {
     #[cfg(windows)]
     {
-        windows::usb_presence(models)
+        windows::usb_presence_and_models(models)
     }
     #[cfg(not(windows))]
     {
+        let _ = models;
         Err(DiscoveryError::UnsupportedPlatform)
     }
 }
@@ -129,6 +138,7 @@ enum Flow {
 #[derive(Default)]
 struct Inventory {
     models: Vec<(UsbId, String)>,
+    model_ids: std::collections::BTreeSet<UsbId>,
     // Transient device nodes form the scan graph and connection evidence.
     // Unmatched physical devices remain boundaries for endpoint ancestry.
     physical: std::collections::BTreeMap<u32, Option<UsbDevice>>,
@@ -148,6 +158,9 @@ impl Inventory {
 
     fn usb<'a>(&mut self, node: u32, ids: impl IntoIterator<Item = &'a str>) {
         let matched = ids.into_iter().find_map(|hardware_id| {
+            if let Some(id) = physical_usb_model(hardware_id) {
+                self.model_ids.insert(id);
+            }
             self.models
                 .iter()
                 .find(|(_, expected)| hardware_id.eq_ignore_ascii_case(expected))
@@ -157,6 +170,10 @@ impl Inventory {
                 })
         });
         self.physical.insert(node, matched);
+    }
+
+    fn model_ids(&self) -> Vec<UsbId> {
+        self.model_ids.iter().copied().collect()
     }
 
     fn presence(
@@ -251,6 +268,24 @@ impl Inventory {
     }
 }
 
+#[cfg(any(windows, test))]
+fn physical_usb_model(id: &str) -> Option<UsbId> {
+    if id.len() != 21
+        || !id.get(..8)?.eq_ignore_ascii_case(r"USB\VID_")
+        || !id.get(12..17)?.eq_ignore_ascii_case("&PID_")
+    {
+        return None;
+    }
+    let hex = |part: &str| {
+        part.bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+            .then(|| u16::from_str_radix(part, 16).ok())
+            .flatten()
+    };
+    let (vid, pid) = (hex(id.get(8..12)?)?, hex(id.get(17..21)?)?);
+    (vid != 0).then_some(UsbId { vid, pid })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,6 +294,26 @@ mod tests {
         vid: 0x054c,
         pid: 0x0fc0,
     };
+
+    #[test]
+    fn recommendation_models_use_physical_usb_ids_even_without_an_installed_plugin() {
+        let mut inventory = Inventory::new(&[SONY]);
+        inventory.usb(1, [r"USB\VID_054C&PID_0FC0"]);
+        inventory.usb(2, [r"usb\vid_a1b2&pid_0001"]);
+        inventory.usb(3, [r"USB\VID_A1B2&PID_0001"]);
+        inventory.usb(4, [r"USB\VID_A1B2&PID_0002&MI_00"]);
+        inventory.usb(5, [r"USB\VID_0000&PID_0001"]);
+        assert_eq!(
+            inventory.model_ids(),
+            [
+                SONY,
+                UsbId {
+                    vid: 0xa1b2,
+                    pid: 1
+                }
+            ]
+        );
+    }
 
     #[test]
     fn pnp_connection_evidence_tracks_same_node_reconnections_and_requires_all_members() {

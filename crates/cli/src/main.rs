@@ -23,6 +23,7 @@ const HELP: &str = "RigPanel · Windows 11 外设诊断\n\
     plugin check <路径> [--log-level <级别>]  离线检查 Luau 插件\n\
     plugin test <路径> --fixture <JSON 路径> [--trace] [--log-level <级别>]  离线验证插件编解码\n\
     plugin watch <路径> [--fixture <JSON 路径>] [--no-trace] [--log-level <级别>]  监听并重跑离线校验\n\
+    plugin source --help  离线制品描述、目录签名和快照校验\n\
     hid list [--toml]   枚举 HID 集合元数据";
 
 fn run(args: &[OsString]) -> Result<(), String> {

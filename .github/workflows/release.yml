@@ -53,6 +53,36 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace --locked
 
+      - name: Validate optional official snapshot pin
+        id: snapshot
+        env:
+          SNAPSHOT_REPO: ${{ vars.RIGPANEL_OFFICIAL_SNAPSHOT_REPOSITORY }}
+          SNAPSHOT_COMMIT: ${{ vars.RIGPANEL_OFFICIAL_SNAPSHOT_COMMIT }}
+          RIGPANEL_OFFICIAL_INDEX_KEYS: ${{ vars.RIGPANEL_OFFICIAL_INDEX_KEYS }}
+        run: |
+          if (-not $env:SNAPSHOT_REPO -and -not $env:SNAPSHOT_COMMIT) { exit 0 }
+          if ($env:SNAPSHOT_REPO -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*\z' -or
+              $env:SNAPSHOT_COMMIT -cnotmatch '\A[0-9a-f]{40}\z' -or
+              -not $env:RIGPANEL_OFFICIAL_INDEX_KEYS) {
+            throw 'An official snapshot requires a public owner/repo, a full commit SHA and trusted public keys.'
+          }
+          "repo=$env:SNAPSHOT_REPO" >> $env:GITHUB_OUTPUT
+          "commit=$env:SNAPSHOT_COMMIT" >> $env:GITHUB_OUTPUT
+
+      - name: Check out approved snapshot resources
+        if: steps.snapshot.outputs.commit != ''
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ${{ steps.snapshot.outputs.repo }}
+          ref: ${{ steps.snapshot.outputs.commit }}
+          path: target/official-snapshot-checkout
+          sparse-checkout: /plugin-snapshot/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+          submodules: false
+          lfs: false
+          clean: false
+
       - name: Install Inno Setup 7.1.1 x64 in portable mode
         run: |
           # Commercial licensing terms and CI use: https://jrsoftware.org/inno-setup/purchase
@@ -78,8 +108,23 @@ jobs:
       - name: Build installer and verify SHA-256
         env:
           INSTALLER_NAME: ${{ steps.version.outputs.installer-name }}
+          SNAPSHOT_COMMIT: ${{ steps.snapshot.outputs.commit }}
+          RIGPANEL_OFFICIAL_INDEX_KEYS: ${{ vars.RIGPANEL_OFFICIAL_INDEX_KEYS }}
         run: |
-          ./scripts/build-installer.ps1
+          # Public verification keys are optional until the official source is provisioned.
+          if (-not $env:RIGPANEL_OFFICIAL_INDEX_KEYS) {
+            [Environment]::SetEnvironmentVariable('RIGPANEL_OFFICIAL_INDEX_KEYS', $null)
+          }
+          $buildOptions = @{}
+          if ($env:SNAPSHOT_COMMIT) {
+            $checkout = 'target/official-snapshot-checkout'
+            $actualCommit = git -C $checkout rev-parse --verify HEAD
+            if ($LASTEXITCODE -ne 0 -or $actualCommit -cne $env:SNAPSHOT_COMMIT) {
+              throw 'The downloaded snapshot did not match the approved commit.'
+            }
+            $buildOptions.PluginSnapshotPath = Join-Path $checkout 'plugin-snapshot'
+          }
+          ./scripts/build-installer.ps1 @buildOptions
           $installer = Get-Item -LiteralPath "target/installer/$env:INSTALLER_NAME"
           $checksums = Get-Content -LiteralPath 'target/installer/SHA256SUMS.txt' -Raw
           $hash = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -91,6 +136,7 @@ jobs:
         timeout-minutes: 5
         env:
           INSTALLER_NAME: ${{ steps.version.outputs.installer-name }}
+          SNAPSHOT_COMMIT: ${{ steps.snapshot.outputs.commit }}
         run: |
           # Only use a fresh hosted VM; Inno resolves shortcut folders through the Windows shell.
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'A disposable hosted runner is required.' }
@@ -191,6 +237,21 @@ jobs:
                 $original = Get-FileHash -LiteralPath $legalFile -Algorithm SHA256
                 if ($installed.Hash -ne $original.Hash) { throw "Unexpected installed payload: $legalFile." }
               }
+              $snapshotRoot = Join-Path $appDir 'plugin-snapshot'
+              if ($env:SNAPSHOT_COMMIT) {
+                $snapshotFiles = & (Join-Path $appDir 'rigpanel-cli.exe') plugin source verify-snapshot
+                if ($LASTEXITCODE -ne 0) { throw 'Installed official snapshot verification failed.' }
+                foreach ($file in @($snapshotFiles | ConvertFrom-Json)) {
+                  $installed = Get-Item -LiteralPath (Join-Path $snapshotRoot $file)
+                  $expected = Join-Path 'target/official-snapshot-checkout/plugin-snapshot' $file
+                  if (-not $installed.IsReadOnly -or
+                      (Get-FileHash -LiteralPath $installed.FullName).Hash -cne (Get-FileHash -LiteralPath $expected).Hash) {
+                    throw 'The installer did not preserve the exact reviewed snapshot as read-only.'
+                  }
+                }
+              } elseif (Test-Path -LiteralPath $snapshotRoot) {
+                throw 'An installer without a configured snapshot carried unexpected resources.'
+              }
               $shell = New-Object -ComObject WScript.Shell
               foreach ($link in $links) {
                 if (-not (Test-Path -LiteralPath $link -PathType Leaf)) { throw 'An expected shortcut is missing.' }
@@ -235,6 +296,7 @@ jobs:
           }
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        # Upload only the pristine release build, never the isolated fixtures below.
         id: upload
         with:
           name: rigpanel-installer-windows-x64
@@ -244,6 +306,10 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           overwrite: true
+
+      - name: Smoke-test isolated signed snapshot upgrade
+        timeout-minutes: 10
+        run: ./scripts/smoke-installer-snapshot.ps1
 
   publish:
     name: Publish tagged release

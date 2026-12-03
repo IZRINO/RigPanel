@@ -1,6 +1,7 @@
 ﻿param(
     [string]$OutputDir = (Join-Path $env:TEMP ('rigpanel-ui-' + [guid]::NewGuid().ToString('N'))),
-    [ValidateSet('system', 'dark', 'light')][string]$Theme = 'system'
+    [ValidateSet('system', 'dark', 'light')][string]$Theme = 'system',
+    [switch]$PluginSourcesOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -343,8 +344,13 @@ function Invoke-PromptButton([string]$Name, [string]$Screenshot, [string[]]$Expe
     if ($Screenshot) {
         Save-Shot $Screenshot $window
     }
-    $r = $item.Current.BoundingRectangle
-    [RigPanelWindow]::Click($button, [int]($r.X + $r.Width/2), [int]($r.Y + $r.Height/2))
+    $invoke = $null
+    if ($item.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
+        $invoke.Invoke()
+    } else {
+        $r = $item.Current.BoundingRectangle
+        [RigPanelWindow]::Click($button, [int]($r.X + $r.Width/2), [int]($r.Y + $r.Height/2))
+    }
     $timer = [Diagnostics.Stopwatch]::StartNew()
     while ([RigPanelWindow]::IsWindow($window) -and $timer.ElapsedMilliseconds -lt 5000) {
         Start-Sleep -Milliseconds 50
@@ -537,12 +543,12 @@ function Start-Smoke([switch]$Minimized) {
     return $child
 }
 
-function Wait-VisibleSmokeWindow([Diagnostics.Process]$Child) {
+function Wait-VisibleSmokeWindow([Diagnostics.Process]$Child, [string]$Stage = 'start') {
     Wait-Condition {
         $Child.Refresh()
         !$Child.HasExited -and [RigPanelWindow]::IsOwned($Child.MainWindowHandle, $Child.Id) -and
             [RigPanelWindow]::IsWindowVisible($Child.MainWindowHandle)
-    } 'Native smoke window did not open'
+    } "Native smoke window did not open ($Stage)"
     return $Child.MainWindowHandle
 }
 
@@ -1169,6 +1175,250 @@ function Test-CustomMixed([string]$PluginDirectory) {
     Write-Output 'Mixed custom settings verified group order, keyboard switch, exact i32 input, stable choice IDs, scopes, serialization and explicit recovery.'
 }
 
+function Test-PluginSources {
+    $sources = Join-Path $data 'plugin-source-smoke'
+    $requests = Join-Path $sources 'requests.log'
+    $plugins = Join-Path $data 'RigPanel\plugins'
+    $package = Join-Path $plugins 'smoke.sources.rgp.luau'
+    $device = Join-Path $sources 'connected'
+    $slow = Join-Path $sources 'slow-artifact'
+    $withdrawn = Join-Path $sources 'withdrawn'
+    $ioBefore = if ([IO.File]::Exists($directIoFile)) { [IO.File]::ReadAllText($directIoFile) } else { '' }
+    [RigPanelWindow]::Resize($handle, 1100, 830)
+    Click-Element (Wait-SmokeId 'open-plugin-management' -Enabled)
+    Click-Element (Wait-SmokeId 'plugin-sources-tab' -Enabled)
+    Click-Element (Wait-SmokeId 'plugin-source-settings-tab' -Enabled)
+    $toggle = Wait-SmokeId 'plugin-source-toggle:official' -Enabled
+    if ($toggle.Current.Name -cne '停用官方源') { throw 'Official source was not enabled by default' }
+    Wait-Condition {
+        $status = @(Find-SmokeId 'plugin-source-status:official')
+        $status.Count -eq 1 -and $status[0].Current.Name.Contains('刷新失败')
+    } 'Offline traffic did not surface a source error'
+    Click-Element $toggle
+    Wait-Condition {
+        $toggle = @(Find-SmokeId 'plugin-source-toggle:official')
+        $toggle.Count -eq 1 -and $toggle[0].Current.Name -ceq '启用官方源'
+    } 'Official source did not stop participating after enabling offline mode'
+    if (@(Find-SmokeId 'plugin-source-toggle:snapshot').Count -ne 0) {
+        throw 'The read-only installation snapshot has an enable toggle'
+    }
+    Click-Element (Wait-SmokeId 'plugin-source-catalog-tab' -Enabled)
+    $snapshot = 'snapshot:smoke.sources:1.0.0'
+    $before = [IO.File]::ReadAllText($requests)
+    [IO.File]::WriteAllText($device, '')
+    Click-Element (Wait-SmokeId 'plugin-refresh-devices' -Enabled)
+    [void](Wait-SmokeId "plugin-candidate-match:$snapshot")
+    [IO.File]::Delete($device)
+    Click-Element (Wait-SmokeId 'plugin-refresh-devices' -Enabled)
+    Wait-Condition {
+        @(Find-SmokeId "plugin-candidate-match:$snapshot").Count -eq 0
+    } 'Removing a synthetic connection did not update the local recommendation'
+    if ([IO.File]::ReadAllText($requests) -cne $before) {
+        throw 'Local device matching sent a plugin source request'
+    }
+    $hash = (Wait-SmokeId "plugin-candidate-sha256:$snapshot").Current.Name
+    if ($hash -cnotmatch '^[a-f0-9]{64}$') { throw 'The directory omitted the complete fingerprint' }
+    Save-Shot 'plugin-sources-snapshot'
+    Click-Element (Wait-SmokeId "plugin-candidate-preview:$snapshot" -Enabled)
+    if ((Wait-SmokeId 'plugin-preview-sha256').Current.Name -cne $hash -or
+        !(Wait-SmokeId 'plugin-preview-source').Current.Name.Contains('离线快照')) {
+        throw 'Offline preview did not match the selected source and fingerprint'
+    }
+    [RigPanelWindow]::Resize($handle, 540, 620)
+    Save-Shot 'plugin-sources-offline-preview-narrow'
+    [RigPanelWindow]::Resize($handle, 1100, 830)
+    Click-Element (Wait-SmokeId 'plugin-import-cancel' -Enabled)
+    if ([IO.File]::Exists($package)) { throw 'Cancelling the offline preview published a package' }
+    Click-Element (Wait-SmokeId "plugin-candidate-preview:$snapshot" -Enabled)
+    Click-Element (Wait-SmokeId 'plugin-import-confirm' -Enabled)
+    Wait-PluginResult '插件已导入'
+    $original = (Get-FileHash -LiteralPath $package).Hash
+    if ([IO.File]::ReadAllText($requests) -cne $before) { throw 'Offline install consulted a network source' }
+    Click-Element (Wait-SmokeId 'plugin-local-tab' -Enabled)
+    [void](Wait-SmokeId 'plugin-external')
+    Assert-SmokeInstalledSource '安装包离线快照'
+    [RigPanelWindow]::Resize($handle, 540, 620)
+    Move-LocalPluginListToStart
+    Assert-SmokeInstalledSource '安装包离线快照'
+    Save-Shot 'plugin-sources-installed-narrow'
+    [RigPanelWindow]::Resize($handle, 1100, 830)
+    Move-LocalPluginListToStart
+    if (!(Scroll-ToPluginNode 'plugin-permissions:smoke.sources' -AutomationId).Current.Name.Contains('待授权')) {
+        throw 'Offline installation granted operations'
+    }
+    Grant-SmokeSourceRead
+    Click-Element (Wait-SmokeId 'plugin-sources-tab' -Enabled)
+    Click-Element (Wait-SmokeId 'plugin-source-settings-tab' -Enabled)
+    Add-SmokeSource 'https://community.example/index.json?scope=public'
+    Add-SmokeSource 'https://mirror.example/index.json' -Official
+    Wait-Condition {
+        $status = @(Find-SmokeId 'plugin-source-status:3')
+        $status.Count -eq 1 -and $status[0].Current.Name.Contains('已验签')
+    } 'Official mirror was not refreshed and verified'
+    $lastRequestCount = [IO.File]::ReadAllLines($requests).Length
+    Click-Element (Wait-SmokeId 'plugin-source-refresh:3' -Enabled)
+    Wait-Condition {
+        [IO.File]::ReadAllLines($requests).Length -gt $lastRequestCount
+    } 'Manual source refresh did not send a request'
+    if ((Wait-SmokeId 'plugin-source-address:2').Current.Name.Contains('scope=public')) {
+        throw 'Source presentation exposed static query parameters'
+    }
+    Save-Shot 'plugin-sources-settings'
+    Click-Element (Wait-SmokeId 'plugin-source-catalog-tab' -Enabled)
+    $official = '3:smoke.sources:2.0.0'
+    $community = '2:smoke.sources:1.0.0'
+    [void](Wait-SmokeId "plugin-candidate-update:$official")
+    [void](Scroll-ToPluginNode "plugin-candidate-conflict:$snapshot" -AutomationId)
+    if (@(Find-SmokeId "plugin-candidate-update:$community").Count) {
+        throw 'A different distribution source was treated as an update'
+    }
+    $incompatible = Scroll-ToPluginNode 'plugin-candidate-preview:3:smoke.sources:3.0.0' -AutomationId
+    if ($incompatible.Current.IsEnabled) { throw 'An incompatible package could be downloaded' }
+    if (!(Scroll-ToPluginNode 'plugin-candidate-unavailable:3:smoke.sources:3.0.0' -AutomationId).Current.Name.Contains('99.0.0')) {
+        throw 'An incompatible candidate did not explain the exact required app version'
+    }
+    [RigPanelWindow]::Scroll($handle, 20)
+    Start-Sleep -Milliseconds 180
+    $lastRequestCount = [IO.File]::ReadAllLines($requests).Length
+    [IO.File]::WriteAllText($slow, '')
+    Click-Element (Scroll-ToPluginNode "plugin-candidate-preview:$official" -AutomationId)
+    Wait-Condition {
+        [IO.File]::ReadAllLines($requests).Length -gt $lastRequestCount
+    } 'Cancellation test did not start a download'
+    Click-Element (Wait-SmokeId 'plugin-source-download-cancel' -Enabled)
+    Wait-Condition {
+        $status = @(Find-SmokeId 'plugin-source-download-status')
+        $previewButton = @(Find-SmokeId "plugin-candidate-preview:$official")
+        $status.Count -eq 1 -and $status[0].Current.Name.Contains('正在结束') -and
+            $previewButton.Count -eq 1 -and !$previewButton[0].Current.IsEnabled
+    } 'Cancelled work did not retain the download slot until cleanup'
+    [IO.File]::Delete($slow)
+    Start-Sleep -Milliseconds 900
+    if (@(Find-SmokeId 'plugin-import-preview').Count -or (Get-FileHash -LiteralPath $package).Hash -cne $original) {
+        throw 'A cancelled network download changed the installed plugin or displayed a late preview'
+    }
+    Click-Element (Wait-SmokeId "plugin-candidate-preview:$official" -Enabled)
+    [void](Wait-SmokeId 'plugin-replacement-warning')
+    Click-Element (Wait-SmokeId 'plugin-import-confirm' -Enabled)
+    Wait-PluginResult '插件已替换'
+    if ((Get-FileHash -LiteralPath $package).Hash -ceq $original) { throw 'Confirmed mirror update did not replace bytes' }
+    Click-Element (Wait-SmokeId 'plugin-local-tab' -Enabled)
+    Assert-SmokeInstalledSource '官方镜像'
+    if (!(Scroll-ToPluginNode 'plugin-permissions:smoke.sources' -AutomationId).Current.Name.Contains('待授权')) {
+        throw 'A mirror replacement inherited an old grant'
+    }
+    Click-Element (Wait-SmokeId 'plugin-sources-tab' -Enabled)
+    Click-Element (Wait-SmokeId "plugin-candidate-preview:$official" -Enabled)
+    [void](Wait-SmokeId 'plugin-already-imported')
+    [IO.File]::WriteAllText($withdrawn, '')
+    Wait-PluginResult '所选制品已不可用'
+    if (@(Find-SmokeId 'plugin-import-confirm').Count) { throw 'Withdrawn official content left a confirm button' }
+    Click-Element (Scroll-ToPluginNode "plugin-candidate-preview:$snapshot" -AutomationId)
+    [void](Wait-SmokeId 'plugin-replacement-warning')
+    Click-Element (Wait-SmokeId 'plugin-import-confirm' -Enabled)
+    Wait-PluginResult '插件已替换'
+    if ((Get-FileHash -LiteralPath $package).Hash -cne $original) { throw 'Explicit offline rollback did not restore the selected bytes' }
+    Click-Element (Wait-SmokeId 'plugin-local-tab' -Enabled)
+    Assert-SmokeInstalledSource '安装包离线快照'
+    if (!(Scroll-ToPluginNode 'plugin-permissions:smoke.sources' -AutomationId).Current.Name.Contains('待授权')) {
+        throw 'An explicit rollback resurrected the old grant'
+    }
+    Grant-SmokeSourceRead
+    Click-Element (Wait-SmokeId 'plugin-sources-tab' -Enabled)
+
+    [RigPanelWindow]::Scroll($handle, 30)
+    Click-Element (Wait-SmokeId 'plugin-source-settings-tab' -Enabled)
+    Click-Element (Wait-SmokeId 'plugin-source-edit:2' -Enabled)
+    Set-SmokeSourceUrl 'https://community.example/a-new-index.json'
+    Click-Element (Wait-SmokeId 'plugin-source-form-save' -Enabled)
+    Wait-PluginResult '插件源已保存'
+    Wait-Condition {
+        $url = @(Find-SmokeId 'plugin-source-address:2')
+        $url.Count -eq 1 -and $url[0].Current.Name.EndsWith('/a-new-index.json')
+    } 'Source did not change URL'
+    Click-Element (Wait-SmokeId 'plugin-source-remove:2' -Enabled)
+    Click-Element (Wait-SmokeId 'plugin-source-remove-confirm' -Enabled)
+    Wait-PluginResult '插件源已移除'
+    Wait-Condition { @(Find-SmokeId 'plugin-source-name:2').Count -eq 0 } 'Source was not removed'
+    if ((Get-FileHash -LiteralPath $package).Hash -cne $original) { throw 'Source changes touched installed bytes' }
+    $ioAfter = if ([IO.File]::Exists($directIoFile)) { [IO.File]::ReadAllText($directIoFile) } else { '' }
+    if ($ioAfter -cne $ioBefore) { throw 'Source workflows opened a synthetic device' }
+    Click-Element (Wait-SmokeId 'back-from-plugin-management' -Enabled)
+    Click-Element (Wait-SmokeId 'back-from-plugin-management' -Enabled)
+    [void](Wait-Node '我的设备')
+    Write-Output 'Plugin Sources verified local-only device matching, official mirror, cross-source conflict, incompatible entries, offline import, cancellation, update, rollback and separate authorization.'
+}
+
+function Grant-SmokeSourceRead {
+    Click-Element (Scroll-ToPluginNode 'plugin-direct:smoke.sources' -AutomationId)
+    Invoke-NodeKey (Wait-SmokeId 'direct-consent-read' -Enabled) 0x20
+    Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
+    Wait-PluginResult '社区直通权限已更新'
+    [void](Scroll-ToPluginNode 'plugin-direct-granted:smoke.sources' -AutomationId)
+}
+
+function Move-LocalPluginListToStart {
+    Wait-Condition {
+        $headings = @(Find-SmokeId 'plugin-external')
+        foreach ($heading in $headings) {
+            $bounds = $heading.Current.BoundingRectangle
+            if ([RigPanelWindow]::VisibleInContent(
+                $handle, [int]$bounds.X, [int]$bounds.Y, [int]$bounds.Width, [int]$bounds.Height)) {
+                return $true
+            }
+        }
+        # A resize can change the scroll offset before the first wheel event.
+        [RigPanelWindow]::Scroll($handle, 30)
+        return $false
+    } 'Could not scroll back to the local plugin list heading'
+}
+
+function Assert-SmokeInstalledSource([string]$Expected) {
+    $label = Scroll-ToPluginNode 'plugin-installed-source:smoke.sources' -AutomationId
+    if ($label.Current.Name -cne "分发来源：$Expected") {
+        throw "Installed source did not match '$Expected'"
+    }
+}
+
+function Test-PluginSourceRestart {
+    Click-Element (Wait-SmokeId 'open-plugin-management' -Enabled)
+    Assert-SmokeInstalledSource '安装包离线快照'
+    if (!(Scroll-ToPluginNode 'plugin-direct-granted:smoke.sources' -AutomationId).Current.Name.Contains('读取')) {
+        throw 'Restart did not preserve the independent read grant'
+    }
+    Click-Element (Wait-SmokeId 'plugin-sources-tab' -Enabled)
+    Click-Element (Wait-SmokeId 'plugin-source-settings-tab' -Enabled)
+    if ((Wait-SmokeId 'plugin-source-toggle:official' -Enabled).Current.Name -cne '启用官方源') {
+        throw 'Restart enabled a disabled official source'
+    }
+    Click-Element (Wait-SmokeId 'plugin-source-catalog-tab' -Enabled)
+    Click-Element (Wait-SmokeId 'plugin-candidate-preview:snapshot:smoke.sources:1.0.0' -Enabled)
+    [void](Wait-SmokeId 'plugin-already-imported')
+    if (@(Find-SmokeId 'plugin-import-confirm').Count) {
+        throw 'Restart offered to replace identical snapshot bytes'
+    }
+    Click-Element (Wait-SmokeId 'plugin-import-cancel' -Enabled)
+    Click-Element (Wait-SmokeId 'back-from-plugin-management' -Enabled)
+    Click-Element (Wait-SmokeId 'back-from-plugin-management' -Enabled)
+    [void](Wait-Node '我的设备')
+    Write-Output 'Plugin Sources restart preserved disabled network settings, package identity and separate local consent.'
+}
+
+function Set-SmokeSourceUrl([string]$Url) {
+    $field = Wait-SmokeId 'plugin-source-url' -Enabled
+    $value = $field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+    $value.SetValue($Url)
+    Wait-Condition { $value.Current.Value -ceq $Url } 'Source URL input did not accept the requested address'
+}
+
+function Add-SmokeSource([string]$Url, [switch]$Official) {
+    Click-Element (Wait-SmokeId 'plugin-source-add' -Enabled)
+    Set-SmokeSourceUrl $Url
+    if ($Official) { Click-Element (Wait-SmokeId 'plugin-source-official-mirror' -Enabled) }
+    Click-Element (Wait-SmokeId 'plugin-source-form-save' -Enabled)
+    Wait-PluginResult '插件源已保存'
+}
+
 function Test-PluginManagement {
     $plugins = Join-Path $data 'RigPanel\plugins'
     [void][IO.Directory]::CreateDirectory($plugins)
@@ -1385,8 +1635,7 @@ for i = 1, 40 do rigpanel.log("debug", "budget-" .. i) end
     Wait-PluginResult '重载并重跑未通过'
     Assert-PluginDebugText 'plugin-result-detail' '缺少插件清单'
     Click-Element (Wait-SmokeId 'plugin-list-refresh' -Enabled)
-    [void](Scroll-ToPluginNode "plugin-rejection:$($installed.Name)" -AutomationId)
-    Invoke-NodeKey (Wait-SmokeId "plugin-delete-rejected:$($installed.Name)" -Enabled) 0x20
+    Invoke-NodeKey (Scroll-ToPluginNode "plugin-delete-rejected:$($installed.Name)" -AutomationId) 0x20
     Click-Element (Wait-SmokeId 'plugin-delete-confirm' -Enabled)
     Wait-PluginResult '插件已删除'
     Click-Element (Wait-SmokeId 'plugin-import' -Enabled)
@@ -1489,6 +1738,16 @@ try {
     $handle = Wait-VisibleSmokeWindow $process
     $quotedExe = '"{0}"' -f $process.MainModule.FileName
     [void](Wait-Node '我的设备')
+    if ($PluginSourcesOnly) {
+        Test-PluginSources
+        [RigPanelWindow]::CloseOwnedWindow($handle, $process.Id)
+        Assert-SmokeExit $process 'source test restart'
+        $process = Start-Smoke
+        $handle = Wait-VisibleSmokeWindow $process
+        Test-PluginSourceRestart
+        Write-Output "Plugin Sources native smoke passed: $OutputDir"
+        return
+    }
     $amp = '打开 测试耳放 的设置'
     $mouse = '检测 测试无线鼠标 的状态'
     [RigPanelWindow]::Resize($handle, 540, 700)
@@ -1773,6 +2032,7 @@ try {
     [void](Wait-Node '我的设备')
     Assert-LivePluginDebug '读取设置'
     Test-PluginManagement
+    Test-PluginSources
     [RigPanelWindow]::Scroll($handle, 15)
     [RigPanelWindow]::Resize($handle, 540, 620)
 
@@ -1788,18 +2048,18 @@ try {
     Assert-SmokeExit (Start-Smoke -Minimized) 'quiet duplicate launch'
     Assert-QuietWindow $process $handle
     Assert-SmokeExit (Start-Smoke) 'normal duplicate launch'
-    if ((Wait-VisibleSmokeWindow $process) -ne $handle) { throw 'Duplicate launch created a replacement window' }
+    if ((Wait-VisibleSmokeWindow $process 'normal duplicate launch') -ne $handle) { throw 'Duplicate launch created a replacement window' }
     [void](Wait-Node '已撤销设备控制权限')
 
     Hide-SmokeWindow $trayHost
     [RigPanelWindow]::TrayClick($trayHost, $process.Id, 0x202)
-    if ((Wait-VisibleSmokeWindow $process) -ne $handle) { throw 'Tray click did not reveal the original window' }
+    if ((Wait-VisibleSmokeWindow $process 'tray click') -ne $handle) { throw 'Tray click did not reveal the original window' }
     Hide-SmokeWindow $trayHost
     [RigPanelWindow]::TrayClick($trayHost, $process.Id, 0x203)
-    if ((Wait-VisibleSmokeWindow $process) -ne $handle) { throw 'Tray double-click did not reveal the original window' }
+    if ((Wait-VisibleSmokeWindow $process 'tray double-click') -ne $handle) { throw 'Tray double-click did not reveal the original window' }
     Hide-SmokeWindow $trayHost
     Invoke-TrayMenu $trayHost '打开 RigPanel'
-    if ((Wait-VisibleSmokeWindow $process) -ne $handle) { throw 'Tray Open did not reveal the original window' }
+    if ((Wait-VisibleSmokeWindow $process 'tray menu Open') -ne $handle) { throw 'Tray Open did not reveal the original window' }
     Hide-SmokeWindow $trayHost
     Invoke-TrayMenu $trayHost '退出 RigPanel'
     Assert-SmokeExit $process 'tray Exit' $trayHost
@@ -1810,10 +2070,11 @@ try {
     Assert-QuietWindow $process
     $trayHost = Find-TrayHost $process
     [RigPanelWindow]::TrayClick($trayHost, $process.Id, 0x202)
-    $handle = Wait-VisibleSmokeWindow $process
+    $handle = Wait-VisibleSmokeWindow $process 'tray click after quiet startup'
     [void](Wait-Node '我的设备')
     [RigPanelWindow]::Resize($handle, 1250, 800)
     Save-Shot 'app-theme-after-restart' -ExpectedTheme $restartCanvasTheme
+    Test-PluginSourceRestart
     Click-Element (Wait-Node '打开应用设置' $button -Enabled)
     Assert-SettingsControls $true $true $true $false
     Assert-ThemeChoices $restartTheme

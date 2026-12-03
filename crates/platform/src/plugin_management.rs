@@ -1,4 +1,5 @@
 //! Blocking plugin management APIs. Discovery and import only parse inert data.
+use super::plugin_sources::{SourceIdentity, SourceKind};
 use super::{
     CATALOG, Platform, PlatformError, Registry, Windows, controls, external, grant_root,
     host_error, is_bundled_plugin, plugin_dir, registry::Entry,
@@ -164,6 +165,7 @@ pub struct PluginInfo {
     pub connection: Connection,
     pub hid: HidCollectionSpec,
     pub capabilities: Vec<CapabilityId>,
+    pub custom_setting_labels: Vec<String>,
     pub content_sha256: String,
 }
 
@@ -181,6 +183,11 @@ impl PluginInfo {
                 .view()
                 .descriptors()
                 .map(|descriptor| descriptor.id)
+                .collect(),
+            custom_setting_labels: manifest
+                .settings
+                .iter()
+                .map(|setting| setting.label.clone())
                 .collect(),
             content_sha256: fingerprint.into(),
         }
@@ -228,6 +235,7 @@ pub struct PluginPermissions {
 pub struct ManagedPlugin {
     pub file: PluginFile,
     pub info: PluginInfo,
+    pub distribution_source: Option<SourceKind>,
     pub permissions: PluginPermissions,
     pub available: PluginPermissions,
     pub direct_permissions: PluginPermissions,
@@ -526,6 +534,7 @@ impl Manager {
                     identity: Some(FileIdentity::Package(package.content_sha256().into())),
                 },
                 info: PluginInfo::from_package(package),
+                distribution_source: super::plugin_sources::installed_source(&self.grants, package),
                 permissions: permissions.unwrap_or_default(),
                 available: PluginPermissions {
                     inspect: can_inspect,
@@ -567,12 +576,21 @@ impl Manager {
     pub(super) fn preview_import(&self, path: &Path) -> Result<ImportPreview, ManagementError> {
         let (format, bytes) = self.read_selected_package(path)?;
         let package = loader::parse(format, &bytes)?;
+        self.preview_package(format, bytes, &package)
+    }
+
+    pub(super) fn preview_package(
+        &self,
+        format: PackageFormat,
+        bytes: Vec<u8>,
+        package: &Package,
+    ) -> Result<ImportPreview, ManagementError> {
         let scan = self.scan()?;
         let id = &package.manifest().plugin_id;
         let previous = current_package(&scan, id)?;
-        let disposition = disposition(&package, previous);
+        let disposition = disposition(package, previous);
         if disposition != ImportDisposition::AlreadyImported
-            && !scan.allows_change(previous, &package)
+            && !scan.allows_change(previous, package)
         {
             return Err(LoadError::PackageTooLarge.into());
         }
@@ -580,7 +598,7 @@ impl Manager {
             .map(|_| external::revision(&self.grants, id).map(|revision| revision.package))
             .transpose()?;
         Ok(ImportPreview {
-            info: PluginInfo::from_package(&package),
+            info: PluginInfo::from_package(package),
             format,
             bytes,
             disposition,
@@ -592,6 +610,23 @@ impl Manager {
     pub(super) fn commit_import(
         &self,
         preview: &ImportPreview,
+    ) -> Result<ImportDisposition, ManagementError> {
+        self.publish(preview, None)
+    }
+
+    pub(super) fn commit_sourced_import(
+        &self,
+        preview: &ImportPreview,
+        identity: &SourceIdentity,
+        kind: SourceKind,
+    ) -> Result<ImportDisposition, ManagementError> {
+        self.publish(preview, Some((identity, kind)))
+    }
+
+    fn publish(
+        &self,
+        preview: &ImportPreview,
+        source: Option<(&SourceIdentity, SourceKind)>,
     ) -> Result<ImportDisposition, ManagementError> {
         let new = loader::parse(preview.format, &preview.bytes)?;
         if new.content_sha256() != preview.info.content_sha256
@@ -619,6 +654,11 @@ impl Manager {
         }
         if !scan.allows_change(current, &new) {
             return Err(LoadError::PackageTooLarge.into());
+        }
+        if let (Some((identity, _)), Some(current)) = (source, current)
+            && super::plugin_sources::origin_conflicts(&self.grants, current, &new, identity)
+        {
+            return Err(ManagementError::Changed);
         }
         self.ensure_directory()?;
         let mut staged = tempfile::Builder::new()
@@ -655,6 +695,16 @@ impl Manager {
                 let _ = error.file.keep();
             }
             return Err(ManagementError::SavePackage);
+        }
+        if let Some((identity, kind)) = source {
+            super::plugin_sources::record_origin(
+                &self.grants,
+                id,
+                new.content_sha256(),
+                before.package + 1,
+                identity,
+                kind,
+            );
         }
         Ok(change)
     }
@@ -900,7 +950,7 @@ impl Manager {
     }
 }
 
-fn ordinary_directory(metadata: &fs::Metadata) -> bool {
+pub(super) fn ordinary_directory(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

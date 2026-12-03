@@ -9,6 +9,7 @@ use std::{
     path::Path,
 };
 
+mod source;
 #[cfg(windows)]
 mod watch;
 
@@ -105,6 +106,11 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, String> {
 }
 
 pub(super) fn run(args: &[OsString]) -> Result<(), String> {
+    if let [action, rest @ ..] = args
+        && action == "source"
+    {
+        return source::run(rest);
+    }
     let command = parse(args)?;
     if command.mode == Mode::Watch {
         #[cfg(windows)]

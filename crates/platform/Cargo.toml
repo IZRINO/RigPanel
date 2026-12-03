@@ -9,16 +9,20 @@ publish = false
 test-fixtures = ["rigpanel-plugin-host/test-fixtures"]
 
 [dependencies]
+hex = "0.4"
+ring = "0.17"
 rigpanel-devices = { path = "../devices" }
 rigpanel-inzone-h6-air = { path = "../../plugins/inzone-h6-air" }
 rigpanel-nicehck-pureaural = { path = "../../plugins/nicehck-pureaural" }
 rigpanel-plugin-api = { path = "../plugin-api" }
 rigpanel-plugin-host = { path = "../plugin-host" }
 rigpanel-plugin-luau = { path = "../plugin-luau" }
+rustls = { version = "0.23", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 tempfile = "3"
 ureq = { version = "2.12.1", default-features = false, features = ["tls"] }
+url = "2.5"
 
 [[test]]
 name = "offline_worker"

@@ -29,6 +29,7 @@ mod debug_output;
 mod direct_consent;
 mod illustrations;
 mod plugin_management;
+mod plugin_sources;
 #[cfg(test)]
 mod smoke;
 
@@ -38,7 +39,8 @@ use controls::{
     BackToDevices, ControlReadPermissionChanged, ReadRecovery, SettingsPanel, TargetStateUnknown,
 };
 use debug_output::{DebugOutput, DebugTicket, LiveOperation, LiveOutcome};
-use plugin_management::{FixturePaths, PluginManagement, PluginManagementEvent};
+use plugin_management::{FixturePaths, PluginManagement, PluginManagementEvent, PluginTab};
+use plugin_sources::SourceService;
 
 actions!(rigpanel, [RefreshDevices]);
 
@@ -411,6 +413,7 @@ struct Panel {
     plugin_management: Option<Entity<PluginManagement>>,
     _plugin_management_events: Option<Subscription>,
     plugin_refresh_pending: bool,
+    plugin_sources: Entity<SourceService>,
     debug_output: Entity<DebugOutput>,
     fixture_paths: Entity<FixturePaths>,
     #[cfg(test)]
@@ -561,6 +564,8 @@ impl Panel {
     fn empty(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        let plugin_sources = cx.new(|_| SourceService::default());
+        cx.observe(&plugin_sources, |_, _, cx| cx.notify()).detach();
         Self {
             dashboard: None,
             busy: None,
@@ -582,6 +587,7 @@ impl Panel {
             plugin_management: None,
             _plugin_management_events: None,
             plugin_refresh_pending: false,
+            plugin_sources,
             debug_output: cx.new(|_| DebugOutput::default()),
             fixture_paths: cx.new(|_| FixturePaths::default()),
             #[cfg(test)]
@@ -592,15 +598,27 @@ impl Panel {
     fn new(window: &mut Window, cx: &mut Context<Self>, preferences: Preferences) -> Self {
         let mut panel = Self::empty(window, cx);
         panel.preferences = Some(preferences);
+        panel.plugin_sources.update(cx, |service, cx| {
+            service.start(rigpanel_platform::plugin_sources::PluginSources::open, cx)
+        });
         panel.begin(Command::Refresh, cx);
         panel
     }
 
-    fn open_plugin_management(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_plugin_management(
+        &mut self,
+        tab: PluginTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let connected = self.connected_models().to_vec();
         let page = cx.new(|cx| {
             PluginManagement::new(
                 self.debug_output.clone(),
                 self.fixture_paths.clone(),
+                self.plugin_sources.clone(),
+                connected,
+                tab,
                 window,
                 cx,
             )
@@ -621,10 +639,27 @@ impl Panel {
                     view.prompted_controls.clear();
                     view.request_plugin_catalog_refresh(cx);
                 }
+                PluginManagementEvent::RefreshDevices => {
+                    view.request_plugin_catalog_refresh(cx);
+                }
             },
         ));
         self.plugin_management = Some(page);
         cx.notify();
+    }
+
+    fn connected_models(&self) -> &[(u16, u16)] {
+        self.dashboard
+            .as_ref()
+            .map_or(&[], |dashboard| dashboard.connected_models.as_slice())
+    }
+
+    fn update_plugin_source_matches(&self, cx: &mut Context<Self>) {
+        if let Some(page) = &self.plugin_management {
+            page.update(cx, |page, cx| {
+                page.set_connected(self.connected_models(), cx);
+            });
+        }
     }
 
     fn request_plugin_catalog_refresh(&mut self, cx: &mut Context<Self>) {
@@ -699,6 +734,7 @@ impl Panel {
                 retain_connected(&mut self.telemetry, self.dashboard.as_ref(), &dashboard);
                 self.battery_dashboard_changed(Some(&dashboard), cx);
                 self.dashboard = Some(dashboard);
+                self.update_plugin_source_matches(cx);
                 self.load_device_images(cx);
                 if let Some(title) = done {
                     self.notice = Some(Notice::info(title, String::new()));
@@ -706,6 +742,7 @@ impl Panel {
             }
             Update::Snapshot(Err(err), done) => {
                 self.dashboard = None;
+                self.update_plugin_source_matches(cx);
                 self.load_device_images(cx);
                 self.telemetry.clear();
                 self.battery_dashboard_changed(None, cx);
@@ -1002,6 +1039,17 @@ impl Render for Panel {
             .as_ref()
             .map(|d| d.devices.iter().map(|r| r.connected_count).sum::<usize>());
         let columns = grid_columns(window.viewport_size().width);
+        let connected = self.connected_models();
+        let has_recommendations = !connected.is_empty()
+            && self
+                .plugin_sources
+                .read(cx)
+                .catalog()
+                .is_some_and(|catalog| {
+                    catalog.candidates.iter().any(|candidate| {
+                        candidate.problem.is_none() && candidate.matches(connected)
+                    })
+                });
         div()
             .id("devices")
             .key_context("RigPanelDevices")
@@ -1087,11 +1135,23 @@ impl Render for Panel {
                                     .label("插件")
                                     .disabled(self.busy.is_some())
                                     .on_click(cx.listener(|view, _, window, cx| {
-                                        view.open_plugin_management(window, cx);
+                                        view.open_plugin_management(PluginTab::Local, window, cx);
                                     })),
                             ),
                     ),
             )
+            .when(has_recommendations, |root| {
+                root.child(
+                    content_width().pb_2().flex().flex_shrink_0().child(
+                        Button::new("open-plugin-recommendations")
+                            .accessibility_id("open-plugin-recommendations")
+                            .label("查看与已连接设备匹配的插件")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.open_plugin_management(PluginTab::Sources, window, cx);
+                            })),
+                    ),
+                )
+            })
             .when_some(self.notice.as_ref(), |root, notice| {
                 root.child(
                     content_width().pb_2().flex_shrink_0().child(
@@ -1193,6 +1253,7 @@ mod tests {
         };
         let before = Dashboard {
             devices: vec![device(1, true)],
+            connected_models: Vec::new(),
         };
         let version = FirmwareVersion::parse("0.10").unwrap();
         let known = || {
@@ -1209,7 +1270,14 @@ mod tests {
         };
         for row in [device(0, true), device(2, true), device(1, false)] {
             let mut cache = HashMap::from([("a".into(), known())]);
-            retain_connected(&mut cache, Some(&before), &Dashboard { devices: vec![row] });
+            retain_connected(
+                &mut cache,
+                Some(&before),
+                &Dashboard {
+                    devices: vec![row],
+                    connected_models: Vec::new(),
+                },
+            );
             assert!(cache.is_empty());
         }
 
@@ -1220,7 +1288,14 @@ mod tests {
         for epoch in [Some(ConnectionEpoch::fixture(2)), None] {
             let mut row = device(1, true);
             row.connection_epoch = epoch;
-            retain_connected(&mut cache, Some(&before), &Dashboard { devices: vec![row] });
+            retain_connected(
+                &mut cache,
+                Some(&before),
+                &Dashboard {
+                    devices: vec![row],
+                    connected_models: Vec::new(),
+                },
+            );
             assert!(
                 cache.is_empty(),
                 "same model and count do not prove the same device"

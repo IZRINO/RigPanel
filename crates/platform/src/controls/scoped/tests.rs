@@ -189,6 +189,7 @@ fn a_custom_snapshot_expires_with_connection_fingerprint_or_consent_metadata() {
             .dashboard(Discovery {
                 version: DISCOVERY_VERSION,
                 models: Vec::new(),
+                connected_models: Vec::new(),
                 external: vec![(
                     0x7777,
                     0x4444,

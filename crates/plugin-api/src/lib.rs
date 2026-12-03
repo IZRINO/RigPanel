@@ -113,7 +113,7 @@ pub enum ReadbackRule {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EvidenceRef(pub &'static str);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Connection {
     UsbTypeCAudioBox,
@@ -123,7 +123,7 @@ pub enum Connection {
 }
 
 /// Physical form factor; never a declaration of control support.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceCategory {
     DacAmp,

@@ -19,6 +19,8 @@ use crate::{
 
 use super::*;
 
+mod source_view;
+
 impl Render for PluginManagement {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::new(cx);
@@ -68,7 +70,7 @@ impl Render for PluginManagement {
                             )
                             .child(heading("plugin-management-title", "插件管理", PAGE_TITLE)),
                     )
-                    .when(listing, |header| {
+                    .when(listing && self.tab == PluginTab::Local, |header| {
                         header.child(
                             div()
                                 .flex()
@@ -103,6 +105,7 @@ impl Render for PluginManagement {
                         )
                     }),
             )
+            .when(listing, |root| root.child(self.plugin_tabs(p, cx)))
             .when_some(self.busy, |root, pending| {
                 root.child(
                     page_width().pb_2().flex_shrink_0().child(
@@ -120,10 +123,20 @@ impl Render for PluginManagement {
                         .child(feedback.render(p, cx)),
                 )
             })
+            .when(
+                listing && self.tab == PluginTab::Sources && self.sources.read(cx).is_downloading(),
+                |root| root.child(self.source_download_status(p, cx)),
+            )
             .child(
                 div()
                     .id(if listing {
-                        "plugin-list-scroll"
+                        if self.tab == PluginTab::Local {
+                            "plugin-list-scroll"
+                        } else if self.source_page.section == sources::Section::Candidates {
+                            "plugin-candidates-scroll"
+                        } else {
+                            "plugin-sources-scroll"
+                        }
                     } else {
                         "plugin-decision-scroll"
                     })
@@ -143,6 +156,15 @@ impl Render for PluginManagement {
                                 .into_any_element(),
                             Some(Screen::Template(form)) => {
                                 self.template_form(form, p, cx).into_any_element()
+                            }
+                            Some(Screen::SourceForm(form)) => {
+                                self.source_form(form, p, cx).into_any_element()
+                            }
+                            Some(Screen::RemoveSource(source)) => {
+                                self.source_remove(source, p, cx).into_any_element()
+                            }
+                            None if self.tab == PluginTab::Sources => {
+                                self.source_contents(p, cx).into_any_element()
                             }
                             None => self.list(p, cx).into_any_element(),
                         }),
@@ -307,6 +329,15 @@ impl PluginManagement {
         let delete_id = id.clone();
         let remembered = self.fixture_paths.read(cx).get(id).is_some();
         let file = plugin.file.clone();
+        let source_update = self.sources.read(cx).catalog().is_some_and(|catalog| {
+            catalog
+                .candidates
+                .iter()
+                .any(|candidate| candidate.update && candidate.entry().plugin_id == *id)
+        });
+        let distribution = plugin
+            .distribution_source
+            .map_or("未记录", source_view::distribution_kind);
         div()
             .id(format!("plugin-loaded:{id}"))
             .accessibility_id(format!("plugin-loaded:{id}"))
@@ -342,6 +373,14 @@ impl PluginManagement {
                     ),
             )
             .child(metadata(info, p))
+            .child(
+                label(
+                    format!("plugin-installed-source:{id}"),
+                    format!("分发来源：{distribution}"),
+                )
+                .text_size(CAPTION)
+                .text_color(p.muted),
+            )
             .child(help(hid_description(info), p))
             .child(fingerprint(
                 &format!("plugin-sha256:{id}"),
@@ -369,6 +408,31 @@ impl PluginManagement {
             })
             .when(plugin.authorization_error.is_some(), |row| {
                 row.child(help("无法读取权限记录，请刷新列表后重试。", p))
+            })
+            .when(source_update, |row| {
+                row.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            label(format!("plugin-local-update:{id}"), "有更新")
+                                .text_size(CAPTION)
+                                .text_color(p.state_ink(p.accent)),
+                        )
+                        .child(
+                            button(format!("plugin-local-update-link:{id}"), "查看更新")
+                                .small()
+                                .ghost()
+                                .disabled(disabled)
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.source_page.only_matches = false;
+                                    view.source_page.section = sources::Section::Candidates;
+                                    view.source_page.page = 0;
+                                    view.switch_tab(PluginTab::Sources, window, cx);
+                                })),
+                        ),
+                )
             })
             .child(
                 div()
@@ -543,16 +607,27 @@ impl PluginManagement {
 
     fn import_preview(
         &self,
-        preview: &Arc<ImportPreview>,
+        review: &ImportReview,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let preview = review.import();
         let info = preview.summary();
         let already = matches!(preview.disposition(), ImportDisposition::AlreadyImported);
         let replace = matches!(preview.disposition(), ImportDisposition::Replace { .. });
-        let approved = Arc::clone(preview);
+        let approved = review.clone();
+        let source = match review {
+            ImportReview::Source(preview) => Some(preview.source()),
+            ImportReview::Local(_) => None,
+        };
         decision(p)
             .child(heading("plugin-import-preview", "导入预览", SECTION_TITLE))
+            .when_some(source, |section, source| {
+                section.child(label(
+                    "plugin-preview-source",
+                    format!("来源：{}", source_view::source_name(source)),
+                ))
+            })
             .child(self.package_details(info, "plugin-preview", p, cx))
             .when(replace, |section| {
                 section.child(warning(
@@ -567,8 +642,15 @@ impl PluginManagement {
                     "已导入相同插件。现有插件和授权均已保留。",
                 ))
             })
-            .when(!replace && !already, |section| {
-                section.child(help("导入后可离线校验。操控设备需要另行授权。", p))
+            .when(!already, |section| {
+                section.child(help(
+                    if source.is_some() {
+                        "可离线使用。发布身份与设备权限无关，操控设备需要另行授权。"
+                    } else {
+                        "导入后可离线校验。操控设备需要另行授权。"
+                    },
+                    p,
+                ))
             })
             .child(
                 decision_actions()
@@ -591,7 +673,7 @@ impl PluginManagement {
                             .disabled(self.busy.is_some())
                             .on_click(cx.listener(
                                 move |view, _, window, cx| {
-                                    view.apply_import(Arc::clone(&approved), window, cx)
+                                    view.apply_import(approved.clone(), window, cx)
                                 },
                             )),
                         )
@@ -808,7 +890,8 @@ impl PluginManagement {
         let features = info
             .capabilities
             .iter()
-            .map(|&id| text::capability(id))
+            .map(|&id| text::capability(id).to_owned())
+            .chain(info.custom_setting_labels.iter().cloned())
             .collect::<Vec<_>>();
         div()
             .flex()
@@ -820,10 +903,12 @@ impl PluginManagement {
             )
             .child(metadata(info, p))
             .child(label(format!("{prefix}-target"), hid_description(info)).text_color(p.muted))
-            .child(label(
-                format!("{prefix}-features"),
-                format!("插件声明的功能：{}", features.join("、")),
-            ))
+            .when(!features.is_empty(), |details| {
+                details.child(label(
+                    format!("{prefix}-features"),
+                    format!("插件声明的功能：{}", features.join("、")),
+                ))
+            })
             .child(fingerprint(
                 &format!("{prefix}-sha256"),
                 &format!("{prefix}-copy-sha256"),

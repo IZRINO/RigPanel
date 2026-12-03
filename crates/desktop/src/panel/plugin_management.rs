@@ -6,16 +6,21 @@ use rigpanel_platform::plugin_management::{
     ManagementError, OfflineOptions, OfflineReport, OfflineResult, OfflineSnapshot,
     PermissionChange, PluginFile, PluginList, TemplateRequest,
 };
+use rigpanel_platform::plugin_sources::{SourcePreview, SourceRow};
 use rigpanel_platform::{DeviceCategory, PowerSource};
 use rigpanel_presentation as text;
 
 use super::{
     debug_output::{DebugOutput, DebugTicket, OfflineOperation},
     direct_consent,
+    plugin_sources::SourceService,
 };
 
 mod native;
+mod sources;
 mod view;
+
+use sources::{SourceForm, SourcesPage};
 
 actions!(rigpanel, [BackFromPlugins, RefreshPlugins]);
 
@@ -29,6 +34,13 @@ pub(super) fn bind_keys(cx: &mut App) {
 pub(super) enum PluginManagementEvent {
     Close,
     CatalogChanged,
+    RefreshDevices,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PluginTab {
+    Local,
+    Sources,
 }
 
 pub(super) struct PluginManagement {
@@ -41,6 +53,9 @@ pub(super) struct PluginManagement {
     feedback: Option<Feedback>,
     debug_output: Entity<DebugOutput>,
     fixture_paths: Entity<FixturePaths>,
+    sources: Entity<SourceService>,
+    source_page: SourcesPage,
+    tab: PluginTab,
 }
 
 #[derive(Default)]
@@ -83,10 +98,27 @@ impl FixturePaths {
 impl EventEmitter<PluginManagementEvent> for PluginManagement {}
 
 enum Screen {
-    Import(Arc<ImportPreview>),
+    Import(ImportReview),
     Permissions(ManagedPlugin, PermissionChange),
     Delete(PluginFile, Option<String>),
     Template(TemplateForm),
+    SourceForm(SourceForm),
+    RemoveSource(SourceRow),
+}
+
+#[derive(Clone)]
+enum ImportReview {
+    Local(Arc<ImportPreview>),
+    Source(Arc<SourcePreview>),
+}
+
+impl ImportReview {
+    fn import(&self) -> &ImportPreview {
+        match self {
+            Self::Local(preview) => preview,
+            Self::Source(preview) => preview.import(),
+        }
+    }
 }
 
 struct TemplateForm {
@@ -179,6 +211,7 @@ enum Outcome {
     ),
     FixtureSelected(ManagedPlugin, PathBuf),
     Offline(DebugTicket, Box<OfflineRunResult>),
+    SourceChanged(Feedback),
     Cancelled,
 }
 
@@ -236,11 +269,19 @@ impl PluginManagement {
     pub(super) fn new(
         debug_output: Entity<DebugOutput>,
         fixture_paths: Entity<FixturePaths>,
+        sources: Entity<SourceService>,
+        connected: Vec<(u16, u16)>,
+        tab: PluginTab,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        cx.observe_in(&sources, window, |view, _, window, cx| {
+            view.source_catalog_changed(window, cx);
+        })
+        .detach();
+        sources.update(cx, |service, cx| service.entered(cx));
         let mut page = Self {
             focus,
             import_focus: cx.focus_handle(),
@@ -251,8 +292,11 @@ impl PluginManagement {
             feedback: None,
             debug_output,
             fixture_paths,
+            sources,
+            source_page: SourcesPage::new(connected, tab == PluginTab::Sources),
+            tab,
         };
-        page.reload(window, cx);
+        page.reload_local(window, cx);
         page
     }
 
@@ -262,16 +306,39 @@ impl PluginManagement {
         }
         if let Some(screen) = self.screen.take() {
             self.feedback = None;
-            let restore = if matches!(screen, Screen::Import(_)) {
+            let restore = if matches!(screen, Screen::Import(ImportReview::Local(_))) {
                 &self.import_focus
             } else {
                 &self.focus
             };
             restore.focus(window, cx);
             cx.notify();
+        } else if self
+            .source_page
+            .download
+            .as_ref()
+            .is_some_and(|download| !download.cancelled)
+        {
+            self.cancel_source_download(cx);
+        } else if self.tab == PluginTab::Sources {
+            self.switch_tab(PluginTab::Local, window, cx);
         } else {
             cx.emit(PluginManagementEvent::Close);
         }
+    }
+
+    fn switch_tab(&mut self, tab: PluginTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() || self.screen.is_some() || self.tab == tab {
+            return;
+        }
+        self.cancel_source_download(cx);
+        self.feedback = None;
+        self.tab = tab;
+        self.focus.focus(window, cx);
+        if self.tab == PluginTab::Sources {
+            self.sources.update(cx, |service, cx| service.entered(cx));
+        }
+        cx.notify();
     }
 
     fn show(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
@@ -348,7 +415,11 @@ impl PluginManagement {
                 match result {
                     Ok(Outcome::Listed(list)) => view.results = Some(list),
                     Ok(Outcome::Preview(preview)) => {
-                        view.show(Screen::Import(Arc::new(preview)), window, cx);
+                        view.show(
+                            Screen::Import(ImportReview::Local(Arc::new(preview))),
+                            window,
+                            cx,
+                        );
                     }
                     Ok(Outcome::DirectPreview(preview)) => {
                         view.confirm_direct(*preview, window, cx);
@@ -380,6 +451,12 @@ impl PluginManagement {
                         });
                         view.feedback = Some(feedback);
                     }
+                    Ok(Outcome::SourceChanged(feedback)) => {
+                        view.screen = None;
+                        view.feedback = Some(feedback);
+                        view.sources.update(cx, |service, cx| service.entered(cx));
+                        view.focus.focus(window, cx);
+                    }
                     Ok(Outcome::Cancelled) => {}
                     Err(error) => view.feedback = Some(Feedback::error(failure, error)),
                 }
@@ -408,11 +485,21 @@ impl PluginManagement {
             }
         };
         self.feedback = Some(feedback);
+        self.sources.update(cx, |service, cx| service.read(cx));
         self.focus.focus(window, cx);
         cx.emit(PluginManagementEvent::CatalogChanged);
     }
 
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen.is_none() && self.tab == PluginTab::Sources {
+            self.sources.update(cx, |service, cx| service.entered(cx));
+            cx.emit(PluginManagementEvent::RefreshDevices);
+        } else {
+            self.reload_local(window, cx);
+        }
+    }
+
+    fn reload_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.screen.is_none() {
             self.start(
                 "正在读取插件列表…",
@@ -439,17 +526,22 @@ impl PluginManagement {
         );
     }
 
-    fn apply_import(
-        &mut self,
-        preview: Arc<ImportPreview>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn apply_import(&mut self, preview: ImportReview, window: &mut Window, cx: &mut Context<Self>) {
+        let backend = self.sources.read(cx).backend();
         self.start(
             "正在保存插件…",
             "未能保存插件",
             move || {
-                let feedback = match plugins::commit_import(&preview).map_err(message)? {
+                let result = match preview {
+                    ImportReview::Local(preview) => {
+                        plugins::commit_import(&preview).map_err(message)
+                    }
+                    ImportReview::Source(preview) => backend
+                        .ok_or("插件源不可用，请返回后重试。")?
+                        .confirm(&preview)
+                        .map_err(|error| error.to_string()),
+                }?;
+                let feedback = match result {
                     ImportDisposition::New => Feedback::success("插件已导入", ""),
                     ImportDisposition::Replace { .. } => {
                         Feedback::success("插件已替换", "旧授权已失效。如需使用设备，请重新授权。")

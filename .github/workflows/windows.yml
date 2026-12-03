@@ -35,3 +35,6 @@ jobs:
 
       - name: Build native desktop and CLI
         run: cargo build --locked -p rigpanel-desktop -p rigpanel-cli
+
+      - name: Test offline plugin source publishing
+        run: python scripts/test-plugin-source.py

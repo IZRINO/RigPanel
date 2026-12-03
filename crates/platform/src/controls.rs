@@ -524,6 +524,10 @@ pub(super) fn lock_plugin_management(root: &Path) -> Result<File, CapabilityErro
     lock_named(root, "plugin-directory", false)
 }
 
+pub(super) fn lock_plugin_sources(root: &Path) -> Result<File, CapabilityError> {
+    lock_named(root, "plugin-sources", false)
+}
+
 pub(super) fn lock(
     root: &Path,
     entry: Entry<'_>,

@@ -31,15 +31,18 @@ pub(super) fn connected_usb(models: &[UsbId]) -> Result<Vec<UsbId>, DiscoveryErr
         .collect())
 }
 
-pub(super) fn usb_presence(models: &[UsbId]) -> Result<Vec<UsbPresence>, DiscoveryError> {
+pub(super) fn usb_presence_and_models(
+    models: &[UsbId],
+) -> Result<(Vec<UsbPresence>, Vec<UsbId>), DiscoveryError> {
     let before = hid::power_generation().ok();
-    let mut models = scan_usb(models)?.presence(models, before, |node| hid::arrival(node).ok());
+    let inventory = scan_usb(models)?;
+    let mut models = inventory.presence(models, before, |node| hid::arrival(node).ok());
     if before.is_some() && hid::power_generation().ok() != before {
         for model in &mut models {
             model.evidence = None;
         }
     }
-    Ok(models)
+    Ok((models, inventory.model_ids()))
 }
 
 fn scan_usb(models: &[UsbId]) -> Result<Inventory, DiscoveryError> {

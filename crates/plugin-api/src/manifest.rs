@@ -30,7 +30,7 @@ pub fn valid_plugin_id(id: &str) -> bool {
         )
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExternalMatch {
     pub vid: u16,

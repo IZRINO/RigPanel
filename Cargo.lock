@@ -5324,6 +5324,7 @@ dependencies = [
  "rigpanel-plugin-host",
  "rigpanel-plugin-luau",
  "rigpanel-presentation",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",
@@ -5374,16 +5375,20 @@ dependencies = [
 name = "rigpanel-platform"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "rigpanel-devices",
  "rigpanel-inzone-h6-air",
  "rigpanel-nicehck-pureaural",
  "rigpanel-plugin-api",
  "rigpanel-plugin-host",
  "rigpanel-plugin-luau",
+ "ring",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
  "ureq",
+ "url",
 ]
 
 [[package]]

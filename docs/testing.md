@@ -66,6 +66,29 @@ cargo run --locked -p rigpanel-cli -- plugin test plugins/examples/pureaural-peq
 
 实物试点待单独验收。经用户确认的读取会话应显示只读编号。用内置适配器的独立完整读取在测试进程内核对同一连接代次的编号，只记录是否一致。3A 的 PEQ 写入、断电保留，以及独立播放和采集，另按实物步骤验收。
 
+## 4A 插件源与离线分发
+
+```powershell
+cargo test --locked -p rigpanel-devices recommendation_models
+cargo test --locked -p rigpanel-platform --lib plugin_sources::
+cargo test --locked -p rigpanel-platform --test source_protocol
+cargo build --locked -p rigpanel-cli
+python scripts/test-plugin-source.py
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.ps1 -PluginSourcesOnly
+```
+
+| 4A 场景 | 验证方式 |
+| --- | --- |
+| 地址、镜像和隐私 | 环回 HTTPS 检查请求方法、头和正文，拒绝错误证书、错误主机、越界路径和非允许跳转。隔离目录用不同的合成 VID:PID 对照，推荐变化不能改变索引请求，也不触发制品下载。 |
+| 签名与索引兼容 | 固定 Ed25519 向量、原始 `payload` 字节、错钥、缺签、撤下公钥、限制序号；以主源、镜像、快照和重启复验防回退。较高包清单版本或最低宿主版本只禁用对应候选。 |
+| 刷新与限额 | 假时钟覆盖 24 小时周期和失败后的 30 分钟间隔；受控响应覆盖 `200`、`304`、无缓存补取、超限、断网、超时及坏索引；控制回复顺序，核对并发上限、同源去重和修改、停用及删除后的失效。 |
+| 冲突、替换与回退 | 用隔离包复验同版异指纹、同源更新、双重摘要与清单比对、取消及新目录撤下旧预览。确认发布使用原子导入，重复内容不改来源或授权，替换及回退须重新授权。 |
+| 源仓与离线快照 | 用合成 Git 目录和假 HID 夹具对最终制品执行 CLI `check` / `test`；检查错误批次不进入索引、镜像字节一致、已发布历史不被覆盖。`sign-published` 用受控 HTTPS 复核制品失败时不产生索引。原生烟测使用测试签名和断网传输选装，核对预览、授权和已装包重启。 |
+
+`test-plugin-source.py` 的 HTTPS 用例用 OpenSSL 生成临时测试证书（可使用 Git for Windows 自带的 `openssl.exe`）。`-PluginSourcesOnly` 只运行 4A 原生交互流程；三种完整烟测也包含它。合成签名密钥不进入普通宿主。
+
+发布工作流在 `windows-2025` 托管环境以独立应用目录静默安装并原位升级两份签名快照，核对只读资源替换、已装包及授权记录逐字节保留。升级后的 CLI 从安装目录定位并校验快照；`scan` 检查本地包指纹和有效授权，`plugin check` 通过离线工作进程检查已装包。两条命令不发送 HID 报告。正式安装器运行门槛不能由 Win10 上的隔离测试替代。发布配置见[源仓发布工具](plugin-source-publishing.md)。
+
 ## HID 集合只读复验
 
 ```powershell

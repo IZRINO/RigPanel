@@ -28,6 +28,7 @@ impl Backend for Fake {
         Ok(Discovery {
             version: DISCOVERY_VERSION,
             external: vec![(0x3302, 0x4322, models[1].clone())],
+            connected_models: Vec::new(),
             models,
         })
     }
@@ -431,6 +432,7 @@ fn discovery_pipe_preserves_complete_evidence_and_rejects_partial_evidence() {
             .map(|_| presence())
             .collect(),
         &external,
+        &[],
     )
     .unwrap();
     let count_only = decode_discovery(&oversized_catalog).unwrap();

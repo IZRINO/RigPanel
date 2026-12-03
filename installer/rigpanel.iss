@@ -58,6 +58,8 @@ chinesesimplified.RemoveLocalData=是否同时删除 RigPanel 的本地应用设
 english.RemoveLocalData=Also delete RigPanel's local app settings, device permissions, and equalizer presets?
 chinesesimplified.LocalDataRemovalFailed=部分应用设置、设备授权或均衡器预设未能删除。
 english.LocalDataRemovalFailed=Some local app settings, device permissions, or equalizer presets could not be deleted.
+chinesesimplified.SnapshotPathUnsafe=安装位置的插件快照不是可安全替换的应用资源。
+english.SnapshotPathUnsafe=The plugin snapshot at the install location is not safe to replace.
 
 [Files]
 Source: "..\target\release\rigpanel-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -66,6 +68,12 @@ Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 #if FileExists(AddBackslash(SourcePath) + "..\LICENSE")
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 #endif
+#ifdef PluginSnapshotPath
+Source: "{#PluginSnapshotPath}\*"; DestDir: "{app}\plugin-snapshot"; Attribs: readonly; Flags: ignoreversion overwritereadonly recursesubdirs uninsremovereadonly
+#endif
+
+[InstallDelete]
+Type: filesandordirs; Name: "{app}\plugin-snapshot"; Check: ReplaceOwnedPluginSnapshot
 
 [Icons]
 Name: "{userprograms}\RigPanel"; Filename: "{app}\rigpanel-desktop.exe"; WorkingDir: "{app}"
@@ -89,6 +97,11 @@ const
   RawStringFlags = $10000006;
   DirectoryAttribute = $10;
   ReparsePointAttribute = $400;
+  MissingFileAttributes = $FFFFFFFF;
+  SnapshotOwner = 'RigPanel plugin snapshot v1';
+
+var
+  HasOwnedSnapshot: Boolean;
 
 function RegGetValueW(Key: NativeUInt; SubKey, ValueName: String; Flags: Cardinal;
   var ValueType: Cardinal; Data: NativeUInt; var DataSize: Cardinal): Integer;
@@ -303,8 +316,109 @@ end;
 
 function IsPlainDirectory(const Directory: String): Boolean;
 begin
-  Result := (GetFileAttributesW(Directory) and
+  Result := (GetFileAttributesW(PathConvertNormalToSuper(Directory)) and
     (DirectoryAttribute or ReparsePointAttribute)) = DirectoryAttribute;
+end;
+
+function IsLowerHex(const Value: String; Count: Integer): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  if Length(Value) <> Count then
+    Exit;
+  for I := 1 to Count do
+    if Pos(Value[I], '0123456789abcdef') = 0 then
+      Exit;
+  Result := True;
+end;
+
+function SnapshotHasSafeLayout(const Directory: String; Depth: Integer): Boolean;
+var
+  Entry: TFindRec;
+begin
+  Result := False;
+  if (Depth > 3) or not IsPlainDirectory(Directory) then
+    Exit;
+  if FindFirst(AddBackslash(Directory) + '*', Entry) then begin
+    try
+      repeat
+        if (Entry.Name = '.') or (Entry.Name = '..') then
+          Continue;
+        if (Entry.Attributes and ReparsePointAttribute) <> 0 then
+          Exit;
+        if (Entry.Attributes and DirectoryAttribute) <> 0 then begin
+          if ((Depth = 0) and not SameStr(Entry.Name, 'artifacts')) or
+             ((Depth = 1) and not IsLowerHex(LowerCase(Entry.Name), 40) and not SameStr(Entry.Name, 'by-sha256')) or
+             ((Depth = 2) and not IsLowerHex(Entry.Name, 64)) or
+             not SnapshotHasSafeLayout(AddBackslash(Directory) + Entry.Name, Depth + 1) then
+            Exit;
+        end else if not ((Depth = 0) and
+                     (SameStr(Entry.Name, 'index.json') or SameStr(Entry.Name, 'rigpanel-owned.txt'))) and
+                    not ((Depth = 3) and (SameText(ExtractFileExt(Entry.Name), '.rgp') or
+                                          (SameText(ExtractFileExt(Entry.Name), '.luau') and
+                                           SameText(ExtractFileExt(ChangeFileExt(Entry.Name, '')), '.rgp')))) then
+          Exit;
+      until not FindNext(Entry);
+    finally
+      FindClose(Entry);
+    end;
+  end;
+  Result := True;
+end;
+
+function IsSafeInstallPath(const Path: String): Boolean;
+var
+  Directory, Parent: String;
+  Attributes: Cardinal;
+begin
+  Directory := Path;
+  Result := False;
+  repeat
+    Attributes := GetFileAttributesW(PathConvertNormalToSuper(Directory));
+    if (Attributes <> MissingFileAttributes) and
+       ((Attributes and (DirectoryAttribute or ReparsePointAttribute)) <> DirectoryAttribute) then
+      Exit;
+    Parent := ExtractFileDir(Directory);
+    if (Parent = '') or SameText(Parent, Directory) then
+      Break;
+    Directory := Parent;
+  until False;
+  Result := True;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  InstallPath, DataPath, Snapshot, OwnerPath: String;
+  Owner: AnsiString;
+  OwnerBytes: Int64;
+begin
+  Result := '';
+  HasOwnedSnapshot := False;
+  InstallPath := NormalizedEntry(ExpandFileName(ExpandConstant('{app}')), False);
+  DataPath := NormalizedEntry(ExpandFileName(ExpandConstant('{localappdata}\RigPanel')), False);
+  Snapshot := AddBackslash(InstallPath) + 'plugin-snapshot';
+  if not IsSafeInstallPath(InstallPath) or SameText(InstallPath, DataPath) or
+     SameText(Copy(InstallPath, 1, Length(DataPath) + 1), AddBackslash(DataPath)) then begin
+    Result := CustomMessage('SnapshotPathUnsafe');
+    Exit;
+  end;
+  if GetFileAttributesW(PathConvertNormalToSuper(Snapshot)) <> MissingFileAttributes then begin
+    OwnerPath := Snapshot + '\rigpanel-owned.txt';
+    HasOwnedSnapshot := SnapshotHasSafeLayout(Snapshot, 0) and
+      FileSize64(OwnerPath, OwnerBytes) and (OwnerBytes = Length(SnapshotOwner)) and
+      LoadStringFromFile(OwnerPath, Owner) and
+      SameStr(String(Owner), SnapshotOwner);
+    if not HasOwnedSnapshot then
+      Result := CustomMessage('SnapshotPathUnsafe');
+  end;
+end;
+
+function ReplaceOwnedPluginSnapshot: Boolean;
+begin
+  Result := HasOwnedSnapshot;
+  if Result and not SnapshotHasSafeLayout(ExpandConstant('{app}\plugin-snapshot'), 0) then
+    RaiseException(CustomMessage('SnapshotPathUnsafe'));
 end;
 
 function RemoveLocalFiles(const Directory: String; const Patterns: TArrayOfString): Boolean;

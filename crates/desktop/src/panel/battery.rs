@@ -283,6 +283,7 @@ mod tests {
     #[test]
     fn displays_only_a_current_authorized_battery_sample() {
         let mut dashboard = Dashboard {
+            connected_models: Vec::new(),
             devices: vec![
                 model(
                     "fixture.wired",
@@ -350,6 +351,7 @@ mod tests {
 
     fn battery_dashboard() -> Dashboard {
         Dashboard {
+            connected_models: Vec::new(),
             devices: vec![model(
                 "fixture.wireless",
                 "Wireless",

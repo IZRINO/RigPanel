@@ -17,6 +17,8 @@ use super::{
     finish_live_debug, inspection_debug_result, run,
 };
 
+mod sources;
+
 pub(super) fn model(
     id: &str,
     name: &str,
@@ -96,6 +98,9 @@ impl Panel {
     fn smoke(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut panel = Self::empty(window, cx);
         panel.synthetic = true;
+        panel
+            .plugin_sources
+            .update(cx, |service, cx| service.start(sources::open, cx));
         use DeviceCategory::{AudioBox, DacAmp, Keyboard, Mouse};
         use PowerSource::{Battery, WiredOnly};
         let mut keyboard = model(
@@ -148,7 +153,15 @@ impl Panel {
             profile: Some("灵敏度 A".into()),
         };
         panel.telemetry.insert("fixture.mouse".into(), mouse);
-        panel.dashboard = Some(Dashboard { devices });
+        let connected_models = devices
+            .iter()
+            .filter(|row| row.connected)
+            .map(|row| (row.vendor_id, row.product_id))
+            .collect();
+        panel.dashboard = Some(Dashboard {
+            devices,
+            connected_models,
+        });
         panel
     }
 
@@ -171,11 +184,15 @@ impl Panel {
     ) {
         match command {
             Command::Refresh => {
-                let work = cx
-                    .background_executor()
-                    .spawn(async { rigpanel_platform::offline_fixture_dashboard() });
+                let work = cx.background_executor().spawn(async {
+                    (
+                        rigpanel_platform::offline_fixture_dashboard(),
+                        sources::device_connected(),
+                    )
+                });
                 cx.spawn(async move |view, cx| {
-                    if let Ok(mut dashboard) = work.await {
+                    let (dashboard, source_connected) = work.await;
+                    if let Ok(mut dashboard) = dashboard {
                         // A real temporary package and grant store, an entirely
                         // synthetic connected device and settings transport.
                         for row in dashboard.devices.iter_mut().filter(|row| {
@@ -194,7 +211,15 @@ impl Panel {
                                     .devices
                                     .retain(|row| row.plugin_id.starts_with("fixture."));
                                 current.devices.extend(dashboard.devices);
+                                current.connected_models = current
+                                    .devices
+                                    .iter()
+                                    .filter(|row| row.connected)
+                                    .map(|row| (row.vendor_id, row.product_id))
+                                    .chain(source_connected.then_some(sources::DEVICE))
+                                    .collect();
                             }
+                            view.update_plugin_source_matches(cx);
                             view.load_device_images(cx);
                             cx.notify();
                         });
