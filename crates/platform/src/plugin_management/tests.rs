@@ -109,6 +109,71 @@ fn a_preview_only_installs_the_bytes_the_user_saw() {
 }
 
 #[test]
+fn historical_package_grants_keep_their_original_scope_until_the_package_is_upgraded() {
+    let demo = std::str::from_utf8(DEMO).unwrap().replace("\r\n", "\n");
+    let v2 = demo.replacen(
+        "schema_version = 1",
+        "schema_version = 2\nversion = \"1.2.3\"",
+        1,
+    );
+    let v3 = v2
+        .replacen("schema_version = 2", "schema_version = 3", 1)
+        .replacen(
+            "\n]]",
+            r#"
+[[settings]]
+id = "active"
+label = "活动状态"
+group = "面板"
+type = "bool"
+access = "read"
+readback = "exact"
+]]"#,
+            1,
+        );
+
+    // Literal SHA-256 values calculated independently from the pre-v3 framing.
+    for (original, fingerprint) in [
+        (
+            &demo,
+            "9716c939ec05887cf4c4632c29a1c4a13f8ad5eedd966202e91712332a2cdd4d",
+        ),
+        (
+            &v2,
+            "c552c3d777055c0e649d6a35bc729300f3e720e0c1a9d6b414f0ab1260887b52",
+        ),
+    ] {
+        let scratch = tempfile::tempdir().unwrap();
+        let manager = Manager::new(scratch.path().join("grants"));
+        fs::create_dir_all(&manager.plugins).unwrap();
+        fs::create_dir_all(&manager.grants).unwrap();
+        let package = manager.plugins.join("plugin.rgp.luau");
+        fs::write(&package, original).unwrap();
+        for scope in ["inspect", "read", "adjust"] {
+            fs::write(
+                manager.grants.join(format!("{ID}.external.{scope}.grant")),
+                format!("RigPanel-Luau-Grant-1\n{ID}\n1\n{fingerprint}\n{scope}\n"),
+            )
+            .unwrap();
+        }
+        let legacy = managed(&manager);
+        assert_eq!(legacy.info.content_sha256, fingerprint);
+        assert!(legacy.permissions.inspect);
+        assert!(legacy.permissions.settings.covers(true, false));
+        assert!(!legacy.permissions.settings.onboard);
+        assert_eq!(legacy.direct_permissions, PluginPermissions::default());
+
+        fs::write(&package, &v3).unwrap();
+        let upgrade = managed(&manager);
+        assert_ne!(upgrade.info.content_sha256, fingerprint);
+        assert_eq!(upgrade.permissions, PluginPermissions::default());
+        assert_eq!(upgrade.direct_permissions, PluginPermissions::default());
+        assert_eq!(upgrade.direct_custom_settings[0].key.id, "active");
+        assert!(upgrade.direct_available.settings.read);
+    }
+}
+
+#[test]
 fn stale_or_dropped_replacement_leaves_the_live_package_and_grant() {
     let scratch = tempfile::tempdir().unwrap();
     let manager = Manager::new(scratch.path().join("grants"));
@@ -326,7 +391,7 @@ fn installed_example_checks_and_runs_its_three_fixture_cases() {
         .unwrap();
     assert_eq!(tested.plugin_id, ID);
     assert_eq!(tested.cases.len(), 3);
-    assert!(tested.cases.iter().all(|case| case.outcome.is_ok()));
+    assert!(tested.cases.iter().all(|case| case.outcome().is_ok()));
 }
 
 #[test]

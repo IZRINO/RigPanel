@@ -2,6 +2,7 @@
 -- TTGK evidence: docs/research/nicehck-pureaural.md and the bundled adapter.
 local PEQ = "audio.eq.peq"
 local FIRMWARE = "device.firmware_version"
+local PEQ_PRESET_INDEX = "setting.peq_preset_index"
 local REPORT = 0x4b
 local READ, WRITE = 0x80, 0x01
 local EQ, DAC, VERSION = 0x09, 0x03, 0x0c
@@ -86,14 +87,31 @@ local function bandReport(band: RigPanelEqBand, index: number, offset: number, p
     return report
 end
 
+local function bandReply(hid: HidHandle, band: number, retry: Retry?): buffer
+    local reply = exchange(hid, EQ, band, retry)
+    if buffer.readu8(reply, 3) ~= 0 then
+        rigpanel.err("invalid_response")
+    end
+    return reply
+end
+
+local function presetIndex(hid: HidHandle): number
+    local preset = buffer.readu8(bandReply(hid, 0, nil), 36)
+    for i = 1, 9 do
+        if buffer.readu8(bandReply(hid, i, nil), 36) ~= preset then
+            rigpanel.err("invalid_response")
+        end
+    end
+    return preset
+end
+
 local function snapshot(hid: HidHandle, retry: Retry?): (RigPanelEqCurve, number, string)
     local index, offset: number? = nil, nil
     local bands, raw = {}, {}
     for i = 0, 9 do
-        local reply = exchange(hid, EQ, i, retry)
+        local reply = bandReply(hid, i, retry)
         local preset, gain = buffer.readu8(reply, 36), buffer.readi8(reply, 35)
-        if buffer.readu8(reply, 3) ~= 0
-            or (index ~= nil and preset ~= index)
+        if (index ~= nil and preset ~= index)
             or (offset ~= nil and gain ~= offset)
         then
             rigpanel.err("invalid_response")
@@ -121,6 +139,8 @@ end
 local function read(hid: HidHandle, key: string): (RigPanelValue, RigPanelReadContext?)
     if key == FIRMWARE then
         return firmware(hid), nil
+    elseif key == PEQ_PRESET_INDEX then
+        return presetIndex(hid), nil
     elseif key ~= PEQ then
         rigpanel.err("unsupported_capability")
     end

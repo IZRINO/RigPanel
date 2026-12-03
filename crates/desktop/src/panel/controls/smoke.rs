@@ -1,21 +1,37 @@
 //! Synthetic desktop exercise for the native smoke test; all operations stay in memory.
 
 use std::{
+    collections::HashMap,
     fs::OpenOptions,
     io::Write,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use gpui_kit::{Context, Window};
 use rigpanel_platform::{
-    AmplifierMode, CapabilityId, DigitalFilter, EqBand, OutputGain, PresetGroup, TrustPath,
+    AmplifierMode, CapabilityId, ConnectionEpoch, DigitalFilter, EqBand, GrantClass, OutputGain,
+    PresetGroup, TrustPath,
 };
 
 use super::{
-    ApplyResult, CapabilityError, Command, ControlPermissions, Controls, DebugOutput, EqCurve,
-    EqPreset, FirmwareVersion, ModelRow, PresetChange, ReadFailure, ReadRecovery, Setting,
-    SettingsPanel, Update,
+    ApplyResult, CapabilityError, Command, ControlPermissions, Controls, CustomSettingKey,
+    CustomValue, DebugOutput, EqCurve, EqPreset, FirmwareVersion, ModelRow, PresetChange,
+    ReadFailure, ReadRecovery, Setting, SettingsPanel, Update,
 };
+
+pub(super) fn refresh_custom_model(id: &str) -> Result<ModelRow, CapabilityError> {
+    let mut row = rigpanel_platform::offline_fixture_dashboard()
+        .map_err(|_| CapabilityError::EnumerationFailed)?
+        .devices
+        .into_iter()
+        .find(|row| row.plugin_id == id)
+        .ok_or(CapabilityError::TargetInvalid)?;
+    row.connected = true;
+    row.connected_count = 1;
+    row.connection_epoch = Some(ConnectionEpoch::fixture(2));
+    Ok(row)
+}
 
 #[derive(Clone)]
 pub(super) struct Fixture(Arc<Mutex<State>>);
@@ -23,6 +39,7 @@ pub(super) struct Fixture(Arc<Mutex<State>>);
 struct State {
     permissions: ControlPermissions,
     values: Vec<Setting>,
+    custom_values: HashMap<&'static str, CustomValue>,
     presets: Vec<EqPreset>,
     official: Vec<EqPreset>,
 }
@@ -99,6 +116,12 @@ impl Fixture {
         Self(Arc::new(Mutex::new(State {
             permissions,
             values,
+            custom_values: HashMap::from([
+                ("preset_index", CustomValue::Integer(7)),
+                ("standby", CustomValue::Bool(false)),
+                ("offset", CustomValue::Integer(-2_147_483_645)),
+                ("mode", CustomValue::Choice("normal".into())),
+            ]),
             presets: Vec::new(),
             official,
         })))
@@ -109,9 +132,15 @@ impl Fixture {
         if row.plugin_id == "smoke.webp" {
             return state.execute_direct(command, row);
         }
+        if matches!(
+            row.plugin_id.as_str(),
+            "smoke.custom-read" | "smoke.custom-mixed"
+        ) {
+            return state.execute_custom(command, row);
+        }
         match command {
             Command::Read | Command::ReadForeground { .. } => {
-                Update::Read(Box::new(if state.permissions.read {
+                Update::read(if state.permissions.read {
                     Ok(Controls::fixture(
                         state.permissions,
                         state.values.clone(),
@@ -122,7 +151,7 @@ impl Fixture {
                         path: Some(TrustPath::Verified),
                         error: CapabilityError::PermissionDenied,
                     })
-                }))
+                })
             }
             Command::SetControlPermission { allow } => {
                 state.permissions = ControlPermissions {
@@ -186,20 +215,121 @@ impl Fixture {
             Command::PreviewDirect | Command::SetDirectPermission { .. } => Update::DirectPreview(
                 Err(rigpanel_platform::plugin_management::ManagementError::PluginUnavailable),
             ),
+            Command::ApplyCustom { .. } => unreachable!("no custom setting on this fixture"),
         }
     }
 }
 
 impl State {
+    fn execute_custom(&mut self, command: Command, row: &ModelRow) -> Update {
+        let permissions = row.direct_permissions.settings;
+        let mixed = row.plugin_id == "smoke.custom-mixed";
+        let allow_write = |class| match class {
+            Some(GrantClass::Adjust) => permissions.adjust,
+            Some(GrantClass::Onboard) => permissions.onboard,
+            _ => false,
+        };
+        match command {
+            Command::ReadForeground { .. } if permissions.read => {
+                record_direct_operation(if mixed {
+                    "custom-mixed-read"
+                } else {
+                    "custom-read"
+                });
+                let standard_ids = mixed.then_some(CapabilityId::AudioDeviceVolume);
+                let standard_values = mixed.then_some(Setting::DeviceVolume(42));
+                let mut controls = Controls::fixture(
+                    Default::default(),
+                    standard_values.into_iter().collect(),
+                    None,
+                )
+                .with_fixture_direct(permissions, standard_ids.as_slice());
+                controls.writable.clear();
+                controls.custom_descriptors.clone_from(&row.custom_settings);
+                for descriptor in &row.custom_settings {
+                    let key = CustomSettingKey {
+                        plugin_id: row.plugin_id.clone(),
+                        id: descriptor.id.clone(),
+                    };
+                    let current = self
+                        .custom_values
+                        .get(descriptor.id.as_str())
+                        .cloned()
+                        .ok_or(CapabilityError::InvalidResponse);
+                    if current.is_ok() && allow_write(descriptor.write_grant()) {
+                        controls.custom_writable.push(key.clone());
+                    }
+                    controls.custom_readings.push((key, current));
+                }
+                Update::read(Ok(controls))
+            }
+            Command::ApplyCustom {
+                key,
+                expected,
+                desired,
+                ..
+            } => {
+                let result = (|| {
+                    let descriptor = row
+                        .custom_settings
+                        .iter()
+                        .find(|setting| setting.id == key.id && row.plugin_id == key.plugin_id)
+                        .ok_or(CapabilityError::UnsupportedCapability)?;
+                    if !permissions.read || !allow_write(descriptor.write_grant()) {
+                        return Err(CapabilityError::PermissionDenied);
+                    }
+                    descriptor.validate_value(&desired)?;
+                    let current = self
+                        .custom_values
+                        .get_mut(key.id.as_str())
+                        .ok_or(CapabilityError::InvalidResponse)?;
+                    if *current == desired {
+                        return Ok(ApplyResult::AlreadySet);
+                    }
+                    if *current != expected {
+                        return Err(CapabilityError::ExternalChange);
+                    }
+                    let sent = match &desired {
+                        CustomValue::Bool(value) => value.to_string(),
+                        CustomValue::Integer(value) => value.to_string(),
+                        CustomValue::Choice(id) => id.clone(),
+                    };
+                    record_direct_operation(&format!("custom-apply:{}:{sent}", key.id));
+                    // Give UI Automation a deterministic observation window for busy state.
+                    std::thread::sleep(Duration::from_millis(850));
+                    if key.id == "mode" && sent == "night" {
+                        return Err(CapabilityError::ReadbackMismatch);
+                    }
+                    *current = desired.clone();
+                    Ok(ApplyResult::Applied)
+                })();
+                Update::CustomApplied {
+                    result,
+                    key,
+                    value: desired,
+                }
+            }
+            Command::PreviewDirect | Command::SetDirectPermission { .. } => command.execute(row),
+            Command::Read | Command::ReadForeground { .. } => {
+                record_direct_operation("custom-unexpected-read");
+                Update::read(Err(ReadFailure {
+                    path: Some(TrustPath::DirectHid),
+                    error: CapabilityError::PermissionDenied,
+                }))
+            }
+            _ => unreachable!("the custom fixtures offer settings only"),
+        }
+    }
+
     fn execute_direct(&mut self, command: Command, row: &ModelRow) -> Update {
         match command {
             Command::ReadForeground { .. } => {
                 let permissions = row.direct_permissions.settings;
                 if !permissions.read {
-                    return Update::Read(Box::new(Err(ReadFailure {
+                    return Update::read(Err(ReadFailure {
                         path: Some(TrustPath::DirectHid),
                         error: CapabilityError::PermissionDenied,
-                    })));
+                    }));
                 }
                 record_direct_operation("read");
                 let readings = self
@@ -213,7 +343,7 @@ impl State {
                 if !permissions.onboard {
                     controls.writable.clear();
                 }
-                Update::Read(Box::new(Ok(controls)))
+                Update::read(Ok(controls))
             }
             Command::Apply { desired, .. } => {
                 let permissions = row.direct_permissions;
@@ -241,10 +371,10 @@ impl State {
             Command::PreviewDirect | Command::SetDirectPermission { .. } | Command::LoadPresets => {
                 command.execute(row)
             }
-            Command::Read => Update::Read(Box::new(Err(ReadFailure {
+            Command::Read => Update::read(Err(ReadFailure {
                 path: Some(TrustPath::Verified),
                 error: CapabilityError::PermissionDenied,
-            }))),
+            })),
             Command::SetControlPermission { allow } => Update::Permission {
                 allow,
                 result: Err(CapabilityError::PermissionDenied),
@@ -308,7 +438,7 @@ impl State {
     }
 }
 
-fn record_direct_operation(operation: &str) {
+pub(in crate::panel) fn record_direct_operation(operation: &str) {
     let path =
         std::env::var_os("RIGPANEL_SMOKE_DIRECT_IO_FILE").expect("isolated direct smoke log");
     let mut file = OpenOptions::new()

@@ -1,5 +1,5 @@
 use rigpanel_platform::{
-    GrantClass,
+    GrantClass, SettingKey,
     plugin_management::{
         DirectGrantPreview, PluginPermissions, preview_direct_grant, set_direct_permissions,
     },
@@ -72,13 +72,21 @@ fn describe(
         writeln!(output, "固定检查 · device.firmware_version")?;
     }
     if operations.settings.read {
-        for setting in &preview.settings {
-            let write = match setting.write {
+        let settings = preview
+            .settings
+            .iter()
+            .map(|s| (s.capability.as_str().into(), s.write));
+        let custom = preview.custom_settings.iter().map(|s| {
+            let key = SettingKey::Custom(s.key.clone());
+            (format!("{} ({})", s.label, key.luau_name()), s.write)
+        });
+        for (label, grant) in settings.chain(custom) {
+            let write = match grant {
                 Some(GrantClass::Adjust) if operations.settings.adjust => " + adjust",
                 Some(GrantClass::Onboard) if operations.settings.onboard => " + onboard",
                 _ => "",
             };
-            writeln!(output, "{} · read{write}", setting.capability.as_str())?;
+            writeln!(output, "{label} · read{write}")?;
         }
     }
     writeln!(

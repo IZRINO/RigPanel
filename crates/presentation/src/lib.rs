@@ -1,8 +1,8 @@
 //! Shared display text for the two clients. This module performs no I/O.
 use rigpanel_platform::{
-    AmplifierMode, CapabilityError as Error, CapabilityId, Connection, DigitalFilter,
-    EndpointCounts, FirmwareVersion, Inspection, ModelRow, Observation, OutputGain, PresetGroup,
-    Reason, Setting,
+    AmplifierMode, CapabilityError as Error, CapabilityId, Connection, CustomValue, DigitalFilter,
+    EndpointCounts, ExternalSetting, FirmwareVersion, Inspection, ModelRow, Observation,
+    OutputGain, PresetGroup, Reason, Setting, Unit, ValueSpecView,
 };
 
 mod offline_trace;
@@ -124,6 +124,30 @@ pub fn setting(value: &Setting) -> String {
             format!("{side} {}", position.unsigned_abs())
         }
         Setting::Peq(curve) => format!("{} 段，全局增益 {} dB", curve.bands.len(), curve.preamp_db),
+    }
+}
+
+pub fn custom_setting(descriptor: &ExternalSetting, value: &CustomValue) -> String {
+    match value {
+        CustomValue::Bool(true) => "开启".into(),
+        CustomValue::Bool(false) => "关闭".into(),
+        CustomValue::Choice(id) => descriptor
+            .options()
+            .iter()
+            .find(|option| option.id == *id)
+            .map_or_else(|| "未知档位".into(), |option| option.label.clone()),
+        CustomValue::Integer(value) => {
+            let suffix = match descriptor.value_spec() {
+                ValueSpecView::Integer { unit, .. } => match unit {
+                    Unit::Percent => "%",
+                    Unit::Permille => "‰",
+                    Unit::Decibel => " dB",
+                    _ => "",
+                },
+                _ => "",
+            };
+            format!("{value}{suffix}")
+        }
     }
 }
 

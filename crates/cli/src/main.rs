@@ -2,7 +2,7 @@ mod direct;
 mod hid;
 mod plugin;
 
-use rigpanel_platform::GrantClass;
+use rigpanel_platform::{CustomValue, GrantClass};
 use rigpanel_presentation as text;
 use std::{
     ffi::OsString,
@@ -149,13 +149,37 @@ fn run(args: &[OsString]) -> Result<(), String> {
 
 fn show_settings(controls: rigpanel_platform::Controls) -> Result<(), String> {
     let mut incomplete = false;
-    for (id, reading) in controls.readings {
-        let label = text::capability(id);
+    for (id, reading) in &controls.readings {
+        let label = text::capability(*id);
         match reading {
-            Ok(value) => println!("{label}：{}", text::setting(&value)),
+            Ok(value) => println!("{label}：{}", text::setting(value)),
             Err(error) => {
                 incomplete = true;
-                println!("{label}：{}", text::error(error));
+                println!("{label}：{}", text::error(*error));
+            }
+        }
+    }
+    if !controls.custom_readings.is_empty() {
+        println!("插件专属设置");
+        for (key, reading) in &controls.custom_readings {
+            let descriptor = controls
+                .custom_descriptor(key)
+                .ok_or("缺少插件专属设置声明")?;
+            let label = &descriptor.label;
+            let id = &key.id;
+            match reading {
+                Ok(value) => {
+                    let display = text::custom_setting(descriptor, value);
+                    if let CustomValue::Choice(choice) = value {
+                        println!("{label} (setting.{id})：{display} ({choice})");
+                    } else {
+                        println!("{label} (setting.{id})：{display}");
+                    }
+                }
+                Err(error) => {
+                    incomplete = true;
+                    println!("{label} (setting.{id})：{}", text::error(*error));
+                }
             }
         }
     }

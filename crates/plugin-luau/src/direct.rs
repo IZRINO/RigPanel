@@ -9,7 +9,9 @@ use crate::{
     },
 };
 use rigpanel_devices::{DirectHidError, DirectHidQuery, DirectHidSession, HidQueryError};
-use rigpanel_plugin_api::{CapabilityError, CapabilityId, HidCollectionSpec, Setting, Value};
+use rigpanel_plugin_api::{
+    CapabilityError, CapabilityId, HidCollectionSpec, SettingKey, SettingValue, Value,
+};
 use std::time::{Duration, Instant};
 
 const QUERY_LIMIT: usize = 64;
@@ -28,17 +30,18 @@ pub struct ScopedDirectHidTransport<B = DirectHidSession> {
     report: HidCollectionSpec,
     binding: [u64; 8],
     deadline: Instant,
-    phase: Option<(CapabilityId, HidPhase)>,
+    phase: Option<(SettingKey, HidPhase)>,
     stopped: Option<CapabilityError>,
     matched_in_phase: bool,
     next_output: Option<Instant>,
     queries: usize,
+    phase_start_queries: usize,
     sends: usize,
     input_remaining: usize,
     output_may_have_submitted: bool,
     setting_may_have_submitted: bool,
     timed_out: Option<Vec<u8>>,
-    retry_phases: Vec<(CapabilityId, HidPhase)>,
+    retry_phases: Vec<(SettingKey, HidPhase)>,
     plan: Option<WritePlan>,
 }
 
@@ -105,6 +108,7 @@ impl<B: ScopedBackend> ScopedDirectHidTransport<B> {
             matched_in_phase: false,
             next_output: None,
             queries: 0,
+            phase_start_queries: 0,
             sends: 0,
             input_remaining: INPUT_LIMIT,
             output_may_have_submitted: false,
@@ -168,7 +172,9 @@ impl<B: ScopedBackend> ScopedDirectHidTransport<B> {
         matches: &dyn Fn(&[u8]) -> MatchOutcome,
         try_query: bool,
     ) -> Result<Option<LuauHidReply>, CapabilityError> {
-        let phase = self.phase.ok_or(CapabilityError::PermissionDenied)?;
+        if self.phase.is_none() {
+            return Err(CapabilityError::PermissionDenied);
+        }
         self.verify_output(request)
             .map_err(|_| CapabilityError::InvalidResponse)?;
         self.check_query_budget()?;
@@ -197,6 +203,10 @@ impl<B: ScopedBackend> ScopedDirectHidTransport<B> {
             matches,
         )?;
         self.verify_current()?;
+        let phase = self
+            .phase
+            .as_ref()
+            .ok_or(CapabilityError::PermissionDenied)?;
         match result {
             Some(reply) => {
                 self.matched_in_phase = true;
@@ -208,9 +218,9 @@ impl<B: ScopedBackend> ScopedDirectHidTransport<B> {
                 && self.queries < QUERY_LIMIT
                 && self.queries + self.sends < OUTPUT_LIMIT
                 && self.retry_phases.len() < RETRY_LIMIT
-                && !self.retry_phases.contains(&phase) =>
+                && !self.retry_phases.contains(phase) =>
             {
-                self.retry_phases.push(phase);
+                self.retry_phases.push(phase.clone());
                 self.timed_out = Some(request.to_vec());
                 Ok(None)
             }
@@ -219,7 +229,7 @@ impl<B: ScopedBackend> ScopedDirectHidTransport<B> {
     }
 
     fn send_once(&mut self, report: &PlannedReport) -> Result<(), CapabilityError> {
-        if self.phase.map(|(_, phase)| phase) != Some(HidPhase::Write) {
+        if !matches!(self.phase, Some((_, HidPhase::Write))) {
             return Err(CapabilityError::PermissionDenied);
         }
         if self.timed_out.is_some() {
@@ -297,15 +307,16 @@ impl<B: ScopedBackend> HidTransport for ScopedDirectHidTransport<B> {
 
     fn begin_hid_phase(
         &mut self,
-        capability: CapabilityId,
+        key: &SettingKey,
         phase: HidPhase,
     ) -> Result<(), CapabilityError> {
         self.verify_current()?;
         if self.phase.is_some() || self.timed_out.is_some() {
             return Err(CapabilityError::UnsafeWrite);
         }
-        self.phase = Some((capability, phase));
+        self.phase = Some((key.clone(), phase));
         self.matched_in_phase = false;
+        self.phase_start_queries = self.queries;
         Ok(())
     }
 
@@ -315,7 +326,7 @@ impl<B: ScopedBackend> HidTransport for ScopedDirectHidTransport<B> {
             self.halt_hid(CapabilityError::TimedOut);
             return Err(CapabilityError::TimedOut);
         }
-        if self.phase.map(|(_, phase)| phase) != Some(HidPhase::Write) && !self.matched_in_phase {
+        if !matches!(self.phase, Some((_, HidPhase::Write))) && !self.matched_in_phase {
             self.halt_hid(CapabilityError::InvalidResponse);
             return Err(CapabilityError::InvalidResponse);
         }
@@ -325,6 +336,21 @@ impl<B: ScopedBackend> HidTransport for ScopedDirectHidTransport<B> {
 
     fn halt_hid(&mut self, error: CapabilityError) {
         self.stopped.get_or_insert(error);
+    }
+
+    fn discard_pre_io_rejection(&mut self, phase: HidPhase, error: CapabilityError) -> bool {
+        if !matches!(phase, HidPhase::Read | HidPhase::Compatibility)
+            || !error.is_item_read_rejection()
+            || self.stopped != Some(error)
+            || !matches!(self.phase, Some((_, active)) if active == phase)
+            || self.queries != self.phase_start_queries
+            || self.timed_out.is_some()
+        {
+            return false;
+        }
+        self.stopped = None;
+        self.phase = None;
+        true
     }
 
     fn hid_failure(&self) -> Option<CapabilityError> {
@@ -344,11 +370,7 @@ impl<B: ScopedBackend> HidTransport for ScopedDirectHidTransport<B> {
         result
     }
 
-    fn check_query(
-        &self,
-        _capability: CapabilityId,
-        _request: &[u8],
-    ) -> Result<(), CapabilityError> {
+    fn check_key_query(&self, _key: &SettingKey, _request: &[u8]) -> Result<(), CapabilityError> {
         self.verify_current()
     }
 
@@ -361,13 +383,22 @@ impl<B: ScopedBackend> HidTransport for ScopedDirectHidTransport<B> {
         self.verify_current()
     }
 
+    fn check_key_read_value(
+        &self,
+        _key: &SettingKey,
+        _value: &Value,
+        _context: Option<u64>,
+    ) -> Result<(), CapabilityError> {
+        self.verify_current()
+    }
+
     fn check_write_support(&mut self) -> Result<(), CapabilityError> {
         self.verify_current()
     }
 
-    fn check_write(
+    fn check_setting_write(
         &self,
-        _setting: &Setting,
+        _setting: &SettingValue,
         _context: Option<u64>,
         _frames: &[Vec<u8>],
     ) -> Result<(), CapabilityError> {

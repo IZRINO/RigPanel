@@ -64,7 +64,9 @@ public static class RigPanelWindow {
 
     static bool TrayBounds(IntPtr host, out Rect bounds) {
         var icon = new TrayIcon { Size = (uint)Marshal.SizeOf(typeof(TrayIcon)), Window = host, Id = 1 };
-        return Shell_NotifyIconGetRect(ref icon, out bounds) == 0;
+        int result = Shell_NotifyIconGetRect(ref icon, out bounds);
+        // Explorer also returns S_FALSE with a rectangle for an icon in the overflow area.
+        return (result == 0 || result == 1) && bounds.Right > bounds.Left && bounds.Bottom > bounds.Top;
     }
 
     public static bool HasTrayIcon(IntPtr host) {
@@ -476,6 +478,17 @@ function Assert-SavedSettings(
     [bool]$Startup, [bool]$Minimized, [bool]$Battery, [string]$CloseAction,
     [string]$ThemePreference = 'system'
 ) {
+    # Wait for the save callback before opening the file. Windows can deny a
+    # pending atomic replacement even if a polling reader shares delete access.
+    Wait-Condition {
+        try {
+            Assert-SettingsControls $Startup $Minimized $Battery ($CloseAction -eq 'exit')
+            Assert-ThemeChoices $ThemePreference
+            return $true
+        } catch {
+            return $false
+        }
+    } "Settings controls did not confirm Startup=$Startup, Minimized=$Minimized, Battery=$Battery, CloseAction=$CloseAction, Theme=$ThemePreference"
     Wait-Condition {
         if (![IO.File]::Exists($settingsFile)) { return $false }
         $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
@@ -492,8 +505,6 @@ function Assert-SavedSettings(
             $saved.close_action -ceq $CloseAction -and $saved.theme -ceq $ThemePreference
     } "Settings did not persist Startup=$Startup, Minimized=$Minimized, Battery=$Battery, CloseAction=$CloseAction, Theme=$ThemePreference"
     [void](Wait-Node '应用设置已保存')
-    Assert-SettingsControls $Startup $Minimized $Battery ($CloseAction -eq 'exit')
-    Assert-ThemeChoices $ThemePreference
     $expected = if ($Startup -and $Minimized) { "$quotedExe --minimized" } elseif ($Startup) { $quotedExe }
     if ((Read-SmokeRunValue) -cne $expected -or (Read-SmokeRunValue 'KeepForSmoke') -cne 'unchanged') {
         throw 'Disposable Run values do not match the confirmed settings'
@@ -874,6 +885,290 @@ function Assert-DirectIo([string[]]$Expected) {
     }
 }
 
+function New-SmokeCustomPackage([string]$Directory, [switch]$Mixed) {
+    $package = @'
+--[[rigpanel
+schema_version = 3
+grant_version = 1
+version = "0.1.0"
+plugin_id = "smoke.custom-read"
+device = "合成只读设置设备"
+short_name = "合成只读设置设备"
+category = "dac_amp"
+power_source = "wired_only"
+
+[match]
+vid = 0xf102
+pid = 0xaa78
+connection = "usb_type_c"
+
+[hid]
+interface = 0
+usage_page = 0xff01
+usage = 1
+input_bytes = 64
+output_bytes = 64
+input_report_id = 1
+output_report_id = 1
+
+[[settings]]
+id = "preset_index"
+label = "设备回报的预设编号"
+group = "设备信息"
+type = "integer"
+min = 0
+max = 255
+step = 1
+access = "read"
+readback = "exact"
+]]
+return { read = function() return 7 end }
+'@
+    $file = 'custom-read.rgp.luau'
+    if ($Mixed) {
+        $file = 'custom-mixed.rgp.luau'
+        $package = $package.Replace('smoke.custom-read', 'smoke.custom-mixed').
+            Replace('合成只读设置设备', '合成混合设置设备').
+            Replace('pid = 0xaa78', 'pid = 0xaa79')
+        $package = $package.Substring(0, $package.IndexOf('[[settings]]')).Replace('[match]', @'
+capabilities = [{ id = "audio.device.volume", type = "integer", unit = "percent", min = 0, max = 100, step = 1, access = "read", readback = "exact" }]
+
+[match]
+'@) + @'
+[[settings]]
+id = "standby"
+label = "待机开关"
+group = "播放选项"
+type = "bool"
+access = "adjust"
+readback = "exact"
+
+[[settings]]
+id = "mode"
+label = "滤波档位"
+group = "滤波选项"
+type = "choice"
+values = [{ id = "normal", label = "标准模式" }, { id = "studio", label = "录音模式" }, { id = "night", label = "夜间模式" }]
+access = "onboard"
+readback = "exact"
+
+[[settings]]
+id = "offset"
+label = "精确偏移量"
+group = "播放选项"
+type = "integer"
+min = -2147483648
+max = 2147483647
+step = 3
+access = "adjust"
+readback = "exact"
+
+[[settings]]
+id = "unavailable"
+label = "不可读开关"
+group = "滤波选项"
+type = "bool"
+access = "adjust"
+readback = "exact"
+]]
+return { read = function() return false end, encode = function() return { "\1" } end }
+'@
+    }
+    [IO.File]::WriteAllText((Join-Path $Directory $file), $package, [Text.UTF8Encoding]::new($false))
+}
+
+function Test-CustomReadOnly([string]$PluginDirectory) {
+    New-SmokeCustomPackage $PluginDirectory
+    [RigPanelWindow]::Resize($handle, 960, 760)
+    Click-Element (Wait-Node '刷新' ([System.Windows.Automation.ControlType]::Button) -Enabled)
+    $footer = Scroll-ToPluginNode 'enable-device-smoke.custom-read' -AutomationId
+    if ($footer.Current.Name -cne '打开设置' -or !$footer.Current.IsEnabled) {
+        throw 'The pure custom card footer did not offer settings'
+    }
+    Click-Element (Wait-SmokeId 'open-plugin-management' -Enabled)
+    [void](Wait-SmokeId 'plugin-external')
+    Click-Element (Scroll-ToPluginNode 'plugin-direct:smoke.custom-read' -AutomationId)
+    if (@(Find-SmokeId 'direct-consent-inspect').Count -ne 0 -or
+        @(Find-SmokeId 'direct-consent-adjust').Count -ne 0 -or
+        @(Find-SmokeId 'direct-consent-onboard').Count -ne 0) {
+        throw 'A pure read-only package offered fixed inspection or writes'
+    }
+    Invoke-NodeKey (Wait-SmokeId 'direct-consent-read' -Enabled) 0x20
+    Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
+    Wait-PluginResult '社区直通权限已更新'
+    Assert-DirectIo @('read', 'read', 'apply', 'read')
+    [RigPanelWindow]::Key($handle, 0x1b)
+    [void](Wait-Node '我的设备')
+    Click-Element (Scroll-ToPluginNode '打开 合成只读设置设备 的设置')
+    [void](Wait-Node '插件专属设置')
+    [void](Wait-Node '设备信息')
+    [void](Wait-Node '设备回报的预设编号')
+    Assert-CustomValue 'preset_index' '设备值 7'
+    if ((Wait-SmokeId 'custom-access:preset_index').Current.Name -cne '只读' -or
+        @(Find-SmokeId 'custom-edit:preset_index').Count -ne 0 -or
+        @(Find-Node '· 固件' ([System.Windows.Automation.ControlType]::Text)).Count -ne 0) {
+        throw 'Pure custom foreground did not show the confirmed read-only device value'
+    }
+    Assert-DirectIo @('read', 'read', 'apply', 'read', 'custom-read')
+    Save-Shot 'settings-custom-read-only'
+    [IO.File]::AppendAllText((Join-Path $PluginDirectory 'custom-read.rgp.luau'), "`n-- changed after reading", [Text.UTF8Encoding]::new($false))
+    Assert-CustomValue 'preset_index' '设备值未确认'
+    if (@(Find-Node '重新读取设备设置' | Where-Object { $_.Current.IsEnabled }).Count -ne 0) {
+        throw 'An outdated package retained read permission'
+    }
+    Assert-DirectIo @('read', 'read', 'apply', 'read', 'custom-read')
+    [RigPanelWindow]::Key($handle, 0x1b)
+    [void](Wait-Node '我的设备')
+    Write-Output 'Pure custom Direct HID read scope opened settings and read without fixed inspection.'
+}
+
+function Assert-CustomValue([string]$Id, [string]$Text) {
+    Wait-Condition {
+        $node = @(Find-SmokeId "custom-value:$Id")
+        $node.Count -eq 1 -and $node[0].Current.Name -ceq $Text
+    } "Unexpected confirmed value for '$Id' (expected '$Text')"
+}
+
+function Set-CustomInteger([string]$Text) {
+    $editor = Wait-SmokeId 'custom-edit:offset' -Enabled
+    $value = $editor.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+    $value.SetValue($Text)
+    Wait-Condition { $value.Current.Value -ceq $Text } "Integer input did not accept '$Text'"
+    Focus-SmokeNode $editor
+}
+
+function Select-CustomChoice([string]$Id, [string]$Label) {
+    $choice = Wait-SmokeId "custom-choice:mode:$Id" -Enabled
+    if ($choice.Current.Name -cne "滤波档位：$Label") {
+        throw "Wrong manifest label for choice '$Id'"
+    }
+    Invoke-NodeKey $choice 0x0d
+}
+
+function Test-CustomMixed([string]$PluginDirectory) {
+    New-SmokeCustomPackage $PluginDirectory -Mixed
+    $journal = @('read', 'read', 'apply', 'read', 'custom-read')
+    [RigPanelWindow]::Resize($handle, 1150, 960)
+    Click-Element (Wait-SmokeId 'open-plugin-management' -Enabled)
+    [void](Wait-SmokeId 'plugin-external')
+    Click-Element (Scroll-ToPluginNode 'plugin-direct:smoke.custom-mixed' -AutomationId)
+    if (!(Wait-SmokeId 'direct-consent-settings').Current.Name.Contains('setting.offset')) {
+        throw 'The consent omitted a custom setting key'
+    }
+    Invoke-NodeKey (Wait-SmokeId 'direct-consent-read' -Enabled) 0x20
+    Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
+    Wait-PluginResult '社区直通权限已更新'
+    [RigPanelWindow]::Key($handle, 0x1b)
+    [void](Wait-Node '我的设备')
+    $card = '打开 合成混合设置设备 的设置'
+    Click-Element (Scroll-ToPluginNode $card)
+    $journal += 'custom-mixed-read'
+    Assert-CustomValue 'standby' '设备值 关闭'
+    Assert-CustomValue 'offset' '设备值 -2147483645'
+    Assert-CustomValue 'mode' '设备值 标准模式'
+    if ((Wait-SmokeId 'custom-access:standby').Current.Name -cne '未授权调节' -or
+        (Wait-SmokeId 'custom-access:mode').Current.Name -cne '未授权板载保存' -or
+        @(Find-SmokeId 'custom-edit:offset' | Where-Object { $_.Current.IsEnabled }).Count -ne 0) {
+        throw 'Read-only scope enabled a custom edit'
+    }
+    $lastTop = -1
+    foreach ($name in @('设备设置', '设备音量', '插件专属设置', '播放选项', '待机开关', '精确偏移量', '滤波选项', '滤波档位', '不可读开关')) {
+        $label = Wait-Node $name ([System.Windows.Automation.ControlType]::Text)
+        if ($label.Current.BoundingRectangle.Top -le $lastTop) { throw "Unexpected position for '$name'" }
+        $lastTop = $label.Current.BoundingRectangle.Top
+    }
+    Assert-DirectIo $journal
+
+    Click-Element (Wait-SmokeId 'settings-direct' -Enabled)
+    Click-Element (Wait-SmokeId 'direct-consent-adjust' -Enabled)
+    Click-Element (Wait-SmokeId 'direct-consent-onboard' -Enabled)
+    Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
+    [void](Wait-Node '社区直通权限已更新')
+    Assert-CustomValue 'standby' '设备值未确认'
+    Assert-DirectIo $journal
+    Click-Node '重新读取设备设置'
+    $journal += 'custom-mixed-read'
+    Assert-CustomValue 'standby' '设备值 关闭'
+    if (@(Find-Node '不可读开关' ([System.Windows.Automation.ControlType]::Button)).Count -ne 0) {
+        throw 'An unreadable custom setting offered an edit'
+    }
+    Save-Shot 'settings-custom-edit'
+
+    $toggle = Wait-Node '待机开关' ([System.Windows.Automation.ControlType]::Button) -Enabled
+    Invoke-NodeKey $toggle 0x20
+    [void](Wait-Node '正在同步设备…')
+    Assert-CustomValue 'standby' '设备值 关闭'
+    if (@(Find-SmokeId 'custom-edit:offset').Count -ne 0 -or
+        (Wait-SmokeId 'custom-choice:mode:studio').Current.IsEnabled) {
+        throw 'A second custom edit remained available during the first write'
+    }
+    Assert-CustomValue 'standby' '设备值 开启'
+    $journal += 'custom-apply:standby:true'
+    Assert-DirectIo $journal
+
+    foreach ($invalid in @('2.5', '2147483646')) {
+        Set-CustomInteger $invalid
+        [RigPanelWindow]::Key($handle, 0x0d)
+        if ((Wait-SmokeId 'custom-apply:offset').Current.IsEnabled) {
+            throw "Invalid custom integer '$invalid' could be applied"
+        }
+        Assert-CustomValue 'offset' '设备值 -2147483645'
+        Assert-DirectIo $journal
+    }
+    Set-CustomInteger '2147483647'
+    [void](Wait-SmokeId 'custom-apply:offset' -Enabled)
+    Assert-CustomValue 'offset' '设备值 -2147483645'
+    Assert-DirectIo $journal
+    [RigPanelWindow]::Key($handle, 0x0d)
+    Assert-CustomValue 'offset' '设备值 2147483647'
+    $journal += 'custom-apply:offset:2147483647'
+    Set-CustomInteger '-2147483648'
+    Click-Element (Wait-SmokeId 'custom-apply:offset' -Enabled)
+    Assert-CustomValue 'offset' '设备值 -2147483648'
+    $journal += 'custom-apply:offset:-2147483648'
+    Assert-DirectIo $journal
+
+    Select-CustomChoice 'studio' '录音模式'
+    Assert-CustomValue 'mode' '设备值 录音模式'
+    $journal += 'custom-apply:mode:studio'
+    Set-CustomInteger '2147483647'
+    [void](Wait-SmokeId 'custom-apply:offset' -Enabled)
+    Select-CustomChoice 'night' '夜间模式'
+    [void](Wait-Node '无法确认是否已写入')
+    Assert-CustomValue 'mode' '设备值未确认'
+    Assert-CustomValue 'offset' '设备值未确认'
+    $journal += 'custom-apply:mode:night'
+    Assert-DirectIo $journal
+    [RigPanelWindow]::Key($handle, 0x1b)
+    [void](Wait-Node '我的设备')
+    Click-Element (Scroll-ToPluginNode $card)
+    [void](Wait-Node '设备状态待确认')
+    Assert-CustomValue 'offset' '设备值未确认'
+    Assert-DirectIo $journal
+    Click-Node '重新读取设备设置'
+    Assert-CustomValue 'offset' '设备值 -2147483645'
+    $journal += 'custom-mixed-read'
+    if ((Wait-SmokeId 'custom-apply:offset').Current.IsEnabled) {
+        throw 'The pre-failure integer draft returned after a manual read'
+    }
+    Assert-DirectIo $journal
+
+    Set-CustomInteger '2147483647'
+    Click-Element (Wait-SmokeId 'settings-direct' -Enabled)
+    Invoke-NodeKey (Wait-SmokeId 'direct-consent-read' -Enabled) 0x20
+    Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
+    [void](Wait-Node '社区直通权限已更新')
+    Assert-CustomValue 'offset' '设备值未确认'
+    if (@(Find-SmokeId 'custom-edit:offset').Count -ne 0 -or
+        (Wait-SmokeId 'custom-access:offset').Current.Name -cne '未授权读取') {
+        throw 'A custom draft survived revocation of read authority'
+    }
+    Assert-DirectIo $journal
+    [RigPanelWindow]::Key($handle, 0x1b)
+    [void](Wait-Node '我的设备')
+    Write-Output 'Mixed custom settings verified group order, keyboard switch, exact i32 input, stable choice IDs, scopes, serialization and explicit recovery.'
+}
+
 function Test-PluginManagement {
     $plugins = Join-Path $data 'RigPanel\plugins'
     [void][IO.Directory]::CreateDirectory($plugins)
@@ -1148,6 +1443,8 @@ for i = 1, 40 do rigpanel.log("debug", "budget-" .. i) end
     [void](Wait-Node '我的设备')
     Write-Output 'Plugin management verified RGP0, fixture replay, session diagnostics, both copies, immutable previews, replacement and packaged resources.'
     Test-DirectForeground
+    Test-CustomReadOnly $plugins
+    Test-CustomMixed $plugins
 }
 
 $root = Split-Path -Parent $PSScriptRoot

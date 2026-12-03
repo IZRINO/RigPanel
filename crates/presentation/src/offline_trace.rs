@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{borrow::Cow, fmt};
 
 use rigpanel_platform::plugin_management::{
     ExchangeKind, Frame, MatchOutcome, TraceEvent, TraceKind,
@@ -14,11 +14,14 @@ struct TraceLine<'a>(&'a TraceEvent);
 impl fmt::Display for TraceLine<'_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let event = self.0;
-        let capability = event.capability.map_or("-", |id| id.as_str());
+        let key = event.setting_key();
+        let setting = key
+            .as_ref()
+            .map_or(Cow::Borrowed("-"), |key| key.luau_name());
         let phase = event.phase.as_deref().unwrap_or("-");
         write!(
             out,
-            "#{} +{}us {capability}/{phase} exchange={}",
+            "#{} +{}us {setting}/{phase} exchange={}",
             event.sequence, event.elapsed_us, event.exchange
         )?;
         if let Some(candidate) = event.candidate {
@@ -112,6 +115,7 @@ mod tests {
             sequence: 7,
             elapsed_us: 42,
             capability: Some(CapabilityId::DeviceFirmwareVersion),
+            custom_setting: None,
             phase: Some("read".into()),
             exchange: 3,
             candidate: None,

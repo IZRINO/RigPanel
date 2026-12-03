@@ -140,7 +140,7 @@ fn offline_summary(
                 OfflineResult::Tested(test) => test
                     .cases
                     .iter()
-                    .find_map(|case| case.outcome.as_ref().err())
+                    .find_map(|case| case.outcome().err())
                     .map(|error| (error.phase.label(), error.error.to_string())),
                 OfflineResult::Checked(_) => None,
             };

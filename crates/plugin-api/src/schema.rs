@@ -1,4 +1,4 @@
-use crate::EqCurve;
+use crate::{CustomChoice, EqCurve};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -43,6 +43,19 @@ pub enum CapabilityError {
     DuplicatePreset,
     PresetNotFound,
     PresetSource,
+}
+
+impl CapabilityError {
+    /// Reads may report these per item once the transport proves no I/O was attempted.
+    pub fn is_item_read_rejection(self) -> bool {
+        matches!(
+            self,
+            Self::ConstraintViolation
+                | Self::UnsupportedCapability
+                | Self::UnsupportedOperation
+                | Self::InvalidResponse
+        )
+    }
 }
 
 impl std::fmt::Display for CapabilityError {
@@ -179,18 +192,21 @@ impl ValueSpec {
 pub enum ChoiceValues<'a> {
     Bundled(&'static [&'static str]),
     External(&'a [String]),
+    Labeled(&'a [CustomChoice]),
 }
 
 impl<'a> ChoiceValues<'a> {
     pub fn items(self) -> impl Iterator<Item = &'a str> + Clone {
-        let (bundled, external) = match self {
-            Self::Bundled(items) => (items, &[][..]),
-            Self::External(items) => (&[][..], items),
+        let (bundled, external, labeled) = match self {
+            Self::Bundled(items) => (items, &[][..], &[][..]),
+            Self::External(items) => (&[][..], items, &[][..]),
+            Self::Labeled(items) => (&[][..], &[][..], items),
         };
         bundled
             .iter()
             .copied()
             .chain(external.iter().map(String::as_str))
+            .chain(labeled.iter().map(|item| item.id.as_str()))
     }
 }
 
@@ -253,8 +269,8 @@ impl From<ValueSpecView<'_>> for OwnedValueSpec {
                 step,
             },
             ValueSpecView::Choice(ChoiceValues::Bundled(items)) => ValueSpec::Choice(items),
-            ValueSpecView::Choice(ChoiceValues::External(items)) => {
-                return Self::Choice(items.to_vec());
+            ValueSpecView::Choice(items) => {
+                return Self::Choice(items.items().map(str::to_owned).collect());
             }
             ValueSpecView::FirmwareVersion => ValueSpec::FirmwareVersion,
             ValueSpecView::Peq => ValueSpec::Peq,

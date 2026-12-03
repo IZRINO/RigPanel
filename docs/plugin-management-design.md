@@ -4,7 +4,7 @@
 
 1. **已交付。** 应用设置、系统托盘、关于页与第三方开源合规已合入 `main` 并通过 Windows 门禁。真实登录自启、交互卸载和电量实物读取各有独立验收。[Issue #7](https://github.com/IZRINO/RigPanel/issues/7) · [测试指南](testing.md)
 2. **已实现。** 桌面插件管理及包内资源使用 PureAural 示例和合成 `.rgp` 验收。通过测试指南可复现离线校验、替换、图片呈现与预设预览。[测试指南](testing.md#windows-桌面合成烟测)
-3. **3A 已实现，实物待验。** 社区直通与 PureAural `0.5` 外部完整 PEQ 使用合成 HID 验收，免编译接入还需用此前未内置支持的新实物验收。3B 插件专属设置待实施，PureAural 试点项为只读 PEQ 预设编号。[里程碑 3 规格与验收矩阵](milestone3-direct-hid-and-custom-settings.md#验收矩阵) · [ADR 0006](adr/0006-scoped-direct-hid-for-luau-plugins.md) · [ADR 0005](adr/0005-plugin-specific-device-settings.md)
+3. **3A、3B 已实现，实物待验。** 社区直通、PureAural `0.5` 外部完整 PEQ 和只读 PEQ 预设编号使用合成 HID 验证。v3 插件专属设置支持开关、整数和档位，桌面控件使用合成设备验收。免编译接入还需用此前未内置支持的新实物验收。[里程碑 3 规格与验收矩阵](milestone3-direct-hid-and-custom-settings.md#验收矩阵) · [ADR 0006](adr/0006-scoped-direct-hid-for-luau-plugins.md) · [ADR 0005](adr/0005-plugin-specific-device-settings.md)
 4. **设计已确认，待实施。** 4A 独立验收静态插件源、分发校验、镜像及安装包离线快照。4B 在 3A、3B 验收与厂商预设再分发条件齐备后，将 PureAural 切换为官方 Luau 包，保留宿主对已覆盖操作的独立核验。 [里程碑 4 规格与验收矩阵](milestone4-plugin-registry-and-decoupling.md#验收矩阵) · [ADR 0008](adr/0008-static-plugin-sources-and-local-consent.md)
 
 ## 插件调试路线图
@@ -67,4 +67,4 @@
 
 清单 v3、核心接口和控件契约见 [3B 实施规格](milestone3-direct-hid-and-custom-settings.md#3b-插件专属设置)。
 
-设备设置页的通用控件由主软件提供。插件声明本插件范围内的设置 ID、标签、分组和值描述。首版使用开关、整数及档位三类单值。内核按 `ValueSpec` 核验值，实机读写遵循对应的已核验协议策略或用户显式确认的社区直通授权。首批控件与至少一项有实机证据的专属设置一起验收。跨设备配置、应用联动和托盘电量使用标准能力，电量呈现沿用 Issue #7 的真实且有效的读数条件。
+设备设置页按清单顺序提供开关、精确整数和档位，显示已确认的设备值及权限。首版的实机专属项使用独立的社区直通授权，核心用 `ValueSpec` 核对约束及精确读回。纯专属包取得 `DirectHid/read` 后可从设备卡片进入设置页，并直接读取声明项。PureAural v3 试点的只读 PEQ 预设编号仍待实物独立核对。跨设备配置、应用联动和托盘电量使用标准能力。

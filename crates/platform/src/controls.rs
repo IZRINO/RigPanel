@@ -9,7 +9,9 @@ use std::sync::{
 use std::time::Instant;
 
 mod scoped;
-pub use scoped::{SettingsReadError, controls_direct, controls_for_settings, inspect_direct};
+pub use scoped::{
+    SettingsReadError, apply_custom_setting, controls_direct, controls_for_settings, inspect_direct,
+};
 
 pub(super) use rigpanel_plugin_luau::DEVICE_BUDGET;
 
@@ -29,7 +31,7 @@ pub struct SessionBinding {
     content_sha256: Option<String>,
     grant_revision: Option<u64>,
     target: [u64; 8],
-    contexts: Vec<(CapabilityId, u64)>,
+    contexts: Vec<(SettingKey, u64)>,
     direct: Option<scoped::DirectBinding>,
     active: Arc<AtomicBool>,
 }
@@ -43,10 +45,34 @@ impl SessionBinding {
         }
     }
 
+    /// Reconcile an open device page with current discovery and consent metadata.
+    pub fn matches_model(&self, row: &ModelRow) -> bool {
+        self.check_active().is_ok()
+            && self.plugin_id == row.plugin_id
+            && self.content_sha256 == row.content_sha256
+            && row.connected_count == 1
+            && row
+                .connection_epoch
+                .as_ref()
+                .is_some_and(|epoch| epoch.0.matches_hid_target(self.target))
+            && self.grant_revision.is_none_or(|revision| {
+                row.control_permissions.read
+                    && row.verified_authorization == Some(VerifiedAuthorizationEpoch(revision))
+            })
+            && self.direct.as_ref().is_none_or(|direct| {
+                row.direct_permissions.settings.read
+                    && row.direct_authorization == Some(DirectAuthorizationEpoch(direct.generation))
+            })
+    }
+
     fn read_context(&self, capability: CapabilityId) -> Option<u64> {
+        self.setting_context(&SettingKey::Standard(capability))
+    }
+
+    fn setting_context(&self, key: &SettingKey) -> Option<u64> {
         self.contexts
             .iter()
-            .find_map(|&(id, context)| (id == capability).then_some(context))
+            .find_map(|(other, context)| (other == key).then_some(*context))
     }
 
     fn check_active(&self) -> Result<(), CapabilityError> {
@@ -104,7 +130,35 @@ pub struct Controls {
     pub direct_permissions: ControlPermissions,
     pub descriptors: Vec<OwnedCapabilityDescriptor>,
     pub writable: Vec<CapabilityId>,
+    pub custom_descriptors: Vec<ExternalSetting>,
+    pub custom_readings: Vec<(CustomSettingKey, Result<CustomValue, CapabilityError>)>,
+    pub custom_writable: Vec<CustomSettingKey>,
     pub eq_sample_rate_hz: Option<u32>,
+}
+
+impl Controls {
+    pub fn custom_descriptor(&self, key: &CustomSettingKey) -> Option<&ExternalSetting> {
+        if key.plugin_id != self.binding.plugin_id {
+            return None;
+        }
+        self.custom_descriptors
+            .iter()
+            .find(|desc| desc.id == key.id)
+    }
+
+    pub fn custom_reading(
+        &self,
+        key: &CustomSettingKey,
+    ) -> Option<Result<&CustomValue, CapabilityError>> {
+        self.custom_readings
+            .iter()
+            .find(|(other, _)| other == key)
+            .map(|(_, value)| value.as_ref().map_err(|error| *error))
+    }
+
+    pub fn can_write_custom(&self, key: &CustomSettingKey) -> bool {
+        self.custom_writable.contains(key)
+    }
 }
 
 #[cfg(feature = "test-fixtures")]
@@ -153,6 +207,9 @@ impl Controls {
             direct_permissions: ControlPermissions::default(),
             descriptors,
             writable,
+            custom_descriptors: Vec::new(),
+            custom_readings: Vec::new(),
+            custom_writable: Vec::new(),
             eq_sample_rate_hz: entry.eq_sample_rate(),
         }
     }
@@ -199,17 +256,17 @@ enum Request {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Readback {
-    value: Setting,
+struct Readback<V = Setting> {
+    value: V,
     writable: bool,
     context: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct BatchReadback {
+struct BatchReadback<K = CapabilityId, V = Setting> {
     target: [u64; 8],
-    readings: Vec<(CapabilityId, Result<Readback, CapabilityError>)>,
+    readings: Vec<(K, Result<Readback<V>, CapabilityError>)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     firmware: Option<FirmwareVersion>,
 }
@@ -966,7 +1023,7 @@ fn controls_from_batch(
                 writable.push(capability);
             }
             if let Some(context) = readback.context {
-                contexts.push((capability, context));
+                contexts.push((SettingKey::Standard(capability), context));
             }
             Ok(readback.value)
         });
@@ -988,6 +1045,9 @@ fn controls_from_batch(
         direct_permissions: ControlPermissions::default(),
         descriptors,
         writable,
+        custom_descriptors: Vec::new(),
+        custom_readings: Vec::new(),
+        custom_writable: Vec::new(),
         eq_sample_rate_hz: entry.eq_sample_rate(),
     })
 }

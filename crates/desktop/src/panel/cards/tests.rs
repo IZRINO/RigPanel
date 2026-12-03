@@ -23,6 +23,7 @@ fn row(category: DeviceCategory, power_source: PowerSource) -> ModelRow {
         battery_available: power_source == PowerSource::Battery,
         content_sha256: None,
         declared_capabilities: Vec::new(),
+        custom_settings: Vec::new(),
         installed: true,
         connected: true,
         controls_available: true,
@@ -33,6 +34,8 @@ fn row(category: DeviceCategory, power_source: PowerSource) -> ModelRow {
             ..Default::default()
         },
         direct_permissions: Default::default(),
+        direct_authorization: None,
+        verified_authorization: None,
         direct_available: Default::default(),
         direct_settings: Vec::new(),
         eq_sample_rate_hz: None,

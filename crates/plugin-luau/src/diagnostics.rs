@@ -1,6 +1,6 @@
 //! Bounded diagnostics for one offline plugin operation.
 
-use rigpanel_plugin_api::CapabilityId;
+use rigpanel_plugin_api::{CapabilityId, CustomSettingKey, SettingKey};
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, fmt::Write as _, io, rc::Rc, str::FromStr, time::Instant};
 
@@ -174,10 +174,22 @@ pub struct TraceEvent {
     pub sequence: u32,
     pub elapsed_us: u64,
     pub capability: Option<CapabilityId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_setting: Option<CustomSettingKey>,
     pub phase: Option<String>,
     pub exchange: u32,
     pub candidate: Option<u32>,
     pub kind: TraceKind,
+}
+
+impl TraceEvent {
+    pub fn setting_key(&self) -> Option<SettingKey> {
+        match (&self.custom_setting, self.capability) {
+            (Some(key), None) => Some(SettingKey::Custom(key.clone())),
+            (None, Some(id)) => Some(SettingKey::Standard(id)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -301,7 +313,7 @@ struct Collected {
     logs: BoundedSlot<LogEntry>,
     errors: BoundedSlot<VmError>,
     trace: BoundedSlot<TraceEvent>,
-    context: (Option<CapabilityId>, &'static str),
+    context: (Option<SettingKey>, &'static str),
     sequence: u32,
     exchange: u32,
     first_difference: bool,
@@ -310,7 +322,7 @@ struct Collected {
 pub(crate) struct TraceStamp {
     sequence: u32,
     elapsed_us: u64,
-    context: (Option<CapabilityId>, &'static str),
+    context: (Option<SettingKey>, &'static str),
 }
 
 impl DiagnosticCollector {
@@ -336,7 +348,11 @@ impl DiagnosticCollector {
     }
 
     pub fn set_context(&self, capability: Option<CapabilityId>, phase: &'static str) {
-        self.state.borrow_mut().context = (capability, phase);
+        self.state.borrow_mut().context = (capability.map(SettingKey::Standard), phase);
+    }
+
+    pub fn set_setting_context(&self, key: &SettingKey, phase: &'static str) {
+        self.state.borrow_mut().context = (Some(key.clone()), phase);
     }
 
     /// Drain the diagnostic slots after the worker finishes.
@@ -387,7 +403,7 @@ impl DiagnosticCollector {
         TraceStamp {
             sequence: state.sequence,
             elapsed_us: self.started.elapsed().as_micros() as u64,
-            context: state.context,
+            context: state.context.clone(),
         }
     }
 
@@ -417,10 +433,16 @@ impl DiagnosticCollector {
         if let TraceKind::Output { frame, .. } | TraceKind::Candidate { frame, .. } = &kind {
             state.trace.slot.truncated |= frame.truncated;
         }
+        let (capability, custom_setting) = match stamp.context.0 {
+            Some(SettingKey::Standard(id)) => (Some(id), None),
+            Some(SettingKey::Custom(key)) => (None, Some(key)),
+            None => (None, None),
+        };
         let event = TraceEvent {
             sequence: stamp.sequence,
             elapsed_us: stamp.elapsed_us,
-            capability: stamp.context.0,
+            capability,
+            custom_setting,
             phase: Some(stamp.context.1.into()),
             exchange,
             candidate,

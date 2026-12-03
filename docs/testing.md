@@ -51,6 +51,21 @@ cargo run --locked -p rigpanel-cli -- plugin test plugins/examples/pureaural-peq
 
 试点的版本化包与 JSON v2 夹具可用 `python plugins/examples/pureaural-peq-direct/build-fixture.py` 从仓库内的合成预设和 Luau 源码重新生成。桌面烟测验证两处风险确认入口、取消与实际勾选、进入设置页自动读取、结果不明后手动重读、独立撤权和剪贴板摘要。实物的断电保留、人工恢复、双机、休眠、独立播放和独立采集均另行验收。[批次 3A 矩阵](milestone3-direct-hid-and-custom-settings.md#批次-3a) · [三种桌面烟测](#windows-桌面合成烟测)
 
+## 3B 插件专属设置
+
+```powershell
+cargo test --locked -p rigpanel-plugin-api -p rigpanel-plugin-luau
+cargo test --locked -p rigpanel-platform --lib
+cargo test --locked -p rigpanel-platform --test offline_worker
+cargo test --locked -p rigpanel-cli --test plugin --test direct_hid --test watch
+cargo run --locked -p rigpanel-cli -- plugin check plugins/examples/pureaural-peq-direct.rgp
+cargo run --locked -p rigpanel-cli -- plugin test plugins/examples/pureaural-peq-direct.rgp --fixture plugins/examples/pureaural-peq-direct.fixture.json --trace
+```
+
+清单测试核对 v1/v2 原包指纹、授权和字段规则，以及 v3 纯专属包、混合包和约束。平台测试在假 HID 上检查 `scoped` v1 的键、专属值、权限、比较标记、序列和失效。CLI 测试继续使用 v1 夹具覆盖标准能力，使用 v2 夹具执行三类专属值的读写与读回，并核对 Trace 中的键、阶段、报文顺序和越界拒绝。PureAural v3 试点另测十段回报编号一致、最后一段缺失及最后一段不一致。所有夹具均为合成数据。[批次 3B 矩阵](milestone3-direct-hid-and-custom-settings.md#批次-3b)
+
+实物试点待单独验收。经用户确认的读取会话应显示只读编号。用内置适配器的独立完整读取在测试进程内核对同一连接代次的编号，只记录是否一致。3A 的 PEQ 写入、断电保留，以及独立播放和采集，另按实物步骤验收。
+
 ## HID 集合只读复验
 
 ```powershell
@@ -78,6 +93,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.
 应用设置流程检查键盘导航、开关和单选项的即时保存、关于信息及完整声明翻页。脚本用隔离的 `HKCU\Software\RigPanel\NativeSmoke\<id>` 核对自启动命令的启用、参数更新和撤销，再检查关闭到托盘、重复与静默启动、托盘打开和退出。合成设备操作只存在于测试进程内，测试进程使用独立的 `LOCALAPPDATA`。真实登录自启和电量实物读取需要独立验收。
 
 主题验收核对「跟随系统」「浅色」「深色」的单选状态、保存后的画布配色和重启恢复。强制配色运行分别保存相反的主题偏好，核对 JSON 仍为 `version = 1`、原有设置及隔离自启动项保持原值，并确认强制配色在保存和重启后继续生效。
+
+「插件专属设置」流程检查标准分区、分组顺序、开关、整数与档位的键盘操作、只读与权限不足、忙态、精确整数提交及匹配读回。纯专属包以独立的 `DirectHid/read` 进入设备页并自动读取。烟测核对读取后的包指纹变化、撤销授权及读回不一致会清除读数和草稿，检查手动重读前的模拟报文记录。平台另用合成连接代次验证连接变化和同指纹重授会使旧快照失效。
 
 插件管理流程核对外部、异常和随附三类条目，取消和确认导入及同 ID 替换，并实际运行示例的 RGP0 校验和夹具测试。烟测以隔离路径代替原生选取操作，后续预览、确认和发布使用正式逻辑。合成包验证透明 PNG、WebP 的实际渲染像素、损坏图回退线稿，以及标为「插件附带」的曲线预览和应用按钮的权限门槛。`Esc` 返回「我的设备」。
 

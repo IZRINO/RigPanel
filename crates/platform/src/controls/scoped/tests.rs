@@ -1,7 +1,10 @@
 use super::*;
 use crate::plugin_management::PluginPermissions;
-use rigpanel_plugin_luau::{MockExchange, MockHidTransport};
-use std::cell::Cell;
+use rigpanel_plugin_luau::{
+    MockExchange, MockHidTransport,
+    diagnostics::{DiagnosticCollector, LogLevel, TraceKind},
+};
+use std::cell::{Cell, RefCell};
 
 const SOURCE: &str = include_str!("../../../../../plugins/examples/pureaural-demo.rgp.luau");
 const PLUGIN_ID: &str = "example.pureaural-demo";
@@ -9,6 +12,732 @@ const PILOT: &[u8] = include_bytes!("../../../../../plugins/examples/pureaural-p
 const FIXTURE: &str =
     include_str!("../../../../../plugins/examples/pureaural-peq-direct.fixture.json");
 const BINDING: [u64; 8] = [253, 8732, 171, 7743, 456, 7780, 20, 30];
+
+const CUSTOM_PLUGIN_ID: &str = "example.scoped-settings";
+const CUSTOM_SOURCE: &str = r#"--[[rigpanel
+schema_version = 3
+version = "1.0.0"
+grant_version = 1
+plugin_id = "example.scoped-settings"
+device = "Synthetic scoped settings"
+short_name = "Synthetic"
+category = "dac_amp"
+power_source = "wired_only"
+
+[[settings]]
+id = "beacon"
+label = "Beacon"
+group = "General"
+type = "bool"
+access = "read"
+readback = "exact"
+
+[match]
+vid = 0x7777
+pid = 0x4444
+connection = "usb_type_c"
+
+[hid]
+interface = 0
+usage_page = 0x000c
+usage = 0x0001
+input_bytes = 4
+output_bytes = 4
+input_report_id = 0x4b
+output_report_id = 0x4b
+]]
+local function read(hid, key)
+    if key ~= "setting.beacon" then
+        rigpanel.err("unsupported_capability")
+    end
+    local reply = hid.query(buffer.fromstring(string.char(0x4b, 0x80)), function(candidate)
+        return buffer.readu8(candidate, 1) == 0x80
+    end)
+    return buffer.readu8(reply, 2) == 1
+end
+return { read = read }
+"#;
+
+const MORE_SETTINGS: &str = r#"
+[[settings]]
+id = "gain_steps"
+label = "Gain steps"
+group = "General"
+type = "integer"
+min = -5
+max = 10
+step = 3
+access = "adjust"
+readback = "exact"
+
+[[settings]]
+id = "mode"
+label = "Output mode"
+group = "Output"
+type = "choice"
+values = [{ id = "normal", label = "Normal mode" }, { id = "reduced", label = "Reduced mode" }]
+access = "onboard"
+readback = "exact"
+
+"#;
+
+fn custom_package(source: &str) -> (tempfile::TempDir, PathBuf, Registry) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("grants");
+    let plugins = plugin_dir(&root);
+    fs::create_dir(&plugins).unwrap();
+    fs::write(plugins.join("custom.rgp.luau"), source).unwrap();
+    let registry = Registry::scan(&plugins);
+    (dir, root, registry)
+}
+
+fn custom_package_entry(registry: &Registry) -> &Package {
+    let Entry::External(package) = registry
+        .find(CUSTOM_PLUGIN_ID)
+        .expect("a pure v3 package loads without standard capabilities")
+    else {
+        panic!("expected a v3 package");
+    };
+    package
+}
+
+fn enable_custom(root: &Path, package: &Package, settings: ControlPermissions) -> Generation {
+    let (initial, _) = direct_grants::current(root, package).unwrap();
+    direct_grants::save(
+        root,
+        package,
+        initial,
+        PluginPermissions {
+            settings,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    direct_grants::current(root, package).unwrap().0
+}
+
+fn beacon_read(value: bool, context: u8) -> MockExchange {
+    MockExchange::Query {
+        request: vec![0x4b, 0x80],
+        replies: vec![vec![0x4b, 0x80, u8::from(value), context]],
+    }
+}
+
+#[test]
+fn pure_custom_package_reads_once_with_only_direct_read_grant() {
+    let (_dir, root, registry) = custom_package(CUSTOM_SOURCE);
+    let plugins = plugin_dir(&root);
+    let package = custom_package_entry(&registry);
+    assert!(!external::can_inspect(package));
+    assert!(!external::installed(&root, package));
+    let generation = enable_custom(
+        &root,
+        package,
+        ControlPermissions {
+            read: true,
+            ..Default::default()
+        },
+    );
+    let request = encode(&Body::new(
+        TrustPath::DirectHid,
+        vec![],
+        Command::ReadAll {
+            epoch: None,
+            target: None,
+        },
+        Some(Stamp::DirectHid(generation)),
+    ))
+    .unwrap()
+    .replace("\"keys\":[]", r#""keys":[{"custom":"beacon"}]"#);
+    let wire = worker_using(
+        &root,
+        &plugins,
+        target_for(package).unwrap(),
+        &request,
+        |package, binding, deadline| {
+            assert!(binding.is_none());
+            LuauControl::new_direct_simulated(
+                package,
+                MockHidTransport::new(BINDING, vec![beacon_read(true, 0)]),
+                deadline,
+            )
+        },
+    )
+    .unwrap();
+    let decoded: serde_json::Value = serde_json::from_str(&wire).unwrap();
+    let batch = &decoded["scoped"]["outcome"]["Ok"]["settings"];
+    let readings = batch["readings"].as_array().expect("scoped read batch");
+    assert_eq!(readings.len(), 1);
+    assert_eq!(readings[0][0]["custom"], "beacon");
+    assert_eq!(readings[0][1]["Ok"]["value"]["bool"], true);
+    assert_eq!(readings[0][1]["Ok"]["writable"], false);
+    assert!(batch.get("firmware").is_none());
+}
+
+#[test]
+fn a_custom_snapshot_expires_with_connection_fingerprint_or_consent_metadata() {
+    let (_dir, root, registry) = custom_package(CUSTOM_SOURCE);
+    let package = custom_package_entry(&registry);
+    let permissions = ControlPermissions {
+        read: true,
+        ..Default::default()
+    };
+    enable_custom(&root, package, permissions);
+    let platform = Platform::new(root.clone(), Windows);
+    let dashboard = |arrival| {
+        let mut devices = platform
+            .dashboard(Discovery {
+                version: DISCOVERY_VERSION,
+                models: Vec::new(),
+                external: vec![(
+                    0x7777,
+                    0x4444,
+                    ConnectedModel {
+                        count: 1,
+                        epoch: Some(DiscoveryEvidence {
+                            power: [BINDING[6], BINDING[7]],
+                            arrivals: vec![(BINDING[0] as u32, arrival)],
+                        }),
+                    },
+                )],
+            })
+            .unwrap()
+            .devices;
+        devices.remove(
+            devices
+                .iter()
+                .position(|row| row.plugin_id == CUSTOM_PLUGIN_ID)
+                .unwrap(),
+        )
+    };
+    let read = || {
+        read_direct_with(&root, package, None, None, |request| {
+            worker_using(
+                &root,
+                &plugin_dir(&root),
+                target_for(package).unwrap(),
+                request,
+                |package, _, deadline| {
+                    LuauControl::new_direct_simulated(
+                        package,
+                        MockHidTransport::new(BINDING, vec![beacon_read(true, 0)]),
+                        deadline,
+                    )
+                },
+            )
+        })
+        .unwrap()
+        .binding
+    };
+    let binding = read();
+    assert!(binding.matches_model(&dashboard(BINDING[1])));
+    assert!(!binding.matches_model(&dashboard(BINDING[1] + 1)));
+    let mut replaced = dashboard(BINDING[1]);
+    replaced.content_sha256 = Some("0".repeat(64));
+    assert!(!binding.matches_model(&replaced));
+    enable_custom(&root, package, permissions);
+    let current = dashboard(BINDING[1]);
+    assert_eq!(current.direct_permissions.settings, permissions);
+    assert!(!binding.matches_model(&current));
+    assert!(read().matches_model(&current));
+}
+
+#[test]
+fn v3_batch_keeps_ordered_results_for_a_rejection_before_output() {
+    for after_query in [false, true] {
+        let body = if after_query {
+            "if key == 'setting.gain_steps' then rigpanel.err('unsupported_capability') end"
+        } else {
+            ""
+        };
+        let early = if after_query {
+            ""
+        } else {
+            "if key == 'setting.gain_steps' then rigpanel.err('unsupported_capability') end"
+        };
+        let source = CUSTOM_SOURCE
+            .replace("[match]", &format!("{MORE_SETTINGS}[match]"))
+            .replace(
+                "if key ~= \"setting.beacon\" then\n        rigpanel.err(\"unsupported_capability\")\n    end",
+                early,
+            )
+            .replace(
+                "return buffer.readu8(reply, 2) == 1",
+                &format!("{body}\n    if key == 'setting.mode' then return 'normal' end\n    return buffer.readu8(reply, 2) == 1"),
+            )
+            .replace("return { read = read }", "return { read = read, encode = function() end }");
+        let (_dir, root, registry) = custom_package(&source);
+        let package = custom_package_entry(&registry);
+        enable_custom(
+            &root,
+            package,
+            ControlPermissions {
+                read: true,
+                ..Default::default()
+            },
+        );
+        let diagnostics = DiagnosticCollector::new(LogLevel::Error, true);
+        let result = read_direct_with(&root, package, None, None, |request| {
+            worker_using(
+                &root,
+                &plugin_dir(&root),
+                target_for(package).unwrap(),
+                request,
+                |package, _, deadline| {
+                    LuauControl::new_direct_offline(
+                        package,
+                        MockHidTransport::new(BINDING, vec![beacon_read(true, 0); 2]),
+                        deadline,
+                        diagnostics.clone(),
+                    )
+                },
+            )
+        });
+        if after_query {
+            assert!(matches!(result, Err(CapabilityError::Unconfirmed)));
+        } else {
+            let controls = result.unwrap();
+            assert_eq!(
+                controls
+                    .custom_readings
+                    .iter()
+                    .map(|(key, value)| (key.id.as_str(), value.clone()))
+                    .collect::<Vec<_>>(),
+                [
+                    ("beacon", Ok(CustomValue::Bool(true))),
+                    ("gain_steps", Err(CapabilityError::UnsupportedCapability)),
+                    ("mode", Ok(CustomValue::Choice("normal".into()))),
+                ]
+            );
+            assert!(controls.custom_writable.is_empty());
+        }
+        assert_eq!(
+            diagnostics
+                .finish()
+                .trace
+                .entries
+                .into_iter()
+                .filter(|entry| matches!(entry.kind, TraceKind::Output { .. }))
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
+fn v3_batch_keeps_confirmed_values_when_compatibility_rejects_before_output() {
+    for after_query in [false, true] {
+        let source = CUSTOM_SOURCE
+            .replace(
+                "[[settings]]",
+                r#"[[capabilities]]
+id = "device.firmware_version"
+type = "firmware_version"
+access = "read"
+readback = "exact"
+
+[[settings]]
+id = "indicator"
+label = "Indicator"
+group = "General"
+type = "bool"
+access = "adjust"
+readback = "exact"
+
+[[settings]]"#,
+            )
+            .replace(
+                r#"access = "read"
+readback = "exact"
+
+[match]"#,
+                r#"access = "adjust"
+readback = "exact"
+
+[match]"#,
+            )
+            .replace(
+                r#"if key ~= "setting.beacon" then"#,
+                r#"if key ~= "setting.beacon" and key ~= "setting.indicator" then"#,
+            )
+            .replace(
+                "return { read = read }",
+                &format!(
+                    r#"
+local checks = 0
+local function check_write_support(hid)
+    checks += 1
+    -- A safe rejection must make the remaining batch read-only without trying again.
+    if {after_query} or checks > 1 then
+        hid.query(buffer.fromstring(string.char(0x4b, 0x80)), function() return true end)
+    end
+    rigpanel.err("unsupported_operation")
+end
+return {{
+    read = read,
+    check_write_support = check_write_support,
+    encode = function() return {{ buffer.fromstring(string.char(0x4b, 1)) }} end,
+}}
+"#,
+                ),
+            );
+        let (_dir, root, registry) = custom_package(&source);
+        let package = custom_package_entry(&registry);
+        enable_custom(
+            &root,
+            package,
+            ControlPermissions {
+                read: true,
+                adjust: true,
+                onboard: false,
+            },
+        );
+        let result = read_direct_with(&root, package, None, None, |request| {
+            worker_using(
+                &root,
+                &plugin_dir(&root),
+                target_for(package).unwrap(),
+                request,
+                |package, _, deadline| {
+                    LuauControl::new_direct_simulated(
+                        package,
+                        MockHidTransport::new(BINDING, vec![beacon_read(true, 0); 2]),
+                        deadline,
+                    )
+                },
+            )
+        });
+        if after_query {
+            assert!(matches!(result, Err(CapabilityError::Unconfirmed)));
+        } else {
+            let controls = result.unwrap();
+            assert_eq!(controls.custom_readings.len(), 2);
+            assert!(
+                controls
+                    .custom_readings
+                    .iter()
+                    .all(|(_, value)| *value == Ok(CustomValue::Bool(true)))
+            );
+            assert!(controls.custom_writable.is_empty());
+        }
+    }
+}
+
+#[test]
+fn host_binds_custom_reply_to_ordered_keys_grants_and_manifest_values() {
+    let source = CUSTOM_SOURCE.replace("[match]", &format!("{MORE_SETTINGS}[match]"));
+    let (_dir, root, registry) = custom_package(&source);
+    let package = custom_package_entry(&registry);
+    let generation = enable_custom(
+        &root,
+        package,
+        ControlPermissions {
+            read: true,
+            adjust: true,
+            onboard: false,
+        },
+    );
+    let keys = vec![
+        Key::Custom("beacon".into()),
+        Key::Custom("gain_steps".into()),
+        Key::Custom("mode".into()),
+    ];
+    let reply = || {
+        Body::new(
+            TrustPath::DirectHid,
+            keys.clone(),
+            Ok::<_, CapabilityError>(Outcome::Settings(ScopedBatch {
+                target: BINDING,
+                readings: [
+                    (CustomValue::Bool(true), false),
+                    (CustomValue::Integer(-2), true),
+                    (CustomValue::Choice("normal".into()), false),
+                ]
+                .into_iter()
+                .zip(&keys)
+                .map(|((value, writable), key)| {
+                    (
+                        BatchKey::from(key),
+                        Ok(ScopedReadback {
+                            value: WireValue::Custom(value),
+                            writable,
+                            context: Some(42),
+                        }),
+                    )
+                })
+                .collect(),
+                firmware: None,
+            })),
+            Some(Stamp::DirectHid(generation)),
+        )
+    };
+    let receive = |reply: &Body<Result<Outcome, CapabilityError>>| {
+        let epoch = DiscoveryEvidence {
+            power: [20, 30],
+            arrivals: vec![(253, 8732)],
+        };
+        read_direct_with(&root, package, Some(epoch), None, |request| {
+            let request = decode::<Body<Command>>(request).unwrap().body();
+            assert!(matches!(request.outcome, Command::ReadAll { .. }));
+            assert!(request.keys == keys);
+            encode(reply)
+        })
+    };
+    let controls = receive(&reply()).unwrap();
+    assert!(controls.readings.is_empty() && controls.firmware.is_none());
+    assert_eq!(
+        controls
+            .custom_descriptors
+            .iter()
+            .map(|descriptor| descriptor.id.as_str())
+            .collect::<Vec<_>>(),
+        ["beacon", "gain_steps", "mode"]
+    );
+    let integer = CustomSettingKey {
+        plugin_id: CUSTOM_PLUGIN_ID.into(),
+        id: "gain_steps".into(),
+    };
+    assert_eq!(
+        controls.custom_reading(&integer),
+        Some(Ok(&CustomValue::Integer(-2)))
+    );
+    assert_eq!(controls.custom_writable.len(), 1);
+    assert!(controls.can_write_custom(&integer));
+    let foreign = CustomSettingKey {
+        plugin_id: "example.another-package".into(),
+        ..integer
+    };
+    assert!(controls.custom_reading(&foreign).is_none());
+
+    let mut unsupported_version = reply();
+    unsupported_version.body_mut().version = 2;
+    assert!(matches!(
+        receive(&unsupported_version),
+        Err(CapabilityError::Unconfirmed)
+    ));
+    let mut incorrect_echo = reply();
+    incorrect_echo.body_mut().keys.swap(1, 2);
+    assert!(matches!(
+        receive(&incorrect_echo),
+        Err(CapabilityError::Unconfirmed)
+    ));
+    for corruption in [
+        "reordered",
+        "duplicate",
+        "missing",
+        "extra",
+        "wrong_key",
+        "wrong_kind",
+        "off_step",
+        "unknown_choice",
+        "wrong_target",
+        "illegal_write",
+    ] {
+        let mut invalid = reply();
+        let Ok(Outcome::Settings(batch)) = &mut invalid.body_mut().outcome else {
+            panic!("expected settings result");
+        };
+        match corruption {
+            "reordered" => {
+                batch.readings.swap(1, 2);
+                // Validation must not hide a malformed reply behind an early
+                // per-item error.
+                batch.readings[0].1 = Err(CapabilityError::UnsupportedOperation);
+            }
+            "duplicate" => batch.readings[1].0 = BatchKey::from(&keys[0]),
+            "missing" => {
+                batch.readings.pop();
+            }
+            "extra" => batch
+                .readings
+                .push((BatchKey::from(&keys[0]), Err(CapabilityError::Busy))),
+            "wrong_key" => batch.readings[1].0 = BatchKey::Standard(FIRMWARE),
+            "wrong_kind" => {
+                batch.readings[1].1.as_mut().unwrap().value =
+                    WireValue::Custom(CustomValue::Bool(false));
+            }
+            "off_step" => {
+                batch.readings[1].1.as_mut().unwrap().value =
+                    WireValue::Custom(CustomValue::Integer(0));
+            }
+            "unknown_choice" => {
+                batch.readings[2].1.as_mut().unwrap().value =
+                    WireValue::Custom(CustomValue::Choice("Normal mode".into()));
+            }
+            "wrong_target" => batch.target[1] += 1,
+            "illegal_write" => batch.readings[2].1.as_mut().unwrap().writable = true,
+            _ => unreachable!(),
+        }
+        assert!(
+            matches!(receive(&invalid), Err(CapabilityError::Unconfirmed)),
+            "should reject {corruption}"
+        );
+    }
+}
+
+#[test]
+fn custom_commit_compares_context_checks_grant_and_never_replays_after_uncertain_readback() {
+    let source = CUSTOM_SOURCE
+        .replace(r#"access = "read""#, r#"access = "adjust""#)
+        .replace(
+            "return buffer.readu8(reply, 2) == 1",
+            "return buffer.readu8(reply, 2) == 1, buffer.readu8(reply, 3)",
+        )
+        .replace(
+            "return { read = read }",
+            r#"
+local function encode(key, value, context)
+    if key ~= "setting.beacon" or type(value) ~= "boolean" or context ~= 42 then
+        rigpanel.err("constraint_violation")
+    end
+    return { buffer.fromstring(string.char(0x4b, 1, if value then 1 else 0)) }
+end
+return { read = read, encode = encode }
+"#,
+        );
+    let (_dir, root, registry) = custom_package(&source);
+    let plugins = plugin_dir(&root);
+    let package = custom_package_entry(&registry);
+    let permissions = ControlPermissions {
+        read: true,
+        adjust: true,
+        onboard: false,
+    };
+    enable_custom(&root, package, permissions);
+    let target = target_for(package).unwrap();
+    let key = CustomSettingKey {
+        plugin_id: CUSTOM_PLUGIN_ID.into(),
+        id: "beacon".into(),
+    };
+    let setting = |value| SettingValue::Custom {
+        key: key.clone(),
+        value,
+    };
+    let off = setting(CustomValue::Bool(false));
+    let on = setting(CustomValue::Bool(true));
+    let controls = || {
+        read_direct_with(&root, package, None, None, |request| {
+            worker_using(&root, &plugins, target, request, |package, _, deadline| {
+                LuauControl::new_direct_simulated(
+                    package,
+                    MockHidTransport::new(BINDING, vec![beacon_read(false, 42)]),
+                    deadline,
+                )
+            })
+        })
+        .unwrap()
+    };
+    for (context, after, can_commit, wanted) in [
+        (42, true, true, Ok(ApplyResult::Applied)),
+        (42, false, true, Ok(ApplyResult::Unconfirmed)),
+        (43, false, false, Err(CapabilityError::ExternalChange)),
+    ] {
+        let controls = controls();
+        assert!(controls.can_write_custom(&key));
+        let calls = Cell::new(0);
+        let traces = RefCell::new(Vec::new());
+        let result =
+            apply_direct_with(
+                &root,
+                package,
+                &controls.binding,
+                off.clone(),
+                on.clone(),
+                |request| {
+                    calls.set(calls.get() + 1);
+                    let request_body = decode::<Body<Command>>(request).unwrap().body();
+                    let steps = match request_body.outcome {
+                        Command::Snapshot { target: BINDING } => vec![beacon_read(false, context)],
+                        Command::Commit {
+                            target: BINDING,
+                            context: Some(42),
+                            ..
+                        } if can_commit => vec![
+                            beacon_read(false, 42),
+                            MockExchange::Send {
+                                request: vec![0x4b, 1, 1],
+                            },
+                            beacon_read(after, 42),
+                        ],
+                        _ => panic!("unexpected dispatch after snapshot"),
+                    };
+                    let diagnostic = DiagnosticCollector::new(LogLevel::Debug, true);
+                    let response =
+                        worker_using(&root, &plugins, target, request, |p, bind, deadline| {
+                            assert_eq!(bind, Some(BINDING));
+                            LuauControl::new_direct_offline(
+                                p,
+                                MockHidTransport::new(BINDING, steps),
+                                deadline,
+                                diagnostic.clone(),
+                            )
+                        });
+                    traces.borrow_mut().extend(
+                        diagnostic.finish().trace.entries.into_iter().filter_map(
+                            |event| match event.kind {
+                                TraceKind::Output { frame, .. } => Some(frame.hex),
+                                _ => None,
+                            },
+                        ),
+                    );
+                    response
+                },
+            );
+        assert_eq!(result, wanted);
+        assert_eq!(calls.get(), if can_commit { 2 } else { 1 });
+        if can_commit {
+            assert_eq!(
+                *traces.borrow(),
+                ["4b80", "4b80", "4b0101", "4b80"],
+                "only one setting output between the two commit-worker reads"
+            );
+        } else {
+            assert_eq!(*traces.borrow(), ["4b80"]);
+        }
+        if wanted != Ok(ApplyResult::Applied) {
+            let copy = controls.binding.clone();
+            assert_eq!(
+                apply_direct_with(&root, package, &copy, off.clone(), on.clone(), |_| {
+                    panic!("invalidated binding must not dispatch")
+                }),
+                Err(CapabilityError::TargetInvalid)
+            );
+        }
+    }
+
+    let controls = controls();
+    let foreign = CustomSettingKey {
+        plugin_id: "example.other-owner".into(),
+        ..key.clone()
+    };
+    assert_eq!(
+        apply_custom_setting(
+            &controls.binding,
+            &foreign,
+            &CustomValue::Bool(false),
+            CustomValue::Bool(true)
+        ),
+        Err(CapabilityError::PermissionDenied)
+    );
+    assert_eq!(
+        apply_direct_with(
+            &root,
+            package,
+            &controls.binding,
+            off.clone(),
+            setting(CustomValue::Integer(1)),
+            |_| panic!("wrong type must not reach the worker")
+        ),
+        Err(CapabilityError::ConstraintViolation)
+    );
+    enable_custom(&root, package, permissions);
+    assert_eq!(
+        apply_direct_with(&root, package, &controls.binding, off, on, |_| {
+            panic!("reauthorizing the same package must not reuse the old binding")
+        }),
+        Err(CapabilityError::PermissionDenied)
+    );
+}
 
 #[test]
 fn new_model_needs_exact_direct_authority_before_worker_opens() {
@@ -113,7 +842,7 @@ fn new_model_needs_exact_direct_authority_before_worker_opens() {
     assert_eq!(batch.readings.len(), 2);
     assert_eq!(
         batch.readings[0].1.as_ref().unwrap().value,
-        Setting::DeviceVolume(45)
+        WireValue::Standard(Setting::DeviceVolume(45))
     );
     assert!(
         batch
@@ -248,8 +977,8 @@ fn pureaural_peq_uses_timed_settings_and_confirms_before_dac_without_replay() {
         vec![Key::Standard(peq)],
         Command::Commit {
             target: BINDING,
-            before: before.clone(),
-            desired: desired.clone(),
+            before: WireValue::Standard(before.clone()),
+            desired: WireValue::Standard(desired.clone()),
             context: Some(7),
         },
         None,
@@ -283,13 +1012,7 @@ fn pureaural_peq_uses_timed_settings_and_confirms_before_dac_without_replay() {
                 Instant::now() + DEVICE_BUDGET,
             )
             .unwrap();
-            let result = run_direct(
-                Entry::External(&package),
-                &mut device,
-                command,
-                supported,
-                guard,
-            );
+            let result = run_direct(&package, &mut device, command, supported, guard);
             let wrote = device.setting_may_have_submitted();
             assert!(
                 device.into_transport().into_inner().is_complete(),
@@ -318,8 +1041,8 @@ fn pureaural_peq_uses_timed_settings_and_confirms_before_dac_without_replay() {
         vec![Key::Standard(peq)],
         Command::Commit {
             target: BINDING,
-            before: before.clone(),
-            desired: before,
+            before: WireValue::Standard(before.clone()),
+            desired: WireValue::Standard(before),
             context: Some(7),
         },
         None,
@@ -394,39 +1117,78 @@ fn direct_ipc_preserves_proven_pre_dispatch_errors_and_requires_proof_after_disp
 
 #[test]
 fn uncertain_snapshot_or_commit_ipc_clears_every_clone_and_does_not_replay() {
+    let source = CUSTOM_SOURCE.replace(r#"access = "read""#, r#"access = "adjust""#);
+    let (_dir, root, registry) = custom_package(&source);
+    let package = custom_package_entry(&registry);
+    let generation = enable_custom(
+        &root,
+        package,
+        ControlPermissions {
+            read: true,
+            adjust: true,
+            onboard: false,
+        },
+    );
+    let key = CustomSettingKey {
+        plugin_id: CUSTOM_PLUGIN_ID.into(),
+        id: "beacon".into(),
+    };
+    let value = |flag| SettingValue::Custom {
+        key: key.clone(),
+        value: CustomValue::Bool(flag),
+    };
     for (failure, after_snapshot) in [
         (CapabilityError::Unconfirmed, false),
         (CapabilityError::Unconfirmed, true),
         (CapabilityError::CleanupPending, true),
     ] {
         let binding = SessionBinding {
-            plugin_id: "example.fixture".into(),
-            content_sha256: Some("a".repeat(64)),
+            plugin_id: CUSTOM_PLUGIN_ID.into(),
+            content_sha256: Some(package.content_sha256().into()),
             grant_revision: None,
             target: BINDING,
-            contexts: vec![(CapabilityId::AudioDeviceVolume, 7001)],
-            direct: None,
+            contexts: vec![(SettingKey::Custom(key.clone()), 7001)],
+            direct: Some(DirectBinding {
+                generation,
+                settings: vec![Key::Custom(key.id.clone())],
+            }),
             active: Arc::new(AtomicBool::new(true)),
         };
         let clone = binding.clone();
         let calls = Cell::new(0);
-        let result = apply_with(
+        let result = apply_direct_with(
+            &root,
+            package,
             &binding,
-            Setting::DeviceVolume(20),
-            Setting::DeviceVolume(30),
-            |command| {
+            value(false),
+            value(true),
+            |request| {
                 calls.set(calls.get() + 1);
-                match command {
-                    Command::Snapshot { .. } if after_snapshot => Ok(Outcome::Snapshot(Readback {
-                        value: Setting::DeviceVolume(20),
-                        writable: true,
-                        context: Some(7001),
-                    })),
-                    _ => Err(failure),
-                }
+                let command = decode::<Body<Command>>(request).unwrap().body().outcome;
+                let response: Result<_, CapabilityError> = match command {
+                    Command::Snapshot { .. } if after_snapshot => {
+                        Ok(Outcome::Snapshot(ScopedReadback {
+                            value: WireValue::Custom(CustomValue::Bool(false)),
+                            writable: true,
+                            context: Some(7001),
+                        }))
+                    }
+                    _ => return Err(failure),
+                };
+                encode(&Body::new(
+                    TrustPath::DirectHid,
+                    vec![Key::Custom(key.id.clone())],
+                    response,
+                    Some(Stamp::DirectHid(generation)),
+                ))
             },
         );
-        assert_eq!(result, Err(failure));
+        let expected = if failure == CapabilityError::Unconfirmed {
+            Ok(ApplyResult::Unconfirmed)
+        } else {
+            Err(failure)
+        };
+        assert_eq!(result, expected);
         assert_eq!(calls.get(), 1 + usize::from(after_snapshot));
         assert_eq!(clone.check_active(), Err(CapabilityError::TargetInvalid));
     }

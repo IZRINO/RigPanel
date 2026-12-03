@@ -275,21 +275,30 @@ pub(super) fn open(
 }
 
 fn settings(preview: &DirectGrantPreview) -> impl IntoElement {
+    let access = |write| match write {
+        Some(GrantClass::Adjust) => "读取、调节",
+        Some(GrantClass::Onboard) => "读取、板载保存",
+        _ => "只读",
+    };
     let settings = preview
         .settings
         .iter()
         .map(|setting| {
-            let operation = match setting.write {
-                Some(GrantClass::Adjust) => "读取、调节",
-                Some(GrantClass::Onboard) => "读取、板载保存",
-                _ => "只读",
-            };
             format!(
-                "{} ({}) · {operation}",
+                "{} ({}) · {}",
                 text::capability(setting.capability),
                 setting.capability.as_str(),
+                access(setting.write),
             )
         })
+        .chain(preview.custom_settings.iter().map(|setting| {
+            format!(
+                "{} (setting.{}) · {}",
+                setting.label,
+                setting.key.id,
+                access(setting.write)
+            )
+        }))
         .collect::<Vec<_>>()
         .join("\n");
     value(

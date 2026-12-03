@@ -281,7 +281,7 @@ fn footer(
         .pt_2();
     if row.content_sha256.is_some()
         && !row.inspect_available
-        && row.direct_settings.is_empty()
+        && !row.direct_available.settings.read
         && !row.controls_available
         && !row.installed
     {

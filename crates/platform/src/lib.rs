@@ -16,11 +16,12 @@ pub mod plugin_management;
 mod presets;
 mod registry;
 pub use controls::{
-    ApplyResult, ControlPermissions, Controls, SessionBinding, SettingsReadError, apply_setting,
-    check_eq_band_encoding, controls, controls_direct, controls_for_settings, controls_version,
-    inspect_direct, read_device_battery, set_control_permission, set_control_permission_version,
+    ApplyResult, ControlPermissions, Controls, SessionBinding, SettingsReadError,
+    apply_custom_setting, apply_setting, check_eq_band_encoding, controls, controls_direct,
+    controls_for_settings, controls_version, inspect_direct, read_device_battery,
+    set_control_permission, set_control_permission_version,
 };
-pub use direct_grants::DirectSetting;
+pub use direct_grants::{DirectCustomSetting, DirectSetting};
 pub use package_resources::{
     PluginDeviceImage, PluginImageFormat, load_plugin_device_images, load_plugin_presets,
 };
@@ -32,9 +33,10 @@ pub use registry::TrustPath;
 use registry::{Entry, Registry};
 pub use rigpanel_plugin_api::{
     AmplifierMode, BatteryReading, CapabilityDescriptor, CapabilityError, CapabilityId, Connection,
-    DeviceCategory, DigitalFilter, EndpointCounts, EqBand, EqCurve, FirmwareVersion, GrantClass,
-    Inspection, Observation, ObservedState, Operation, OutputGain, OwnedCapabilityDescriptor,
-    PowerSource, Reason, Setting, Unit, ValueSpec, ValueSpecView,
+    CustomSettingKey, CustomValue, DeviceCategory, DigitalFilter, EndpointCounts, EqBand, EqCurve,
+    ExternalSetting, FirmwareVersion, GrantClass, Inspection, Observation, ObservedState,
+    Operation, OutputGain, OwnedCapabilityDescriptor, PowerSource, Reason, Setting, SettingKey,
+    SettingValue, Unit, ValueSpec, ValueSpecView,
 };
 use rigpanel_plugin_api::{BundledPlugin, CapabilityManifest};
 use rigpanel_plugin_host::{self as host, BuiltinPlugin, HostError};
@@ -84,13 +86,16 @@ pub struct ModelRow {
     /// The exact package the user was offered, if this is a shareable plugin.
     pub content_sha256: Option<String>,
     pub declared_capabilities: Vec<CapabilityId>,
+    pub custom_settings: Vec<ExternalSetting>,
     pub installed: bool,
     pub connected: bool,
     pub controls_available: bool,
     pub adjust_available: bool,
     pub onboard_available: bool,
     pub control_permissions: ControlPermissions,
+    pub verified_authorization: Option<VerifiedAuthorizationEpoch>,
     pub direct_permissions: plugin_management::PluginPermissions,
+    pub direct_authorization: Option<DirectAuthorizationEpoch>,
     pub direct_available: plugin_management::PluginPermissions,
     pub direct_settings: Vec<DirectSetting>,
     pub eq_sample_rate_hz: Option<u32>,
@@ -109,6 +114,13 @@ impl ModelRow {
 /// The private contents are confined to memory and the local discovery pipe.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ConnectionEpoch(DiscoveryEvidence);
+
+/// Equality-only, process-local evidence for a product's current authorization.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct DirectAuthorizationEpoch(direct_grants::Generation);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedAuthorizationEpoch(u64);
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -503,15 +515,23 @@ impl<B: Backend> Platform<B> {
             let (controls_available, control_permissions) =
                 controls::permissions(&self.grants, entry, installed)
                     .map_err(PlatformError::Worker)?;
-            let (direct, direct_permissions) = match entry {
-                Entry::External(package) => (
-                    direct_grants::support(package),
-                    direct_grants::current(&self.grants, package)
-                        .map(|(_, permissions)| permissions)
-                        .unwrap_or_default(),
-                ),
-                Entry::Bundled(_) => Default::default(),
-            };
+            let (direct, direct_permissions, direct_authorization, verified_authorization) =
+                match entry {
+                    Entry::External(package) => {
+                        let current = direct_grants::current(&self.grants, package).ok();
+                        (
+                            direct_grants::support(package),
+                            current
+                                .map(|(_, permissions)| permissions)
+                                .unwrap_or_default(),
+                            current.map(|(generation, _)| DirectAuthorizationEpoch(generation)),
+                            external::revision(&self.grants, &package.manifest().plugin_id)
+                                .ok()
+                                .map(|revision| VerifiedAuthorizationEpoch(revision.session)),
+                        )
+                    }
+                    Entry::Bundled(_) => Default::default(),
+                };
             devices.push(ModelRow {
                 name: m.device().into(),
                 vendor_id: m.usb().vid,
@@ -531,13 +551,19 @@ impl<B: Backend> Platform<B> {
                 battery_available: entry.battery_available(),
                 content_sha256: entry.fingerprint().map(str::to_owned),
                 declared_capabilities: m.descriptors().map(|d| d.id).collect(),
+                custom_settings: match entry {
+                    Entry::External(package) => package.manifest().settings.clone(),
+                    Entry::Bundled(_) => Vec::new(),
+                },
                 installed,
                 connected: count != 0,
                 controls_available,
                 adjust_available: controls::supports_scope(entry, GrantClass::Adjust),
                 onboard_available: controls::supports_scope(entry, GrantClass::Onboard),
                 control_permissions,
+                verified_authorization,
                 direct_permissions,
+                direct_authorization,
                 direct_available: direct.operations,
                 direct_settings: direct.settings,
                 eq_sample_rate_hz: entry.eq_sample_rate(),

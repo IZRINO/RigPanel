@@ -2,9 +2,9 @@
 
 use crate::{
     AtomicUnit, CanonicalPatch, CapabilityDescriptor, CapabilityError, CapabilityId,
-    CapabilityManifest, Connection, DeviceCategory, EvidenceRef, GrantClass, Operation,
-    OwnedValueSpec, PowerSource, ReadbackRule, Setting, TargetRole, Unit, UsbId, Value, ValueSpec,
-    ValueSpecView,
+    CapabilityManifest, Connection, CustomSettingKey, DeviceCategory, EvidenceRef, ExternalSetting,
+    GrantClass, MAX_CUSTOM_SETTING_GROUPS, MAX_CUSTOM_SETTINGS, Operation, OwnedValueSpec,
+    PowerSource, ReadbackRule, Setting, TargetRole, Unit, UsbId, Value, ValueSpec, ValueSpecView,
 };
 use rigpanel_devices::HidCollection;
 use serde::Deserialize;
@@ -94,7 +94,7 @@ impl HidCollectionSpec {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "ManifestFields")]
 pub struct ExternalManifest {
     pub schema_version: u16,
     pub grant_version: u16,
@@ -104,13 +104,63 @@ pub struct ExternalManifest {
     pub short_name: String,
     pub category: DeviceCategory,
     pub power_source: PowerSource,
-    #[serde(rename = "match")]
     pub matches: ExternalMatch,
     pub hid: HidCollectionSpec,
     pub eq_sample_rate_hz: Option<u32>,
     pub device_image: Option<String>,
     pub eq_presets: Option<String>,
     pub capabilities: Vec<ExternalCapability>,
+    pub settings: Vec<ExternalSetting>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManifestFields {
+    schema_version: u16,
+    grant_version: u16,
+    version: Option<String>,
+    plugin_id: String,
+    device: String,
+    short_name: String,
+    category: DeviceCategory,
+    power_source: PowerSource,
+    #[serde(rename = "match")]
+    matches: ExternalMatch,
+    hid: HidCollectionSpec,
+    eq_sample_rate_hz: Option<u32>,
+    device_image: Option<String>,
+    eq_presets: Option<String>,
+    capabilities: Option<Vec<ExternalCapability>>,
+    settings: Option<Vec<ExternalSetting>>,
+}
+
+impl TryFrom<ManifestFields> for ExternalManifest {
+    type Error = CapabilityError;
+
+    fn try_from(fields: ManifestFields) -> Result<Self, Self::Error> {
+        // A present but empty settings field is still a v3 declaration.
+        if fields.schema_version < 3 && (fields.settings.is_some() || fields.capabilities.is_none())
+        {
+            return Err(CapabilityError::InvalidDescriptor);
+        }
+        Ok(Self {
+            schema_version: fields.schema_version,
+            grant_version: fields.grant_version,
+            version: fields.version,
+            plugin_id: fields.plugin_id,
+            device: fields.device,
+            short_name: fields.short_name,
+            category: fields.category,
+            power_source: fields.power_source,
+            matches: fields.matches,
+            hid: fields.hid,
+            eq_sample_rate_hz: fields.eq_sample_rate_hz,
+            device_image: fields.device_image,
+            eq_presets: fields.eq_presets,
+            capabilities: fields.capabilities.unwrap_or_default(),
+            settings: fields.settings.unwrap_or_default(),
+        })
+    }
 }
 
 impl ExternalManifest {
@@ -123,7 +173,7 @@ impl ExternalManifest {
     pub fn validate(&self) -> Result<(), CapabilityError> {
         let supported_schema = match self.schema_version {
             1 => self.version.is_none() && self.device_image.is_none() && self.eq_presets.is_none(),
-            2 => self
+            2 | 3 => self
                 .version
                 .as_deref()
                 .is_some_and(|version| version == version.trim() && valid_label(version)),
@@ -135,8 +185,10 @@ impl ExternalManifest {
             || !valid_label(&self.device)
             || !valid_label(&self.short_name)
             || self.eq_sample_rate_hz == Some(0)
-            || self.capabilities.is_empty()
+            || self.schema_version < 3 && !self.settings.is_empty()
+            || self.capabilities.is_empty() && self.settings.is_empty()
             || self.capabilities.len() > 9
+            || self.settings.len() > MAX_CUSTOM_SETTINGS
         {
             return Err(CapabilityError::InvalidDescriptor);
         }
@@ -156,7 +208,52 @@ impl ExternalManifest {
                 return Err(CapabilityError::InvalidDescriptor);
             }
         }
+        let mut groups = Vec::new();
+        for (index, setting) in self.settings.iter().enumerate() {
+            setting.validate()?;
+            if self.settings[..index]
+                .iter()
+                .any(|previous| previous.id == setting.id)
+            {
+                return Err(CapabilityError::InvalidDescriptor);
+            }
+            if !groups.contains(&setting.group.as_str()) {
+                groups.push(setting.group.as_str());
+            }
+        }
+        if groups.len() > MAX_CUSTOM_SETTING_GROUPS {
+            return Err(CapabilityError::InvalidDescriptor);
+        }
         Ok(())
+    }
+
+    pub fn custom_setting(
+        &self,
+        key: &CustomSettingKey,
+    ) -> Result<&ExternalSetting, CapabilityError> {
+        key.validate()?;
+        if self.plugin_id != key.plugin_id {
+            return Err(CapabilityError::UnsupportedCapability);
+        }
+        self.validate()?;
+        self.settings
+            .iter()
+            .find(|setting| setting.id == key.id)
+            .ok_or(CapabilityError::UnsupportedCapability)
+    }
+
+    pub fn requires_encode(&self) -> bool {
+        self.schema_version < 3
+            || self.capabilities.iter().any(|capability| {
+                capability
+                    .access
+                    .iter()
+                    .any(|(op, _)| *op == Operation::Write)
+            })
+            || self
+                .settings
+                .iter()
+                .any(|setting| setting.write_grant().is_some())
     }
 }
 

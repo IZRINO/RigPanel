@@ -247,7 +247,7 @@ return {{
             panic!("test read the edited files instead of the frozen inputs");
         };
         assert_eq!(tested.cases.len(), 3);
-        assert!(tested.cases.iter().all(|case| case.outcome.is_ok()));
+        assert!(tested.cases.iter().all(|case| case.outcome().is_ok()));
     }
 
     fn direct_fixture_uses_standard_targets_timing_and_clean_timeout() {

@@ -83,6 +83,216 @@ fn ok(out: Output) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+const CUSTOM_MANIFEST: &str = r#"
+schema_version = 3
+version = "1.0.0"
+grant_version = 1
+plugin_id = "example.custom-test"
+device = "Synthetic Settings"
+short_name = "Synthetic"
+category = "dac_amp"
+power_source = "wired_only"
+
+[match]
+vid = 0x1234
+pid = 0x5678
+connection = "usb_type_c"
+
+[hid]
+interface = 0
+usage_page = 0x000c
+usage = 0x0001
+input_bytes = 4
+output_bytes = 4
+input_report_id = 0x4b
+output_report_id = 0x4b
+"#;
+
+#[test]
+fn read_only_custom_setting_passes_check_and_offline_trace_without_encode() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = data.path().join("read-only.rgp");
+    let manifest = format!(
+        r#"{CUSTOM_MANIFEST}
+[[settings]]
+id = "spatial-hint"
+label = "空间提示"
+group = "反馈"
+type = "bool"
+access = "read"
+readback = "exact"
+"#
+    );
+    write_archive(
+        &plugin,
+        &manifest,
+        r#"return {
+            read = function(hid, key)
+                assert(key == "setting.spatial-hint")
+                local reply = hid.query(buffer.fromstring("\075\016"), function() return true end)
+                return buffer.readu8(reply, 2) == 1
+            end,
+        }"#,
+        &[],
+    );
+    let fixture = data.path().join("read-only.fixture.json");
+    std::fs::write(
+        &fixture,
+        r#"{"version": 2, "cases": [{
+            "target": {"custom": "spatial-hint"}, "before": {"bool": true},
+            "exchanges": [{"query": {"request": "4b10", "replies": ["4b100100"]}}]
+        }]}"#,
+    )
+    .unwrap();
+
+    let out = test_fixture(data.path(), &plugin, &fixture, &["--trace"]);
+    let trace = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(ok(out).contains("setting.spatial-hint：通过"));
+    assert!(trace.contains("setting.spatial-hint/read"), "{trace}");
+    assert!(ok(check(data.path(), &plugin, &[])).contains("setting.spatial-hint"));
+}
+
+#[test]
+fn custom_scalar_fixtures_check_single_writes_readback_and_exchange_order() {
+    use serde_json::json;
+
+    let data = tempfile::tempdir().unwrap();
+    let plugin = data.path().join("custom.rgp");
+    let manifest = format!(
+        r#"{CUSTOM_MANIFEST}
+[[settings]]
+id = "indicator"
+label = "指示灯"
+group = "面板"
+type = "bool"
+access = "adjust"
+readback = "exact"
+
+[[settings]]
+id = "offset"
+label = "偏移"
+group = "输出"
+type = "integer"
+min = -4
+max = 5
+step = 3
+access = "adjust"
+readback = "exact"
+
+[[settings]]
+id = "mode"
+label = "模式"
+group = "输出"
+type = "choice"
+values = [{{ id = "near", label = "近场" }}, {{ id = "far", label = "远场" }}]
+access = "onboard"
+readback = "exact"
+"#
+    );
+    write_archive(
+        &plugin,
+        &manifest,
+        r#"local function frame(...) return buffer.fromstring(string.char(75, ...)) end
+        local opcodes = { ["setting.indicator"] = 16, ["setting.offset"] = 17, ["setting.mode"] = 18 }
+        return {
+            read = function(hid, key)
+                local opcode = assert(opcodes[key])
+                local reply = hid.query(frame(128, opcode), function(candidate)
+                    return buffer.readu8(candidate, 1) == 128 and buffer.readu8(candidate, 2) == opcode
+                end)
+                local raw = buffer.readi8(reply, 3)
+                if opcode == 16 then return raw == 1 end
+                if opcode == 17 then return raw end
+                return if raw == 0 then "near" else "far"
+            end,
+            encode = function(key, value)
+                local opcode = assert(opcodes[key])
+                if opcode == 16 then value = if value then 1 else 0 end
+                if opcode == 18 then
+                    assert(value == "near" or value == "far")
+                    value = if value == "near" then 0 else 1
+                end
+                return { { report = frame(1, opcode, value % 256), after_ms = 20 } }
+            end,
+            write = function(hid, key, _, frames)
+                assert(opcodes[key] and #frames == 1)
+                hid.send(frames[1])
+            end,
+        }"#,
+        &[],
+    );
+    let fixture = data.path().join("custom.fixture.json");
+    let query = |opcode: u8, byte: u8| {
+        json!({"query":{
+            "request":format!("4b80{opcode:02x}"),
+            "replies":[format!("4b80{opcode:02x}{byte:02x}")]
+        }})
+    };
+    let exchanges = |opcode: u8, before, after| {
+        [
+            query(opcode, before),
+            json!({"send":{"request":format!("4b01{opcode:02x}{after:02x}"),"after_ms":20}}),
+            query(opcode, after),
+        ]
+    };
+    let original = json!({
+        "version": 2,
+        "cases": [
+            {"target":{"custom":"indicator"},"before":{"bool":false},"write":{"bool":true},
+                "reject":[{"integer":1}],"exchanges":exchanges(16,0,1)},
+            {"target":{"custom":"offset"},"before":{"integer":-4},"write":{"integer":2},
+                "reject":[{"integer":0}],"exchanges":exchanges(17,252,2)},
+            {"target":{"custom":"mode"},"before":{"choice":"near"},"write":{"choice":"far"},
+                "reject":[{"choice":"远场"}],"exchanges":exchanges(18,0,1)}
+        ]
+    });
+    let run = |cases: &serde_json::Value| {
+        std::fs::write(&fixture, serde_json::to_vec(cases).unwrap()).unwrap();
+        test_fixture(data.path(), &plugin, &fixture, &["--trace"])
+    };
+    let check = ok(check(data.path(), &plugin, &[]));
+    let out = run(&original);
+    let trace = String::from_utf8_lossy(&out.stderr).into_owned();
+    let summary = ok(out);
+    for id in ["indicator", "offset", "mode"] {
+        assert!(check.contains(&format!("setting.{id}")), "{check}");
+        assert!(
+            summary.contains(&format!("setting.{id}：通过")),
+            "{summary}"
+        );
+        let offset = |phase| trace.find(&format!("setting.{id}/{phase} ")).unwrap();
+        assert!(offset("read") < offset("write") && offset("write") < offset("readback"));
+    }
+
+    let mut bad = original.clone();
+    bad["cases"][1]["exchanges"][2] = query(17, 255);
+    let out = run(&bad);
+    assert!(!out.status.success());
+    let summary = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        summary.contains("setting.offset：失败（读回，ReadbackMismatch）"),
+        "{summary}"
+    );
+    let trace = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(trace.matches("setting.offset/write ").count(), 1, "{trace}");
+
+    let mut bad = original.clone();
+    bad["cases"][2]["exchanges"]
+        .as_array_mut()
+        .unwrap()
+        .swap(1, 2);
+    let out = run(&bad);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("setting.mode：失败（写入，"));
+
+    let mut bad = original.clone();
+    bad["cases"][0]["target"]["standard"] = json!("audio.device.mute");
+    let out = run(&bad);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("setting.indicator/read"));
+}
+
 #[test]
 fn check_reports_the_manifest_and_hash_without_an_install() {
     let data = tempfile::tempdir().unwrap();

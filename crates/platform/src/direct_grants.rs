@@ -1,5 +1,5 @@
 //! The DirectHid record is independent of every legacy Verified scope.
-use super::{external, plugin_management::PluginPermissions, registry::external_route, *};
+use super::{external, plugin_management::PluginPermissions, registry, *};
 use rigpanel_plugin_api::valid_plugin_id;
 use rigpanel_plugin_luau::loader::Package;
 
@@ -31,50 +31,80 @@ pub struct DirectSetting {
     pub write: Option<GrantClass>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DirectCustomSetting {
+    pub key: CustomSettingKey,
+    pub label: String,
+    pub write: Option<GrantClass>,
+}
+
 #[derive(Default)]
 pub(super) struct Support {
     pub(super) settings: Vec<DirectSetting>,
+    pub(super) custom_settings: Vec<DirectCustomSetting>,
     pub(super) operations: PluginPermissions,
+}
+
+pub(super) fn standard_setting(
+    package: &Package,
+    capability: CapabilityId,
+) -> Result<DirectSetting, CapabilityError> {
+    let (path, _) = registry::external_route(package, capability)?;
+    let manifest = package.manifest().view();
+    if path != TrustPath::DirectHid
+        || !capability.is_device_setting()
+        || manifest.required_grant(capability, Operation::Read) != Ok(GrantClass::Inspect)
+    {
+        return Err(CapabilityError::UnsupportedCapability);
+    }
+    let write = manifest
+        .required_grant(capability, Operation::Write)
+        .ok()
+        .filter(|class| matches!(class, GrantClass::Adjust | GrantClass::Onboard));
+    Ok(DirectSetting { capability, write })
 }
 
 pub(super) fn support(package: &Package) -> Support {
     let manifest = package.manifest().view();
     let settings: Vec<_> = manifest
         .descriptors()
-        .filter_map(|d| {
-            let capability = d.id;
-            let (TrustPath::DirectHid, _) = external_route(package, capability).ok()? else {
-                return None;
-            };
-            if !capability.is_device_setting()
-                || manifest.required_grant(capability, Operation::Read) != Ok(GrantClass::Inspect)
-            {
-                return None;
-            }
-            let write = manifest
-                .required_grant(capability, Operation::Write)
-                .ok()
-                .filter(|class| matches!(class, GrantClass::Adjust | GrantClass::Onboard));
-            Some(DirectSetting { capability, write })
+        .filter_map(|descriptor| standard_setting(package, descriptor.id).ok())
+        .collect();
+    let custom_route_available = registry::custom_route_available(package);
+    let custom_settings: Vec<_> = package
+        .manifest()
+        .settings
+        .iter()
+        .filter(|_| custom_route_available)
+        .map(|setting| DirectCustomSetting {
+            key: CustomSettingKey {
+                plugin_id: package.manifest().plugin_id.clone(),
+                id: setting.id.clone(),
+            },
+            label: setting.label.clone(),
+            write: setting.write_grant(),
         })
         .collect();
     let inspect_capability = CapabilityId::DeviceFirmwareVersion;
+    let supports_write = |class| {
+        settings.iter().any(|s| s.write == Some(class))
+            || custom_settings.iter().any(|s| s.write == Some(class))
+    };
     Support {
         operations: PluginPermissions {
             inspect: matches!(
-                external_route(package, inspect_capability),
+                registry::external_route(package, inspect_capability),
                 Ok((TrustPath::DirectHid, _))
             ) && manifest.required_grant(inspect_capability, Operation::Read)
                 == Ok(GrantClass::Inspect),
             settings: ControlPermissions {
-                read: !settings.is_empty(),
-                adjust: settings.iter().any(|s| s.write == Some(GrantClass::Adjust)),
-                onboard: settings
-                    .iter()
-                    .any(|s| s.write == Some(GrantClass::Onboard)),
+                read: !settings.is_empty() || !custom_settings.is_empty(),
+                adjust: supports_write(GrantClass::Adjust),
+                onboard: supports_write(GrantClass::Onboard),
             },
         },
         settings,
+        custom_settings,
     }
 }
 

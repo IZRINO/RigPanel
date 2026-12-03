@@ -2,7 +2,9 @@ use crate::diagnostics::{
     DiagnosticCollector, ExchangeKind, Frame, MatchOutcome, TraceKind, difference,
 };
 use rigpanel_devices::{HidQueryError, HidSession};
-use rigpanel_plugin_api::{CapabilityError, CapabilityId, Setting, Value};
+use rigpanel_plugin_api::{
+    CapabilityError, CapabilityId, Setting, SettingKey, SettingValue, Value,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -98,11 +100,50 @@ pub trait HidTransport {
     #[doc(hidden)]
     fn begin_hid_phase(
         &mut self,
-        capability: CapabilityId,
+        key: &SettingKey,
         _phase: HidPhase,
     ) -> Result<(), CapabilityError> {
-        self.begin_read(capability);
-        Ok(())
+        match key {
+            SettingKey::Standard(capability) => {
+                self.begin_read(*capability);
+                Ok(())
+            }
+            SettingKey::Custom(_) => Err(CapabilityError::PermissionDenied),
+        }
+    }
+
+    #[doc(hidden)]
+    fn check_key_query(&self, key: &SettingKey, request: &[u8]) -> Result<(), CapabilityError> {
+        match key {
+            SettingKey::Standard(capability) => self.check_query(*capability, request),
+            SettingKey::Custom(_) => Err(CapabilityError::PermissionDenied),
+        }
+    }
+
+    #[doc(hidden)]
+    fn check_key_read_value(
+        &self,
+        key: &SettingKey,
+        value: &Value,
+        context: Option<u64>,
+    ) -> Result<(), CapabilityError> {
+        match key {
+            SettingKey::Standard(capability) => self.check_read_value(*capability, value, context),
+            SettingKey::Custom(_) => Err(CapabilityError::PermissionDenied),
+        }
+    }
+
+    #[doc(hidden)]
+    fn check_setting_write(
+        &self,
+        setting: &SettingValue,
+        context: Option<u64>,
+        frames: &[Vec<u8>],
+    ) -> Result<(), CapabilityError> {
+        match setting {
+            SettingValue::Standard(setting) => self.check_write(setting, context, frames),
+            SettingValue::Custom { .. } => Err(CapabilityError::PermissionDenied),
+        }
     }
 
     #[doc(hidden)]
@@ -112,6 +153,11 @@ pub trait HidTransport {
 
     #[doc(hidden)]
     fn halt_hid(&mut self, _error: CapabilityError) {}
+
+    #[doc(hidden)]
+    fn discard_pre_io_rejection(&mut self, _phase: HidPhase, _error: CapabilityError) -> bool {
+        false
+    }
 
     #[doc(hidden)]
     fn hid_failure(&self) -> Option<CapabilityError> {

@@ -1,5 +1,6 @@
 use rigpanel_plugin_api::{
-    BatteryReading, CapabilityError, CapabilityId, DeviceControl, Setting, Value,
+    BatteryReading, CapabilityError, CapabilityId, CustomSettingKey, CustomValue, DeviceControl,
+    Setting, SettingKey, SettingValue, Value,
 };
 use rigpanel_plugin_luau::{
     HidTransport, LuauControl, MockExchange, MockHidTransport, loader::load,
@@ -51,6 +52,239 @@ readback = "exact"
 
 const FIRMWARE: CapabilityId = CapabilityId::DeviceFirmwareVersion;
 const VOLUME: CapabilityId = CapabilityId::AudioDeviceVolume;
+
+const CUSTOM_SWITCH: &str = r#"
+[[settings]]
+id = "crossfeed"
+label = "串音混合"
+group = "监听"
+type = "bool"
+access = "read"
+readback = "exact"
+"#;
+
+fn v3_manifest(declarations: &str) -> String {
+    let header = MANIFEST.split_once("[[capabilities]]").unwrap().0;
+    let header = header.replace(
+        "schema_version = 1",
+        "schema_version = 3\nversion = \"1.2.3\"",
+    );
+    format!("{header}{declarations}\n]]\n")
+}
+
+#[test]
+fn only_v3_read_only_modules_can_omit_encode() {
+    let source = "return { read = function() return false end }";
+    let writable = CUSTOM_SWITCH.replace("access = \"read\"", "access = \"adjust\"");
+    let standard_writable = MANIFEST.split_once("[[capabilities]]").unwrap().1;
+    let standard_writable = standard_writable.strip_suffix("]]\n").unwrap();
+    let legacy_read_only = MANIFEST
+        .split_once("id = \"audio.device.volume\"")
+        .unwrap()
+        .0;
+    let legacy_read_only = legacy_read_only.strip_suffix("[[capabilities]]\n").unwrap();
+    let v2 = legacy_read_only.replace(
+        "schema_version = 1",
+        "schema_version = 2\nversion = \"1.2.3\"",
+    );
+    for (manifest, expected) in [
+        (v3_manifest(CUSTOM_SWITCH), true),
+        (v3_manifest(&writable), false),
+        (
+            v3_manifest(&format!("[[capabilities]]{standard_writable}")),
+            false,
+        ),
+        (format!("{legacy_read_only}]]\n"), false),
+        (format!("{v2}]]\n"), false),
+    ] {
+        let script = Script::full(&format!("{manifest}{source}"));
+        let package = load(&script.0).unwrap();
+        let result = LuauControl::new(
+            &package,
+            MockHidTransport::new([42; 8], vec![]),
+            Instant::now() + Duration::from_secs(2),
+        );
+        if expected {
+            assert!(result.is_ok(), "v3 readonly package requires no encode");
+        } else {
+            assert!(matches!(result, Err(CapabilityError::InvalidDescriptor)));
+        }
+    }
+}
+
+#[test]
+fn direct_custom_read_passes_only_the_local_key_and_checks_its_declared_type() {
+    let key = CustomSettingKey {
+        plugin_id: "rigpanel.test".into(),
+        id: "crossfeed".into(),
+    };
+    let manifest = v3_manifest(CUSTOM_SWITCH);
+    for (expression, expected) in [
+        (
+            "true",
+            Ok(SettingValue::Custom {
+                key: key.clone(),
+                value: CustomValue::Bool(true),
+            }),
+        ),
+        ("1", Err(CapabilityError::InvalidResponse)),
+        ("'true'", Err(CapabilityError::InvalidResponse)),
+    ] {
+        let script = Script::full(&format!(
+            "{manifest}
+                return {{ read = function(hid, key)
+                    assert(key == 'setting.crossfeed')
+                    hid.query(buffer.fromstring(string.char(75)), function(_) return true end)
+                    return {expression}, 7
+                end }}"
+        ));
+        let package = load(&script.0).unwrap();
+        let mut reply = vec![0; 64];
+        reply[0] = 75;
+        let mut adapter = LuauControl::new_direct_simulated(
+            &package,
+            MockHidTransport::new(
+                [42; 8],
+                vec![MockExchange::Query {
+                    request: vec![75],
+                    replies: vec![reply],
+                }],
+            ),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+        let operation_key = SettingKey::Custom(key.clone());
+        assert_eq!(adapter.read_setting(&operation_key), expected);
+        assert_eq!(
+            adapter.setting_context(&operation_key),
+            expected.is_ok().then_some(7)
+        );
+        assert!(adapter.into_transport().into_inner().is_complete());
+    }
+}
+
+#[test]
+fn a_custom_key_cannot_cross_a_package_or_enter_a_verified_transport() {
+    let manifest = v3_manifest(CUSTOM_SWITCH);
+    let script = Script::full(&format!(
+        "{manifest}
+            return {{ read = function(hid)
+                hid.query(buffer.fromstring(string.char(75)), function(_) return true end)
+                return true
+            end }}"
+    ));
+    let package = load(&script.0).unwrap();
+    let key = |plugin_id: &str| {
+        SettingKey::Custom(CustomSettingKey {
+            plugin_id: plugin_id.into(),
+            id: "crossfeed".into(),
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mock = || MockHidTransport::new([42; 8], vec![]);
+    let mut direct = LuauControl::new_direct_simulated(&package, mock(), deadline).unwrap();
+    assert_eq!(
+        direct.read_setting(&key("other.plugin")),
+        Err(CapabilityError::UnsupportedCapability)
+    );
+    assert!(!direct.output_may_have_submitted());
+    assert!(direct.into_transport().into_inner().is_complete());
+
+    let mut verified = LuauControl::new(&package, mock(), deadline).unwrap();
+    assert_eq!(
+        verified.read_setting(&key("rigpanel.test")),
+        Err(CapabilityError::PermissionDenied)
+    );
+    assert!(verified.into_transport().is_complete());
+}
+
+#[test]
+fn direct_custom_write_requires_the_current_snapshot_and_the_stable_choice_id() {
+    let manifest = v3_manifest(
+        r#"
+[[settings]]
+id = "mode"
+label = "模式"
+group = "监听"
+type = "choice"
+values = [{ id = "off", label = "关闭" }, { id = "studio", label = "主控室" }]
+access = "onboard"
+readback = "exact"
+"#,
+    );
+    let script = Script::full(&format!(
+        r"{manifest}
+            local function frame(byte) return buffer.fromstring(string.char(75, byte)) end
+            return {{
+                read = function(hid, key)
+                    assert(key == 'setting.mode')
+                    local reply = hid.query(frame(1), function(_) return true end)
+                    return buffer.readu8(reply, 1) == 0 and 'off' or 'studio', 2
+                end,
+                encode = function(key, value, context)
+                    assert(key == 'setting.mode' and context == 2)
+                    return {{ frame(value == 'off' and 10 or 11) }}
+                end,
+                write = function(hid, key, value, frames)
+                    assert(key == 'setting.mode' and value == 'studio')
+                    hid.send(frames[1])
+                end,
+            }}"
+    ));
+    let package = load(&script.0).unwrap();
+    let query = |code| {
+        let mut reply = vec![0; 64];
+        reply[..2].copy_from_slice(&[75, code]);
+        MockExchange::Query {
+            request: vec![75, 1],
+            replies: vec![reply],
+        }
+    };
+    let mut adapter = LuauControl::new_direct_simulated(
+        &package,
+        MockHidTransport::new(
+            [42; 8],
+            vec![
+                query(0),
+                MockExchange::Send {
+                    request: vec![75, 11],
+                },
+                query(1),
+            ],
+        ),
+        Instant::now() + Duration::from_secs(2),
+    )
+    .unwrap();
+    let key = CustomSettingKey {
+        plugin_id: "rigpanel.test".into(),
+        id: "mode".into(),
+    };
+    let setting = |id: &str| SettingValue::Custom {
+        key: key.clone(),
+        value: CustomValue::Choice(id.into()),
+    };
+    let mode = SettingKey::Custom(key.clone());
+    let before = adapter.read_setting(&mode).unwrap();
+    let desired = setting("studio");
+    assert_eq!(before, setting("off"));
+    assert_eq!(
+        adapter.check_setting_encoding(&setting("主控室")),
+        Err(CapabilityError::ConstraintViolation)
+    );
+    assert_eq!(
+        adapter.prepare_direct_setting_write(&desired, &desired),
+        Err(CapabilityError::UnsafeWrite)
+    );
+    assert!(!adapter.setting_may_have_submitted());
+    adapter
+        .prepare_direct_setting_write(&before, &desired)
+        .unwrap();
+    adapter
+        .write_setting_with_preflight(&desired, &|| Ok(()))
+        .unwrap();
+    assert_eq!(adapter.read_setting_after_write(&mode), Ok(desired));
+    assert!(adapter.into_transport().into_inner().is_complete());
+}
 
 #[test]
 fn battery_manifest_and_mock_readback_require_both_typed_fields() {

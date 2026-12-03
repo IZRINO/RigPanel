@@ -1,9 +1,11 @@
 //! Canonical contract for device plugins and their statically read manifests.
 
+mod custom;
 mod manifest;
 mod observation;
 mod schema;
 mod settings;
+pub use custom::*;
 pub use manifest::*;
 pub use observation::*;
 pub use rigpanel_devices::UsbId;
@@ -11,7 +13,7 @@ pub use schema::*;
 use serde::{Deserialize, Serialize};
 pub use settings::*;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum CapabilityId {
     #[serde(rename = "audio.endpoint_inventory")]
     AudioEndpointInventory,

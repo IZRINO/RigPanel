@@ -76,6 +76,10 @@ pub(super) fn external_route(
     policy_match(package).route(id)
 }
 
+pub(super) fn custom_route_available(package: &Package) -> bool {
+    !matches!(policy_match(package), PolicyMatch::Ambiguous)
+}
+
 #[derive(Default)]
 pub(super) struct Registry {
     packages: Vec<Package>,

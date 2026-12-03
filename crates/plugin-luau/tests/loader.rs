@@ -1,6 +1,6 @@
 use rigpanel_plugin_api::{
-    CanonicalPatch, CapabilityError, CapabilityId, EqBand, EqCurve, GrantClass, Operation, Setting,
-    Value,
+    CanonicalPatch, CapabilityError, CapabilityId, CustomSettingKey, CustomValue, EqBand, EqCurve,
+    GrantClass, Operation, Setting, Unit, Value, ValueSpecView,
 };
 use rigpanel_plugin_luau::loader::{
     ImageFormat, LoadError, MAX_PACKAGE_BYTES, Package, PackageFormat, ResourceError, parse, scan,
@@ -76,6 +76,52 @@ type = "peq"
 access = "onboard"
 readback = "exact"
 "#;
+
+const CUSTOM_SWITCH: &str = r#"
+[[settings]]
+id = "crossfeed-enabled"
+label = "串音混合"
+group = "监听"
+type = "bool"
+access = "read"
+readback = "exact"
+"#;
+
+const CUSTOM_LEVEL: &str = r#"
+[[settings]]
+id = "level_2"
+label = "精确强度"
+group = "增强"
+type = "integer"
+min = -5
+max = 6
+step = 3
+access = "adjust"
+readback = "exact"
+"#;
+
+const CUSTOM_MODE: &str = r#"
+[[settings]]
+id = "mode"
+label = "模式"
+group = "监听"
+type = "choice"
+values = [{ id = "off", label = "关闭" }, { id = "studio", label = "主控室" }]
+access = "onboard"
+readback = "exact"
+"#;
+
+fn custom_manifest(include_standard: bool) -> String {
+    let manifest = if include_standard {
+        MANIFEST
+    } else {
+        MANIFEST.split_once("[[capabilities]]").unwrap().0
+    };
+    manifest.replace(
+        "schema_version = 1",
+        "schema_version = 3\nversion = \"1.2.3\"",
+    )
+}
 
 fn single_file(manifest: &str, source: &str) -> String {
     format!("--[[rigpanel\n{manifest}\n]]\n{source}")
@@ -793,6 +839,286 @@ fn legacy_v1_single_file_and_zip_keep_the_exact_package_fingerprint() {
         assert_eq!(package.content_sha256(), expected);
         assert!(package.device_image().is_none());
         assert!(package.eq_presets().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn legacy_v2_single_file_and_zip_keep_the_exact_package_fingerprint() {
+    let manifest = MANIFEST.replace(
+        "schema_version = 1",
+        "schema_version = 2\nversion = \"1.2.3\"",
+    );
+    let single = single_file(&manifest, "return {}");
+    // Fixed ZIP32 bytes with a declared PNG. Expected digests were calculated
+    // independently from the pre-v3 framing.
+    let archive = from_hex(
+        &include_str!("fixtures/legacy-v2.rgp.hex")
+            .split_whitespace()
+            .collect::<String>(),
+    );
+    for (format, bytes, expected) in [
+        (
+            PackageFormat::SingleFile,
+            single.as_bytes(),
+            "39a1e63ecec37e90409b4bcbce0b67047317606d6c441f8edf87df9aa90e2777",
+        ),
+        (
+            PackageFormat::Zip,
+            archive.as_slice(),
+            "38a9548822556f68e26dcf3e21cb74041d854b432da84da1bebc1cb91dd7de53",
+        ),
+    ] {
+        let package = parse(format, bytes).unwrap();
+        assert_eq!(package.manifest().schema_version, 2);
+        assert_eq!(package.manifest().version.as_deref(), Some("1.2.3"));
+        assert_eq!(package.content_sha256(), expected);
+        assert_eq!(
+            package.device_image().is_some(),
+            format == PackageFormat::Zip
+        );
+    }
+}
+
+#[test]
+fn v3_loads_custom_only_and_mixed_packages_in_both_formats() {
+    for include_standard in [false, true] {
+        let manifest = format!("{}{CUSTOM_SWITCH}", custom_manifest(include_standard));
+        let source = "return { read = function() return false end }";
+        let single = single_file(&manifest, source);
+        let archive = zip_package(
+            &[
+                ("manifest.toml", manifest.as_bytes()),
+                ("plugin.luau", source.as_bytes()),
+            ],
+            "",
+        );
+        for (format, bytes) in [
+            (PackageFormat::SingleFile, single.as_bytes()),
+            (PackageFormat::Zip, archive.as_slice()),
+        ] {
+            let package = parse(format, bytes).unwrap();
+            assert_eq!(package.manifest().schema_version, 3);
+            assert_eq!(
+                package.manifest().capabilities.len(),
+                usize::from(include_standard)
+            );
+            let settings = &package.manifest().settings;
+            assert_eq!(settings.len(), 1);
+            assert_eq!(settings[0].id, "crossfeed-enabled");
+        }
+    }
+
+    let v2 = MANIFEST.replace(
+        "schema_version = 1",
+        "schema_version = 2\nversion = \"1.2.3\"",
+    );
+    for manifest in [
+        custom_manifest(false),
+        format!("{MANIFEST}{CUSTOM_SWITCH}"),
+        format!("{v2}{CUSTOM_SWITCH}"),
+        MANIFEST.replace("[match]", "settings = []\n\n[match]"),
+        v2.replace("[match]", "settings = []\n\n[match]"),
+    ] {
+        assert_eq!(
+            parse(
+                PackageFormat::SingleFile,
+                single_file(&manifest, "return {}").as_bytes()
+            )
+            .unwrap_err(),
+            LoadError::InvalidManifest
+        );
+    }
+}
+
+#[test]
+fn v3_custom_values_keep_declaration_order_labels_and_exact_value_domains() {
+    let manifest = format!(
+        "{}{CUSTOM_SWITCH}{CUSTOM_LEVEL}{CUSTOM_MODE}",
+        custom_manifest(false),
+    );
+    let package = parse(
+        PackageFormat::SingleFile,
+        single_file(&manifest, "return {}").as_bytes(),
+    )
+    .unwrap();
+    let manifest = package.manifest();
+    let settings = manifest.settings.as_slice();
+    assert_eq!(
+        settings
+            .iter()
+            .map(|setting| setting.group.as_str())
+            .collect::<Vec<_>>(),
+        ["监听", "增强", "监听"]
+    );
+    assert_eq!(settings[0].label, "串音混合");
+    assert_eq!(settings[0].write_grant(), None);
+    assert_eq!(
+        settings[0].validate_value(&CustomValue::Bool(false)),
+        Ok(())
+    );
+    assert_eq!(
+        settings[0].validate_value(&CustomValue::Integer(0)),
+        Err(CapabilityError::ConstraintViolation)
+    );
+    assert_eq!(settings[1].write_grant(), Some(GrantClass::Adjust));
+    assert!(matches!(
+        settings[1].value_spec(),
+        ValueSpecView::Integer {
+            unit: Unit::Count,
+            min: -5,
+            max: 6,
+            step: 3
+        }
+    ));
+    for value in [-5, -2, 1, 4] {
+        assert_eq!(
+            settings[1].validate_value(&CustomValue::Integer(value)),
+            Ok(())
+        );
+    }
+    for value in [-6, 0, 6, 7] {
+        assert_eq!(
+            settings[1].validate_value(&CustomValue::Integer(value)),
+            Err(CapabilityError::ConstraintViolation)
+        );
+    }
+    assert_eq!(settings[2].write_grant(), Some(GrantClass::Onboard));
+    assert_eq!(settings[2].options()[1].id, "studio");
+    assert_eq!(settings[2].options()[1].label, "主控室");
+    assert_eq!(
+        settings[2].validate_value(&CustomValue::Choice("studio".into())),
+        Ok(())
+    );
+    assert_eq!(
+        settings[2].validate_value(&CustomValue::Choice("主控室".into())),
+        Err(CapabilityError::ConstraintViolation)
+    );
+    let key = |plugin_id: &str| CustomSettingKey {
+        plugin_id: plugin_id.into(),
+        id: "mode".into(),
+    };
+    assert_eq!(
+        manifest.custom_setting(&key("test.dac")).unwrap().label,
+        "模式"
+    );
+    assert!(matches!(
+        manifest.custom_setting(&key("other.dac")),
+        Err(CapabilityError::UnsupportedCapability)
+    ));
+}
+
+#[test]
+fn v3_custom_manifest_rejects_ambiguous_or_invalid_descriptors() {
+    let header = custom_manifest(false);
+    for invalid in [
+        format!("{CUSTOM_SWITCH}{CUSTOM_SWITCH}"),
+        CUSTOM_SWITCH.replace("\"crossfeed-enabled\"", "\"9invalid\""),
+        CUSTOM_SWITCH.replace("\"crossfeed-enabled\"", "\"Upper\""),
+        CUSTOM_SWITCH.replace("\"crossfeed-enabled\"", "\"two.ids\""),
+        CUSTOM_SWITCH.replace("\"crossfeed-enabled\"", "\"耳机\""),
+        CUSTOM_SWITCH.replace(
+            "\"crossfeed-enabled\"",
+            "\"a12345678901234567890123456789012\"",
+        ),
+        CUSTOM_SWITCH.replace("label = \"串音混合\"\n", ""),
+        CUSTOM_SWITCH.replace("label = \"串音混合\"", "label = \"\""),
+        CUSTOM_SWITCH.replace("label = \"串音混合\"", "label = \"no\\nsecond line\""),
+        CUSTOM_SWITCH.replace("label = \"串音混合\"", "label = \"\\u200FRTL mark\""),
+        CUSTOM_SWITCH.replace("label = \"串音混合\"", "label = \"embed\\u202Eright\""),
+        CUSTOM_SWITCH.replace("label = \"串音混合\"", "label = \"isolate\\u2069end\""),
+        CUSTOM_SWITCH.replace("group = \"监听\"", "group = \" pad\""),
+        CUSTOM_SWITCH.replace(
+            "group = \"监听\"",
+            &format!("group = \"{}\"", "听".repeat(43)),
+        ),
+        CUSTOM_SWITCH.replace("type = \"bool\"", "type = \"bool\"\nmin = 0"),
+        CUSTOM_SWITCH.replace("type = \"bool\"", "type = \"bool\"\nvalues = []"),
+        CUSTOM_SWITCH.replace("type = \"bool\"", "type = \"firmware_version\""),
+        CUSTOM_SWITCH.replace("access = \"read\"", "access = [\"read\"]"),
+        CUSTOM_SWITCH.replace("readback = \"exact\"", "readback = \"unavailable\""),
+        CUSTOM_SWITCH.replace("group = \"监听\"", "group = \"监听\"\nunknown = true"),
+        CUSTOM_LEVEL.replace("min = -5", "min = 7"),
+        CUSTOM_LEVEL.replace("max = 6", "max = 2147483648"),
+        CUSTOM_LEVEL.replace("step = 3", "step = 0"),
+        CUSTOM_LEVEL.replace("step = 3", "step = -1"),
+        CUSTOM_LEVEL.replace("step = 3", "step = 3.1"),
+        CUSTOM_LEVEL.replace("step = 3\n", ""),
+        CUSTOM_LEVEL.replace(
+            "type = \"integer\"",
+            "type = \"integer\"\nunit = \"half_decibel\"",
+        ),
+        CUSTOM_MODE.replace("id = \"studio\"", "id = \"off\""),
+        CUSTOM_MODE.replace("id = \"studio\"", "id = \"Studio\""),
+        CUSTOM_MODE.replace("label = \"主控室\"", "label = \"Trailing \""),
+        CUSTOM_MODE.replace("label = \"主控室\"", "label = \"控制室\", extra = true"),
+        CUSTOM_MODE.replace(
+            "[{ id = \"off\", label = \"关闭\" }, { id = \"studio\", label = \"主控室\" }]",
+            "[]",
+        ),
+    ] {
+        let bytes = single_file(&format!("{header}{invalid}"), "return {}");
+        assert_eq!(
+            parse(PackageFormat::SingleFile, bytes.as_bytes()).unwrap_err(),
+            LoadError::InvalidManifest,
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn v3_custom_counts_and_resource_limits_are_enforced() {
+    let header = custom_manifest(false);
+    let settings = |count, groups| -> String {
+        (0..count)
+            .map(|n| {
+                CUSTOM_SWITCH
+                    .replace("crossfeed-enabled", &format!("setting-{n}"))
+                    .replace("监听", &format!("Group {}", n % groups))
+            })
+            .collect()
+    };
+    for (declarations, allowed) in [
+        (settings(8, 4), true),
+        (settings(9, 4), false),
+        (settings(8, 5), false),
+    ] {
+        let source = single_file(&format!("{header}{declarations}"), "return {}");
+        assert_eq!(
+            parse(PackageFormat::SingleFile, source.as_bytes()).is_ok(),
+            allowed
+        );
+    }
+    for count in [8, 9] {
+        let options: Vec<_> = (0..count)
+            .map(|n| format!("{{ id = \"mode{n}\", label = \"Mode {n}\" }}"))
+            .collect();
+        let declaration = CUSTOM_MODE.replace(
+            "values = [{ id = \"off\", label = \"关闭\" }, { id = \"studio\", label = \"主控室\" }]",
+            &format!("values = [{}]", options.join(", ")),
+        );
+        let source = single_file(&format!("{header}{declaration}"), "return {}");
+        assert_eq!(
+            parse(PackageFormat::SingleFile, source.as_bytes()).is_ok(),
+            count == 8
+        );
+    }
+    let large = format!("{header}{CUSTOM_SWITCH}\n#{}", "x".repeat(64 * 1024));
+    let bytes = single_file(&large, "return {}");
+    let archive = zip_package(
+        &[
+            ("manifest.toml", large.as_bytes()),
+            ("plugin.luau", b"return {}"),
+        ],
+        "",
+    );
+    for (format, bytes) in [
+        (PackageFormat::SingleFile, bytes.as_bytes()),
+        (PackageFormat::Zip, archive.as_slice()),
+    ] {
+        assert_eq!(
+            parse(format, bytes).unwrap_err(),
+            LoadError::PackageTooLarge
+        );
     }
 }
 

@@ -39,7 +39,7 @@ stdout 专用于协议。宿主核对版本、操作、槽号、状态、长度�
 
 操作 `6` 的长度覆盖外部路由字段和控制正文。控制正文使用紧凑 JSON，携带绑定、批量读取请求或单项设置。设备路由只传插件 ID 和指纹，worker 以固定插件目录为查找范围。平台在派发前验证当前包和操作授权，worker 静态重读并比对 `expected_sha256`，随后核验同一版本及指纹的授权。提交前再检查包和授权。包或授权缺失及版本或指纹不符均返回 `PermissionDenied`。授权范围与设备策略见[写操作生命周期](../../docs/architecture.md#写操作生命周期)。
 
-旧外部控制正文使用 `Verified`。`scoped` v1 正文使用信任路径、按清单顺序排列的类型化标准能力键、授权代次和命令。命令可携带连接代次、原目标、单项设置的预期值和目标值，以及比较标记。回复回显版本、路径、键和授权代次。绑定与比较标记限于本地 IPC，实机状态和诊断只显示宿主生成的白名单字段。[3A 契约](../../docs/milestone3-direct-hid-and-custom-settings.md#3a-社区直通)
+旧外部控制正文使用 `Verified`。`scoped` v1 正文使用信任路径、按清单顺序排列的类型化设置键、授权代次和命令。键对应标准能力或本包的专属设置，worker 从核对后的包取得插件 ID。命令可携带连接代次、原目标、单项设置的预期值和目标值，以及比较标记。回复回显版本、路径、键和授权代次。绑定与比较标记限于本地 IPC，实机状态和诊断只显示宿主生成的白名单字段。[3A 契约](../../docs/milestone3-direct-hid-and-custom-settings.md#3a-社区直通) · [3B 契约](../../docs/milestone3-direct-hid-and-custom-settings.md#3b-插件专属设置)
 
 授权文件位于当前用户的 `%LOCALAPPDATA%\RigPanel\grants`。历史检查和单项设置的文本记录为 `<id>.external.<scope>.grant`，由 `Verified` 路径解释。直通使用独立的 `<id>.external.direct-hid.json` 版本化记录，原子保存所选权限和代次。
 

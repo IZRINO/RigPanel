@@ -2,8 +2,8 @@
 
 use super::{ManagementError, is_bundled_plugin, read_authoring_package};
 use rigpanel_plugin_api::{
-    CapabilityError, CapabilityId, DeviceControl, Observation, ObservedState, Operation, Setting,
-    Value,
+    CapabilityError, CapabilityId, CustomSettingKey, CustomValue, DeviceControl, ExternalManifest,
+    Observation, ObservedState, Operation, Setting, SettingKey, SettingValue, Value, ValueSpecView,
 };
 pub use rigpanel_plugin_host::OfflineCancellation;
 use rigpanel_plugin_host::{self as host, HostError};
@@ -305,7 +305,7 @@ fn evaluate(
         return Err(OfflineFailure::Package(LoadError::ReservedPluginId));
     }
     if let Some(fixture) = fixture {
-        let (version, cases) = parse_fixture(fixture)?;
+        let (version, cases) = parse_fixture(fixture, plugin_id)?;
         let cases = run_fixture(&package, version, cases, deadline, diagnostics)?;
         return Ok(OfflineResult::Tested(OfflineTest {
             plugin_id: plugin_id.clone(),
@@ -330,6 +330,7 @@ fn evaluate(
             .descriptors()
             .map(|descriptor| descriptor.id)
             .collect(),
+        settings: custom_keys(package.manifest()).collect(),
     }))
 }
 
@@ -403,6 +404,8 @@ pub struct OfflineCheck {
     pub plugin_id: String,
     pub content_sha256: String,
     pub capabilities: Vec<CapabilityId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settings: Vec<CustomSettingKey>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -473,10 +476,11 @@ struct DirectCase {
 #[serde(rename_all = "snake_case")]
 enum FixtureTarget {
     Standard(CapabilityId),
+    Custom(String),
 }
 
 struct Case {
-    capability: CapabilityId,
+    key: SettingKey,
     before: Value,
     write: Option<Value>,
     reject: Vec<Value>,
@@ -484,7 +488,7 @@ struct Case {
     inspect_exchanges: Option<Vec<MockExchange>>,
 }
 
-fn parse_fixture(bytes: &[u8]) -> Result<(u8, Vec<Case>), OfflineFailure> {
+fn parse_fixture(bytes: &[u8], plugin_id: &str) -> Result<(u8, Vec<Case>), OfflineFailure> {
     #[derive(Deserialize)]
     struct Version {
         version: u8,
@@ -495,7 +499,7 @@ fn parse_fixture(bytes: &[u8]) -> Result<(u8, Vec<Case>), OfflineFailure> {
             let fixture = serde_json::from_slice::<Fixture<LegacyCase>>(bytes)
                 .map_err(|_| OfflineFailure::Fixture)?;
             let cases = fixture.cases.into_iter().map(|case| Case {
-                capability: case.capability,
+                key: SettingKey::Standard(case.capability),
                 before: case.before,
                 write: case.write,
                 reject: case.reject,
@@ -507,16 +511,19 @@ fn parse_fixture(bytes: &[u8]) -> Result<(u8, Vec<Case>), OfflineFailure> {
         2 => {
             let fixture = serde_json::from_slice::<Fixture<DirectCase>>(bytes)
                 .map_err(|_| OfflineFailure::Fixture)?;
-            let cases = fixture.cases.into_iter().map(|case| {
-                let FixtureTarget::Standard(capability) = case.target;
-                Case {
-                    capability,
-                    before: case.before,
-                    write: case.write,
-                    reject: case.reject,
-                    exchanges: mock_exchanges(case.exchanges),
-                    inspect_exchanges: case.inspect_exchanges.map(mock_exchanges),
-                }
+            let cases = fixture.cases.into_iter().map(|case| Case {
+                key: match case.target {
+                    FixtureTarget::Standard(capability) => SettingKey::Standard(capability),
+                    FixtureTarget::Custom(id) => SettingKey::Custom(CustomSettingKey {
+                        plugin_id: plugin_id.into(),
+                        id,
+                    }),
+                },
+                before: case.before,
+                write: case.write,
+                reject: case.reject,
+                exchanges: mock_exchanges(case.exchanges),
+                inspect_exchanges: case.inspect_exchanges.map(mock_exchanges),
             });
             Ok((fixture.version, cases.collect()))
         }
@@ -609,13 +616,34 @@ impl From<DirectExchange> for MockExchange {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct OfflineCaseResult {
-    pub capability: CapabilityId,
-    pub outcome: Result<(), OfflineCaseFailure>,
+#[serde(untagged, deny_unknown_fields)]
+pub enum OfflineCaseResult {
+    Standard {
+        capability: CapabilityId,
+        outcome: Result<(), OfflineCaseFailure>,
+    },
+    Custom {
+        custom_setting: CustomSettingKey,
+        outcome: Result<(), OfflineCaseFailure>,
+    },
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+impl OfflineCaseResult {
+    pub fn key(&self) -> SettingKey {
+        match self {
+            Self::Standard { capability, .. } => SettingKey::Standard(*capability),
+            Self::Custom { custom_setting, .. } => SettingKey::Custom(custom_setting.clone()),
+        }
+    }
+
+    pub fn outcome(&self) -> Result<(), OfflineCaseFailure> {
+        match self {
+            Self::Standard { outcome, .. } | Self::Custom { outcome, .. } => *outcome,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub struct OfflineCaseFailure {
     pub phase: OfflinePhase,
     pub error: CapabilityError,
@@ -669,6 +697,42 @@ impl OfflinePhase {
     }
 }
 
+fn custom_keys(manifest: &ExternalManifest) -> impl Iterator<Item = CustomSettingKey> + '_ {
+    manifest.settings.iter().map(|setting| CustomSettingKey {
+        plugin_id: manifest.plugin_id.clone(),
+        id: setting.id.clone(),
+    })
+}
+
+fn case_descriptor<'a>(
+    manifest: &'a ExternalManifest,
+    key: &SettingKey,
+) -> Result<(ValueSpecView<'a>, bool), CapabilityError> {
+    match key {
+        SettingKey::Standard(id) => {
+            let view = manifest.view();
+            Ok((
+                view.descriptor(*id)?.value,
+                view.required_grant(*id, Operation::Write).is_ok(),
+            ))
+        }
+        SettingKey::Custom(key) => {
+            let setting = manifest.custom_setting(key)?;
+            Ok((setting.value_spec(), setting.write_grant().is_some()))
+        }
+    }
+}
+
+fn case_value(key: &SettingKey, value: &Value) -> Result<SettingValue, CapabilityError> {
+    match key {
+        SettingKey::Standard(id) => Ok(SettingValue::Standard(Setting::from_value(*id, value)?)),
+        SettingKey::Custom(key) => Ok(SettingValue::Custom {
+            key: key.clone(),
+            value: CustomValue::try_from(value)?,
+        }),
+    }
+}
+
 fn run_fixture(
     package: &Package,
     version: u8,
@@ -676,23 +740,24 @@ fn run_fixture(
     deadline: Instant,
     diagnostics: &DiagnosticCollector,
 ) -> Result<Vec<OfflineCaseResult>, OfflineFailure> {
-    let view = package.manifest().view();
+    let manifest = package.manifest();
+    let keys = manifest
+        .view()
+        .descriptors()
+        .map(|descriptor| SettingKey::Standard(descriptor.id))
+        .chain(custom_keys(manifest).map(SettingKey::Custom));
     if cases.iter().enumerate().any(|(i, case)| {
-        view.descriptor(case.capability).is_err()
-            || cases[..i]
-                .iter()
-                .any(|other| other.capability == case.capability)
+        case_descriptor(manifest, &case.key).is_err()
+            || cases[..i].iter().any(|other| other.key == case.key)
     }) {
         return Err(OfflineFailure::Fixture);
     }
 
-    Ok(view
-        .descriptors()
-        .map(|descriptor| {
-            let capability = descriptor.id;
+    Ok(keys
+        .map(|key| {
             let outcome = cases
                 .iter()
-                .position(|case| case.capability == capability)
+                .position(|case| case.key == key)
                 .ok_or_else(|| OfflinePhase::Fixture.failure(CapabilityError::InvalidDescriptor))
                 .and_then(|i| {
                     let case = cases.swap_remove(i);
@@ -730,9 +795,15 @@ fn run_fixture(
                         )
                     }
                 });
-            OfflineCaseResult {
-                capability,
-                outcome,
+            match key {
+                SettingKey::Standard(capability) => OfflineCaseResult::Standard {
+                    capability,
+                    outcome,
+                },
+                SettingKey::Custom(custom_setting) => OfflineCaseResult::Custom {
+                    custom_setting,
+                    outcome,
+                },
             }
         })
         .collect())
@@ -752,19 +823,18 @@ fn run_case<T: HidTransport>(
 ) -> Result<(), OfflineCaseFailure> {
     use CapabilityError::{ConstraintViolation, InvalidResponse, ReadbackMismatch, UnsafeWrite};
     use OfflinePhase as Phase;
-    let capability = case.capability;
-    let phase = |phase: Phase| diagnostics.set_context(Some(capability), phase.tag());
-    let firmware = capability == CapabilityId::DeviceFirmwareVersion;
-    let view = package.manifest().view();
-    let spec = view
-        .descriptor(capability)
-        .map_err(|error| Phase::Fixture.failure(error))?
-        .value;
-    let writable = view.required_grant(capability, Operation::Write).is_ok();
+    let key = &case.key;
+    let phase = |phase: Phase| diagnostics.set_setting_context(key, phase.tag());
+    let firmware = *key == SettingKey::Standard(CapabilityId::DeviceFirmwareVersion);
+    let (spec, writable) =
+        case_descriptor(package.manifest(), key).map_err(|error| Phase::Fixture.failure(error))?;
     if writable != case.write.is_some()
         || case.write.as_ref() == Some(&case.before)
         || (!firmware && case.inspect_exchanges.is_some())
         || (direct && writable && case.reject.is_empty())
+        || (matches!(key, SettingKey::Custom(_))
+            && writable
+            && case.reject.iter().all(|value| spec.validate(value).is_ok()))
     {
         return Err(Phase::Fixture.failure(ConstraintViolation));
     }
@@ -782,18 +852,18 @@ fn run_case<T: HidTransport>(
         let mut control = start(steps)?;
         phase(Phase::Read);
         let before = control
-            .read_value(capability)
+            .read_key_value(key)
             .map_err(|error| Phase::Read.failure(error))?;
         if before != case.before {
             return Err(Phase::Read.failure(ReadbackMismatch));
         }
-        let context = control.read_context(capability);
+        let context = control.setting_context(key);
 
         phase(Phase::Boundary);
         for invalid in &case.reject {
             let result = spec.validate(invalid).and_then(|()| {
                 if writable {
-                    control.check_write_encoding(&Setting::from_value(capability, invalid)?)
+                    control.check_setting_encoding(&case_value(key, invalid)?)
                 } else {
                     Ok(())
                 }
@@ -808,34 +878,38 @@ fn run_case<T: HidTransport>(
         if let Some(desired) = &case.write {
             let setting = |value| {
                 spec.validate(value)?;
-                Setting::from_value(capability, value)
+                case_value(key, value)
             };
             let before = setting(&before).map_err(|error| Phase::Fixture.failure(error))?;
             let desired = setting(desired).map_err(|error| Phase::Fixture.failure(error))?;
             phase(Phase::Encode);
             if direct {
                 control
-                    .prepare_direct_write(&before, &desired)
+                    .prepare_direct_setting_write(&before, &desired)
+                    .map_err(|error| Phase::Encode.failure(error))?;
+            } else if let (SettingValue::Standard(before), SettingValue::Standard(desired)) =
+                (&before, &desired)
+            {
+                control
+                    .check_write_encoding(before)
+                    .and_then(|()| control.check_write_encoding(desired))
+                    .map_err(|error| Phase::Encode.failure(error))?;
+                control
+                    .prepare_write(before)
+                    .and_then(|()| control.prepare_write(desired))
                     .map_err(|error| Phase::Encode.failure(error))?;
             } else {
-                control
-                    .check_write_encoding(&before)
-                    .and_then(|()| control.check_write_encoding(&desired))
-                    .map_err(|error| Phase::Encode.failure(error))?;
-                control
-                    .prepare_write(&before)
-                    .and_then(|()| control.prepare_write(&desired))
-                    .map_err(|error| Phase::Encode.failure(error))?;
+                return Err(Phase::Fixture.failure(ConstraintViolation));
             }
             phase(Phase::Write);
             control
-                .write(&desired)
+                .write_setting_with_preflight(&desired, &|| Ok(()))
                 .map_err(|error| Phase::Write.failure(error))?;
             phase(Phase::Readback);
             let observed = control
-                .read_after_write(capability)
+                .read_setting_after_write(key)
                 .map_err(|error| Phase::Readback.failure(error))?;
-            if observed != desired || control.read_context(capability) != context {
+            if observed != desired || control.setting_context(key) != context {
                 return Err(Phase::Readback.failure(ReadbackMismatch));
             }
         }

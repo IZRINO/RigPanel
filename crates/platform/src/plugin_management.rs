@@ -233,6 +233,7 @@ pub struct ManagedPlugin {
     pub direct_permissions: PluginPermissions,
     pub direct_available: PluginPermissions,
     pub direct_settings: Vec<super::DirectSetting>,
+    pub direct_custom_settings: Vec<super::DirectCustomSetting>,
     pub authorization_error: Option<CapabilityError>,
 }
 
@@ -240,6 +241,7 @@ pub struct ManagedPlugin {
 pub struct DirectGrantPreview {
     pub plugin: PluginInfo,
     pub settings: Vec<super::DirectSetting>,
+    pub custom_settings: Vec<super::DirectCustomSetting>,
     pub available: PluginPermissions,
     pub selected: PluginPermissions,
     // Keep the consent's identity independent of display fields and do not
@@ -536,6 +538,7 @@ impl Manager {
                 direct_permissions,
                 direct_available: support.operations,
                 direct_settings: support.settings,
+                direct_custom_settings: support.custom_settings,
                 authorization_error: permissions
                     .err()
                     .or_else(|| direct.err().map(|_| CapabilityError::GrantUnavailable)),
@@ -760,6 +763,7 @@ impl Manager {
         Ok(DirectGrantPreview {
             plugin: PluginInfo::from_package(package),
             settings: support.settings,
+            custom_settings: support.custom_settings,
             available: support.operations,
             selected,
             target: (id.into(), sha256.into(), path.into()),

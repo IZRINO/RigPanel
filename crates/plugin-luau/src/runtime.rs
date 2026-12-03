@@ -8,9 +8,7 @@ use mlua::{
     Buffer, ChunkMode, Error, Function, IntoLuaMulti, Lua, LuaOptions, StdLib, Table,
     Value as LuaValue, VmState,
 };
-use rigpanel_plugin_api::{
-    CapabilityError, CapabilityId, EqBand, EqCurve, HidCollectionSpec, Value,
-};
+use rigpanel_plugin_api::{CapabilityError, EqBand, EqCurve, HidCollectionSpec, SettingKey, Value};
 use std::cell::{Cell, RefCell};
 use std::io::Read as _;
 use std::time::Instant;
@@ -25,7 +23,7 @@ pub(crate) struct Runtime {
     pub(crate) inspect: Option<Function>,
     pub(crate) write_support: Option<Function>,
     pub(crate) read: Function,
-    pub(crate) encode: Function,
+    pub(crate) encode: Option<Function>,
     pub(crate) write: Option<Function>,
     pub(crate) lua: Lua,
     pub(crate) deadline: Instant,
@@ -40,10 +38,18 @@ impl Runtime {
         deadline: Instant,
         diagnostics: Option<DiagnosticCollector>,
         direct: bool,
+        requires_encode: bool,
     ) -> Result<Self, CapabilityError> {
         let deadline = deadline.min(Instant::now() + DEVICE_BUDGET);
         within_budget(deadline)?;
-        let result = Self::initialize(source, layout, deadline, diagnostics, direct);
+        let result = Self::initialize(
+            source,
+            layout,
+            deadline,
+            diagnostics,
+            direct,
+            requires_encode,
+        );
         within_budget(deadline)?;
         result.map_err(|error| map_error(&error, CapabilityError::InvalidDescriptor))
     }
@@ -54,6 +60,7 @@ impl Runtime {
         deadline: Instant,
         diagnostics: Option<DiagnosticCollector>,
         direct: bool,
+        requires_encode: bool,
     ) -> mlua::Result<Self> {
         let lua = Lua::new_with(
             StdLib::BIT
@@ -103,7 +110,7 @@ impl Runtime {
         let inspect = export(&module, "inspect", false)?;
         let write_support = export(&module, "check_write_support", false)?;
         let read = export(&module, "read", true)?.expect("required export");
-        let encode = export(&module, "encode", true)?.expect("required export");
+        let encode = export(&module, "encode", requires_encode)?;
         let write = export(&module, "write", false)?;
         Ok(Self {
             inspect,
@@ -155,7 +162,7 @@ impl Runtime {
         R: VmReturn,
     {
         self.check_deadline()?;
-        transport.begin_hid_phase(policy.capability, policy.phase)?;
+        transport.begin_hid_phase(policy.key, policy.phase)?;
         let direct = transport.is_direct();
         let access = HidAccess {
             transport: RefCell::new(transport),
@@ -392,7 +399,7 @@ fn active_hid(lua: &Lua, method: &str) -> mlua::Result<Function> {
 
 #[derive(Clone, Copy)]
 pub(crate) struct HidCall<'a> {
-    pub(crate) capability: CapabilityId,
+    pub(crate) key: &'a SettingKey,
     pub(crate) phase: HidPhase,
     pub(crate) report: HidCollectionSpec,
     pub(crate) binding: [u64; 8],
@@ -450,7 +457,7 @@ impl<T: HidTransport> HidAccess<'_, T> {
             .map_err(|_| Error::external(CapabilityError::PermissionDenied))?;
         self.check_active(&**transport)?;
         transport
-            .check_query(self.policy.capability, &request)
+            .check_key_query(self.policy.key, &request)
             .map_err(Error::external)?;
         self.check_active(&**transport)?;
 

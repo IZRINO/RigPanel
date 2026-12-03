@@ -226,6 +226,42 @@ fn watch_with_a_fixture_checks_then_tests_changes_in_either_parent() {
 }
 
 #[test]
+fn watch_checks_and_retests_the_v3_preset_index() {
+    let data = tempfile::tempdir().unwrap();
+    let package = data.path().join("device.rgp");
+    let fixture = data.path().join("direct.fixture.json");
+    fs::write(
+        &package,
+        include_bytes!("../../../plugins/examples/pureaural-peq-direct.rgp"),
+    )
+    .unwrap();
+    let original = include_str!("../../../plugins/examples/pureaural-peq-direct.fixture.json");
+    fs::write(&fixture, original).unwrap();
+    let mut watch = Watch::start(
+        data.path(),
+        &package,
+        &["--fixture", fixture.to_str().unwrap(), "--no-trace"],
+    );
+    watch.wait_for(|stdout, _| {
+        stdout.contains("  setting.peq_preset_index\n")
+            && stdout.contains("setting.peq_preset_index：通过")
+    });
+
+    let mut changed: serde_json::Value = serde_json::from_str(original).unwrap();
+    let custom = changed["cases"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|case| case["target"]["custom"] == "peq_preset_index")
+        .unwrap();
+    custom["before"]["integer"] = 8.into();
+    fs::write(&fixture, serde_json::to_vec(&changed).unwrap()).unwrap();
+    watch.wait_for(|stdout, _| stdout.contains("setting.peq_preset_index：失败（读取，"));
+    fs::write(&fixture, original).unwrap();
+    watch.wait_for(|stdout, _| stdout.matches("setting.peq_preset_index：通过").count() == 2);
+}
+
+#[test]
 fn watch_no_trace_preserves_fixture_results_and_explicit_log_level() {
     let data = tempfile::tempdir().unwrap();
     let plugin = data.path().join("device.rgp.luau");

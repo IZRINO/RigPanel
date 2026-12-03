@@ -711,7 +711,13 @@ impl OfflineRun {
                         let capabilities = result
                             .capabilities
                             .iter()
-                            .map(|&id| text::capability(id))
+                            .map(|&id| text::capability(id).to_owned())
+                            .chain(
+                                result
+                                    .settings
+                                    .iter()
+                                    .map(|key| format!("setting.{}", key.id)),
+                            )
                             .collect::<Vec<_>>()
                             .join("、");
                         Feedback::success(
@@ -819,10 +825,15 @@ fn test_feedback(report: &Report, version: Option<&str>) -> Feedback {
         .cases
         .iter()
         .filter_map(|case| {
-            let failure = case.outcome.as_ref().err()?;
+            let failure = case.outcome().err()?;
+            let key = case.key();
+            let name = match &key {
+                rigpanel_platform::SettingKey::Standard(id) => text::capability(*id).into(),
+                _ => key.luau_name(),
+            };
             Some(format!(
                 "{}（{}）：{}",
-                text::capability(case.capability),
+                name,
                 failure.phase.label(),
                 text::offline_plugin_error(failure.error)
             ))

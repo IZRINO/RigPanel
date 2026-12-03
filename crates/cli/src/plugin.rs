@@ -1,7 +1,7 @@
 //! Developer commands over the shared offline worker route.
+use rigpanel_platform::SettingKey;
 use rigpanel_platform::plugin_management::{
-    self, Diagnostics, LogLevel, ManagementError, OfflineCaseResult, OfflineOptions, OfflineReport,
-    OfflineResult,
+    self, Diagnostics, LogLevel, ManagementError, OfflineOptions, OfflineReport, OfflineResult,
 };
 use std::{
     ffi::OsString,
@@ -159,18 +159,21 @@ fn show_report(report: OfflineReport, trace: bool) -> Result<(), String> {
             for id in result.capabilities {
                 writeln!(summary, "  {}", id.as_str()).unwrap();
             }
+            if !result.settings.is_empty() {
+                writeln!(summary, "插件专属设置：").unwrap();
+                for key in result.settings {
+                    writeln!(summary, "  {}", SettingKey::Custom(key).luau_name()).unwrap();
+                }
+            }
             Ok(())
         }
         OfflineResult::Tested(result) => {
             writeln!(summary, "plugin_id: {}", result.plugin_id).unwrap();
             let mut all_passed = true;
-            for OfflineCaseResult {
-                capability,
-                outcome,
-            } in result.cases
-            {
-                let id = capability.as_str();
-                match outcome {
+            for case in result.cases {
+                let key = case.key();
+                let id = key.luau_name();
+                match case.outcome() {
                     Ok(()) => writeln!(summary, "{id}：通过").unwrap(),
                     Err(failure) => {
                         all_passed = false;

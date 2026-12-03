@@ -1,4 +1,4 @@
-"""Build the 3A example ZIP and synthetic RGP0 fixture from model-level evidence."""
+"""Build the example ZIP and synthetic RGP0 fixture from model-level evidence."""
 
 import json
 import math
@@ -56,12 +56,16 @@ def gain_reply(gain):
     return b"\x4b\x80\x03\x02" + struct.pack("<h", gain * 256)
 
 
-def curve_queries(curve):
+def band_queries(curve):
     gain = curve["preamp_db"]
     for index, band in enumerate(curve["bands"]):
         report = band_output(band, index, gain)
         yield query(bytes((REPORT_ID, 0x80, 9, 0, 0, index)), b"\x4b\x80\x09\x00" + report[4:])
-    yield query(b"\x4b\x80\x03", gain_reply(gain))
+
+
+def curve_queries(curve):
+    yield from band_queries(curve)
+    yield query(b"\x4b\x80\x03", gain_reply(curve["preamp_db"]))
 
 
 def build():
@@ -109,10 +113,16 @@ def build():
             "before": {"firmware_version": "0.5"},
             "exchanges": [firmware],
         },
+        {
+            "target": {"custom": "peq_preset_index"},
+            "before": {"integer": PRESET},
+            "exchanges": list(band_queries(before)),
+        },
     ]
     fixture = json.dumps({"version": 2, "cases": cases}, indent=2, ensure_ascii=False) + "\n"
     (OUT / f"{NAME}.fixture.json").write_text(fixture, encoding="utf-8", newline="\n")
-    print(f"{NAME}.rgp with {len(files)} entries and {len(peq)} PEQ exchanges")
+    print(f"{NAME}.rgp: {len(files)} entries, {len(peq)} PEQ exchanges, "
+          f"{len(cases[-1]['exchanges'])} preset-index queries")
 
 
 if __name__ == "__main__":

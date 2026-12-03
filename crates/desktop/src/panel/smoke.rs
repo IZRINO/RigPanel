@@ -52,6 +52,7 @@ pub(super) fn model(
         battery_available: power_source == PowerSource::Battery,
         content_sha256: None,
         declared_capabilities: Vec::new(),
+        custom_settings: Vec::new(),
         installed,
         connected: connected_count != 0,
         controls_available,
@@ -62,6 +63,8 @@ pub(super) fn model(
             ..Default::default()
         },
         direct_permissions: Default::default(),
+        direct_authorization: None,
+        verified_authorization: None,
         direct_available: Default::default(),
         direct_settings: Vec::new(),
         eq_sample_rate_hz: controls_available.then_some(96_000),
@@ -175,11 +178,12 @@ impl Panel {
                     if let Ok(mut dashboard) = work.await {
                         // A real temporary package and grant store, an entirely
                         // synthetic connected device and settings transport.
-                        if let Some(row) = dashboard
-                            .devices
-                            .iter_mut()
-                            .find(|row| row.plugin_id == "smoke.webp")
-                        {
+                        for row in dashboard.devices.iter_mut().filter(|row| {
+                            matches!(
+                                row.plugin_id.as_str(),
+                                "smoke.webp" | "smoke.custom-read" | "smoke.custom-mixed"
+                            )
+                        }) {
                             row.connected = true;
                             row.connected_count = 1;
                             row.connection_epoch = Some(ConnectionEpoch::fixture(2));
@@ -228,6 +232,9 @@ impl Panel {
                 }
             }
             Command::Inspect { id, .. } => {
+                if matches!(id.as_str(), "smoke.custom-read" | "smoke.custom-mixed") {
+                    super::controls::record_direct_operation("custom-inspect");
+                }
                 let result = self
                     .dashboard
                     .as_ref()

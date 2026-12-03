@@ -16,8 +16,11 @@ export type RigPanelBattery = {
     charging: boolean,
 }
 
--- Integers, choice keys and version text retain their canonical types and bounds.
-export type RigPanelSettingValue = boolean | number | string | RigPanelEqCurve
+-- 标准能力使用原键。专属键使用 `setting.<id>`，其中 id 来自本插件清单。
+export type RigPanelSettingKey = string
+-- 专属整数必须是清单约束内的 i32，档位使用稳定 ID。
+export type RigPanelCustomSettingValue = boolean | number | string
+export type RigPanelSettingValue = RigPanelCustomSettingValue | RigPanelEqCurve
 export type RigPanelValue = RigPanelSettingValue | RigPanelBattery
 -- Integer 0..2^53-1 or opaque 8-byte little-endian u64.
 export type RigPanelReadContext = number | buffer
@@ -50,10 +53,11 @@ export type RigPanelPlugin = {
     inspect: ((hid: HidHandle) -> string)?,
     --- Requires declared firmware read access. Return a compatible version or nil.
     check_write_support: ((hid: HidHandle) -> string?)?,
-    read: (hid: HidHandle, capability: string) -> (RigPanelValue, RigPanelReadContext?),
-    encode: (capability: string, value: RigPanelSettingValue, context: RigPanelReadContext?) -> { RigPanelPlannedReport },
+    read: (hid: HidHandle, key: RigPanelSettingKey) -> (RigPanelValue, RigPanelReadContext?),
+    --- v1/v2 必需。v3 有任一可写声明时必需。
+    encode: ((key: RigPanelSettingKey, value: RigPanelSettingValue, context: RigPanelReadContext?) -> { RigPanelPlannedReport })?,
     --- Optional. The host sends all prechecked reports in order when omitted.
-    write: ((hid: HidHandle, capability: string, value: RigPanelSettingValue, frames: { buffer }) -> ())?,
+    write: ((hid: HidHandle, key: RigPanelSettingKey, value: RigPanelSettingValue, frames: { buffer }) -> ())?,
 }
 
 declare rigpanel: {
