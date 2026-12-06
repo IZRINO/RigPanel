@@ -2,6 +2,12 @@
 
 RigPanel 提供控制面。**游戏播放和语音应用采集直接经 Windows 音频路径连接设备**。退出面板、撤销授权或工作进程崩溃时，基础音频须继续可用。H6 Air 一期验收已暂停，当前设备开发聚焦 PureAural。[标准能力架构决策](adr/0003-canonical-capabilities-and-protocol-adapters.md) · [H6 Air 一期验收](phase-one.md) · [PureAural 开发记录](pureaural-development.md)
 
+## 0.2.0 目标架构
+
+4B 退役全部随附设备插件，同一套本地包接口承载设备能力声明和静态资源。桌面、CLI 和 worker 按包 ID、指纹、操作授权和会话物理绑定判断可执行的能力。`RGP1` 保留通用发现，实机 Luau 固定检查和设置走 `RGP2` 的受限 HID 直通，离线开发仍走 `RGP0`。宿主监督资源、授权、物理绑定及写前写后顺序，设备协议语义由 Luau 解释。官方源和快照在安装前完成校验，运行时依赖本机已导入的包。 [ADR 0009](adr/0009-external-only-device-plugins.md) · [ADR 0010](adr/0010-single-scoped-direct-hid.md) · [4B 能力契约](external-plugin-parity-design.md)
+
+下文描述 `0.1.0` 的实现。4B 的迁移、权限接续和验收见[里程碑 4](milestone4-plugin-registry-and-decoupling.md#4b-pureaural-等内置设备的迁移)。
+
 ## 四层控制面
 
 ```text

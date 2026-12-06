@@ -1,5 +1,7 @@
 # 里程碑 3：社区直通与插件专属设置
 
+本文记录 `0.1.0` 的路径、实现和验收。4B 切换版本统一采用受限 HID 直通，沿用本篇的传输、写入和诊断约束。尚未完成的实物验收继续按原条件取证。 [ADR 0010](adr/0010-single-scoped-direct-hid.md) · [4B 切换与验收](milestone4-plugin-registry-and-decoupling.md#4b-pureaural-等内置设备的迁移)
+
 3A 已实现，实物验收单独进行。3B 待实施。其静态、离线和桌面合成验收可独立进行，PureAural 专属设置的实机验收需要 3A 的直通路径。[插件管理路线图](plugin-management-design.md) · [3A 自动化](testing.md#3a-社区直通)
 
 ## 问题

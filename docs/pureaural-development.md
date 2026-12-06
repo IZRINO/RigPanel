@@ -2,6 +2,8 @@
 
 当前开发对象为 Windows 11 x64 上通过 USB 连接的 NICEHCK PureAural（`3302:4322`）。样机固件在原厂网页和 RigPanel 原生查询中均读到 `0.5`。研究记录包含型号配置、预设参数出处和 HID 报告证据。[网页与协议证据](research/nicehck-pureaural.md)
 
+本文的实现和实测记录适用于 `0.1.0` 及其开发构建。目标 `0.2.0` 由 `nicehck.pureaural` 外部包延续设备控制，首个包只交付合成曲线。下面的八套厂商曲线、在线拉取和内置入口保留为历史证据。完整外部能力仍需对候选宿主与正式包原字节独立验收。 [4B 发布切换](milestone4-plugin-registry-and-decoupling.md#准入和发布切换) · [外部能力范围](external-plugin-parity-design.md)
+
 ## 首个开发切片
 
 | 步骤 | 实现 | 验证 |

@@ -5,7 +5,16 @@
 1. **已交付。** 应用设置、系统托盘、关于页与第三方开源合规已合入 `main` 并通过 Windows 门禁。真实登录自启、交互卸载和电量实物读取各有独立验收。[Issue #7](https://github.com/IZRINO/RigPanel/issues/7) · [测试指南](testing.md)
 2. **已实现。** 桌面插件管理及包内资源使用 PureAural 示例和合成 `.rgp` 验收。通过测试指南可复现离线校验、替换、图片呈现与预设预览。[测试指南](testing.md#windows-桌面合成烟测)
 3. **3A、3B 已实现，PureAural 单机试点通过。** `0.5` 样机验证了外部完整 PEQ、只读预设编号和同 ID v3 替换后的重新授权要求。v3 的开关、整数和档位通用控件使用合成设备验收。此前未内置支持的新实物免编译接入、同型号双机和休眠唤醒隔离仍待实测。[单机实测](pureaural-development.md#2026-12-06-里程碑-3-单机试点) · [里程碑 3 规格与验收矩阵](milestone3-direct-hid-and-custom-settings.md#验收矩阵) · [ADR 0006](adr/0006-scoped-direct-hid-for-luau-plugins.md) · [ADR 0005](adr/0005-plugin-specific-device-settings.md)
-4. **4A 已实现，官方源已首发。** 签名索引序号 `1` 收录仅带合成预设的 `example.pureaural-peq-direct 1.0.0`。隔离桌面已验签并显示候选，Windows 托管门禁通过安装、合成签名快照原位升级和卸载。4B 未实施，仍须先完成 3A、3B 实物验收并取得厂商预设再分发依据。 [官方源仓库](https://github.com/IZRINO/RigPanel-Plugins) · [正式索引](https://izrino.github.io/RigPanel-Plugins/index.json) · [4A 发布与安装验收](testing.md#正式源首发与安装门禁) · [ADR 0008](adr/0008-static-plugin-sources-and-local-consent.md)
+4. **4A 已实现，官方源已首发。** 签名索引序号 `1` 收录仅带合成预设的 `example.pureaural-peq-direct 1.0.0`。隔离桌面已验签并显示候选，Windows 托管门禁通过安装、合成签名快照原位升级和卸载。 [官方源仓库](https://github.com/IZRINO/RigPanel-Plugins) · [正式索引](https://izrino.github.io/RigPanel-Plugins/index.json) · [4A 发布与安装验收](testing.md#正式源首发与安装门禁) · [ADR 0008](adr/0008-static-plugin-sources-and-local-consent.md)
+5. **4B 已定档，尚未实施。** `0.2.0` 退役随附设备入口，官方包以 `nicehck.pureaural` 延续 PureAural 的全部已验设备控制。授权统一使用受限 HID 直通。厂商曲线退出切换版本的交付范围。 [4B 发布切换](milestone4-plugin-registry-and-decoupling.md#准入和发布切换)
+
+## 4B 目标契约
+
+- 「插件」列出当前用户已导入的包和静态扫描错误。「插件源」和离线快照列出可供选择的候选。预览、导入与实机授权按顺序分别确认。卸载或替换包走现有事务。官方发布身份、实物记录、包指纹和本机操作许可分别展示。 [ADR 0009](adr/0009-external-only-device-plugins.md) · [4B 正式切换发布](plugin-source-publishing.md#4b-正式切换发布)
+- 授权界面展示包身份、完整指纹、目标集合、操作类别、详情自动读取范围及 `hid.query` 的副作用风险。授权后在详情顶部二级导航处提供撤销入口。固定检查、读取、调节和板载操作按既有类别分别核验，后台电量查询须按包另行同意。 [ADR 0010](adr/0010-single-scoped-direct-hid.md) · [外部插件能力拉齐](external-plugin-parity-design.md)
+- 包内预设支持分组并标注来源。同 ID 的本机自定义预设接续旧数据。预设浏览、切换分组和本机保存只操作本地数据。零插件主页、候选提示、管理工具和主题选择采用共享的交互与布局。 [ADR 0011](adr/0011-grouped-plugin-presets.md) · [桌面界面打磨](desktop-ui-refinement.md)
+
+后文记录 `0.1.0` 的现行行为和实测，作为 4B 的回归对照。
 
 ## 插件调试路线图
 

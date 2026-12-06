@@ -1,6 +1,6 @@
 # 插件源仓库与离线快照
 
-使用经审查的源码提交、固定版本的 Windows `rigpanel-cli`、Git 和 Python 3.11+。构建和本地校验不联网；发布门禁只读回制品，不上传、不访问设备或玩家插件目录。协议及发布门槛见 [里程碑 4A](milestone4-plugin-registry-and-decoupling.md#4a-插件源与分发)。
+使用经审查的源码提交、固定版本的 Windows `rigpanel-cli`、Git 和 Python 3.11+。构建和本地校验离线处理源码、夹具和制品，发布工具使用 HTTPS GET 读回已部署制品。[里程碑 4A 协议](milestone4-plugin-registry-and-decoupling.md#4a-插件源与分发) · [4B 正式切换发布](#4b-正式切换发布)
 
 ## 构建和核对
 
@@ -59,3 +59,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-installe
 构建使用同一份宿主公钥验签，并比对所有随附包长度、原始 SHA-256、内容指纹和静态声明。只复制通过校验的文件，复验暂存副本后编入安装器。省略 `-PluginSnapshotPath` 则不嵌入快照。安装后的只读 `plugin-snapshot/` 在应用目录内；导入预览、确认、授权是分别的操作，仍只在用户数据目录发布已选中的包。原位升级只替换安装目录的快照资源，不写入已有插件、授权或缓存。
 
 正式发布工作流可读入经审查的公开 GitHub 制品仓库：配置 `RIGPANEL_OFFICIAL_SNAPSHOT_REPOSITORY`（`owner/repo`）和 `RIGPANEL_OFFICIAL_SNAPSHOT_COMMIT`（完整 40 位小写提交 SHA），宿主公钥须已配置。该提交的 `plugin-snapshot/` 只含选定的静态资源；用 `.gitattributes` 的 `plugin-snapshot/** -text` 保证检出的索引和制品不发生行尾转换。工作流不执行该仓库中的代码，也不向它发布文件，只复验并编入安装器。两项变量均未设置时，构建不带离线快照；配置不全或校验失败则停止构建。已安装的 `rigpanel-cli plugin source verify-snapshot` 不传路径时从可执行文件所在目录校验实际快照。
+
+## 4B 正式切换发布
+
+以下为 `0.2.0` 切换版的发布设计，待实现与验收。[4B 路线与矩阵](milestone4-plugin-registry-and-decoupling.md) · [切换验收入口](testing.md#4b-切换验收)
+
+1. 固定待发布的 `0.2.0` 宿主构建和 `nicehck.pureaural` 包原字节，在受审目录项设定 `min_rigpanel_version = "0.2.0"`。记录源码提交、包原始 SHA-256 和完整内容指纹。按 4B 矩阵完成候选组合验收。正式发布工作流再使用验收所用版本的 Windows CLI 对拟发布的原字节复跑 `plugin check` 和 `plugin test --fixture`。包内示例预设使用合成数据。
+2. 在受保护的独立源工作流中加入经审核的精确 `--retire example.pureaural-peq-direct@1.0.0`，切换及后续批次都传入该退役项与全部已签历史。当前工作流只传 `--history`，移除 `source.toml` 中的试点声明会保留活跃索引中的历史候选。先部署历史制品及新制品的不可变原字节，复核后签名发布新序号索引。同一索引加入 `nicehck.pureaural` 并移除试点候选。保存历史签名和制品原字节，玩家已装试点继续由本机插件管理处理。
+3. 将线上复核过的已签索引和同一原字节包纳入固定提交的离线快照。切换版正式安装器必须具备正确的快照提交和官方公钥，并包含通过验签和双摘要校验的 `nicehck.pureaural` 条目。缺少条目、配置或校验失败时阻止发布。对实际安装文件运行 `plugin source verify-snapshot`，并在断网环境分别验收全新选装与旧版原位升级，再发布安装器。
+
+同 ID 包回退从兼容的旧制品开始，由用户显式确认替换、重新授权及绑定。离线回退需要本机已有目标版本的制品。首个切换版本本身没有较早的同 ID 兼容外部包，离线快照可用于重新选装本次正式包。包回退的验收从 `0.2.0` 切换宿主开始。

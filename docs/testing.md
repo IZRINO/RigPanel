@@ -97,6 +97,14 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.
 
 主仓库从 `main` 手动触发 `release.yml`。`windows-2025`（Windows Server 2025 x64）托管 runner 通过构建、正式安装器的安装与卸载烟测，以及 `smoke-installer-snapshot.ps1` 的合成签名快照原位升级与卸载。带正式公钥的安装器未配置正式离线快照。`Publish tagged release` 跳过。 [Windows 安装门禁](https://github.com/IZRINO/RigPanel/actions/runs/47633658336)
 
+## 4B 切换验收
+
+4B 尚待实现与验收。执行完整矩阵时固定 `0.2.0` 宿主构建、`nicehck.pureaural` 包原字节和完整内容指纹。分别记录自动化、实物与安装门禁的结果。[4B 验收矩阵](milestone4-plugin-registry-and-decoupling.md#验收矩阵) · [正式切换发布](plugin-source-publishing.md#4b-正式切换发布)
+
+- **切换与离线。** 使用隔离的 `LOCALAPPDATA`，覆盖断网干净安装、旧版原位升级、同 ID 本地包冲突、正式索引与离线快照一致性、旧槽 `1` / `2` 请求拒绝和同型号互斥。验证旧随附授权、旧 `Verified` 授权及可能扩大操作范围的旧直通授权在切换宿主中失效。可证明范围未扩大的本地包直通授权可接续。用兼容的同 ID 制品核对替换后的重新授权与绑定。断网启动时核对预设列表使用随包合成预设和本机自定义预设，忽略旧厂商缓存。
+- **实物与恢复。** 在独立 Windows 11 x64 普通用户环境，用候选正式包核对固件、六项标量、十段 PEQ、独立 DAC 全局增益和只读预设编号。保留已验证的基线，逐项复验同值跳过、断电保留、读回、人工恢复、拔插、同型号双机和休眠隔离。发生超时或结果不明时沿用停写、等待 worker 退出和独立只读核查的顺序。基础播放和采集分别实测。此前未支持的 HID 实物免编译接入、可写专属项和支持标准 `power.battery` 的实物各自留证。现有 PureAural `0.5` 单机结果作为对照。[单机试点](pureaural-development.md#2026-12-06-里程碑-3-单机试点) · [外部能力验收](external-plugin-parity-design.md)
+- **桌面。** 复用 Windows 原生烟测覆盖零插件主页、匹配提示、同型号计数、外部详情与均衡器、插件管理、插件源、模板和应用设置。分别检查浅色、深色和跟随系统的显示、焦点和键盘流程。[桌面 UI 验收](desktop-ui-refinement.md)
+
 ## HID 集合只读复验
 
 ```powershell
@@ -149,6 +157,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-installe
 
 ## PureAural 实物只读
 
+本节命令用于 `0.1.0` 随附适配器，供切换验收对照。[4B 切换验收](#4b-切换验收)
+
 在普通用户环境连接一台已知固件为 `0.5` 的 PureAural：
 
 ```powershell
@@ -160,6 +170,8 @@ cargo test --locked -p rigpanel-cli --test connected pureaural_reads_seven_setti
 
 ## Luau 外部插件 Windows 真机复验
 
+本节记录 `0.1.0` 的外部已核验路径。`0.2.0` 采用 4B 矩阵验收受限 HID 直通。[4B 切换验收](#4b-切换验收)
+
 在独立 Windows 11 x64 测试环境以普通用户执行。这里验证 PureAural `3302:4322` 的已核验外部路径，覆盖固件版本、设备音量和输出增益。宿主核验 USB 物理归属及 HID 集合 `MI_00`、usage page `0x000C`、usage `0x0001`、输入输出均为 64 字节、双向报告 ID `0x4B`。查询只接受 Rust 已知的能力报文，读值须与 Rust 独立解码一致，写入只接受该设置的经预检报文及零填充，且须确认固件 `0.5`。外部 PEQ 和专属编号按下方直通实物步骤验收。[型号协议证据](research/nicehck-pureaural.md#hid-请求与设备读回)
 
 1. 为测试进程指定独立的 `LOCALAPPDATA`，把已离线检查的样例复制到其中的 `RigPanel\plugins\`。先 `scan` 核对外部插件 ID、指纹和声明能力。只读阶段用 `install <插件 ID> --sha256 <核对过的内容指纹>` 授权固定检查，再用 `grant-read` 授权读取设置。核对固件、音量和输出增益。
@@ -170,6 +182,8 @@ cargo test --locked -p rigpanel-cli --test connected pureaural_reads_seven_setti
 在 2026-12-02 的单台样机上验证了外部示例的读取、音量和输出增益写入与恢复，以及更改内容后旧指纹、旧授权和旧会话拒绝。双机隔离未测。[实测步骤与结论](pureaural-development.md#外部-luau-示例插件)
 
 ## 预设和均衡器界面
+
+本节 HTTPS 用例验证 `0.1.0` 厂商预设路径。4B 改用随包合成预设和本地自建曲线验证离线流程。[4B 切换验收](#4b-切换验收)
 
 ```powershell
 cargo test --locked -p rigpanel-platform presets::tests::official_server_supplies_pureaural_curves -- --ignored --exact
@@ -187,6 +201,8 @@ PEQ 挑选一套可明确区分的预设及非零全局增益。用宿主的完�
 
 ### PureAural 外部直通实物复验
 
+以下为 `0.1.0` 的单机试点流程，依赖随附适配器作独立对照。正式包使用 4B 切换验收。[4B 切换验收](#4b-切换验收)
+
 使用同一宿主构建、独立临时 `LOCALAPPDATA`、唯一的 `0.5` 样机和安全输出负载。先跑两条实物只读用例和两份外部包的 `plugin check`。CLI 只显示 PEQ 段数和全局增益，完整恢复基线需从受监督的内置批读保留十段业务值、独立增益及预设编号。旧包核对固件、音量、输出增益的 Verified 路径后，使用同 ID v3 测试副本走替换并核对待授权状态。
 
 导入 `example.pureaural-peq-direct`，在真实交互终端用 `grant-direct <插件 ID> --sha256 <完整指纹> --allow read` 核对范围，由操作者输入 `DIRECT`。检查设备设置页自动读取且专属编号无编辑或提交入口，与同连接代次的内置独立读取比较。再由操作者确认桌面 `read` 与 `onboard` 权限，显式重读后，一次应用随包预设及 `−3 dB` 增益。以独立内置读取比较十段和全部标量，在桌面本次实机记录被刷新前核对「复制摘要」的白名单内容。
@@ -194,6 +210,8 @@ PEQ 挑选一套可明确区分的预设及非零全局增益。用宿主的完�
 桌面会过滤同值编辑。实物检查 `AlreadySet` 时，使用已绑定会话调用宿主单项提交接口，以完整读回值作为相同的起始值和目标值。USB 断电至少 10 秒并重连后，对保留的旧绑定用同值请求验证 `TargetInvalid`，再用新会话独立读回。遇 `Unconfirmed` 或超时立即停写，确认原 worker 退出后才发起新会话只读核查。确认状态后，显式提交一次原基线，随后独立读回。基础播放和采集由操作者在完整退出前后分别核对。[单机实测及耗时](pureaural-development.md#2026-12-06-里程碑-3-单机试点)
 
 ## H6 Air 实物只读
+
+以下为 `0.1.0` 随附入口的验收命令。4B 对永久槽 `1` 验收退役后的拒绝行为。[4B 切换验收](#4b-切换验收)
 
 插好 H6 Air 随附 USB 音频盒后：
 

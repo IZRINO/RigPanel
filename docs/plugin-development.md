@@ -1,6 +1,8 @@
 # 插件开发说明
 
-本文介绍随附及可分享 Luau 设备插件的接口。当前随附插件涵盖 H6 Air USB 盒端点、PureAural 固件和 PureAural 单项设置。其余设备域、Profile 和联动是规划。[架构](architecture.md) · [PureAural 开发记录](pureaural-development.md) · [H6 Air 原验收表](phase-one.md) · [H6 Air 硬件证据](research/h6-air.md)
+本文记录 `0.1.0` 的随附及可分享 Luau 设备插件接口和用法。该版本的随附插件涵盖 H6 Air USB 盒端点、PureAural 固件和 PureAural 单项设置。其余设备域、Profile 和联动仍在规划。[架构](architecture.md) · [PureAural 开发记录](pureaural-development.md) · [H6 Air 原验收表](phase-one.md) · [H6 Air 硬件证据](research/h6-air.md)
+
+4B 以 `0.2.0` 为目标，采用单轨受限 HID 直通，新增预设 JSON v2 分组和标准麦克风增益的半分贝刻度。插件作者可在专项设计查阅目标契约、格式兼容和验收条件。[外部插件能力拉齐](external-plugin-parity-design.md) · [4B 切换计划](milestone4-plugin-registry-and-decoupling.md#4b-pureaural-等内置设备的迁移)
 
 ## 三条原则
 
@@ -181,6 +183,8 @@ v2 和 v3 的 `.rgp` 清单可在顶层声明 `device_image = "assets/device.web
 设备图使用静态 PNG 或 WebP，建议保留透明背景。每边最多 2048 像素，面积最多 2,097,152 像素。读取或解码无效时，设备卡片显示该类设备的线稿。
 
 预设 JSON 最多 128 KiB。顶层包含 `version`（值为 `1`）、`sample_rate_hz` 和 `presets`。`sample_rate_hz` 要与清单的 `eq_sample_rate_hz` 一致，清单须声明 `audio.eq.peq`。列表接受 1–64 条曲线。每条包含 `name`、可选的 `description` 和 `curve`。名称最多 48 字符，忽略大小写后须唯一，描述最多 240 字符。`curve` 包含十个 `bands`（每段为 `frequency_hz`、`gain_cdb`、`q_centi`）和整数 `preamp_db`。曲线须符合标准 PEQ 描述，并且每段频率低于采样率的一半。桌面将它们标为「插件附带」，选择后在本机预览。
+
+预设 JSON v2 的有序分组及既有 v1 包的接续方式见 4B 目标设计。[预设 JSON v2](external-plugin-parity-design.md#预设-json-v2)
 
 `plugin check` 在初始化 Luau 之前预检同一份包里声明的资源，完整解码静图并校验预设。损坏的图像像素流、动图和无效预设都会导致检查失败。解码的 RGBA8 像素最多 8 MiB，检查完成后即释放。
 

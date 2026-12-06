@@ -1,6 +1,6 @@
 # 一期验收：Sony INZONE H6 Air
 
-H6 Air 开发及下列验收工作已暂停。当前开发目标为 NICEHCK PureAural。[PureAural 开发记录](pureaural-development.md)
+H6 Air 开发及下列验收工作已暂停。当前开发目标为 NICEHCK PureAural。`0.2.0` 计划退役 H6 Air 的 RigPanel 只读端点入口。此表保留一期验收条件与已有记录。 [PureAural 开发记录](pureaural-development.md) · [ADR 0009](adr/0009-external-only-device-plugins.md)
 
 一期面向使用 H6 Air USB 音频盒的 Windows 11 玩家。验收目标是：**不安装或调用任何索尼软件，仍能完成下表所有必需操作；RigPanel 不工作时，Windows 的基本播放和采集仍可用。** 空间音频可选。华硕天选磁轴键盘和 ATK 鼠标后置；没有核准具体型号、连接方式及能力前，不列入可安装插件。
 
