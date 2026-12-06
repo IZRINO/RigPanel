@@ -1,14 +1,29 @@
 //! The DirectHid record is independent of every legacy Verified scope.
-use super::{external, plugin_management::PluginPermissions, registry, *};
+use super::{external, plugin_management::PluginPermissions, *};
+use rigpanel_devices::{HidCollection, UsbId};
 use rigpanel_plugin_api::valid_plugin_id;
 use rigpanel_plugin_luau::loader::Package;
 
-const VERSION: u8 = 1;
 const MAX_BYTES: usize = 768;
+
+#[derive(Clone, Copy)]
+enum Format {
+    Legacy = 1,
+    Scoped = 2,
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Generation {
+    package: u64,
+    grant: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unavailable: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RecordGeneration {
     package: u64,
     grant: u64,
 }
@@ -21,8 +36,16 @@ struct Record {
     grant_version: u16,
     content_sha256: String,
     trust: TrustPath,
-    generation: Generation,
+    generation: RecordGeneration,
     permissions: PluginPermissions,
+}
+
+impl Record {
+    fn is_current(&self, revision: external::Revision) -> bool {
+        self.generation.package == revision.package
+            && self.generation.grant > 0
+            && self.generation.grant == revision.direct_sequence
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -49,10 +72,8 @@ pub(super) fn standard_setting(
     package: &Package,
     capability: CapabilityId,
 ) -> Result<DirectSetting, CapabilityError> {
-    let (path, _) = registry::external_route(package, capability)?;
     let manifest = package.manifest().view();
-    if path != TrustPath::DirectHid
-        || !capability.is_device_setting()
+    if !capability.is_device_setting()
         || manifest.required_grant(capability, Operation::Read) != Ok(GrantClass::Inspect)
     {
         return Err(CapabilityError::UnsupportedCapability);
@@ -70,12 +91,10 @@ pub(super) fn support(package: &Package) -> Support {
         .descriptors()
         .filter_map(|descriptor| standard_setting(package, descriptor.id).ok())
         .collect();
-    let custom_route_available = registry::custom_route_available(package);
     let custom_settings: Vec<_> = package
         .manifest()
         .settings
         .iter()
-        .filter(|_| custom_route_available)
         .map(|setting| DirectCustomSetting {
             key: CustomSettingKey {
                 plugin_id: package.manifest().plugin_id.clone(),
@@ -92,10 +111,7 @@ pub(super) fn support(package: &Package) -> Support {
     };
     Support {
         operations: PluginPermissions {
-            inspect: matches!(
-                registry::external_route(package, inspect_capability),
-                Ok((TrustPath::DirectHid, _))
-            ) && manifest.required_grant(inspect_capability, Operation::Read)
+            inspect: manifest.required_grant(inspect_capability, Operation::Read)
                 == Ok(GrantClass::Inspect),
             settings: ControlPermissions {
                 read: !settings.is_empty() || !custom_settings.is_empty(),
@@ -108,19 +124,43 @@ pub(super) fn support(package: &Package) -> Support {
     }
 }
 
-fn path(root: &Path, id: &str) -> Result<PathBuf, PlatformError> {
+fn path(root: &Path, id: &str, format: Format) -> Result<PathBuf, PlatformError> {
     if !valid_plugin_id(id) {
         return Err(PlatformError::UnknownPlugin);
     }
-    Ok(root.join(format!("{id}.external.direct-hid.json")))
+    let suffix = match format {
+        Format::Legacy => ".external.direct-hid.json",
+        Format::Scoped => ".external.direct-hid.v2.json",
+    };
+    Ok(root.join(format!("{id}{suffix}")))
+}
+
+fn load(root: &Path, id: &str, format: Format) -> Result<Option<Record>, PlatformError> {
+    let Some(bytes) = read_small_grant(&path(root, id, format)?, MAX_BYTES)? else {
+        return Ok(None);
+    };
+    let record: Record = serde_json::from_slice(&bytes).map_err(|_| PlatformError::InvalidGrant)?;
+    if record.version != format as u8
+        || record.plugin_id != id
+        || record.trust != TrustPath::DirectHid
+    {
+        return Err(PlatformError::InvalidGrant);
+    }
+    Ok(Some(record))
 }
 
 pub(super) fn exists(root: &Path, id: &str) -> bool {
-    path(root, id).is_ok_and(|path| fs::symlink_metadata(path).is_ok())
+    path(root, id, Format::Scoped).is_ok_and(|path| fs::symlink_metadata(path).is_ok())
+        || load(root, id, Format::Legacy).is_ok_and(|record| {
+            record.is_some_and(|record| {
+                external::revision(root, id).is_ok_and(|revision| record.is_current(revision))
+            })
+        })
 }
 
 pub(super) fn remove_after_package_revoked(root: &Path, id: &str) -> Result<(), PlatformError> {
-    match fs::remove_file(path(root, id)?) {
+    // The package revision invalidates retained Legacy bytes.
+    match fs::remove_file(path(root, id, Format::Scoped)?) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err(PlatformError::RemoveGrant),
@@ -136,40 +176,84 @@ fn valid_selection(selected: PluginPermissions, available: PluginPermissions) ->
         && (!selected.inspect || available.inspect)
 }
 
+fn legacy_scope_unchanged(
+    package: &Package,
+    selected: PluginPermissions,
+    current: &Support,
+) -> bool {
+    // Frozen 0.1.0 policy evidence, independent of the live catalog and routing.
+    const USB: UsbId = UsbId {
+        vid: 0x3302,
+        pid: 0x4322,
+    };
+    const COLLECTION: HidCollection = HidCollection {
+        interface_number: 0,
+        usage_page: 0x000c,
+        usage: 1,
+        input_report_bytes: 64,
+        output_report_bytes: 64,
+        input_report_id: 0x4b,
+        output_report_id: 0x4b,
+    };
+    let manifest = package.manifest();
+    if manifest.matches.usb() != USB || HidCollection::from(manifest.hid) != COLLECTION {
+        return true;
+    }
+    // On this collection firmware was Verified, and both formerly Verified
+    // writes also required reads of their settings. All custom keys were DirectHid.
+    !selected.inspect
+        && (!selected.settings.read
+            || !current.settings.iter().any(|setting| {
+                matches!(
+                    setting.capability,
+                    CapabilityId::AudioDeviceVolume | CapabilityId::AudioOutputGain
+                )
+            }))
+}
+
 pub(super) fn current(
     root: &Path,
     package: &Package,
 ) -> Result<(Generation, PluginPermissions), PlatformError> {
     let m = package.manifest();
     let revision = external::revision(root, &m.plugin_id)?;
-    let package_revision = revision.package;
-    let mut generation = Generation {
-        package: package_revision,
-        grant: 0,
+    let unavailable = (
+        Generation {
+            package: revision.package,
+            grant: revision.direct_sequence,
+            unavailable: true,
+        },
+        PluginPermissions::default(),
+    );
+    let (record, legacy) = match load(root, &m.plugin_id, Format::Scoped)? {
+        Some(record) => (record, false),
+        None => match load(root, &m.plugin_id, Format::Legacy) {
+            Ok(Some(record)) => (record, true),
+            Ok(None) | Err(PlatformError::InvalidGrant) => return Ok(unavailable),
+            Err(error) => return Err(error),
+        },
     };
-    let mut permissions = PluginPermissions::default();
-    if let Some(bytes) = read_small_grant(&path(root, &m.plugin_id)?, MAX_BYTES)? {
-        let record: Record =
-            serde_json::from_slice(&bytes).map_err(|_| PlatformError::InvalidGrant)?;
-        if record.version != VERSION
-            || record.plugin_id != m.plugin_id
-            || record.trust != TrustPath::DirectHid
-            || !(1..=revision.direct_sequence).contains(&record.generation.grant)
-            || record.generation.package > package_revision
-        {
-            return Err(PlatformError::InvalidGrant);
-        }
-        if record.generation.package == package_revision {
-            generation = record.generation;
-            if record.grant_version == m.grant_version
-                && record.content_sha256 == package.content_sha256()
-                && valid_selection(record.permissions, support(package).operations)
-            {
-                permissions = record.permissions;
-            }
-        }
+    // A newer reservation (even without its record) prevents fallback or replay.
+    if !record.is_current(revision)
+        || record.grant_version != m.grant_version
+        || record.content_sha256 != package.content_sha256()
+    {
+        return Ok(unavailable);
     }
-    Ok((generation, permissions))
+    let support = support(package);
+    if !valid_selection(record.permissions, support.operations)
+        || (legacy && !legacy_scope_unchanged(package, record.permissions, &support))
+    {
+        return Ok(unavailable);
+    }
+    Ok((
+        Generation {
+            package: record.generation.package,
+            grant: record.generation.grant,
+            unavailable: false,
+        },
+        record.permissions,
+    ))
 }
 
 /// Caller owns both plugin authorization locks for the full compare-and-save.
@@ -180,23 +264,28 @@ pub(super) fn save(
     permissions: PluginPermissions,
 ) -> Result<(), PlatformError> {
     let m = package.manifest();
-    let (mut generation, _) = current(root, package)?;
+    let (generation, _) = current(root, package)?;
     if generation != previous {
         return Err(PlatformError::Worker(CapabilityError::PermissionDenied));
     }
     if !valid_selection(permissions, support(package).operations) {
         return Err(PlatformError::Worker(CapabilityError::UnsupportedOperation));
     }
-    generation.grant = external::reserve_direct_grant(root, &m.plugin_id)?;
     let record = Record {
-        version: VERSION,
+        version: Format::Scoped as u8,
         plugin_id: m.plugin_id.clone(),
         grant_version: m.grant_version,
         content_sha256: package.content_sha256().into(),
         trust: TrustPath::DirectHid,
-        generation,
+        generation: RecordGeneration {
+            package: generation.package,
+            grant: external::reserve_direct_grant(root, &m.plugin_id)?,
+        },
         permissions,
     };
     let bytes = serde_json::to_vec(&record).map_err(|_| PlatformError::SaveGrant)?;
-    persist_small_grant(root, path(root, &m.plugin_id)?, &bytes)
+    persist_small_grant(root, path(root, &m.plugin_id, Format::Scoped)?, &bytes)
 }
+
+#[cfg(test)]
+mod tests;

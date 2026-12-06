@@ -1,7 +1,7 @@
 use super::*;
 use crate::plugin_management::PluginPermissions;
 use rigpanel_plugin_luau::{
-    MockExchange, MockHidTransport,
+    MockExchange, MockHidTransport, MockVerification,
     diagnostics::{DiagnosticCollector, LogLevel, TraceKind},
 };
 use std::cell::{Cell, RefCell};
@@ -577,6 +577,119 @@ fn host_binds_custom_reply_to_ordered_keys_grants_and_manifest_values() {
 }
 
 #[test]
+fn direct_adjust_and_onboard_grants_do_not_cross_at_the_host_or_worker() {
+    let source = CUSTOM_SOURCE
+        .replace("[match]", &format!("{MORE_SETTINGS}[match]"))
+        .replace(
+            "    if key ~= \"setting.beacon\" then\n        rigpanel.err(\"unsupported_capability\")\n    end\n",
+            "",
+        )
+        .replace(
+            "return buffer.readu8(reply, 2) == 1",
+            r#"if key == "setting.gain_steps" then return -2 end
+    if key == "setting.mode" then return "normal" end
+    return buffer.readu8(reply, 2) == 1"#,
+        )
+        .replace(
+            "return { read = read }",
+            r#"return {
+    read = read,
+    encode = function() return { buffer.fromstring(string.char(0x4b, 1)) } end,
+}"#,
+        );
+    let (_dir, root, registry) = custom_package(&source);
+    let package = custom_package_entry(&registry);
+    let target = target_for(package).unwrap();
+    let plugins = plugin_dir(&root);
+    let key = |id: &str| CustomSettingKey {
+        plugin_id: CUSTOM_PLUGIN_ID.into(),
+        id: id.into(),
+    };
+    for (allowed, denied, before, desired) in [
+        (
+            "gain_steps",
+            "mode",
+            CustomValue::Choice("normal".into()),
+            CustomValue::Choice("reduced".into()),
+        ),
+        (
+            "mode",
+            "gain_steps",
+            CustomValue::Integer(-2),
+            CustomValue::Integer(1),
+        ),
+    ] {
+        let generation = enable_custom(
+            &root,
+            package,
+            ControlPermissions {
+                read: true,
+                adjust: allowed == "gain_steps",
+                onboard: allowed == "mode",
+            },
+        );
+        let controls = read_direct_with(&root, package, None, None, |request| {
+            worker_using(&root, &plugins, target, request, |p, _, deadline| {
+                LuauControl::new_direct_simulated(
+                    p,
+                    MockHidTransport::new(BINDING, vec![beacon_read(false, 0); 3]),
+                    deadline,
+                )
+            })
+        })
+        .unwrap();
+        assert_eq!(controls.custom_writable, [key(allowed)]);
+        let value = |value| SettingValue::Custom {
+            key: key(denied),
+            value,
+        };
+        assert_eq!(
+            apply_direct_with(
+                &root,
+                package,
+                &controls.binding,
+                value(before.clone()),
+                value(desired.clone()),
+                |_| panic!("host must reject the other write scope before dispatch"),
+            ),
+            Err(CapabilityError::PermissionDenied)
+        );
+        for command in [
+            Command::Snapshot { target: BINDING },
+            Command::Commit {
+                target: BINDING,
+                before: WireValue::Custom(before.clone()),
+                desired: WireValue::Custom(desired.clone()),
+                context: None,
+            },
+        ] {
+            let request = encode(&Body::new(
+                TrustPath::DirectHid,
+                vec![Key::Custom(denied.into())],
+                command,
+                Some(Stamp::DirectHid(generation)),
+            ))
+            .unwrap();
+            let reply = worker_using::<ScopedDirectHidTransport<MockHidTransport>>(
+                &root,
+                &plugins,
+                target,
+                &request,
+                |_, _, _| panic!("worker must reject the other write scope before opening HID"),
+            )
+            .unwrap();
+            assert!(matches!(
+                decode::<Body<Result<Outcome, CapabilityError>>>(&reply)
+                    .unwrap()
+                    .body()
+                    .outcome,
+                Err(CapabilityError::PermissionDenied)
+            ));
+        }
+    }
+}
+
+#[test]
 fn custom_commit_compares_context_checks_grant_and_never_replays_after_uncertain_readback() {
     let source = CUSTOM_SOURCE
         .replace(r#"access = "read""#, r#"access = "adjust""#)
@@ -591,7 +704,7 @@ local function encode(key, value, context)
     if key ~= "setting.beacon" or type(value) ~= "boolean" or context ~= 42 then
         rigpanel.err("constraint_violation")
     end
-    return { buffer.fromstring(string.char(0x4b, 1, if value then 1 else 0)) }
+    return {{ report = buffer.fromstring(string.char(0x4b, 1, if value then 1 else 0)), after_ms = 20 }}
 end
 return { read = read, encode = encode }
 "#,
@@ -628,10 +741,35 @@ return { read = read, encode = encode }
         })
         .unwrap()
     };
-    for (context, after, can_commit, wanted) in [
-        (42, true, true, Ok(ApplyResult::Applied)),
-        (42, false, true, Ok(ApplyResult::Unconfirmed)),
-        (43, false, false, Err(CapabilityError::ExternalChange)),
+    for (context, after, target_lost, wanted, output) in [
+        (
+            42,
+            true,
+            false,
+            Ok(ApplyResult::Applied),
+            &["4b80", "4b80", "4b0101", "4b80"][..],
+        ),
+        (
+            42,
+            false,
+            false,
+            Ok(ApplyResult::Unconfirmed),
+            &["4b80", "4b80", "4b0101", "4b80"],
+        ),
+        (
+            42,
+            true,
+            true,
+            Ok(ApplyResult::Unconfirmed),
+            &["4b80", "4b80", "4b0101"],
+        ),
+        (
+            43,
+            false,
+            false,
+            Err(CapabilityError::ExternalChange),
+            &["4b80"],
+        ),
     ] {
         let controls = controls();
         assert!(controls.can_write_custom(&key));
@@ -653,25 +791,34 @@ return { read = read, encode = encode }
                             target: BINDING,
                             context: Some(42),
                             ..
-                        } if can_commit => vec![
-                            beacon_read(false, 42),
-                            MockExchange::Send {
-                                request: vec![0x4b, 1, 1],
-                            },
-                            beacon_read(after, 42),
-                        ],
+                        } if context == 42 => {
+                            let mut steps = vec![
+                                beacon_read(false, 42),
+                                MockExchange::TimedSend {
+                                    request: vec![0x4b, 1, 1],
+                                    after_ms: 20,
+                                },
+                            ];
+                            if !target_lost {
+                                steps.push(beacon_read(after, 42));
+                            }
+                            steps
+                        }
                         _ => panic!("unexpected dispatch after snapshot"),
                     };
                     let diagnostic = DiagnosticCollector::new(LogLevel::Debug, true);
                     let response =
                         worker_using(&root, &plugins, target, request, |p, bind, deadline| {
                             assert_eq!(bind, Some(BINDING));
-                            LuauControl::new_direct_offline(
-                                p,
-                                MockHidTransport::new(BINDING, steps),
-                                deadline,
-                                diagnostic.clone(),
-                            )
+                            let mut mock = MockHidTransport::new(BINDING, steps);
+                            if target_lost {
+                                // Lose the connection generation in the wait after the setting.
+                                mock = mock.with_verification_error(
+                                    MockVerification::AfterWait,
+                                    CapabilityError::TargetInvalid,
+                                );
+                            }
+                            LuauControl::new_direct_offline(p, mock, deadline, diagnostic.clone())
                         });
                     traces.borrow_mut().extend(
                         diagnostic.finish().trace.entries.into_iter().filter_map(
@@ -685,16 +832,8 @@ return { read = read, encode = encode }
                 },
             );
         assert_eq!(result, wanted);
-        assert_eq!(calls.get(), if can_commit { 2 } else { 1 });
-        if can_commit {
-            assert_eq!(
-                *traces.borrow(),
-                ["4b80", "4b80", "4b0101", "4b80"],
-                "only one setting output between the two commit-worker reads"
-            );
-        } else {
-            assert_eq!(*traces.borrow(), ["4b80"]);
-        }
+        assert_eq!(calls.get(), if context == 42 { 2 } else { 1 });
+        assert_eq!(*traces.borrow(), output);
         if wanted != Ok(ApplyResult::Applied) {
             let copy = controls.binding.clone();
             assert_eq!(
@@ -902,6 +1041,119 @@ fn new_model_needs_exact_direct_authority_before_worker_opens() {
         !opened.get(),
         "re-authorizing the same hash expires the worker request"
     );
+}
+
+#[test]
+fn pureaural_direct_write_shares_legacy_model_locks_across_plugin_ids() {
+    const OTHER_ID: &str = "example.other-pureaural";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("grants");
+    let plugins = plugin_dir(&root);
+    fs::create_dir(&plugins).unwrap();
+    fs::write(plugins.join("demo.rgp.luau"), SOURCE).unwrap();
+    fs::write(
+        plugins.join("other.rgp.luau"),
+        SOURCE.replace(PLUGIN_ID, OTHER_ID),
+    )
+    .unwrap();
+    let registry = Registry::scan(&plugins);
+    let Entry::External(package) = registry.find(PLUGIN_ID).unwrap() else {
+        panic!("test package");
+    };
+    let other = registry.find(OTHER_ID).unwrap();
+    enable_custom(
+        &root,
+        package,
+        ControlPermissions {
+            read: true,
+            adjust: true,
+            onboard: false,
+        },
+    );
+    let target = target_for(package).unwrap();
+    let query = |prefix: &[u8]| {
+        let mut reply = vec![0; 64];
+        reply[..prefix.len()].copy_from_slice(prefix);
+        MockExchange::Query {
+            request: prefix[..3].to_vec(),
+            replies: vec![reply],
+        }
+    };
+    let volume = |value| query(&[0x4b, 0x80, 0x85, 2, value]);
+    let firmware = || query(&[0x4b, 0x80, 0x0c, 3, b'0', b'.', b'5']);
+    let controls = read_direct_with(&root, package, None, None, |request| {
+        worker_using(&root, &plugins, target, request, |package, _, deadline| {
+            LuauControl::new_direct_simulated(
+                package,
+                MockHidTransport::new(
+                    BINDING,
+                    vec![volume(45), firmware(), query(&[0x4b, 0x80, 0x19, 0, 2])],
+                ),
+                deadline,
+            )
+        })
+    })
+    .unwrap();
+    assert!(controls.writable.contains(&CapabilityId::AudioDeviceVolume));
+
+    let dispatches = Cell::new(0);
+    let opens = Cell::new(0);
+    let apply = || {
+        apply_direct_with(
+            &root,
+            package,
+            &controls.binding,
+            SettingValue::Standard(Setting::DeviceVolume(45)),
+            SettingValue::Standard(Setting::DeviceVolume(46)),
+            |request| {
+                dispatches.set(dispatches.get() + 1);
+                assert!(matches!(
+                    lock(&root, other, false),
+                    Err(CapabilityError::Busy)
+                ));
+                worker_using(&root, &plugins, target, request, |p, bound, deadline| {
+                    opens.set(opens.get() + 1);
+                    assert_eq!(bound, Some(BINDING));
+                    assert!(matches!(
+                        lock(&root, other, true),
+                        Err(CapabilityError::Busy)
+                    ));
+                    let mut steps = vec![volume(45), firmware()];
+                    if matches!(
+                        decode::<Body<Command>>(request).unwrap().body().outcome,
+                        Command::Commit { .. }
+                    ) {
+                        steps.extend([
+                            MockExchange::Send {
+                                request: vec![0x4b, 1, 0x85, 1, 46],
+                            },
+                            volume(46),
+                        ]);
+                    }
+                    LuauControl::new_direct_simulated(
+                        p,
+                        MockHidTransport::new(BINDING, steps),
+                        deadline,
+                    )
+                })
+            },
+        )
+    };
+    // The old host and worker know these on-disk names independently of the
+    // current catalog or which external plugin has the user's authorization.
+    for (name, dispatched) in [
+        ("nicehck.pureaural.host.lock", 0),
+        ("nicehck.pureaural.worker.lock", 1),
+    ] {
+        let legacy = fs::File::create(dir.path().join("locks").join(name)).unwrap();
+        legacy.try_lock().unwrap();
+        assert_eq!(apply(), Err(CapabilityError::Busy), "{name}");
+        assert_eq!(dispatches.get(), dispatched);
+        assert_eq!(opens.get(), 0, "busy model must produce no output");
+    }
+    assert_eq!(apply(), Ok(ApplyResult::Applied));
+    assert_eq!(dispatches.get(), 3);
+    assert_eq!(opens.get(), 2);
 }
 
 fn escaped_report(bytes: &str) -> Vec<u8> {

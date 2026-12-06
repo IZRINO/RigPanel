@@ -221,6 +221,8 @@ enum Command {
     Inspect,
     ReadAll {
         epoch: Option<DiscoveryEvidence>,
+        // A foreground DirectHid read following a Verified batch on this
+        // target reads only the remaining keys. Standalone reads carry None.
         target: Option<[u64; 8]>,
     },
     Snapshot {
@@ -379,30 +381,39 @@ pub fn controls_for_settings(row: &ModelRow) -> Result<Controls, SettingsReadErr
     let entry = Entry::External(package);
     let _lock = lock(&root, entry, false).map_err(direct_error)?;
     external::recheck(&root, package).map_err(direct_error)?;
+    let (generation, grants) = direct_details(&root, package).map_err(direct_error)?;
+    if !grants.settings.read
+        || row.direct_authorization != Some(DirectAuthorizationEpoch(generation))
+    {
+        return Err(direct_error(CapabilityError::PermissionDenied));
+    }
     let verified = if row.control_permissions.read {
         Some(read_verified(&root, package, &epoch.0).map_err(verified_error)?)
     } else {
         None
     };
-    let target = verified.as_ref().map(|controls| controls.binding.target);
-    let direct =
-        read_direct(&root, package, Some(epoch.0.clone()), target).map_err(direct_error)?;
-    let Some(mut verified) = verified else {
-        return Ok(direct);
-    };
-    if verified.binding.target != direct.binding.target {
-        return Err(direct_error(CapabilityError::Unconfirmed));
+    if let Some(mut verified) = verified {
+        let target = verified.binding.target;
+        // Preserve the Verified binding for the keys already read by that
+        // route, including its write authority. Never query them twice.
+        if direct_keys(package, true).is_empty() {
+            verified.direct_permissions = grants.settings;
+            return Ok(verified);
+        }
+        let direct = read_direct(&root, package, Some(epoch.0.clone()), Some(target))
+            .map_err(direct_error)?;
+        verified.binding.direct = direct.binding.direct;
+        verified.binding.contexts.extend(direct.binding.contexts);
+        verified.direct_permissions = direct.direct_permissions;
+        verified.descriptors.extend(direct.descriptors);
+        verified.readings.extend(direct.readings);
+        verified.writable.extend(direct.writable);
+        verified.custom_descriptors = direct.custom_descriptors;
+        verified.custom_readings = direct.custom_readings;
+        verified.custom_writable = direct.custom_writable;
+        return Ok(verified);
     }
-    verified.binding.direct = direct.binding.direct;
-    verified.binding.contexts.extend(direct.binding.contexts);
-    verified.direct_permissions = direct.direct_permissions;
-    verified.descriptors.extend(direct.descriptors);
-    verified.readings.extend(direct.readings);
-    verified.writable.extend(direct.writable);
-    verified.custom_descriptors = direct.custom_descriptors;
-    verified.custom_readings = direct.custom_readings;
-    verified.custom_writable = direct.custom_writable;
-    Ok(verified)
+    read_direct(&root, package, Some(epoch.0.clone()), None).map_err(direct_error)
 }
 
 fn read_verified(
@@ -454,10 +465,17 @@ fn read_direct(
     })
 }
 
-fn direct_keys(support: &direct_grants::Support) -> Vec<Key> {
+fn direct_keys(package: &Package, remaining: bool) -> Vec<Key> {
+    let support = direct_grants::support(package);
     support
         .settings
         .iter()
+        .filter(|setting| {
+            !remaining
+                || !Entry::External(package)
+                    .setting_ids()
+                    .any(|id| id == setting.capability)
+        })
         .map(|setting| Key::Standard(setting.capability))
         .chain(
             support
@@ -480,7 +498,7 @@ fn read_direct_with(
     if !grants.settings.read {
         return Err(CapabilityError::PermissionDenied);
     }
-    let keys = direct_keys(&direct_grants::support(package));
+    let keys = direct_keys(package, target.is_some());
     if keys.is_empty() {
         return Err(CapabilityError::UnsupportedCapability);
     }
@@ -595,19 +613,28 @@ pub fn inspect_direct(id: &str, sha256: &str) -> Result<Inspection, CapabilityEr
     let root = root()?;
     let registry = Registry::for_id(&plugin_dir(&root), id);
     let package = direct_package(&root, &registry, id, sha256)?;
-    let _lock = lock(&root, Entry::External(package), false)?;
-    external::recheck(&root, package)?;
-    let (generation, grants) = direct_details(&root, package)?;
+    inspect_direct_with(&root, package, |body| {
+        call_worker(&root, Entry::External(package), body, direct_host_error)
+    })
+}
+
+fn inspect_direct_with(
+    root: &Path,
+    package: &Package,
+    call: impl FnOnce(&str) -> Result<String, CapabilityError>,
+) -> Result<Inspection, CapabilityError> {
+    let _lock = lock(root, Entry::External(package), false)?;
+    external::recheck(root, package)?;
+    let (generation, grants) = direct_details(root, package)?;
     if !grants.inspect {
         return Err(CapabilityError::PermissionDenied);
     }
-    let Outcome::Inspection(inspection) = exchange_scoped(
-        &root,
-        package,
+    let Outcome::Inspection(inspection) = exchange_scoped_with(
         TrustPath::DirectHid,
         vec![Key::Standard(FIRMWARE)],
         Stamp::DirectHid(generation),
         Command::Inspect,
+        call,
     )?
     else {
         return Err(CapabilityError::Unconfirmed);
@@ -835,12 +862,7 @@ fn exchange_apply(
 fn direct_write_scope(package: &Package, key: &SettingKey) -> Result<GrantClass, CapabilityError> {
     let class = match key {
         SettingKey::Standard(id) => direct_grants::standard_setting(package, *id)?.write,
-        SettingKey::Custom(key) => {
-            if !crate::registry::custom_route_available(package) {
-                return Err(CapabilityError::TargetAmbiguous);
-            }
-            package.manifest().custom_setting(key)?.write_grant()
-        }
+        SettingKey::Custom(key) => package.manifest().custom_setting(key)?.write_grant(),
     };
     class
         .filter(|class| matches!(class, GrantClass::Adjust | GrantClass::Onboard))
@@ -964,7 +986,7 @@ fn authorize_command(
                 return Err(CapabilityError::PermissionDenied);
             }
             let expected = match body.trust {
-                TrustPath::DirectHid => direct_keys(&direct_grants::support(package)),
+                TrustPath::DirectHid => direct_keys(package, target.is_some()),
                 TrustPath::Verified => entry.setting_ids().map(Key::Standard).collect(),
             };
             if expected.is_empty() || body.keys != expected {
@@ -1226,4 +1248,11 @@ fn direct_commit<T: HidTransport>(
 }
 
 #[cfg(test)]
+#[path = "scoped/expansion_tests.rs"]
+mod expansion_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(all(windows, feature = "test-fixtures"))]
+mod worker_fixture;
+#[cfg(all(windows, feature = "test-fixtures"))]
+pub(crate) use worker_fixture::worker_direct_fixture;

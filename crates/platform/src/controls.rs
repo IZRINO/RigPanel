@@ -9,6 +9,8 @@ use std::sync::{
 use std::time::Instant;
 
 mod scoped;
+#[cfg(all(windows, feature = "test-fixtures"))]
+pub(crate) use scoped::worker_direct_fixture;
 pub use scoped::{
     SettingsReadError, apply_custom_setting, controls_direct, controls_for_settings, inspect_direct,
 };
@@ -528,6 +530,17 @@ pub(super) fn lock_plugin_sources(root: &Path) -> Result<File, CapabilityError> 
     lock_named(root, "plugin-sources", false)
 }
 
+fn model_lock_name(usb: rigpanel_devices::UsbId) -> Option<&'static str> {
+    // Keep the on-disk name shared with 0.1.0 after the PureAural slot retires.
+    if usb.vid == 0x3302 && usb.pid == 0x4322 {
+        return Some("nicehck.pureaural");
+    }
+    CATALOG
+        .iter()
+        .find(|(_, plugin)| plugin.manifest.matches.usb == usb)
+        .map(|(_, plugin)| plugin.manifest.plugin_id)
+}
+
 pub(super) fn lock(
     root: &Path,
     entry: Entry<'_>,
@@ -544,8 +557,8 @@ pub(super) fn lock(
     let device = match entry {
         Entry::Bundled(_) => lock_named(root, id, from_worker)?,
         Entry::External(_) => {
-            if let Some((_, plugin)) = CATALOG.iter().find(|(_, p)| p.manifest.matches.usb == usb) {
-                lock_named(root, plugin.manifest.plugin_id, from_worker)?
+            if let Some(name) = model_lock_name(usb) {
+                lock_named(root, name, from_worker)?
             } else {
                 lock_named(
                     root,

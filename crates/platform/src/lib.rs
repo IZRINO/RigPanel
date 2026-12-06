@@ -922,6 +922,28 @@ pub fn worker_entry() -> Option<ExitCode> {
     )
 }
 
+/// Embed in the scoped-worker fixture executable to exercise supervised RGP2.
+#[cfg(all(windows, feature = "test-fixtures"))]
+#[doc(hidden)]
+pub fn worker_entry_with_direct_fixture(
+    open: impl FnOnce(
+        Option<[u64; 8]>,
+    ) -> Result<rigpanel_plugin_luau::MockHidTransport, CapabilityError>,
+) -> Option<ExitCode> {
+    host::worker_entry_with_routes(
+        || Err(String::new()),
+        |_| Err(String::new()),
+        |_, _| Err(String::new()),
+        |_| Err(String::new()),
+        |target, body| {
+            let root = grant_root().map_err(|_| String::new())?;
+            controls::worker_direct_fixture(&root, &plugin_dir(&root), target, body, open)
+                .map_err(|_| String::new())
+        },
+        None::<fn(&[u8]) -> Result<String, HostError>>,
+    )
+}
+
 fn inspect_in_worker(root: &Path, entry: &CatalogEntry) -> Result<String, CapabilityError> {
     let plugin = &entry.1;
     let _lock = controls::lock_if_controlled(root, Entry::Bundled(entry), true)?;

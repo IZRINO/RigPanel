@@ -131,8 +131,8 @@ pub(super) fn invalidate_session(root: &Path, id: &str) -> Result<(), PlatformEr
     restore_revision(root, id, revision(root, id)?.advanced(false, false)?)
 }
 
-/// Reserve a number before publishing the atomic DirectHid record. If
-/// publication fails the old grant remains active and the number is skipped.
+/// Reserve a number before publishing the atomic DirectHid record.
+/// An unmatched reservation denies DirectHid until a later explicit grant.
 pub(super) fn reserve_direct_grant(root: &Path, id: &str) -> Result<u64, PlatformError> {
     let mut record = revision(root, id)?;
     record.direct_sequence = record

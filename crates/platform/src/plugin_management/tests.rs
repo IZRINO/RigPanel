@@ -554,7 +554,7 @@ fn missing_direct_record_cannot_reuse_a_live_binding_generation() {
     let first = manager
         .preview_direct_grant(ID, &import.info.content_sha256)
         .unwrap();
-    fs::remove_file(root.join(format!("{ID}.external.direct-hid.json"))).unwrap();
+    fs::remove_file(root.join(format!("{ID}.external.direct-hid.v2.json"))).unwrap();
     let missing = manager
         .preview_direct_grant(ID, &import.info.content_sha256)
         .unwrap();

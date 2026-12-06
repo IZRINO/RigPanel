@@ -27,3 +27,8 @@ url = "2.5"
 [[test]]
 name = "offline_worker"
 harness = false
+
+[[test]]
+name = "scoped_worker"
+harness = false
+required-features = ["test-fixtures"]
