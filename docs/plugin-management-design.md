@@ -5,7 +5,7 @@
 1. **已交付。** 应用设置、系统托盘、关于页与第三方开源合规已合入 `main` 并通过 Windows 门禁。真实登录自启、交互卸载和电量实物读取各有独立验收。[Issue #7](https://github.com/IZRINO/RigPanel/issues/7) · [测试指南](testing.md)
 2. **已实现。** 桌面插件管理及包内资源使用 PureAural 示例和合成 `.rgp` 验收。通过测试指南可复现离线校验、替换、图片呈现与预设预览。[测试指南](testing.md#windows-桌面合成烟测)
 3. **3A、3B 已实现，PureAural 单机试点通过。** `0.5` 样机验证了外部完整 PEQ、只读预设编号和同 ID v3 替换后的重新授权要求。v3 的开关、整数和档位通用控件使用合成设备验收。此前未内置支持的新实物免编译接入、同型号双机和休眠唤醒隔离仍待实测。[单机实测](pureaural-development.md#2026-12-06-里程碑-3-单机试点) · [里程碑 3 规格与验收矩阵](milestone3-direct-hid-and-custom-settings.md#验收矩阵) · [ADR 0006](adr/0006-scoped-direct-hid-for-luau-plugins.md) · [ADR 0005](adr/0005-plugin-specific-device-settings.md)
-4. **4A 已实现；正式源与快照待发布配置。** 静态插件源、镜像、分发校验与安装包离线快照使用受控 HTTPS、合成包和隔离用户目录验收。4B 未实施：仍须先通过 3A、3B 实物验收并取得厂商预设再分发依据。 [里程碑 4 规格与验收矩阵](milestone4-plugin-registry-and-decoupling.md#验收矩阵) · [ADR 0008](adr/0008-static-plugin-sources-and-local-consent.md)
+4. **4A 已实现，官方源已首发。** 签名索引序号 `1` 收录仅带合成预设的 `example.pureaural-peq-direct 1.0.0`。隔离桌面已验签并显示候选，Windows 托管门禁通过安装、合成签名快照原位升级和卸载。4B 未实施，仍须先完成 3A、3B 实物验收并取得厂商预设再分发依据。 [官方源仓库](https://github.com/IZRINO/RigPanel-Plugins) · [正式索引](https://izrino.github.io/RigPanel-Plugins/index.json) · [4A 发布与安装验收](testing.md#正式源首发与安装门禁) · [ADR 0008](adr/0008-static-plugin-sources-and-local-consent.md)
 
 ## 插件调试路线图
 

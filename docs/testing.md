@@ -89,6 +89,14 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.
 
 发布工作流在 `windows-2025` 托管环境以独立应用目录静默安装并原位升级两份签名快照，核对只读资源替换、已装包及授权记录逐字节保留。升级后的 CLI 从安装目录定位并校验快照；`scan` 检查本地包指纹和有效授权，`plugin check` 通过离线工作进程检查已装包。两条命令不发送 HID 报告。正式安装器运行门槛不能由 Win10 上的隔离测试替代。发布配置见[源仓发布工具](plugin-source-publishing.md)。
 
+### 正式源首发与安装门禁
+
+2026-12-06，官方源从 `bdf1cf99d50579033c09a990a3c9858646e18295` 构建并签名。首发索引序号为 `1`，签名 key ID 为 `official-2026-1`，唯一条目为 `example.pureaural-peq-direct 1.0.0`。首发先部署制品并核对线上原字节，再签名归档。正式索引部署遇到 Pages 复用同一提交的部署版本，随后用签名归档提交作独立部署版本，恢复同一签名索引。公开索引返回 `200`，与归档逐字节一致，带正式公钥编译的 `rigpanel-cli plugin source verify-index ... --official` 通过。 [源码提交](https://github.com/IZRINO/RigPanel-Plugins/commit/bdf1cf99d50579033c09a990a3c9858646e18295) · [签名运行](https://github.com/IZRINO/RigPanel-Plugins/actions/runs/47632501113) · [正式索引部署](https://github.com/IZRINO/RigPanel-Plugins/actions/runs/47634260751) · [正式索引](https://izrino.github.io/RigPanel-Plugins/index.json)
+
+本机 Windows 11 x64 使用嵌入正式公钥的桌面与独立 `LOCALAPPDATA`。手动刷新显示「已验签 · 目录可用」，候选显示 `1.0.0` 和「实物已验（来源声明）」，完整内容 SHA-256 为 `9c98c70f1d1ce9221f42e0c24950531eff1716a3d174637fcf93a270efe069a7`。验收限于刷新和浏览目录。
+
+主仓库从 `main` 手动触发 `release.yml`。`windows-2025`（Windows Server 2025 x64）托管 runner 通过构建、正式安装器的安装与卸载烟测，以及 `smoke-installer-snapshot.ps1` 的合成签名快照原位升级与卸载。带正式公钥的安装器未配置正式离线快照。`Publish tagged release` 跳过。 [Windows 安装门禁](https://github.com/IZRINO/RigPanel/actions/runs/47633658336)
+
 ## HID 集合只读复验
 
 ```powershell
