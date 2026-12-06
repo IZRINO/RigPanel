@@ -4,7 +4,7 @@
 
 1. **已交付。** 应用设置、系统托盘、关于页与第三方开源合规已合入 `main` 并通过 Windows 门禁。真实登录自启、交互卸载和电量实物读取各有独立验收。[Issue #7](https://github.com/IZRINO/RigPanel/issues/7) · [测试指南](testing.md)
 2. **已实现。** 桌面插件管理及包内资源使用 PureAural 示例和合成 `.rgp` 验收。通过测试指南可复现离线校验、替换、图片呈现与预设预览。[测试指南](testing.md#windows-桌面合成烟测)
-3. **3A、3B 已实现，实物待验。** 社区直通、PureAural `0.5` 外部完整 PEQ 和只读 PEQ 预设编号使用合成 HID 验证。v3 插件专属设置支持开关、整数和档位，桌面控件使用合成设备验收。免编译接入还需用此前未内置支持的新实物验收。[里程碑 3 规格与验收矩阵](milestone3-direct-hid-and-custom-settings.md#验收矩阵) · [ADR 0006](adr/0006-scoped-direct-hid-for-luau-plugins.md) · [ADR 0005](adr/0005-plugin-specific-device-settings.md)
+3. **3A、3B 已实现，PureAural 单机试点通过。** `0.5` 样机验证了外部完整 PEQ、只读预设编号和同 ID v3 替换后的重新授权要求。v3 的开关、整数和档位通用控件使用合成设备验收。此前未内置支持的新实物免编译接入、同型号双机和休眠唤醒隔离仍待实测。[单机实测](pureaural-development.md#2026-12-06-里程碑-3-单机试点) · [里程碑 3 规格与验收矩阵](milestone3-direct-hid-and-custom-settings.md#验收矩阵) · [ADR 0006](adr/0006-scoped-direct-hid-for-luau-plugins.md) · [ADR 0005](adr/0005-plugin-specific-device-settings.md)
 4. **4A 已实现；正式源与快照待发布配置。** 静态插件源、镜像、分发校验与安装包离线快照使用受控 HTTPS、合成包和隔离用户目录验收。4B 未实施：仍须先通过 3A、3B 实物验收并取得厂商预设再分发依据。 [里程碑 4 规格与验收矩阵](milestone4-plugin-registry-and-decoupling.md#验收矩阵) · [ADR 0008](adr/0008-static-plugin-sources-and-local-consent.md)
 
 ## 插件调试路线图
@@ -67,7 +67,7 @@
 
 先用假 HID 验证错设备、错集合、错帧、超额、只读回调调用 `hid.send`、值越界、撤销、包替换、重插与休眠、提交中断及写后读回不符。分别记录查询帧与设置帧的发送次数，确认被拒绝的帧未发送、结果不明时无重放。对已核验路径回归逐字节复核。
 
-固定同一份宿主构建，导入 PureAural `0.5` 的外部 Luau 包并确认直通，验证整条十段 PEQ、独立全局增益、活动预设编号一致性、有界补询、可恢复快照、多阶段板载提交及完整读回。按指南验收原值恢复、断电保留、基础播放和采集。[试点包](../plugins/examples/pureaural-peq-direct.rgp) · [真机测试指南](testing.md#pureaural-写入验收)
+PureAural `0.5` 单机验收固定使用同一份宿主构建。外部 Luau 包在明示直通授权下完成十段 PEQ 和独立全局增益的提交、完整读回、同值跳过、断电保留和原值恢复。拔插后旧绑定被拒绝，重连读回待确认时等待原 worker 退出再核查。基础播放、采集和应用退出连续性已分别确认。[试点包](../plugins/examples/pureaural-peq-direct.rgp) · [实测记录](pureaural-development.md#2026-12-06-里程碑-3-单机试点)
 
 随后用同一份构建和此前未内置支持的实物验收免编译接入。先确认精确 SKU、连接拓扑、固件和设备操作证据，再验证由插件包完成匹配、读取、受控写入及恢复。ATK 鼠标和华硕磁轴键盘仍待型号级证据。[外设准入门槛](feature-roadmap.md#phase-2复用核心流程接入输入外设)
 
@@ -75,4 +75,4 @@
 
 清单 v3、核心接口和控件契约见 [3B 实施规格](milestone3-direct-hid-and-custom-settings.md#3b-插件专属设置)。
 
-设备设置页按清单顺序提供开关、精确整数和档位，显示已确认的设备值及权限。首版的实机专属项使用独立的社区直通授权，核心用 `ValueSpec` 核对约束及精确读回。纯专属包取得 `DirectHid/read` 后可从设备卡片进入设置页，并直接读取声明项。PureAural v3 试点的只读 PEQ 预设编号仍待实物独立核对。跨设备配置、应用联动和托盘电量使用标准能力。
+设备设置页按清单顺序提供开关、精确整数和档位，显示已确认的设备值及权限。首版的实机专属项使用独立的社区直通授权，核心用 `ValueSpec` 核对约束及精确读回。纯专属包取得 `DirectHid/read` 后可从设备卡片进入设置页，并直接读取声明项。PureAural v3 试点的只读 PEQ 预设编号已在桌面自动读出，与同一连接代次的内置独立读取一致。可写的实物专属项需独立取证。跨设备配置、应用联动和托盘电量使用标准能力。

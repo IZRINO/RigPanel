@@ -49,7 +49,7 @@ cargo run --locked -p rigpanel-cli -- plugin test plugins/examples/pureaural-peq
 
 平台与 CLI 测试核对信任分路、权限依赖、版本和指纹、撤权重授的旧绑定失效，以及无内置策略的合成设备准入。设备、Luau 与监督测试核对唯一性、输入和输出额度、物理变化、超时后的回收门禁。假时钟验证 PEQ 的 13 个 `20 ms` 间隔、Flash 后就绪查询早于 DAC 写入，以及补询和读回不一致时停发。功放和麦克风各有写后补询与失败停发用例。实机路由的诊断测试注入标记，验证脚本、报告和设备标识留在白名单输出之外。
 
-试点的版本化包与 JSON v2 夹具可用 `python plugins/examples/pureaural-peq-direct/build-fixture.py` 从仓库内的合成预设和 Luau 源码重新生成。桌面烟测验证两处风险确认入口、取消与实际勾选、进入设置页自动读取、结果不明后手动重读、独立撤权和剪贴板摘要。实物的断电保留、人工恢复、双机、休眠、独立播放和独立采集均另行验收。[批次 3A 矩阵](milestone3-direct-hid-and-custom-settings.md#批次-3a) · [三种桌面烟测](#windows-桌面合成烟测)
+试点的版本化包与 JSON v2 夹具可用 `python plugins/examples/pureaural-peq-direct/build-fixture.py` 从仓库内的合成预设和 Luau 源码重新生成。桌面烟测验证两处风险确认入口、取消与实际勾选、进入设置页自动读取、结果不明后手动重读、独立撤权和剪贴板摘要。PureAural `0.5` 单机已实测断电保留、人工恢复、独立播放及采集。未内置支持的新实物、同型号双机及休眠唤醒隔离各待单独验收。[单机实测](pureaural-development.md#2026-12-06-里程碑-3-单机试点) · [批次 3A 矩阵](milestone3-direct-hid-and-custom-settings.md#批次-3a) · [三种桌面烟测](#windows-桌面合成烟测)
 
 ## 3B 插件专属设置
 
@@ -64,7 +64,7 @@ cargo run --locked -p rigpanel-cli -- plugin test plugins/examples/pureaural-peq
 
 清单测试核对 v1/v2 原包指纹、授权和字段规则，以及 v3 纯专属包、混合包和约束。平台测试在假 HID 上检查 `scoped` v1 的键、专属值、权限、比较标记、序列和失效。CLI 测试继续使用 v1 夹具覆盖标准能力，使用 v2 夹具执行三类专属值的读写与读回，并核对 Trace 中的键、阶段、报文顺序和越界拒绝。PureAural v3 试点另测十段回报编号一致、最后一段缺失及最后一段不一致。所有夹具均为合成数据。[批次 3B 矩阵](milestone3-direct-hid-and-custom-settings.md#批次-3b)
 
-实物试点待单独验收。经用户确认的读取会话应显示只读编号。用内置适配器的独立完整读取在测试进程内核对同一连接代次的编号，只记录是否一致。3A 的 PEQ 写入、断电保留，以及独立播放和采集，另按实物步骤验收。
+PureAural `0.5` 实物已验证同 ID v3 替换后从待授权开始。用户授予直通读取后，桌面设置页自动显示只读预设编号。同一连接代次下，编号与内置适配器独立完整读回一致，公开记录只保留一致性结论。可写的插件专属项仍需独立实物证据。[实测记录](pureaural-development.md#2026-12-06-里程碑-3-单机试点)
 
 ## 4A 插件源与离线分发
 
@@ -152,7 +152,7 @@ cargo test --locked -p rigpanel-cli --test connected pureaural_reads_seven_setti
 
 ## Luau 外部插件 Windows 真机复验
 
-在独立 Windows 11 x64 测试环境以普通用户执行。外部设备访问当前限 PureAural `3302:4322` 的固件版本、设备音量和输出增益。宿主核验 USB 物理归属及 HID 集合 `MI_00`、usage page `0x000C`、usage `0x0001`、输入输出均为 64 字节、双向报告 ID `0x4B`。查询只接受 Rust 已知的能力报文，读值须与 Rust 独立解码一致，写入只接受该设置的经预检报文及零填充，且须确认固件 `0.5`。其他外部型号和 PEQ 当前可以用合成报文离线验证。[型号协议证据](research/nicehck-pureaural.md#hid-请求与设备读回)
+在独立 Windows 11 x64 测试环境以普通用户执行。这里验证 PureAural `3302:4322` 的已核验外部路径，覆盖固件版本、设备音量和输出增益。宿主核验 USB 物理归属及 HID 集合 `MI_00`、usage page `0x000C`、usage `0x0001`、输入输出均为 64 字节、双向报告 ID `0x4B`。查询只接受 Rust 已知的能力报文，读值须与 Rust 独立解码一致，写入只接受该设置的经预检报文及零填充，且须确认固件 `0.5`。外部 PEQ 和专属编号按下方直通实物步骤验收。[型号协议证据](research/nicehck-pureaural.md#hid-请求与设备读回)
 
 1. 为测试进程指定独立的 `LOCALAPPDATA`，把已离线检查的样例复制到其中的 `RigPanel\plugins\`。先 `scan` 核对外部插件 ID、指纹和声明能力。只读阶段用 `install <插件 ID> --sha256 <核对过的内容指纹>` 授权固定检查，再用 `grant-read` 授权读取设置。核对固件、音量和输出增益。
 2. 在桌面确认「允许操控设备」对话框中的完整 ID 和 SHA-256，再在专用设备和安全输出负载上，从已知原值开始各改一项，核对写后读值及恢复结果。用双机、拔插、休眠唤醒和「撤销控制权限」核对旧会话失效及另一台设备的状态。遇写入结果未知，先重新读取，再决定是否恢复。
@@ -176,6 +176,14 @@ cargo test --locked -p rigpanel-platform presets::tests::official_server_supplie
 PEQ 挑选一套可明确区分的预设及非零全局增益。用宿主的完整读数逐段核对频率、增益、Q 和独立 DAC 增益，同时比较六项标量。记录相同曲线返回 `AlreadySet`，此时只执行必要的查询。USB 断电重连后先只读，再恢复原值。遇状态未知即停写，用独立会话查明设备实际状态后再决定恢复。操作中保持安全输出负载，设备音量原值较高时也须保证恢复安全。基础播放与采集和控制进程退出连续性各自验收。[实测结果](pureaural-development.md#2026-12-02-实机验收)
 
 连续性验收时，可先在安全负载上设置一个可恢复的非原值。由操作者分别选择 PureAural 播放和采集，保持运行并退出 RigPanel。核对实际桌面进程已经退出，再只读检查该值。完成音频观察后暂停播放和采集，在安全负载上恢复原值。
+
+### PureAural 外部直通实物复验
+
+使用同一宿主构建、独立临时 `LOCALAPPDATA`、唯一的 `0.5` 样机和安全输出负载。先跑两条实物只读用例和两份外部包的 `plugin check`。CLI 只显示 PEQ 段数和全局增益，完整恢复基线需从受监督的内置批读保留十段业务值、独立增益及预设编号。旧包核对固件、音量、输出增益的 Verified 路径后，使用同 ID v3 测试副本走替换并核对待授权状态。
+
+导入 `example.pureaural-peq-direct`，在真实交互终端用 `grant-direct <插件 ID> --sha256 <完整指纹> --allow read` 核对范围，由操作者输入 `DIRECT`。检查设备设置页自动读取且专属编号无编辑或提交入口，与同连接代次的内置独立读取比较。再由操作者确认桌面 `read` 与 `onboard` 权限，显式重读后，一次应用随包预设及 `−3 dB` 增益。以独立内置读取比较十段和全部标量，在桌面本次实机记录被刷新前核对「复制摘要」的白名单内容。
+
+桌面会过滤同值编辑。实物检查 `AlreadySet` 时，使用已绑定会话调用宿主单项提交接口，以完整读回值作为相同的起始值和目标值。USB 断电至少 10 秒并重连后，对保留的旧绑定用同值请求验证 `TargetInvalid`，再用新会话独立读回。遇 `Unconfirmed` 或超时立即停写，确认原 worker 退出后才发起新会话只读核查。确认状态后，显式提交一次原基线，随后独立读回。基础播放和采集由操作者在完整退出前后分别核对。[单机实测及耗时](pureaural-development.md#2026-12-06-里程碑-3-单机试点)
 
 ## H6 Air 实物只读
 

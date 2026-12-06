@@ -59,6 +59,108 @@ mod tests {
     };
 
     #[test]
+    fn report_id_confirmation_uses_same_direction_capability_evidence() {
+        use windows_sys::Win32::Devices::HumanInterfaceDevice::HIDP_STATUS_INVALID_PREPARSED_DATA;
+
+        let collection = HidCollection {
+            input_report_bytes: 32,
+            output_report_bytes: 64,
+            input_report_id: 0x01,
+            ..COLLECTION
+        };
+        let matches = |input_status, output_status, input_ids: &[u8], output_ids: &[u8]| {
+            matches_report_ids(
+                collection,
+                |kind, id, len| {
+                    if kind == HidP_Input {
+                        assert_eq!((id, len), (0x01, 32));
+                        input_status
+                    } else {
+                        assert_eq!(kind, HidP_Output);
+                        assert_eq!((id, len), (0x4b, 64));
+                        output_status
+                    }
+                },
+                |kind, id| {
+                    if kind == HidP_Input {
+                        assert_eq!(id, 0x01);
+                        Ok(input_ids.contains(&id))
+                    } else {
+                        assert_eq!(kind, HidP_Output);
+                        assert_eq!(id, 0x4b);
+                        Ok(output_ids.contains(&id))
+                    }
+                },
+            )
+        };
+
+        assert_eq!(
+            matches(
+                HIDP_STATUS_SUCCESS,
+                HIDP_STATUS_REPORT_DOES_NOT_EXIST,
+                &[0x01],
+                &[0x03, 0x4b]
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            matches(
+                HIDP_STATUS_SUCCESS,
+                HIDP_STATUS_REPORT_DOES_NOT_EXIST,
+                &[0x01, 0x4b],
+                &[0x03]
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            matches(
+                HIDP_STATUS_REPORT_DOES_NOT_EXIST,
+                HIDP_STATUS_SUCCESS,
+                &[0x4b],
+                &[0x01, 0x4b]
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            matches(
+                HIDP_STATUS_SUCCESS,
+                HIDP_STATUS_INVALID_PREPARSED_DATA,
+                &[0x01],
+                &[0x4b]
+            ),
+            Err(win_error(
+                "HidP_InitializeReportForID",
+                HIDP_STATUS_INVALID_PREPARSED_DATA as u32
+            ))
+        );
+        assert_eq!(
+            matches(HIDP_STATUS_SUCCESS, HIDP_STATUS_SUCCESS, &[], &[]),
+            Ok(true)
+        );
+        let capability_error = win_error(
+            "HidP_GetValueCaps",
+            HIDP_STATUS_INVALID_PREPARSED_DATA as u32,
+        );
+        assert_eq!(
+            matches_report_ids(
+                collection,
+                |kind, _, _| {
+                    if kind == HidP_Input {
+                        HIDP_STATUS_SUCCESS
+                    } else {
+                        HIDP_STATUS_REPORT_DOES_NOT_EXIST
+                    }
+                },
+                |kind, id| {
+                    assert_eq!((kind, id), (HidP_Output, 0x4b));
+                    Err(capability_error)
+                },
+            ),
+            Err(capability_error)
+        );
+    }
+
+    #[test]
     fn first_output_rechecks_uniqueness_after_the_drain_before_attempting_submission() {
         let already_attempted = Cell::new(false);
         let drained = Cell::new(false);
@@ -340,8 +442,8 @@ use windows_sys::Win32::Devices::HumanInterfaceDevice::{
 };
 use windows_sys::Win32::Devices::Usb::GUID_DEVINTERFACE_USB_DEVICE;
 use windows_sys::Win32::Foundation::{
-    ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, ERROR_SUCCESS, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, ERROR_SUCCESS, NTSTATUS,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResultEx, OVERLAPPED};
@@ -462,29 +564,57 @@ fn matches_descriptor(
     model: UsbId,
     collection: HidCollection,
 ) -> Result<bool, HidQueryError> {
-    matches_descriptor_with(handle, model, collection, |preparsed, _| {
-        let has_id = |kind: HIDP_REPORT_TYPE, id: u8, len: u16| {
-            let mut bytes = vec![0u8; usize::from(len)];
-            // SAFETY: this preparsed descriptor and exactly sized scratch
-            // are live, and the parser takes no report I/O handle.
-            match unsafe {
-                HidP_InitializeReportForID(kind, id, preparsed.0, bytes.as_mut_ptr(), len.into())
-            } {
-                HIDP_STATUS_SUCCESS => Ok(true),
-                HIDP_STATUS_REPORT_DOES_NOT_EXIST => Ok(false),
-                status => Err(win_error("HidP_InitializeReportForID", status as u32)),
-            }
-        };
-        Ok(has_id(
-            HidP_Input,
-            collection.input_report_id,
-            collection.input_report_bytes,
-        )? && has_id(
-            HidP_Output,
-            collection.output_report_id,
-            collection.output_report_bytes,
-        )?)
+    matches_descriptor_with(handle, model, collection, |preparsed, caps| {
+        matches_report_ids(
+            collection,
+            |kind, id, len| {
+                let mut bytes = vec![0u8; usize::from(len)];
+                // SAFETY: this preparsed descriptor and exactly sized scratch
+                // are live, and the parser takes no report I/O handle.
+                unsafe {
+                    HidP_InitializeReportForID(
+                        kind,
+                        id,
+                        preparsed.0,
+                        bytes.as_mut_ptr(),
+                        len.into(),
+                    )
+                }
+            },
+            |kind, id| {
+                let (buttons, values) = if kind == HidP_Input {
+                    (caps.NumberInputButtonCaps, caps.NumberInputValueCaps)
+                } else {
+                    (caps.NumberOutputButtonCaps, caps.NumberOutputValueCaps)
+                };
+                preparsed.supports_report(kind, id, buttons, values)
+            },
+        )
     })
+}
+
+fn matches_report_ids(
+    collection: HidCollection,
+    mut initialize: impl FnMut(HIDP_REPORT_TYPE, u8, u16) -> NTSTATUS,
+    mut capability_match: impl FnMut(HIDP_REPORT_TYPE, u8) -> Result<bool, HidQueryError>,
+) -> Result<bool, HidQueryError> {
+    let mut has_id = |kind, id, len| match initialize(kind, id, len) {
+        HIDP_STATUS_SUCCESS => Ok(true),
+        // Some descriptors expose IDs through button/value capabilities even
+        // when report initialization rejects them. Require positive evidence
+        // for this exact ID in the same report direction.
+        HIDP_STATUS_REPORT_DOES_NOT_EXIST => capability_match(kind, id),
+        status => Err(win_error("HidP_InitializeReportForID", status as u32)),
+    };
+    Ok(has_id(
+        HidP_Input,
+        collection.input_report_id,
+        collection.input_report_bytes,
+    )? && has_id(
+        HidP_Output,
+        collection.output_report_id,
+        collection.output_report_bytes,
+    )?)
 }
 
 pub(crate) struct DirectHidSession {

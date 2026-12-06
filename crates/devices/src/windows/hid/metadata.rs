@@ -267,6 +267,7 @@ fn describe_direction<S: DescriptorSource>(
     if bytes != 0 {
         let mut scratch = vec![0; usize::from(bytes)];
         for id in 0..=u8::MAX {
+            scratch.fill(0);
             match source.initialize_for_id(preparsed, kind, id, &mut scratch) {
                 HIDP_STATUS_SUCCESS => {
                     ids.insert(id);
@@ -277,22 +278,28 @@ fn describe_direction<S: DescriptorSource>(
         }
         complete &= !ids.is_empty();
     }
-    if !complete {
-        // Capability arrays can still prove individual IDs, but cannot prove
-        // completeness: they can omit IDs that carry only constant fields.
-        if button_count != 0 {
-            let mut caps = vec![HIDP_BUTTON_CAPS::default(); usize::from(button_count)];
-            if source.button_caps(preparsed, kind, &mut caps) {
-                ids.extend(caps.iter().map(|cap| cap.ReportID));
-            }
-        }
-        if value_count != 0 {
-            let mut caps = vec![HIDP_VALUE_CAPS::default(); usize::from(value_count)];
-            if source.value_caps(preparsed, kind, &mut caps) {
-                ids.extend(caps.iter().map(|cap| cap.ReportID));
-            }
+
+    // Capability arrays also prove individual IDs. They can disagree with
+    // initialization and omit reports that carry only constant fields.
+    let mut capability_ids = BTreeSet::new();
+    if button_count != 0 {
+        let mut caps = vec![HIDP_BUTTON_CAPS::default(); usize::from(button_count)];
+        if source.button_caps(preparsed, kind, &mut caps) {
+            capability_ids.extend(caps.iter().map(|cap| cap.ReportID));
+        } else {
+            complete = false;
         }
     }
+    if value_count != 0 {
+        let mut caps = vec![HIDP_VALUE_CAPS::default(); usize::from(value_count)];
+        if source.value_caps(preparsed, kind, &mut caps) {
+            capability_ids.extend(caps.iter().map(|cap| cap.ReportID));
+        } else {
+            complete = false;
+        }
+    }
+    complete &= capability_ids.is_subset(&ids);
+    ids.extend(capability_ids);
     HidReportMetadata {
         bytes,
         ids: ids.into_iter().collect(),
@@ -460,6 +467,44 @@ mod tests {
         assert_eq!(calls.report_writes, 0);
     }
 
+    #[test]
+    fn conflicting_parser_and_capability_evidence_preserves_ids_as_incomplete() {
+        let source = SyntheticDescriptor {
+            output_id: Some(0x03),
+            capability_only_output_id: Some(0x4b),
+            ..SyntheticDescriptor::default()
+        };
+        let (entry, calls) = super::super::probe::observe(|| inspect_synthetic(&source));
+        let caps = entry.metadata.descriptor.unwrap();
+
+        assert_eq!(caps.input.ids, [0x4b]);
+        assert!(caps.input.ids_complete);
+        assert_eq!(caps.output.ids, [0x03, 0x4b]);
+        assert!(!caps.output.ids_complete);
+        assert_eq!(entry.issues, [HidMetadataIssue::ReportIds]);
+        assert_eq!(calls.desired_access, [0]);
+        assert_eq!(calls.report_reads, 0);
+        assert_eq!(calls.report_writes, 0);
+    }
+
+    #[test]
+    fn missing_capability_evidence_does_not_prove_complete_report_ids() {
+        let source = SyntheticDescriptor {
+            output_id: Some(0x03),
+            failed_output_caps: true,
+            ..SyntheticDescriptor::default()
+        };
+        let (entry, calls) = super::super::probe::observe(|| inspect_synthetic(&source));
+        let caps = entry.metadata.descriptor.unwrap();
+
+        assert_eq!(caps.output.ids, [0x03]);
+        assert!(!caps.output.ids_complete);
+        assert_eq!(entry.issues, [HidMetadataIssue::ReportIds]);
+        assert_eq!(calls.desired_access, [0]);
+        assert_eq!(calls.report_reads, 0);
+        assert_eq!(calls.report_writes, 0);
+    }
+
     fn inspect_synthetic(source: &SyntheticDescriptor) -> Entry {
         use std::os::windows::ffi::OsStrExt;
 
@@ -472,9 +517,11 @@ mod tests {
     struct SyntheticDescriptor {
         extra_input_id: Option<u8>,
         output_id: Option<u8>,
+        capability_only_output_id: Option<u8>,
         constant_input_id: Option<u8>,
         constant_output_id: Option<u8>,
         failed_input_id: Option<u8>,
+        failed_output_caps: bool,
     }
 
     impl DescriptorSource for SyntheticDescriptor {
@@ -500,7 +547,8 @@ mod tests {
                 NumberInputButtonCaps: 1 + u16::from(self.extra_input_id.is_some()),
                 NumberInputValueCaps: 1,
                 NumberOutputButtonCaps: 0,
-                NumberOutputValueCaps: u16::from(self.output_id.is_some()),
+                NumberOutputValueCaps: u16::from(self.output_id.is_some())
+                    + u16::from(self.capability_only_output_id.is_some()),
                 ..HIDP_CAPS::default()
             })
         }
@@ -514,6 +562,7 @@ mod tests {
         ) -> NTSTATUS {
             use windows_sys::Win32::Devices::HumanInterfaceDevice::HIDP_STATUS_INVALID_PREPARSED_DATA;
 
+            assert!(scratch.iter().all(|&byte| byte == 0));
             let present = if direction == HidP_Input {
                 assert_eq!(scratch.len(), 64);
                 if self.failed_input_id == Some(id) {
@@ -553,11 +602,19 @@ mod tests {
             direction: HIDP_REPORT_TYPE,
             caps: &mut [HIDP_VALUE_CAPS],
         ) -> bool {
-            caps[0].ReportID = if direction == HidP_Input {
-                0x4b
+            if direction == HidP_Input {
+                caps[0].ReportID = 0x4b;
             } else {
-                self.output_id.unwrap()
-            };
+                if self.failed_output_caps {
+                    return false;
+                }
+                let ids = [self.output_id, self.capability_only_output_id]
+                    .into_iter()
+                    .flatten();
+                for (cap, id) in caps.iter_mut().zip(ids) {
+                    cap.ReportID = id;
+                }
+            }
             true
         }
     }
