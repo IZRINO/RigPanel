@@ -78,8 +78,8 @@ type PendingRecovery = HashMap<(u16, u16), Vec<RecoveryRequirement>>;
 
 #[derive(PartialEq, Eq)]
 enum RecoveryRequirement {
-    Verified,
-    Direct(CapabilityId),
+    // A fresh, authorized read may use a different route after a grant changes.
+    Standard(CapabilityId),
     Custom(CustomSettingKey),
 }
 
@@ -92,6 +92,10 @@ impl ReadRecovery {
 
     fn observe(&self, row: &ModelRow, update: &Update, manual: bool) {
         let target = (row.vendor_id, row.product_id);
+        let read_row = match update {
+            Update::Read { fresh, .. } => fresh.as_deref().unwrap_or(row),
+            _ => row,
+        };
         let mut pending = self.0.borrow_mut();
         let mut require = |requirement| {
             let requirements = pending.entry(target).or_default();
@@ -105,12 +109,14 @@ impl ReadRecovery {
                     path: Some(TrustPath::DirectHid),
                     error,
                 }) if unclear(*error) => {
-                    for setting in &row.direct_settings {
-                        require(RecoveryRequirement::Direct(setting.capability));
+                    for setting in &read_row.direct_settings {
+                        if read_row.setting_trust_path(setting.capability) == TrustPath::DirectHid {
+                            require(RecoveryRequirement::Standard(setting.capability));
+                        }
                     }
-                    for setting in &row.custom_settings {
+                    for setting in &read_row.custom_settings {
                         require(RecoveryRequirement::Custom(CustomSettingKey {
-                            plugin_id: row.plugin_id.clone(),
+                            plugin_id: read_row.plugin_id.clone(),
                             id: setting.id.clone(),
                         }));
                     }
@@ -118,14 +124,15 @@ impl ReadRecovery {
                 Err(ReadFailure {
                     path: Some(TrustPath::Verified),
                     error,
-                }) if unclear(*error) => require(RecoveryRequirement::Verified),
+                }) if unclear(*error) => {
+                    for &capability in &read_row.verified_settings {
+                        require(RecoveryRequirement::Standard(capability));
+                    }
+                }
                 Ok(controls) => {
                     for (id, reading) in &controls.readings {
                         if reading.as_ref().is_err_and(|&error| unclear(error)) {
-                            require(RecoveryRequirement::for_setting(
-                                controls.binding.trust_path(*id),
-                                *id,
-                            ));
+                            require(RecoveryRequirement::Standard(*id));
                         }
                     }
                     for (key, reading) in &controls.custom_readings {
@@ -134,7 +141,8 @@ impl ReadRecovery {
                         }
                     }
                     if manual && let Some(requirements) = pending.get_mut(&target) {
-                        requirements.retain(|requirement| !requirement.confirmed(controls));
+                        requirements
+                            .retain(|requirement| !requirement.confirmed(read_row, controls));
                         if requirements.is_empty() {
                             pending.remove(&target);
                         }
@@ -142,11 +150,8 @@ impl ReadRecovery {
                 }
                 Err(_) => {}
             },
-            Update::Applied { setting, path, .. } if update.state_unknown() => {
-                require(RecoveryRequirement::for_setting(
-                    *path,
-                    setting.capability(),
-                ));
+            Update::Applied { setting, .. } if update.state_unknown() => {
+                require(RecoveryRequirement::Standard(setting.capability()));
             }
             Update::CustomApplied { key, .. } if update.state_unknown() => {
                 require(RecoveryRequirement::Custom(key.clone()));
@@ -157,31 +162,36 @@ impl ReadRecovery {
 }
 
 impl RecoveryRequirement {
-    fn for_setting(path: TrustPath, capability: CapabilityId) -> Self {
-        match path {
-            TrustPath::Verified => Self::Verified,
-            TrustPath::DirectHid => Self::Direct(capability),
-        }
-    }
-
-    fn confirmed(&self, controls: &Controls) -> bool {
+    fn confirmed(&self, row: &ModelRow, controls: &Controls) -> bool {
         match self {
-            Self::Verified => {
-                let mut readings = controls
-                    .readings
-                    .iter()
-                    .filter(|(id, _)| controls.binding.trust_path(*id) == TrustPath::Verified)
-                    .peekable();
-                readings.peek().is_some() && readings.all(|(_, state)| state.is_ok())
+            Self::Standard(capability) => {
+                let path = row.setting_trust_path(*capability);
+                let authorized = match path {
+                    TrustPath::Verified => {
+                        row.verified_settings.contains(capability)
+                            && row.control_permissions.read
+                            && controls.permissions.read
+                    }
+                    TrustPath::DirectHid => {
+                        row.direct_permissions.settings.read && controls.direct_permissions.read
+                    }
+                };
+                authorized
+                    && controls.binding.trust_path(*capability) == path
+                    && controls.readings.iter().any(|(id, reading)| {
+                        id == capability
+                            && reading
+                                .as_ref()
+                                .is_ok_and(|setting| setting.capability() == *capability)
+                    })
             }
-            Self::Direct(capability) => controls.readings.iter().any(|(id, state)| {
-                id == capability
-                    && controls.binding.trust_path(*id) == TrustPath::DirectHid
-                    && state.is_ok()
-            }),
-            Self::Custom(key) => controls
-                .custom_reading(key)
-                .is_some_and(|state| state.is_ok()),
+            Self::Custom(key) => {
+                row.direct_permissions.settings.read
+                    && controls.direct_permissions.read
+                    && controls
+                        .custom_reading(key)
+                        .is_some_and(|state| state.is_ok())
+            }
         }
     }
 }
@@ -305,11 +315,23 @@ impl Command {
                         error: CapabilityError::PermissionDenied,
                     })
                 } else {
-                    platform::controls_for_settings(&current).map_err(ReadFailure::from)
+                    platform::controls_for_settings(&current)
+                        .map_err(ReadFailure::from)
+                        .and_then(|controls| {
+                            if current.content_sha256.is_some()
+                                && !controls.binding.matches_model(&current)
+                            {
+                                return Err(ReadFailure {
+                                    path: None,
+                                    error: CapabilityError::TargetInvalid,
+                                });
+                            }
+                            Ok(controls)
+                        })
                 };
                 Update::Read {
                     result: Box::new(result),
-                    fresh: (!row.custom_settings.is_empty()).then(|| Box::new(current)),
+                    fresh: row.content_sha256.is_some().then(|| Box::new(current)),
                 }
             }
             Self::SetControlPermission { allow } => Update::Permission {
@@ -588,15 +610,17 @@ fn apply_failure(result: Result<ApplyResult, CapabilityError>) -> Option<ApplyFa
     })
 }
 
-fn setting_path(row: &ModelRow, capability: CapabilityId) -> TrustPath {
-    if row
-        .direct_settings
-        .iter()
-        .any(|setting| setting.capability == capability)
+fn setting_path(
+    row: &ModelRow,
+    controls: Option<&Controls>,
+    capability: CapabilityId,
+) -> TrustPath {
+    if let Some(controls) = controls
+        && controls.readings.iter().any(|(id, _)| *id == capability)
     {
-        TrustPath::DirectHid
+        controls.binding.trust_path(capability)
     } else {
-        TrustPath::Verified
+        row.setting_trust_path(capability)
     }
 }
 
@@ -932,7 +956,7 @@ impl SettingsPanel {
         match update {
             Update::Read { result, fresh } => {
                 if let Some(current) = fresh {
-                    self.adopt_custom_model(*current);
+                    self.adopt_current_model(*current);
                 }
                 self.receive_readings(*result, window, cx);
             }
@@ -1296,7 +1320,7 @@ impl SettingsPanel {
     }
 
     fn path_for(&self, capability: CapabilityId) -> TrustPath {
-        setting_path(&self.row, capability)
+        setting_path(&self.row, self.controls.as_ref(), capability)
     }
 
     fn permissions_for(&self, capability: CapabilityId) -> ControlPermissions {
@@ -2060,7 +2084,7 @@ mod tests {
     use super::{
         ApplyResult, CapabilityError, CapabilityId, Command, Duration, Instant, LiveFailure,
         LiveOutcome, OperationStatus, ReadFailure, ReadRecovery, Setting, StagedEdits, TrustPath,
-        Update, apply_failure,
+        Update, apply_failure, setting_path,
     };
     use crate::panel::smoke::model;
     use rigpanel_platform::{
@@ -2105,6 +2129,170 @@ mod tests {
     }
 
     #[test]
+    fn expanded_direct_availability_preserves_verified_adjustment() {
+        let volume = CapabilityId::AudioDeviceVolume;
+        let mut row = model(
+            "fixture.overlapping-routes",
+            "Synthetic",
+            DeviceCategory::DacAmp,
+            PowerSource::WiredOnly,
+            1,
+            true,
+        );
+        row.verified_settings = vec![volume];
+        row.direct_settings = vec![DirectSetting {
+            capability: volume,
+            write: Some(rigpanel_platform::GrantClass::Adjust),
+        }];
+        row.control_permissions = ControlPermissions {
+            read: true,
+            adjust: true,
+            onboard: false,
+        };
+        let controls = Controls::fixture(
+            row.control_permissions,
+            vec![Setting::DeviceVolume(21)],
+            None,
+        );
+        assert_eq!(
+            setting_path(&row, Some(&controls), volume),
+            TrustPath::Verified
+        );
+        assert_eq!(setting_path(&row, None, volume), TrustPath::Verified);
+        row.control_permissions.read = false;
+        assert_eq!(setting_path(&row, None, volume), TrustPath::DirectHid);
+        assert_eq!(
+            setting_path(&row, Some(&controls), volume),
+            TrustPath::Verified
+        );
+    }
+
+    #[test]
+    fn expanded_direct_failure_can_recover_with_split_verified_and_direct_readings() {
+        let volume = CapabilityId::AudioDeviceVolume;
+        let gain = CapabilityId::AudioOutputGain;
+        let mut row = model(
+            "fixture.overlapping-routes",
+            "Synthetic",
+            DeviceCategory::DacAmp,
+            PowerSource::WiredOnly,
+            1,
+            true,
+        );
+        row.verified_settings = vec![volume];
+        row.control_permissions.read = true;
+        row.direct_permissions.settings.read = true;
+        row.direct_settings = vec![
+            DirectSetting {
+                capability: volume,
+                write: None,
+            },
+            DirectSetting {
+                capability: gain,
+                write: None,
+            },
+        ];
+        let mut previous = row.clone();
+        previous.control_permissions.read = false;
+        let failure = Update::Read {
+            result: Box::new(Err(ReadFailure {
+                path: Some(TrustPath::DirectHid),
+                error: CapabilityError::Unconfirmed,
+            })),
+            fresh: Some(Box::new(row.clone())),
+        };
+        let recovery = ReadRecovery::default();
+        recovery.observe(&previous, &failure, true);
+        assert!(recovery.required(&row));
+
+        let read = Update::read(Ok(Controls::fixture(
+            row.control_permissions,
+            vec![
+                Setting::DeviceVolume(21),
+                Setting::OutputGain(rigpanel_platform::OutputGain::Low),
+            ],
+            None,
+        )
+        .with_fixture_direct(row.direct_permissions.settings, &[gain])));
+        recovery.observe(&row, &read, false);
+        assert!(recovery.required(&row));
+        recovery.observe(&row, &read, true);
+        assert!(!recovery.required(&row));
+    }
+
+    #[test]
+    fn manual_recovery_confirms_the_same_setting_after_an_authorized_route_change() {
+        let volume = CapabilityId::AudioDeviceVolume;
+        for previous_path in [TrustPath::DirectHid, TrustPath::Verified] {
+            let mut row = model(
+                "fixture.switchable-routes",
+                "Synthetic",
+                DeviceCategory::DacAmp,
+                PowerSource::WiredOnly,
+                1,
+                true,
+            );
+            row.verified_settings = vec![volume];
+            row.direct_settings = vec![DirectSetting {
+                capability: volume,
+                write: None,
+            }];
+            row.direct_permissions.settings.read = true;
+            row.control_permissions.read = previous_path == TrustPath::Verified;
+            let recovery = ReadRecovery::default();
+            recovery.observe(
+                &row,
+                &Update::Applied {
+                    setting: Setting::DeviceVolume(21),
+                    path: previous_path,
+                    result: Ok(ApplyResult::Unconfirmed),
+                },
+                false,
+            );
+            let mut current = row.clone();
+            current.control_permissions.read = !row.control_permissions.read;
+            let reported = current.setting_trust_path(volume);
+            assert_ne!(reported, previous_path);
+            let read = |path, has_read_authority: bool, known: bool| {
+                let mut controls = Controls::fixture(
+                    current.control_permissions,
+                    vec![Setting::DeviceVolume(21)],
+                    None,
+                );
+                if path == TrustPath::DirectHid {
+                    controls = controls
+                        .with_fixture_direct(current.direct_permissions.settings, &[volume]);
+                }
+                if !has_read_authority {
+                    controls.permissions.read = false;
+                    controls.direct_permissions.read = false;
+                }
+                if !known {
+                    controls.readings[0].1 = Err(CapabilityError::InvalidResponse);
+                }
+                Update::Read {
+                    result: Box::new(Ok(controls)),
+                    fresh: Some(Box::new(current.clone())),
+                }
+            };
+            for (path, authorized, known, manual) in [
+                (reported, true, true, false),
+                (previous_path, true, true, true),
+                (reported, false, true, true),
+                (reported, true, false, true),
+            ] {
+                recovery.observe(&row, &read(path, authorized, known), manual);
+                assert!(recovery.required(&row));
+            }
+            recovery.observe(&row, &read(reported, true, true), true);
+            assert!(
+                !recovery.required(&row),
+                "{previous_path:?} -> {reported:?}"
+            );
+        }
+    }
+
+    #[test]
     fn verified_only_cleanup_can_be_recovered_without_direct_read_authority() {
         let mut row = model(
             "fixture.two-routes",
@@ -2118,6 +2306,7 @@ mod tests {
             capability: CapabilityId::AudioPeq,
             write: None,
         }];
+        row.verified_settings = vec![CapabilityId::AudioDeviceVolume];
         row.control_permissions.read = true;
         let recovery = ReadRecovery::default();
         let failed = Update::read(Err(ReadFailure {

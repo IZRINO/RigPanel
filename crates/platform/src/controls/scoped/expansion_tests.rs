@@ -1,7 +1,8 @@
 use super::*;
 use crate::plugin_management::PluginPermissions;
-use rigpanel_plugin_api::Value;
+use rigpanel_plugin_api::{CustomValue, OutputGain, Value};
 use rigpanel_plugin_luau::{MockExchange, MockHidTransport};
+use std::cell::RefCell;
 
 const DEMO: &[u8] = include_bytes!("../../../../../plugins/examples/pureaural-demo.rgp.luau");
 const DEMO_ID: &str = "example.pureaural-demo";
@@ -122,4 +123,286 @@ fn old_pilot_setting_read_grant_never_authorizes_exported_firmware_inspection() 
     );
     assert!(matches!(reply, Err(CapabilityError::PermissionDenied)));
     assert_eq!(fs::read(&legacy_path).unwrap(), bytes);
+}
+
+#[test]
+fn a_bound_direct_batch_can_read_the_same_keys_as_an_initial_batch() {
+    let (_local_app_data, root, plugins, registry) = installed_fixture("demo.rgp.luau", DEMO);
+    let Some(Entry::External(package)) = registry.find(DEMO_ID) else {
+        panic!("expected the existing external sample");
+    };
+    let (initial, _) = direct_details(&root, package).unwrap();
+    direct_grants::save(
+        &root,
+        package,
+        initial,
+        PluginPermissions {
+            settings: ControlPermissions {
+                read: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let epoch = DiscoveryEvidence {
+        arrivals: vec![(14, 20)],
+        power: [0, 0],
+    };
+    let controls = read_direct_with(&root, package, Some(epoch), Some(TARGET), |body| {
+        worker_using(
+            &root,
+            &plugins,
+            target_for(package).unwrap(),
+            body,
+            |package, binding, deadline| {
+                assert_eq!(binding, Some(TARGET));
+                let query = |code, length, value| {
+                    let mut reply = vec![0; 64];
+                    reply[..5].copy_from_slice(&[0x4b, 0x80, code, length, value]);
+                    MockExchange::Query {
+                        request: vec![0x4b, 0x80, code],
+                        replies: vec![reply],
+                    }
+                };
+                LuauControl::new_direct_simulated(
+                    package,
+                    MockHidTransport::new(TARGET, vec![query(0x85, 2, 45), query(0x19, 0, 2)]),
+                    deadline,
+                )
+            },
+        )
+    })
+    .unwrap();
+    assert_eq!(controls.readings.len(), 2);
+    assert_eq!(
+        controls.readings[0],
+        (
+            CapabilityId::AudioDeviceVolume,
+            Ok(Setting::DeviceVolume(45))
+        )
+    );
+    assert!(controls.firmware.is_none());
+}
+
+#[test]
+fn foreground_settings_keep_verified_bindings_and_query_only_the_remaining_direct_keys() {
+    let source = std::str::from_utf8(DEMO)
+        .unwrap()
+        .replace(
+            "schema_version = 1",
+            "schema_version = 3\nversion = \"1.0.0\"",
+        )
+        .replace(
+            "[match]",
+            r#"[[settings]]
+id = "mode"
+label = "Mode"
+group = "General"
+type = "bool"
+access = "read"
+readback = "exact"
+
+[match]"#,
+        )
+        .replace(
+            "elseif capability == GAIN_CAP then",
+            r#"elseif capability == "setting.mode" then
+        return scalar(hid, 0xa1, 1) == 1, nil
+    elseif capability == GAIN_CAP then"#,
+        );
+    let (_local_app_data, root, plugins, registry) =
+        installed_fixture("demo.rgp.luau", source.as_bytes());
+    let Some(entry @ Entry::External(package)) = registry.find(DEMO_ID) else {
+        panic!("expected the external sample with one custom key");
+    };
+    external::enable_inspection(&root, package).unwrap();
+    set_device_control_permission_locked(&root, entry, true, || Ok(())).unwrap();
+    let (initial, _) = direct_details(&root, package).unwrap();
+    direct_grants::save(
+        &root,
+        package,
+        initial,
+        PluginPermissions {
+            settings: ControlPermissions {
+                read: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let epoch = DiscoveryEvidence {
+        arrivals: vec![(14, 20)],
+        power: [0, 0],
+    };
+    let row = Platform::new(root.clone(), Windows)
+        .dashboard(Discovery {
+            version: DISCOVERY_VERSION,
+            models: Vec::new(),
+            connected_models: Vec::new(),
+            external: vec![(
+                0x3302,
+                0x4322,
+                ConnectedModel {
+                    count: 1,
+                    epoch: Some(epoch),
+                },
+            )],
+        })
+        .unwrap()
+        .devices
+        .into_iter()
+        .find(|row| row.plugin_id == DEMO_ID)
+        .unwrap();
+    let calls = RefCell::new(Vec::new());
+    let controls = read_foreground_direct(&root, &row, |package, path, body| {
+        calls.borrow_mut().push(path);
+        match path {
+            TrustPath::Verified => {
+                let request = decode::<Body<Command>>(body)?.body();
+                assert_eq!(request.trust, TrustPath::Verified);
+                authorize_command(&root, package, &request)?;
+                let readings = [
+                    Setting::DeviceVolume(45),
+                    Setting::OutputGain(OutputGain::High),
+                ]
+                .into_iter()
+                .map(|value| {
+                    (
+                        value.capability(),
+                        Ok(Readback {
+                            value,
+                            writable: true,
+                            context: None,
+                        }),
+                    )
+                })
+                .collect();
+                let batch = BatchReadback {
+                    target: TARGET,
+                    readings,
+                    firmware: None,
+                };
+                encode(&Body::new(
+                    request.trust,
+                    request.keys,
+                    Ok::<_, CapabilityError>(Outcome::Settings(batch.into())),
+                    request.generation,
+                ))
+            }
+            TrustPath::DirectHid => worker_using(
+                &root,
+                &plugins,
+                target_for(package).unwrap(),
+                body,
+                |package, binding, deadline| {
+                    assert_eq!(binding, Some(TARGET));
+                    let mut reply = vec![0; 64];
+                    reply[..5].copy_from_slice(&[0x4b, 0x80, 0xa1, 1, 1]);
+                    LuauControl::new_direct_simulated(
+                        package,
+                        MockHidTransport::new(
+                            TARGET,
+                            vec![MockExchange::Query {
+                                request: vec![0x4b, 0x80, 0xa1],
+                                replies: vec![reply],
+                            }],
+                        ),
+                        deadline,
+                    )
+                },
+            ),
+        }
+    })
+    .unwrap();
+    assert_eq!(*calls.borrow(), [TrustPath::Verified, TrustPath::DirectHid]);
+    assert_eq!(
+        controls.writable,
+        [
+            CapabilityId::AudioDeviceVolume,
+            CapabilityId::AudioOutputGain
+        ]
+    );
+    for id in controls.writable {
+        assert_eq!(controls.binding.trust_path(id), TrustPath::Verified);
+    }
+    assert!(controls.custom_writable.is_empty());
+    assert_eq!(controls.custom_readings.len(), 1);
+    assert_eq!(controls.custom_readings[0].1, Ok(CustomValue::Bool(true)));
+    assert!(controls.firmware.is_none());
+}
+
+#[test]
+fn newly_exposed_adjustment_cannot_skip_same_handle_firmware_compatibility() {
+    let without_check = std::str::from_utf8(DEMO)
+        .unwrap()
+        .replace("    check_write_support = checked_firmware,", "");
+    let (_local_app_data, root, plugins, registry) =
+        installed_fixture("demo.rgp.luau", without_check.as_bytes());
+    let Some(Entry::External(package)) = registry.find(DEMO_ID) else {
+        panic!("expected the external sample without the optional callback");
+    };
+    let (initial, _) = direct_details(&root, package).unwrap();
+    direct_grants::save(
+        &root,
+        package,
+        initial,
+        PluginPermissions {
+            settings: ControlPermissions {
+                read: true,
+                adjust: true,
+                onboard: false,
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let volume = CapabilityId::AudioDeviceVolume;
+    let query = |code, length, value| {
+        let mut reply = vec![0; 64];
+        reply[..5].copy_from_slice(&[0x4b, 0x80, code, length, value]);
+        MockExchange::Query {
+            request: vec![0x4b, 0x80, code],
+            replies: vec![reply],
+        }
+    };
+    let call = |body: &str, frames| {
+        worker_using(
+            &root,
+            &plugins,
+            target_for(package).unwrap(),
+            body,
+            |package, _, deadline| {
+                LuauControl::new_direct_simulated(
+                    package,
+                    MockHidTransport::new(TARGET, frames),
+                    deadline,
+                )
+            },
+        )
+    };
+    let controls = read_direct_with(&root, package, None, None, |body| {
+        call(body, vec![query(0x85, 2, 45), query(0x19, 0, 2)])
+    })
+    .unwrap();
+    assert_eq!(
+        controls.readings[0],
+        (volume, Ok(Setting::DeviceVolume(45)))
+    );
+    assert!(controls.writable.is_empty());
+    assert!(controls.firmware.is_none());
+    assert_eq!(
+        apply_direct_with(
+            &root,
+            package,
+            &controls.binding,
+            SettingValue::Standard(Setting::DeviceVolume(45)),
+            SettingValue::Standard(Setting::DeviceVolume(46)),
+            |body| call(body, vec![query(0x85, 2, 45)])
+        ),
+        Err(CapabilityError::UnsupportedFirmware)
+    );
 }

@@ -102,6 +102,8 @@ return {
     const FIRMWARE: Step = ("4ba0", Some(5));
     const INITIAL_VOLUME: Step = ("4ba1", Some(20));
     const UPDATED_VOLUME: Step = ("4ba1", Some(25));
+    const RECOVERED_VOLUME: Step = ("4ba1", Some(27));
+    const FINAL_VOLUME: Step = ("4ba1", Some(28));
     const MODE_OFF: Step = ("4ba2", Some(0));
     const MODE_ON: Step = ("4ba2", Some(1));
     const READ: ControlPermissions = ControlPermissions {
@@ -227,6 +229,56 @@ return {
         Setting::DeviceVolume(value)
     }
 
+    fn uncertain_write_requires_new_read(data: &Path, sha: &str) {
+        grant(
+            sha,
+            false,
+            ControlPermissions {
+                adjust: true,
+                ..READ
+            },
+        );
+        let binding = exercise(data, &[&[UPDATED_VOLUME, FIRMWARE, MODE_ON]], || {
+            controls_direct(ID, sha).unwrap().binding
+        });
+        let pending_edit = binding.clone();
+        assert_eq!(
+            exercise(
+                data,
+                &[
+                    &[UPDATED_VOLUME, FIRMWARE],
+                    &[UPDATED_VOLUME, FIRMWARE, ("4bb11a", None), RECOVERED_VOLUME],
+                ],
+                || apply_setting(&binding, volume(25), volume(26)),
+            ),
+            Ok(ApplyResult::Unconfirmed)
+        );
+        assert_eq!(
+            exercise(data, &[], || apply_setting(
+                &pending_edit,
+                volume(25),
+                volume(26)
+            )),
+            Err(CapabilityError::TargetInvalid)
+        );
+        exercise(
+            data,
+            &[
+                &[RECOVERED_VOLUME, FIRMWARE, MODE_ON],
+                &[RECOVERED_VOLUME, FIRMWARE],
+                &[RECOVERED_VOLUME, FIRMWARE, ("4bb11c", None), FINAL_VOLUME],
+            ],
+            || {
+                let confirmed = controls_direct(ID, sha).unwrap();
+                assert_eq!(confirmed.readings, [(VOLUME, Ok(volume(27)))]);
+                assert_eq!(
+                    apply_setting(&confirmed.binding, volume(27), volume(28)),
+                    Ok(ApplyResult::Applied)
+                );
+            },
+        );
+    }
+
     fn scopes_are_independent(data: &Path) {
         let source = data.join("fixture.rgp.luau");
         fs::write(&source, SOURCE).unwrap();
@@ -305,6 +357,11 @@ return {
             Err(CapabilityError::PermissionDenied)
         );
 
+        // Start with an active binding so the next denial tests the changed
+        // grant generation, independently of the preceding rejected write.
+        let binding = exercise(data, &[&[UPDATED_VOLUME, FIRMWARE, MODE_OFF]], || {
+            controls_direct(ID, sha).unwrap().binding
+        });
         grant(
             sha,
             false,
@@ -312,6 +369,14 @@ return {
                 onboard: true,
                 ..READ
             },
+        );
+        assert_eq!(
+            exercise(data, &[], || apply_setting(
+                &binding,
+                volume(25),
+                volume(26)
+            )),
+            Err(CapabilityError::PermissionDenied)
         );
         exercise(
             data,
@@ -340,6 +405,7 @@ return {
                 );
             },
         );
+        uncertain_write_requires_new_read(data, sha);
     }
 
     pub fn main() -> ExitCode {
@@ -357,7 +423,9 @@ return {
                 .status()
                 .unwrap();
             assert!(status.success(), "supervised DirectHid test failed");
-            println!("passed: independent DirectHid scopes through the Windows worker");
+            println!(
+                "passed: independent DirectHid scopes and recovery through the Windows worker"
+            );
         }
         ExitCode::SUCCESS
     }

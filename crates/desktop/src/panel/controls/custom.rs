@@ -83,7 +83,7 @@ impl SettingsPanel {
                     product_id: view.row.product_id,
                 });
                 match current {
-                    Ok(current) => view.adopt_custom_model(current),
+                    Ok(current) => view.adopt_current_model(current),
                     Err(CapabilityError::TargetInvalid) => {
                         view.connected = false;
                         view.single_target = false;
@@ -119,7 +119,7 @@ impl SettingsPanel {
             .is_some_and(|controls| controls.binding.matches_model(current))
     }
 
-    pub(super) fn adopt_custom_model(&mut self, current: ModelRow) {
+    pub(super) fn adopt_current_model(&mut self, current: ModelRow) {
         self.connected = current.connected;
         self.single_target = current.connected_count == 1;
         self.connection_unverified = current.connected;

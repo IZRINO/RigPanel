@@ -163,3 +163,44 @@ fn invalid_scoped_record_blocks_fallback_to_a_compatible_legacy_grant() {
         Err(PlatformError::InvalidGrant)
     ));
 }
+
+#[cfg(windows)]
+#[test]
+fn failed_scoped_publication_preserves_active_permissions_and_epoch() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path();
+    let package = loader::parse(PackageFormat::Zip, PILOT).unwrap();
+    let (initial, _) = current(root, &package).unwrap();
+    let read = PluginPermissions {
+        settings: ControlPermissions {
+            read: true,
+            ..ControlPermissions::default()
+        },
+        ..PluginPermissions::default()
+    };
+    save(root, &package, initial, read).unwrap();
+    let (current_generation, _) = current(root, &package).unwrap();
+
+    let id = &package.manifest().plugin_id;
+    let active = root.join(format!("{id}.external.direct-hid.v2.json"));
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1) // FILE_SHARE_READ
+        .open(active)
+        .unwrap();
+    let inspect = PluginPermissions {
+        inspect: true,
+        ..PluginPermissions::default()
+    };
+
+    assert!(matches!(
+        save(root, &package, current_generation, inspect),
+        Err(PlatformError::SaveGrant)
+    ));
+    assert_eq!(current(root, &package).unwrap(), (current_generation, read));
+    drop(held);
+    save(root, &package, current_generation, inspect).unwrap();
+    assert_eq!(current(root, &package).unwrap().1, inspect);
+}

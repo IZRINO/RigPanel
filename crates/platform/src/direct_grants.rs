@@ -1,5 +1,5 @@
 //! The DirectHid record is independent of every legacy Verified scope.
-use super::{external, plugin_management::PluginPermissions, *};
+use super::{external, plugin_management::PluginPermissions, registry, *};
 use rigpanel_devices::{HidCollection, UsbId};
 use rigpanel_plugin_api::valid_plugin_id;
 use rigpanel_plugin_luau::loader::Package;
@@ -86,6 +86,9 @@ pub(super) fn standard_setting(
 }
 
 pub(super) fn support(package: &Package) -> Support {
+    if !registry::direct_route_available(package) {
+        return Support::default();
+    }
     let manifest = package.manifest().view();
     let settings: Vec<_> = manifest
         .descriptors()
@@ -271,6 +274,8 @@ pub(super) fn save(
     if !valid_selection(permissions, support(package).operations) {
         return Err(PlatformError::Worker(CapabilityError::UnsupportedOperation));
     }
+    let active_path = path(root, &m.plugin_id, Format::Scoped)?;
+    let prior_revision = external::revision(root, &m.plugin_id)?;
     let record = Record {
         version: Format::Scoped as u8,
         plugin_id: m.plugin_id.clone(),
@@ -283,8 +288,15 @@ pub(super) fn save(
         },
         permissions,
     };
-    let bytes = serde_json::to_vec(&record).map_err(|_| PlatformError::SaveGrant)?;
-    persist_small_grant(root, path(root, &m.plugin_id, Format::Scoped)?, &bytes)
+    let published = serde_json::to_vec(&record)
+        .map_err(|_| PlatformError::SaveGrant)
+        .and_then(|bytes| persist_small_grant(root, active_path, &bytes));
+    if published.is_err() {
+        // Failed atomic publication left the active record untouched. Restore
+        // its revision under both locks. A failed restore leaves the grant denied.
+        external::restore_revision(root, &m.plugin_id, prior_revision)?;
+    }
+    published
 }
 
 #[cfg(test)]

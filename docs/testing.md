@@ -109,6 +109,8 @@ cargo test --locked -p rigpanel-platform --features test-fixtures --test scoped_
 
 `scoped_worker` 在临时 `LOCALAPPDATA` 通过 Windows Job Object 与 RGP2 启动 worker，按会话核对合成 HID 输出。工作区测试包含该入口。平台测试另覆盖旧试点仅读时拒绝固定检查、历史记录字节保留、旧授权和绑定失效、同型号旧宿主及 worker 锁竞争、写前快照与写后读回。设置页同时持有两种读取授权时，已核验的设置沿用对应路径，其余设置走直通。
 
+跨版本竞争沿用型号锁。新版的单独直通改权由新版宿主执行，`0.1.0` 仍按其原授权解释历史记录。全撤或同 ID 替换推进共享的包代次，使两版宿主拒绝原记录。包回退的验收范围见 [4B 切换](milestone4-plugin-registry-and-decoupling.md#4b-pureaural-等内置设备的迁移)。
+
 ### 正式切换门禁
 
 4B 尚待实现与验收。执行完整矩阵时固定 `0.2.0` 宿主构建、`nicehck.pureaural` 包原字节和完整内容指纹。分别记录自动化、实物与安装门禁的结果。[4B 验收矩阵](milestone4-plugin-registry-and-decoupling.md#验收矩阵) · [正式切换发布](plugin-source-publishing.md#4b-正式切换发布)

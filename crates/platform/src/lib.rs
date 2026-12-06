@@ -96,6 +96,8 @@ pub struct ModelRow {
     pub adjust_available: bool,
     pub onboard_available: bool,
     pub control_permissions: ControlPermissions,
+    /// Standard settings recognized by the transitional Verified route.
+    pub verified_settings: Vec<CapabilityId>,
     pub verified_authorization: Option<VerifiedAuthorizationEpoch>,
     pub direct_permissions: plugin_management::PluginPermissions,
     pub direct_authorization: Option<DirectAuthorizationEpoch>,
@@ -110,6 +112,22 @@ impl ModelRow {
         self.controls_available
             || self.package_presets_declared
             || self.direct_available.settings.read
+    }
+
+    /// Predicts the foreground route until a read supplies a session binding.
+    pub fn setting_trust_path(&self, capability: CapabilityId) -> TrustPath {
+        if self.control_permissions.read && self.verified_settings.contains(&capability) {
+            return TrustPath::Verified;
+        }
+        if self
+            .direct_settings
+            .iter()
+            .any(|setting| setting.capability == capability)
+        {
+            TrustPath::DirectHid
+        } else {
+            TrustPath::Verified
+        }
     }
 }
 
@@ -581,6 +599,7 @@ impl<B: Backend> Platform<B> {
                 adjust_available: controls::supports_scope(entry, GrantClass::Adjust),
                 onboard_available: controls::supports_scope(entry, GrantClass::Onboard),
                 control_permissions,
+                verified_settings: entry.setting_ids().collect(),
                 verified_authorization,
                 direct_permissions,
                 direct_authorization,

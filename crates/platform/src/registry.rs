@@ -76,6 +76,12 @@ pub(super) fn external_route(
     policy_match(package).route(id)
 }
 
+/// Keep the transition's static policy ambiguity guard. A unique Verified
+/// policy does not determine the operations a user may explicitly grant to DirectHid.
+pub(super) fn direct_route_available(package: &Package) -> bool {
+    !matches!(policy_match(package), PolicyMatch::Ambiguous)
+}
+
 #[derive(Default)]
 pub(super) struct Registry {
     packages: Vec<Package>,

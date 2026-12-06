@@ -66,6 +66,7 @@ pub(super) fn model(
         },
         direct_permissions: Default::default(),
         direct_authorization: None,
+        verified_settings: Vec::new(),
         verified_authorization: None,
         direct_available: Default::default(),
         direct_settings: Vec::new(),
