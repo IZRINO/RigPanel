@@ -32,6 +32,23 @@ pub enum PresetGroup {
     Named { id: String, label: String },
 }
 
+impl PresetGroup {
+    pub fn display_label(&self) -> &str {
+        // Reserve exactly the labels rendered for host-owned group names.
+        use rigpanel_plugin_luau::loader::{
+            HOST_CUSTOM_PRESET_LABEL, HOST_GAME_PRESET_LABEL, HOST_MUSIC_PRESET_LABEL,
+            HOST_PLUGIN_PRESET_LABEL,
+        };
+        match self {
+            Self::Music => HOST_MUSIC_PRESET_LABEL,
+            Self::Game => HOST_GAME_PRESET_LABEL,
+            Self::Custom => HOST_CUSTOM_PRESET_LABEL,
+            Self::Plugin => HOST_PLUGIN_PRESET_LABEL,
+            Self::Named { label, .. } => label,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PresetSource {
     VendorOfficial,

@@ -1,11 +1,14 @@
 //! Validate the preset resource independently of the package and grant versions.
 
-use rigpanel_plugin_api::{CapabilityId, EqCurve, ExternalManifest, Value, ValueSpecView};
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value as Json;
+use rigpanel_plugin_api::{CapabilityId, EqBand, EqCurve, ExternalManifest, Value, ValueSpecView};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{MapAccess, Visitor, value::MapAccessDeserializer},
+};
 use std::{
     collections::{HashMap, HashSet},
     fmt,
+    marker::PhantomData,
 };
 use unicase::UniCase;
 
@@ -16,20 +19,26 @@ const MAX_DESCRIPTION_CHARS: usize = 240;
 const MAX_GROUPS: usize = 4;
 const MAX_GROUP_ID_BYTES: usize = 24;
 const MAX_GROUP_LABEL_CHARS: usize = 32;
+pub const HOST_MUSIC_PRESET_LABEL: &str = "音乐";
+pub const HOST_GAME_PRESET_LABEL: &str = "游戏";
+pub const HOST_CUSTOM_PRESET_LABEL: &str = "自定义";
+pub const HOST_PLUGIN_PRESET_LABEL: &str = "插件附带";
 const RESERVED_GROUP_LABELS: &[&str] = &[
     "custom",
     "plugin",
     "music",
     "game",
-    "自定义",
-    "插件附带",
-    "音乐",
-    "游戏",
+    HOST_CUSTOM_PRESET_LABEL,
+    HOST_PLUGIN_PRESET_LABEL,
+    HOST_MUSIC_PRESET_LABEL,
+    HOST_GAME_PRESET_LABEL,
 ];
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BundledEqPreset {
     pub name: String,
+    #[serde(default)]
     pub description: String,
     pub curve: EqCurve,
 }
@@ -50,33 +59,53 @@ pub struct BundledPresetGroup {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PresetLibrary {
+struct LegacyLibrary {
     version: u16,
     sample_rate_hz: u32,
-    presets: Vec<PresetEntry>,
-    #[serde(default, deserialize_with = "present")]
-    groups: Option<Vec<GroupEntry>>,
+    presets: Vec<BundledEqPreset>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PresetEntry {
+struct GroupedLibrary {
+    version: u16,
+    sample_rate_hz: u32,
+    groups: Vec<Object<GroupEntry>>,
+    presets: Vec<Object<GroupedPreset>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupedPreset {
     name: String,
     #[serde(default)]
     description: String,
-    curve: EqCurve,
-    #[serde(default, deserialize_with = "present")]
-    group: Option<String>,
+    group: String,
+    curve: Object<GroupedCurve>,
 }
 
-impl From<PresetEntry> for BundledEqPreset {
-    fn from(entry: PresetEntry) -> Self {
-        Self {
-            name: entry.name,
-            description: entry.description,
-            curve: entry.curve,
-        }
+impl GroupedPreset {
+    fn into_parts(self) -> (String, BundledEqPreset) {
+        let Object(GroupedCurve { bands, preamp_db }) = self.curve;
+        (
+            self.group,
+            BundledEqPreset {
+                name: self.name,
+                description: self.description,
+                curve: EqCurve {
+                    bands: bands.map(|Object(band)| band),
+                    preamp_db,
+                },
+            },
+        )
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupedCurve {
+    bands: [Object<EqBand>; 10],
+    preamp_db: i8,
 }
 
 #[derive(Deserialize)]
@@ -90,6 +119,29 @@ struct GroupEntry {
 // Distinguish an omitted key from an explicit JSON null.
 fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<T>, D::Error> {
     T::deserialize(de).map(Some)
+}
+
+// Derived structs also admit positional arrays. Keep that v1 behavior,
+// but require objects at every record position in the v2 wire format.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        de.deserialize_map(ObjectVisitor(PhantomData))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -140,18 +192,49 @@ pub(crate) fn parse_eq_presets(
     if bytes.len() > MAX_PRESET_BYTES {
         return Err(PresetFileTooLarge);
     }
-    let library: PresetLibrary = serde_json::from_slice(bytes).map_err(|_| InvalidPresetFile)?;
-    let PresetLibrary {
-        version,
-        sample_rate_hz,
-        presets,
-        groups,
-    } = library;
-    match (version, &groups) {
-        (1, None) if presets.iter().all(|preset| preset.group.is_none()) => {}
-        (2, Some(_)) if grouped_records_are_objects(bytes) => {}
-        _ => return Err(InvalidPresetFile),
+    // The legacy decoder is unchanged. V2 contains new keys, so it is decoded
+    // separately without opting old libraries into the stricter object rules.
+    if let Ok(legacy) = serde_json::from_slice::<LegacyLibrary>(bytes)
+        && legacy.version == 1
+    {
+        validate_presets(
+            manifest,
+            legacy.sample_rate_hz,
+            legacy.presets.iter(),
+            str::to_lowercase,
+        )?;
+        return Ok(vec![BundledPresetGroup {
+            kind: BundledPresetGroupKind::Ungrouped,
+            presets: legacy.presets,
+        }]);
     }
+
+    let Object(grouped): Object<GroupedLibrary> =
+        serde_json::from_slice(bytes).map_err(|_| InvalidPresetFile)?;
+    if grouped.version != 2 {
+        return Err(InvalidPresetFile);
+    }
+    let presets: Vec<_> = grouped
+        .presets
+        .into_iter()
+        .map(|Object(preset)| preset.into_parts())
+        .collect();
+    validate_presets(
+        manifest,
+        grouped.sample_rate_hz,
+        presets.iter().map(|(_, preset)| preset),
+        folded,
+    )?;
+    group_presets(grouped.groups, presets)
+}
+
+fn validate_presets<'a>(
+    manifest: &ExternalManifest,
+    sample_rate_hz: u32,
+    presets: impl ExactSizeIterator<Item = &'a BundledEqPreset>,
+    comparison_key: fn(&str) -> String,
+) -> Result<(), ResourceError> {
+    use ResourceError::*;
     if !(1..=MAX_PRESETS).contains(&presets.len()) {
         return Err(InvalidPresetCount);
     }
@@ -166,20 +249,14 @@ pub(crate) fn parse_eq_presets(
         return Err(SampleRateMismatch);
     }
     let mut names = HashSet::new();
-    for preset in &presets {
+    for preset in presets {
         if preset.name.is_empty()
             || !valid_preset_text(&preset.name, MAX_NAME_CHARS)
             || !valid_preset_text(&preset.description, MAX_DESCRIPTION_CHARS)
         {
             return Err(InvalidPresetText);
         }
-        let key = if version == 1 {
-            // Keep the original v1 name comparison, including non-ASCII names.
-            preset.name.to_lowercase()
-        } else {
-            folded(&preset.name)
-        };
-        if !names.insert(key) {
+        if !names.insert(comparison_key(&preset.name)) {
             return Err(DuplicatePresetName);
         }
         if descriptor
@@ -195,36 +272,12 @@ pub(crate) fn parse_eq_presets(
             return Err(InvalidCurve);
         }
     }
-    match groups {
-        None => Ok(vec![BundledPresetGroup {
-            kind: BundledPresetGroupKind::Ungrouped,
-            presets: presets.into_iter().map(Into::into).collect(),
-        }]),
-        Some(groups) => group_presets(groups, presets),
-    }
-}
-
-fn grouped_records_are_objects(bytes: &[u8]) -> bool {
-    // Serde also accepts arrays as positional structs. V2 requires objects;
-    // the typed parse above already checked duplicate and unknown keys.
-    let Ok(json) = serde_json::from_slice::<Json>(bytes) else {
-        return false;
-    };
-    json["groups"]
-        .as_array()
-        .is_some_and(|groups| groups.iter().all(Json::is_object))
-        && json["presets"].as_array().is_some_and(|presets| {
-            presets.iter().all(|preset| {
-                preset["curve"]["bands"]
-                    .as_array()
-                    .is_some_and(|bands| bands.iter().all(Json::is_object))
-            })
-        })
+    Ok(())
 }
 
 fn group_presets(
-    declarations: Vec<GroupEntry>,
-    presets: Vec<PresetEntry>,
+    declarations: Vec<Object<GroupEntry>>,
+    presets: Vec<(String, BundledEqPreset)>,
 ) -> Result<Vec<BundledPresetGroup>, ResourceError> {
     use ResourceError::*;
     if !(1..=MAX_GROUPS).contains(&declarations.len()) {
@@ -233,7 +286,7 @@ fn group_presets(
     let mut indices = HashMap::new();
     let mut labels = HashSet::new();
     let mut groups = Vec::with_capacity(declarations.len());
-    for GroupEntry { id, label } in declarations {
+    for Object(GroupEntry { id, label }) in declarations {
         if !valid_group_id(&id) || matches!(id.as_str(), "custom" | "plugin") {
             return Err(InvalidPresetGroup);
         }
@@ -263,13 +316,9 @@ fn group_presets(
             presets: Vec::new(),
         });
     }
-    for preset in presets {
-        let index = preset
-            .group
-            .as_ref()
-            .and_then(|id| indices.get(id))
-            .ok_or(UndeclaredPresetGroup)?;
-        groups[*index].presets.push(preset.into());
+    for (id, preset) in presets {
+        let index = indices.get(&id).ok_or(UndeclaredPresetGroup)?;
+        groups[*index].presets.push(preset);
     }
     if groups.iter().any(|group| group.presets.is_empty()) {
         return Err(EmptyPresetGroup);

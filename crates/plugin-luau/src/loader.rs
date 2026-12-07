@@ -12,8 +12,9 @@ use std::{
 };
 
 pub use crate::resources::{
-    BundledEqPreset, BundledPresetGroup, BundledPresetGroupKind, DeviceImage, ImageFormat,
-    ResourceError, ResourcePreflightError,
+    BundledEqPreset, BundledPresetGroup, BundledPresetGroupKind, DeviceImage,
+    HOST_CUSTOM_PRESET_LABEL, HOST_GAME_PRESET_LABEL, HOST_MUSIC_PRESET_LABEL,
+    HOST_PLUGIN_PRESET_LABEL, ImageFormat, ResourceError, ResourcePreflightError,
 };
 
 pub const MAX_PACKAGE_BYTES: usize = 4 * 1024 * 1024;

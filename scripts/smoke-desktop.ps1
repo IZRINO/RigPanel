@@ -1569,6 +1569,19 @@ function Assert-OfflinePresetPreview([string]$Name) {
     }
 }
 
+function Clear-SmokeReadOnly([IO.DirectoryInfo]$Directory) {
+    foreach ($entry in $Directory.GetFileSystemInfos()) {
+        if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Unexpected reparse point in isolated smoke data'
+        }
+        if ($entry -is [IO.DirectoryInfo]) {
+            Clear-SmokeReadOnly $entry
+        } elseif ($entry.IsReadOnly) {
+            $entry.IsReadOnly = $false
+        }
+    }
+}
+
 function Test-GroupedPluginPresets {
     $source = '来源：插件附带 · 选择预设开始预览'
     $music = @('烟测音乐乙示例', '烟测音乐甲示例')
@@ -1909,11 +1922,12 @@ $fixturePathFile = Join-Path $data 'plugin-fixture-path.txt'
 $debugClipboardFile = Join-Path $data 'plugin-debug-clipboard.txt'
 $directIoFile = Join-Path $data 'direct-io.txt'
 $runKey = "Software\RigPanel\NativeSmoke\$runId"
-$isolationMarker = '.rigpanel-microphone-smoke'
+$cleanupData = $MicrophoneGainOnly -or $PresetGroupsOnly
+$isolationMarker = '.rigpanel-native-smoke'
 $children = [Collections.Generic.List[object]]::new()
 [void][IO.Directory]::CreateDirectory($data)
 try {
-    if ($MicrophoneGainOnly) {
+    if ($cleanupData) {
         [IO.File]::WriteAllText((Join-Path $data $isolationMarker), $runId)
     }
     $registry = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($runKey)
@@ -2330,16 +2344,24 @@ try {
         }
     } finally {
         [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKey($runKey, $false)
-        if ($MicrophoneGainOnly) {
+        if ($cleanupData) {
             $isolated = Get-Item -LiteralPath $data
             $output = Get-Item -LiteralPath $OutputDir
             if ($isolated.Parent.FullName -ine $output.FullName -or
                 $isolated.Name -cne "data-$runId" -or
                 ($isolated.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
                 [IO.File]::ReadAllText((Join-Path $isolated.FullName $isolationMarker)) -cne $runId) {
-                throw 'Could not verify the isolated microphone smoke data directory'
+                throw 'Could not verify the isolated smoke data directory'
             }
-            Remove-Item -LiteralPath $isolated.FullName -Recurse
+            # Snapshot paths include both a commit and content hash; use the
+            # extended path prefix for Windows PowerShell 5.1 on long temp paths.
+            $extendedPath = if ($isolated.FullName.StartsWith('\\')) {
+                '\\?\UNC\' + $isolated.FullName.Substring(2)
+            } else {
+                '\\?\' + $isolated.FullName
+            }
+            Clear-SmokeReadOnly ([IO.DirectoryInfo]::new($extendedPath))
+            Remove-Item -LiteralPath $extendedPath -Recurse
         }
     }
 }

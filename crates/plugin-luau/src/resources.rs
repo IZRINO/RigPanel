@@ -11,7 +11,10 @@ use std::{
 
 mod presets;
 pub(crate) use presets::parse_eq_presets;
-pub use presets::{BundledEqPreset, BundledPresetGroup, BundledPresetGroupKind, ResourceError};
+pub use presets::{
+    BundledEqPreset, BundledPresetGroup, BundledPresetGroupKind, HOST_CUSTOM_PRESET_LABEL,
+    HOST_GAME_PRESET_LABEL, HOST_MUSIC_PRESET_LABEL, HOST_PLUGIN_PRESET_LABEL, ResourceError,
+};
 
 const MAX_IMAGE_SIDE: u32 = 2048;
 const MAX_IMAGE_PIXELS: u32 = 2 * 1024 * 1024;

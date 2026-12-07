@@ -338,6 +338,18 @@ fn existing_preset_v1_package_keeps_its_raw_resource_and_content_fingerprint() {
 }
 
 #[test]
+fn preset_v1_keeps_legacy_positional_records() {
+    // Old V1 used serde's derived struct decoder, which also accepts positions.
+    // Keep previously accepted bytes even though V2 requires JSON objects.
+    let bands = [[12000, 150, 80]; 10];
+    let legacy = json!([1, 96000, [["Legacy", "", [bands, -1]]]]);
+    let package = preset_package(legacy.to_string().as_bytes(), 96000, true);
+    let groups = package.eq_presets().unwrap();
+    assert_eq!(groups[0].kind, BundledPresetGroupKind::Ungrouped);
+    assert_eq!(groups[0].presets[0].curve, test_curve());
+}
+
+#[test]
 fn preset_library_requires_the_matching_peq_descriptor_sample_rate_and_complete_curve() {
     let library = json!({
         "version": 1,

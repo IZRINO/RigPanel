@@ -33,6 +33,15 @@ struct PresetKey {
     group: PresetGroup,
 }
 
+impl From<&EqPreset> for PresetKey {
+    fn from(preset: &EqPreset) -> Self {
+        Self {
+            name: preset.name.clone(),
+            group: preset.group.clone(),
+        }
+    }
+}
+
 struct PresetForm {
     replacing: Option<String>,
     curve: EqCurve,
@@ -146,33 +155,25 @@ impl EqualizerEditor {
         )
     }
 
-    fn remember_preset(&mut self, name: &str, group: &PresetGroup) {
-        self.selected = Some(PresetKey {
-            name: name.into(),
-            group: group.clone(),
-        });
+    fn find_preset(&self, key: &PresetKey) -> Option<&EqPreset> {
+        self.presets
+            .iter()
+            .find(|preset| preset.group == key.group && preset.name == key.name)
     }
 
     fn choose_preset(
-        &mut self,
-        name: &str,
-        group: &PresetGroup,
+        &self,
+        key: &PresetKey,
         can_write_device: bool,
         finishing: bool,
     ) -> Option<PresetSelection> {
         if self.form.is_some() {
             return None;
         }
-        let preset = self
-            .presets
-            .iter()
-            .find(|preset| &preset.group == group && preset.name == name)?;
+        let preset = self.find_preset(key)?;
         match preset.source {
             PresetSource::Plugin if !finishing => {
-                let curve = preset.curve.clone();
-                self.target = EditTarget::PluginPreview;
-                self.remember_preset(name, group);
-                Some(PresetSelection::Preview(curve))
+                Some(PresetSelection::Preview(preset.curve.clone()))
             }
             PresetSource::VendorOfficial | PresetSource::LocalCustom
                 if can_write_device && self.follows_device() =>
@@ -181,6 +182,11 @@ impl EqualizerEditor {
             }
             _ => None,
         }
+    }
+
+    fn start_plugin_preview(&mut self, key: PresetKey) {
+        self.target = EditTarget::PluginPreview;
+        self.selected = Some(key);
     }
 
     fn follows_device(&self) -> bool {
@@ -231,10 +237,7 @@ impl EqualizerEditor {
     }
 
     fn selected_preset(&self) -> Option<&EqPreset> {
-        let key = self.selected.as_ref()?;
-        self.presets
-            .iter()
-            .find(|p| p.group == key.group && p.name == key.name)
+        self.find_preset(self.selected.as_ref()?)
     }
 
     fn matching(&self, current: &EqCurve) -> Option<&EqPreset> {
@@ -638,16 +641,14 @@ fn encoding_warning(unstable: &[bool; 10]) -> Option<String> {
 }
 
 fn group_tab(group: &PresetGroup) -> (ElementId, SharedString) {
-    match group {
-        PresetGroup::Music => ("music-presets".into(), "音乐".into()),
-        PresetGroup::Game => ("game-presets".into(), "游戏".into()),
-        PresetGroup::Custom => ("custom-presets".into(), "自定义".into()),
-        PresetGroup::Plugin => ("plugin-presets".into(), "插件附带".into()),
-        PresetGroup::Named { id, label } => (
-            format!("package-preset-group:{id}").into(),
-            label.clone().into(),
-        ),
-    }
+    let id = match group {
+        PresetGroup::Music => "music-presets".into(),
+        PresetGroup::Game => "game-presets".into(),
+        PresetGroup::Custom => "custom-presets".into(),
+        PresetGroup::Plugin => "plugin-presets".into(),
+        PresetGroup::Named { id, .. } => format!("package-preset-group:{id}").into(),
+    };
+    (id, group.display_label().to_owned().into())
 }
 
 fn flat_curve() -> EqCurve {
@@ -754,20 +755,15 @@ impl SettingsPanel {
         editor.device_change(&self.row.plugin_id, curve, self.device_curve())
     }
 
-    fn choose_eq_preset(
-        &mut self,
-        name: &str,
-        group: &PresetGroup,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn choose_eq_preset(&mut self, key: PresetKey, window: &mut Window, cx: &mut Context<Self>) {
         let can_write_device = self.can_apply(CapabilityId::AudioPeq);
         let finishing = self.finishing_settings();
         match self
             .equalizer
-            .choose_preset(name, group, can_write_device, finishing)
+            .choose_preset(&key, can_write_device, finishing)
         {
             Some(PresetSelection::Preview(curve)) => {
+                self.equalizer.start_plugin_preview(key);
                 self.equalizer.use_curve(curve, window, cx);
                 self.tab = Tab::Equalizer;
                 cx.notify();
@@ -777,7 +773,7 @@ impl SettingsPanel {
                 let desired = device_change(&self.row.plugin_id, curve.clone(), current)
                     .or_else(|| (current == Some(&curve)).then_some(curve));
                 if let Some(curve) = desired {
-                    self.equalizer.remember_preset(name, group);
+                    self.equalizer.selected = Some(key);
                     self.equalizer.use_curve(curve.clone(), window, cx);
                     // Also cancel a stale pending edit when the preset already matches.
                     self.apply(Setting::Peq(curve), window, cx);
@@ -1261,7 +1257,7 @@ impl SettingsPanel {
             ..
         } = Palette::new(cx);
         let name = preset.name.clone();
-        let group = preset.group.clone();
+        let key = PresetKey::from(preset);
         let preview_only = preset.source == PresetSource::Plugin;
         let unsafe_curve =
             unstable_bands(&self.row.plugin_id, preset.curve.bands.map(Some)).contains(&true);
@@ -1345,7 +1341,7 @@ impl SettingsPanel {
                     }),
             )
             .on_click(cx.listener(move |view, _, window, cx| {
-                view.choose_eq_preset(&name, &group, window, cx);
+                view.choose_eq_preset(key.clone(), window, cx);
             }));
         div()
             .flex()
@@ -1543,8 +1539,8 @@ fn eq_warning(id: &'static str, message: String, cx: &App) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::{
-        EditTarget, EqBand, EqPreset, EqualizerEditor, Field, PresetGroup, PresetSelection,
-        PresetSource, device_change, flat_curve, group_tab, unstable_bands,
+        EditTarget, EqBand, EqPreset, EqualizerEditor, Field, PresetGroup, PresetKey,
+        PresetSelection, PresetSource, device_change, flat_curve, group_tab, unstable_bands,
     };
 
     fn preset(name: &str, group: PresetGroup, source: PresetSource) -> EqPreset {
@@ -1624,13 +1620,18 @@ mod tests {
                 },
             );
             for &name in names {
+                let key = PresetKey {
+                    name: name.into(),
+                    group: group.clone(),
+                };
                 for can_write_device in [true, false] {
                     // Only Apply intents dispatch to the device. Preview stays local even when
                     // the device already has a write grant and a confirmed readback.
                     assert_eq!(
-                        editor.choose_preset(name, group, can_write_device, false),
+                        editor.choose_preset(&key, can_write_device, false),
                         Some(PresetSelection::Preview(flat_curve())),
                     );
+                    editor.start_plugin_preview(key.clone());
                     let selected = editor.selected_preset().unwrap();
                     assert_eq!(selected.name, name);
                     assert_eq!(selected.source, PresetSource::Plugin);
@@ -1663,7 +1664,7 @@ mod tests {
             ["V1 B", "V1 A"],
         );
         assert_eq!(
-            package.choose_preset("V1 B", &Plugin, false, false),
+            package.choose_preset(&PresetKey::from(&package.presets[0]), false, false),
             Some(PresetSelection::Preview(flat_curve())),
         );
 
@@ -1674,12 +1675,10 @@ mod tests {
         ]);
         assert_eq!(bundled.preset_groups(false), [Music, Game, Custom]);
         assert_eq!(bundled.group_source(false), PresetSource::VendorOfficial);
+        let key = PresetKey::from(&bundled.presets[0]);
+        assert_eq!(bundled.choose_preset(&key, false, false), None);
         assert_eq!(
-            bundled.choose_preset("Vendor preset", &Music, false, false),
-            None
-        );
-        assert_eq!(
-            bundled.choose_preset("Vendor preset", &Music, true, false),
+            bundled.choose_preset(&key, true, false),
             Some(PresetSelection::Apply(flat_curve())),
         );
         bundled.select_group(&Custom);
