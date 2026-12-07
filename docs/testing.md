@@ -193,12 +193,14 @@ cargo run --locked -p rigpanel-cli -- hid list --toml
 在交互式 Windows 桌面中从仓库根目录运行。默认使用隔离测试配置的主题偏好。`-Theme dark` 和 `-Theme light` 强制测试进程使用指定配色。
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.ps1 -Theme system
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.ps1 -Theme dark
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.ps1 -Theme light
 ```
 
-完整流程包含共享控件专项。单独运行 `-SharedUiOnly` 可检查七个页面的截图、Tab 与单选的角色／选中状态、方向键与 Enter／Space、重复选主题时的保存次数，以及最小窗口内模板按钮的可到达性。脚本测量 Win32 客户区，核对 520、639/640/641、960、1039/1040/1041、1119/1120/1121、1200、1280 逻辑像素下的页边距，并在宽屏切换详情分面时比较正文两侧边线。
+完整流程包含共享控件专项。单独运行 `-SharedUiOnly` 可检查七个页面的截图、Tab 与单选的角色和选中状态、已选主题取得键盘焦点时的边框，以及重复选主题时的保存次数。用方向键和 Enter／Space 往返切换插件源子页，全程保持组内焦点。在最小窗口用 Tab 到达模板的「取消」和「生成模板」，检查按钮及其焦点环都在视口内。
+
+脚本测量 Win32 客户区，核对 520、639/640/641、960、1039/1040/1041、1119/1120/1121、1200、1280 逻辑像素下的页边距，并在宽屏切换详情分面时比较正文两侧边线。完整流程还检查第三方许可全文的键盘焦点和翻页。
 
 在单一缩放的显示器上，可用 `-SharedUiOnly -RenderDpi 120` 或 `-RenderDpi 144` 给合成窗口发送 DPI 变化，分别核对 125% 和 150% 的原生渲染。报告中区分此夹具与实际显示器缩放。脚本退出时清除本次隔离数据的只读属性并删除数据和测试注册表键，截图留在 `-OutputDir` 供检查。
 

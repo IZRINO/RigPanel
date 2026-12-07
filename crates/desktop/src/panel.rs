@@ -33,6 +33,7 @@ mod plugin_sources;
 mod readbacks;
 mod selection;
 mod shell;
+pub(crate) use shell::reveal_on_focus;
 mod slider;
 #[cfg(test)]
 mod smoke;

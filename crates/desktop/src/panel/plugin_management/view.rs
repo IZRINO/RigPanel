@@ -130,9 +130,9 @@ impl Render for PluginManagement {
                     if listing {
                         if self.tab == PluginTab::Local {
                             "plugin-list-scroll"
-                        } else if self.source_page.section == sources::Section::Candidates {
-                            "plugin-candidates-scroll"
                         } else {
+                            // The source tabs live in this scroll port. Keep their
+                            // element path (and keyboard focus) when the pane changes.
                             "plugin-sources-scroll"
                         }
                     } else {

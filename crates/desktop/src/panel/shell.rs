@@ -1,5 +1,6 @@
 use crate::theme::controls::Button;
 use gpui_kit::{component::IconName, prelude::*, *};
+use std::{cell::RefCell, ops::Range, rc::Rc};
 
 /// One frame measured from the client area for headers, notices and scroll bodies.
 /// A scroll port cannot recenter the body when it acquires a scrollbar.
@@ -24,13 +25,148 @@ impl PageShell {
         div().ml(self.left).w(self.width).px(self.padding)
     }
 
-    pub(super) fn scroll(self, id: &'static str, body: impl IntoElement) -> Stateful<Div> {
-        div()
-            .id(id)
+    pub(super) fn scroll(self, id: &'static str, body: impl IntoElement) -> impl IntoElement {
+        PageScroll {
+            id,
+            content: self.band().child(body).into_any_element(),
+        }
+    }
+}
+
+fn focus_scroll_offset(
+    offset: Pixels,
+    max_offset: Pixels,
+    viewport: Range<Pixels>,
+    item: Range<Pixels>,
+) -> Pixels {
+    // The outermost focus-ring pixel is 3px from the control's bounds.
+    let top = item.start - px(3.);
+    let bottom = item.end + px(3.);
+    let delta = if top < viewport.start || bottom - top > viewport.end - viewport.start {
+        viewport.start - top
+    } else if bottom > viewport.end {
+        viewport.end - bottom
+    } else {
+        px(0.)
+    };
+    (offset + delta).clamp(-max_offset, px(0.))
+}
+
+#[derive(IntoElement)]
+struct PageScroll {
+    id: &'static str,
+    content: AnyElement,
+}
+
+#[derive(Default)]
+struct ScrollPort {
+    scroll: ScrollHandle,
+    last_focus: RefCell<Option<FocusHandle>>,
+}
+
+impl RenderOnce for PageScroll {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let port = window
+            .use_keyed_state(self.id, cx, |_, _| Rc::new(ScrollPort::default()))
+            .read(cx)
+            .clone();
+        let element = div()
+            .id(self.id)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .child(self.band().child(body))
+            .track_scroll(&port.scroll)
+            .child(self.content);
+        FocusBounds {
+            child: element.into_any_element(),
+            port: Some(port),
+        }
+    }
+}
+
+/// Track this control's original layout and focus node through GPUI prepaint.
+/// PageScroll consumes its bounds when keyboard navigation enters the control.
+pub(crate) fn reveal_on_focus(element: impl IntoElement) -> impl IntoElement {
+    FocusBounds {
+        child: element.into_any_element(),
+        port: None,
+    }
+}
+
+struct FocusBounds {
+    child: AnyElement,
+    port: Option<Rc<ScrollPort>>,
+}
+
+impl Element for FocusBounds {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.port.is_some() {
+            window.take_autoscroll();
+        }
+        let focus = self.child.prepaint(window, cx);
+        if let Some(port) = &self.port {
+            let item = window.take_autoscroll();
+            let mut previous = port.last_focus.borrow_mut();
+            if *previous != focus
+                && focus.is_some()
+                && window.last_input_was_keyboard()
+                && let Some(item) = item
+            {
+                let old = port.scroll.offset();
+                let y = focus_scroll_offset(
+                    old.y,
+                    port.scroll.max_offset().y,
+                    bounds.top()..bounds.bottom(),
+                    item.top()..item.bottom(),
+                );
+                if y != old.y {
+                    port.scroll.set_offset(point(old.x, y));
+                    // refresh() is ignored during prepaint. Schedule the new
+                    // bounds so the focused control is visible before another key.
+                    window.on_next_frame(|window, _| window.refresh());
+                }
+            }
+            *previous = focus;
+        } else if focus.is_some() && window.last_input_was_keyboard() {
+            window.request_autoscroll(bounds);
+        }
+    }
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
     }
 }
 
@@ -46,6 +182,19 @@ pub(super) fn back_button(id: &'static str, destination: &'static str) -> Button
 #[cfg(test)]
 mod tests {
     use super::{PageShell, px};
+
+    #[test]
+    fn keyboard_focus_reveals_the_whole_ring_with_the_smallest_scroll_in_either_direction() {
+        use super::focus_scroll_offset;
+        // Viewport runs from y=80 to y=280, with 900px of scrollable overflow.
+        let scroll = |offset, top, bottom| {
+            focus_scroll_offset(px(offset), px(900.), px(80.)..px(280.), px(top)..px(bottom))
+        };
+        assert_eq!(scroll(0., 310., 342.), px(-65.));
+        assert_eq!(scroll(-160., 42., 74.), px(-119.));
+        assert_eq!(scroll(-160., 83., 277.), px(-160.));
+        assert_eq!(scroll(-880., 310., 342.), px(-900.));
+    }
 
     #[test]
     fn content_edges_follow_the_client_width_at_every_breakpoint() {

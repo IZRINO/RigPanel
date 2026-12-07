@@ -26,6 +26,7 @@ use super::{
     Notice, Panel, battery,
     shell::{PageShell, back_button},
 };
+use crate::theme::{RADIUS_SM, focus_outline};
 
 const REPOSITORY: &str = "https://github.com/IZRINO/RigPanel";
 const SUMMARY: &str = include_str!("../../../../THIRD_PARTY_SUMMARY.tsv");
@@ -460,14 +461,16 @@ impl Panel {
                     ))
                     .child(
                         div().flex().items_center().gap_2().flex_wrap().child(
-                            native_link(
-                                "project-repository",
-                                "项目仓库 · IZRINO/RigPanel",
-                                REPOSITORY,
-                                p,
-                            )
-                            .accessibility_label("项目仓库")
-                            .aria_description(REPOSITORY),
+                            super::reveal_on_focus(
+                                native_link(
+                                    "project-repository",
+                                    "项目仓库 · IZRINO/RigPanel",
+                                    REPOSITORY,
+                                    p,
+                                )
+                                .accessibility_label("项目仓库")
+                                .aria_description(REPOSITORY),
+                            ),
                         ),
                     )
                     .child(
@@ -502,18 +505,48 @@ impl Panel {
                         ),
                     )
                     .when_some(self.license_details.as_ref(), |section, text| {
-                        section.child(dependency_summary(p)).child(
-                            Textarea::new(text)
-                                .accessibility_id("full-third-party-notices")
-                                .aria_label("完整第三方许可声明")
-                                .role(Role::Document)
-                                .readonly(true)
-                                .h(px(216.))
-                                .text_size(CAPTION)
-                                .w_full(),
-                        )
+                        section
+                            .child(dependency_summary(p))
+                            .child(LicenseDocument(text.clone()))
                     }),
             )
+    }
+}
+
+#[derive(IntoElement)]
+struct LicenseDocument(Entity<TextareaState>);
+
+impl RenderOnce for LicenseDocument {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = Palette::new(cx);
+        let focused =
+            self.0.focus_handle(cx).is_focused(window) && window.last_input_was_keyboard();
+        super::reveal_on_focus(
+            div()
+                .id("full-third-party-notices-frame")
+                .accessibility_id("full-third-party-notices-frame")
+                .role(Role::Group)
+                .aria_label("许可声明")
+                .w_full()
+                .h(px(216.))
+                .border_1()
+                .border_color(p.control_border)
+                .rounded(RADIUS_SM)
+                .bg(p.raised)
+                .when(focused, |s| focus_outline(s, p))
+                .child(
+                    Textarea::new(&self.0)
+                        .appearance(false)
+                        .bordered(false)
+                        .accessibility_id("full-third-party-notices")
+                        .aria_label("完整第三方许可声明")
+                        .role(Role::Document)
+                        .readonly(true)
+                        .h_full()
+                        .w_full()
+                        .text_size(CAPTION),
+                ),
+        )
     }
 }
 

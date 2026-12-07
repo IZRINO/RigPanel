@@ -5,7 +5,7 @@ use gpui_kit::{Hsla, Rgba, SharedString, StyleRefinement};
 
 use super::{
     Palette, ThemeMode, config,
-    controls::{ButtonKind, SwitchPaint},
+    controls::{ButtonKind, Field, SwitchPaint},
     focus_outline,
 };
 
@@ -70,6 +70,24 @@ fn input_outline_contrasts_with_every_form_surface() {
             );
             check(mode, "validation outline", p.danger_ink, fill, OUTLINE);
         }
+    }
+}
+
+#[test]
+fn disabled_field_value_and_placeholder_keep_their_text_contrast() {
+    for mode in MODES {
+        let p = Palette::for_mode(mode);
+        let frame = Field::disabled_style(StyleRefinement::default(), p);
+        let ink = frame.text.color.unwrap();
+        let fill = frame
+            .background
+            .unwrap()
+            .color()
+            .unwrap()
+            .as_solid()
+            .unwrap();
+        let ratio = check(mode, "disabled value and placeholder", ink, fill, TEXT);
+        println!("{mode:?} disabled field text {ratio:.2}:1");
     }
 }
 

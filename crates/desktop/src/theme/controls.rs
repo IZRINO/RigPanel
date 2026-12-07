@@ -268,32 +268,34 @@ impl RenderOnce for Button {
         }
         // Never pass `outline()` to Kit's custom variant: it tints the border
         // and background again. Use its unmodified custom edge and our 1px line.
-        self.inner
-            .custom(
-                ButtonCustomVariant::new(cx)
-                    .color(paint.border)
-                    .foreground(paint.ink)
-                    .hover(paint.hover)
-                    .active(paint.pressed),
-            )
-            .border_1()
-            .border_color(paint.border)
-            .bg(paint.fill)
-            .text_color(paint.ink)
-            // Kit's built-in label hardcodes rem-based sizes. A text child
-            // keeps the design's 13px control type and the full accessible name.
-            .when_some(self.label, |button, label| {
-                button
-                    .when(!self.has_accessible_name, |b| {
-                        b.accessibility_label(label.clone())
-                    })
-                    .child(div().min_w_0().truncate().text_size(BODY).child(label))
-            })
-            .when(self.disabled, |button| {
-                button.border_dashed().cursor_not_allowed()
-            })
-            .focus_ring(false)
-            .focus_visible(|style| focus_outline(style, p))
+        crate::panel::reveal_on_focus(
+            self.inner
+                .custom(
+                    ButtonCustomVariant::new(cx)
+                        .color(paint.border)
+                        .foreground(paint.ink)
+                        .hover(paint.hover)
+                        .active(paint.pressed),
+                )
+                .border_1()
+                .border_color(paint.border)
+                .bg(paint.fill)
+                .text_color(paint.ink)
+                // Kit's built-in label hardcodes rem-based sizes. A text child
+                // keeps the design's 13px control type and the full accessible name.
+                .when_some(self.label, |button, label| {
+                    button
+                        .when(!self.has_accessible_name, |b| {
+                            b.accessibility_label(label.clone())
+                        })
+                        .child(div().min_w_0().truncate().text_size(BODY).child(label))
+                })
+                .when(self.disabled, |button| {
+                    button.border_dashed().cursor_not_allowed()
+                })
+                .focus_ring(false)
+                .focus_visible(|style| focus_outline(style, p)),
+        )
     }
 }
 
@@ -376,22 +378,24 @@ impl RenderOnce for Switch {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = Palette::new(cx);
         let paint = SwitchPaint::new(p, self.checked, self.disabled);
-        self.inner
-            .flex()
-            .items_center()
-            .w(px(36.))
-            .h(px(20.))
-            .px(px(2.))
-            .rounded(RADIUS_PILL)
-            .border_1()
-            .border_color(paint.border)
-            .bg(paint.track)
-            .when(self.checked, |track| track.justify_end())
-            .when(self.disabled, |track| {
-                track.border_dashed().cursor_not_allowed()
-            })
-            .focus_visible(|style| focus_outline(style, p))
-            .child(div().size(px(14.)).rounded(RADIUS_PILL).bg(paint.thumb))
+        crate::panel::reveal_on_focus(
+            self.inner
+                .flex()
+                .items_center()
+                .w(px(36.))
+                .h(px(20.))
+                .px(px(2.))
+                .rounded(RADIUS_PILL)
+                .border_1()
+                .border_color(paint.border)
+                .bg(paint.track)
+                .when(self.checked, |track| track.justify_end())
+                .when(self.disabled, |track| {
+                    track.border_dashed().cursor_not_allowed()
+                })
+                .focus_visible(|style| focus_outline(style, p))
+                .child(div().size(px(14.)).rounded(RADIUS_PILL).bg(paint.thumb)),
+        )
     }
 }
 

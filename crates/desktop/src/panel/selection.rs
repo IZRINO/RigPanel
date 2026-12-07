@@ -103,37 +103,39 @@ impl<V: PartialEq + 'static> ChoiceGroup<V> {
             .children(self.items.into_iter().enumerate().map(|(index, item)| {
                 let selected = item.value == self.selected;
                 let change = change.clone();
-                Tab::new(item.id.clone())
-                    .accessibility_id(item.id)
-                    .accessibility_label(item.name)
-                    .selected(selected)
-                    .set_position(index + 1, total)
-                    .disabled(self.disabled)
-                    .h(px(32.))
-                    .px_3()
-                    .max_w_full()
-                    .rounded(RADIUS_SM)
-                    .border_1()
-                    .border_color(if selected { p.accent } else { p.control_border })
-                    .bg(if selected {
-                        p.accent_subtle
-                    } else if self.disabled {
-                        p.canvas
-                    } else {
-                        p.raised
-                    })
-                    .text_size(BODY)
-                    .text_color(if self.disabled { p.muted } else { p.ink })
-                    .when(!self.disabled && !selected, |tab| {
-                        tab.cursor_pointer().hover(move |s| s.bg(p.hover))
-                    })
-                    .focus_visible(move |s| focus_outline(s, p))
-                    .child(div().truncate().child(item.label))
-                    .on_click(move |_, window, cx| {
-                        if !selected {
-                            change(&item.value, window, cx);
-                        }
-                    })
+                super::reveal_on_focus(
+                    Tab::new(item.id.clone())
+                        .accessibility_id(item.id)
+                        .accessibility_label(item.name)
+                        .selected(selected)
+                        .set_position(index + 1, total)
+                        .disabled(self.disabled)
+                        .h(px(32.))
+                        .px_3()
+                        .max_w_full()
+                        .rounded(RADIUS_SM)
+                        .border_1()
+                        .border_color(if selected { p.accent } else { p.control_border })
+                        .bg(if selected {
+                            p.accent_subtle
+                        } else if self.disabled {
+                            p.canvas
+                        } else {
+                            p.raised
+                        })
+                        .text_size(BODY)
+                        .text_color(if self.disabled { p.muted } else { p.ink })
+                        .when(!self.disabled && !selected, |tab| {
+                            tab.cursor_pointer().hover(move |s| s.bg(p.hover))
+                        })
+                        .focus_visible(move |s| focus_outline(s, p))
+                        .child(div().truncate().child(item.label))
+                        .on_click(move |_, window, cx| {
+                            if !selected {
+                                change(&item.value, window, cx);
+                            }
+                        }),
+                )
             }))
     }
 
@@ -273,6 +275,14 @@ impl RenderOnce for SegmentedRadio {
                     None,
                 );
                 let width = (line.width.ceil() + px(24.)).max(px(44.));
+                let edge = if checked { p.accent } else { p.control_border };
+                let face = if checked {
+                    p.accent_subtle
+                } else if disabled {
+                    p.canvas
+                } else {
+                    p.raised
+                };
                 skin = skin.child(
                     Toggle::new(("segment-face", index))
                         .checked(checked)
@@ -281,14 +291,8 @@ impl RenderOnce for SegmentedRadio {
                         .h(px(32.))
                         .flex_shrink_0()
                         .when(checked, |s| s.border_1())
-                        .border_color(if checked { p.accent } else { p.control_border })
-                        .bg(if checked {
-                            p.accent_subtle
-                        } else if disabled {
-                            p.canvas
-                        } else {
-                            p.raised
-                        }),
+                        .border_color(edge)
+                        .bg(face),
                 );
                 radio
                     .w(width)
@@ -296,9 +300,14 @@ impl RenderOnce for SegmentedRadio {
                     .px_2()
                     .when(index == 0, |s| s.rounded_l(RADIUS_SM))
                     .when(index + 1 == count, |s| s.rounded_r(RADIUS_SM))
+                    // GPUI paints an outset shadow across the face of a transparent
+                    // node. Repaint the segment above the focus ring and its gap.
+                    .focus_visible(move |s| {
+                        focus_outline(s, p).bg(face).border_1().border_color(edge)
+                    })
                     .child(div().truncate().child(display))
             };
-            targets = targets.child(radio);
+            targets = targets.child(super::reveal_on_focus(radio));
         }
         let arrows = self.arrows;
         let change = self.change;

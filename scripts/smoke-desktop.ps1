@@ -223,6 +223,18 @@ public static class RigPanelWindow {
         } finally { SetThreadDpiAwarenessContext(old); }
     }
 
+    public static string ColorAt(IntPtr w, string file, double x, double y) {
+        var old = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try {
+            Rect frame;
+            if (!GetWindowRect(w, out frame)) throw new InvalidOperationException("GetWindowRect failed");
+            using (var bitmap = new Bitmap(file)) {
+                var c = bitmap.GetPixel((int)Math.Round(x) - frame.Left, (int)Math.Round(y) - frame.Top);
+                return String.Format("{0:x2}{1:x2}{2:x2}", c.R, c.G, c.B);
+            }
+        } finally { SetThreadDpiAwarenessContext(old); }
+    }
+
     public static string Capture(IntPtr w, string file, string theme) {
         var old = SetThreadDpiAwarenessContext(new IntPtr(-4));
         try {
@@ -414,6 +426,15 @@ function Assert-SelectedItem([string]$Id, $Type, [bool]$Selected) {
     }
 }
 
+function Assert-KeyboardVisible($Node) {
+    $r = $Node.Current.BoundingRectangle
+    $c = [RigPanelWindow]::ClientBounds($handle)
+    if ($r.Left - 3 * $uiScale -lt $c.Left -or $r.Right + 3 * $uiScale -gt $c.Right -or
+        $r.Top - 3 * $uiScale -lt $c.Top + 64 * $uiScale -or $r.Bottom + 3 * $uiScale -gt $c.Bottom) {
+        throw "'$($Node.Current.AutomationId)' keyboard focus is clipped ($r, client $c)"
+    }
+}
+
 function Test-SharedDetail {
     $tab = [System.Windows.Automation.ControlType]::TabItem
     $group = Wait-SmokeId 'device-tabs'
@@ -468,6 +489,20 @@ function Test-SharedTheme {
     # Enter via the ordinary tab chain, without focusing a radio through UIA.
     Focus-SmokeNode (Wait-SmokeId 'back-from-app-settings' -Enabled)
     [RigPanelWindow]::Key($handle, 0x09)
+    Save-Shot 'shared-radio-focus'
+    if ($uiScale -eq 1) {
+        $bounds = (Wait-SmokeId 'app-theme-system').Current.BoundingRectangle
+        $file = Join-Path $OutputDir 'shared-radio-focus.png'
+        $x = $bounds.X + $bounds.Width / 2
+        $y = $bounds.Y
+        $border = [RigPanelWindow]::ColorAt($handle, $file, $x, $y)
+        $fill = [RigPanelWindow]::ColorAt($handle, $file, $x, ($y + 3))
+        $ring = [RigPanelWindow]::FocusPixelsAbove($handle, $file, $x, $y, 1)
+        $subtle = if ([RigPanelWindow]::ReadCanvasPixel($handle, $file).GetBrightness() -lt 0.5) { '192840' } else { 'e8f1fe' }
+        if ($border -ne '2f7cf6' -or $fill -ne $subtle -or $ring -ne 2) {
+            throw "Focused, selected theme radio: edge $border, fill $fill, outer ring $ring px (expected 2f7cf6, $subtle, 2 px)"
+        }
+    }
     [RigPanelWindow]::Key($handle, 0x27)
     Assert-SavedSettings $false $false $false 'exit' 'light'
     $before = [IO.File]::GetLastWriteTimeUtc($settingsFile)
@@ -489,16 +524,44 @@ function Test-SharedPluginPages {
     [void](Wait-SmokeId 'plugin-template-name' -Enabled)
     [void](Set-SharedViewport 520 400)
     Save-Shot 'shared-plugin-template'
-    [RigPanelWindow]::Scroll($handle, -6)
-    Start-Sleep -Milliseconds 160
-    [void](Scroll-ToPluginNode 'plugin-template-confirm' -AutomationId)
+    Focus-SmokeNode (Wait-SmokeId 'plugin-template-name' -Enabled)
+    $cancel = $false
+    $generate = $false
+    for ($step = 0; $step -lt 12; $step++) {
+        [RigPanelWindow]::Key($handle, 0x09)
+        Start-Sleep -Milliseconds 100
+        $item = [System.Windows.Automation.AutomationElement]::FocusedElement
+        if ($item.Current.AutomationId -eq 'plugin-template-cancel') {
+            Assert-KeyboardVisible $item
+            $cancel = $true
+        }
+        if ($item.Current.AutomationId -eq 'plugin-template-confirm') {
+            Assert-KeyboardVisible $item
+            $generate = $true
+            break
+        }
+    }
+    if (!$cancel -or !$generate) { throw "Template Tab traversal did not reach both visible actions: cancel=$cancel, generate=$generate" }
     Save-Shot 'shared-plugin-template-actions'
     [RigPanelWindow]::Key($handle, 0x1b)
     [void](Set-SharedViewport 960 700)
     Click-Element (Wait-SmokeId 'plugin-sources-tab' -Enabled)
+    [void](Wait-SmokeId 'source-tabs')
     Assert-SelectedItem 'plugin-sources-tab' ([System.Windows.Automation.ControlType]::TabItem) $true
     Save-Shot 'shared-plugin-source'
+    Focus-SmokeNode (Wait-SmokeId 'plugin-source-catalog-tab')
+    [RigPanelWindow]::Key($handle, 0x27)
+    [RigPanelWindow]::Key($handle, 0x0d)
+    [void](Wait-SmokeId 'plugin-source-list-title')
+    Assert-SelectedItem 'plugin-source-settings-tab' ([System.Windows.Automation.ControlType]::TabItem) $true
+    # Activate twice from the keyboard, without moving focus again through UIA.
+    [RigPanelWindow]::Key($handle, 0x25)
+    [RigPanelWindow]::Key($handle, 0x20)
+    Wait-Condition {
+        try { Assert-SelectedItem 'plugin-source-catalog-tab' ([System.Windows.Automation.ControlType]::TabItem) $true; $true } catch { $false }
+    } 'The source tabs lost keyboard focus after switching to source settings'
     Click-Element (Wait-SmokeId 'plugin-local-tab' -Enabled)
+    [void](Wait-SmokeId 'plugin-template')
 }
 
 function Assert-PresetGroup([string[]]$Names, [string[]]$OtherNames, [bool]$Enabled) {
@@ -1733,10 +1796,10 @@ function Add-SmokeSource([string]$Url, [switch]$Official) {
     Wait-PluginResult '插件源已保存'
 }
 
-function Assert-PresetButtonOrder([string[]]$Names) {
+function Assert-PresetOrder([string[]]$Names, [System.Windows.Automation.ControlType]$Type) {
     $previous = $null
     foreach ($name in $Names) {
-        $button = Wait-Node $name ([System.Windows.Automation.ControlType]::Button) -Enabled
+        $button = Wait-Node $name $Type -Enabled
         $bounds = $button.Current.BoundingRectangle
         if ($previous -and ($bounds.Top -lt ($previous.Top - 2) -or
             ([Math]::Abs($bounds.Top - $previous.Top) -le 2 -and $bounds.Left -le $previous.Left))) {
@@ -1788,7 +1851,7 @@ function Test-GroupedPluginPresets {
     $music = @('烟测音乐乙示例', '烟测音乐甲示例')
     $ioBefore = if ([IO.File]::Exists($directIoFile)) { @(Get-Content -LiteralPath $directIoFile) }
     Open-SmokePresetPackage 'smoke.grouped' '合成分组耳放' -GroupedPresets
-    Assert-PresetButtonOrder @('游戏', '烟测影院', '音乐', '烟测夜间', '自定义')
+    Assert-PresetOrder @('游戏', '烟测影院', '音乐', '烟测夜间', '自定义') ([System.Windows.Automation.ControlType]::TabItem)
     Assert-PresetGroup @('烟测游戏示例') ($music + @('烟测影院示例', '烟测夜间示例')) $true
     [void](Wait-Node $source)
     Click-Node '烟测影院'
@@ -1796,7 +1859,7 @@ function Test-GroupedPluginPresets {
     [void](Wait-Node $source)
     Click-Node '音乐'
     Assert-PresetGroup $music @('烟测游戏示例', '烟测影院示例', '烟测夜间示例') $true
-    Assert-PresetButtonOrder $music
+    Assert-PresetOrder $music ([System.Windows.Automation.ControlType]::Button)
     [void](Wait-Node $source)
     Click-Node '烟测夜间'
     Assert-PresetGroup @('烟测夜间示例') ($music + @('烟测影院示例', '烟测游戏示例')) $true
@@ -2318,7 +2381,14 @@ try {
         $after = @($licenseText.GetSelection())[0]
         $after -and $after.CompareEndpoints($start, $before, $start) -gt 0
     } 'Page Down did not move through the full notices'
+    $frame = Scroll-ToPluginNode 'full-third-party-notices-frame' -AutomationId
     Save-Shot 'app-settings-notices-scrolled'
+    if ($uiScale -eq 1) {
+        $file = Join-Path $OutputDir 'app-settings-notices-scrolled.png'
+        $r = $frame.Current.BoundingRectangle
+        $pixels = [RigPanelWindow]::FocusPixelsAbove($handle, $file, $r.X + $r.Width / 2, $r.Y, $uiScale)
+        if ($pixels -ne 2) { throw "Read-only license document has a $pixels px focus outline (expected 2)" }
+    }
     [RigPanelWindow]::Key($handle, 0x1b)
     [void](Wait-Node '我的设备')
     Wait-NodeGone '应用设置'

@@ -120,7 +120,7 @@ pub(super) fn card(
         .w_full()
         .h(px(256.))
         .flex_shrink_0()
-        .child(card_body)
+        .child(super::reveal_on_focus(card_body))
         .when(row.installed || row.direct_permissions.inspect, |tile| {
             // The overlay is a sibling of the click target, not its descendant.
             tile.child(

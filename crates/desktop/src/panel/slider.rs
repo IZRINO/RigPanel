@@ -54,42 +54,44 @@ impl RenderOnce for Slider {
             .border_color(p.ink)
             .bg(if disabled { p.raised } else { p.ink })
             .when(focused && !disabled, |s| focus_outline(s, p));
-        BaseSlider::new(&self.state)
-            .disabled(disabled)
-            .accessibility_label(self.label)
-            .when(!disabled || focused, |s| {
-                s.track_focus(&focus.tab_stop(!disabled))
-            })
-            .flex_1()
-            .w_full()
-            .px_2()
-            .child(
-                SliderTrack::new(&self.state)
-                    .disabled(disabled)
-                    .w_full()
-                    .h(px(26.))
-                    .flex()
-                    .items_center()
-                    .child(
-                        SliderIndicator::new(&self.state)
-                            .w_full()
-                            .h(px(6.))
-                            .relative()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(p.control_border)
-                            .bg(p.raised)
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .right(relative(1. - end))
-                                    .h_full()
-                                    .rounded_full()
-                                    .bg(if disabled { p.control_border } else { p.accent }),
-                            )
-                            .child(thumb),
-                    ),
-            )
+        super::reveal_on_focus(
+            BaseSlider::new(&self.state)
+                .disabled(disabled)
+                .accessibility_label(self.label)
+                .when(!disabled || focused, |s| {
+                    s.track_focus(&focus.tab_stop(!disabled))
+                })
+                .flex_1()
+                .w_full()
+                .px_2()
+                .child(
+                    SliderTrack::new(&self.state)
+                        .disabled(disabled)
+                        .w_full()
+                        .h(px(26.))
+                        .flex()
+                        .items_center()
+                        .child(
+                            SliderIndicator::new(&self.state)
+                                .w_full()
+                                .h(px(6.))
+                                .relative()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(p.control_border)
+                                .bg(p.raised)
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .right(relative(1. - end))
+                                        .h_full()
+                                        .rounded_full()
+                                        .bg(if disabled { p.control_border } else { p.accent }),
+                                )
+                                .child(thumb),
+                        ),
+                ),
+        )
     }
 }
