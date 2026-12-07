@@ -318,6 +318,15 @@ impl ValueSpecView<'_> {
         self.validate_value(value, false)
     }
 
+    /// Last writable integer on the grid beginning at the declared minimum.
+    pub fn last_writable_integer(&self) -> Option<i64> {
+        let Self::Integer { min, max, step, .. } = *self else {
+            return None;
+        };
+        self.validate_descriptor().ok()?;
+        Some(max - integer_step_remainder(max, min, step))
+    }
+
     fn validate_value(
         &self,
         value: &Value,
@@ -349,8 +358,7 @@ impl ValueSpecView<'_> {
                     _ => return false,
                 };
                 (*min..=*max).contains(&number)
-                    && (!check_step
-                        || (i128::from(number) - i128::from(*min)) % i128::from(*step) == 0)
+                    && (!check_step || integer_step_remainder(number, *min, *step) == 0)
             }
             (Self::Choice(items), Value::Choice(s)) => items.items().any(|item| item == s),
             (Self::FirmwareVersion, Value::FirmwareVersion(text)) => {
@@ -375,6 +383,12 @@ impl ValueSpecView<'_> {
         }
     }
 }
+
+fn integer_step_remainder(value: i64, min: i64, step: i64) -> i64 {
+    // The full i64 domain can exceed i64::MAX in width. The remainder fits i64.
+    ((i128::from(value) - i128::from(min)) % i128::from(step)) as i64
+}
+
 // BTreeMap's default deserializer silently overwrites duplicate keys.
 fn unique_fields<'de, D: serde::Deserializer<'de>>(
     de: D,

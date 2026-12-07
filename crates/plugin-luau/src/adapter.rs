@@ -7,7 +7,7 @@ use mlua::Value as LuaValue;
 use rigpanel_plugin_api::{
     CanonicalPatch, CapabilityError, CapabilityId, CustomValue, DeviceControl, ExternalManifest,
     FirmwareVersion, Inspection, Observation, ObservedState, Operation, Setting, SettingKey,
-    SettingValue, Value, ValueSpecView,
+    SettingValue, Unit, Value, ValueSpecView,
 };
 use std::time::Instant;
 
@@ -273,7 +273,7 @@ impl<T: HidTransport> LuauControl<T> {
     ) -> Result<(), CapabilityError> {
         self.check_target()?;
         Self::read_spec(&self.manifest, self.transport.is_direct(), key)?
-            .validate(value)
+            .validate_reading(value)
             .map_err(|_| CapabilityError::InvalidResponse)?;
         self.transport
             .check_key_read_value(key, value, context.map(Context::value))?;
@@ -694,6 +694,13 @@ impl<T: HidTransport> DeviceControl for LuauControl<T> {
 fn read_value(spec: ValueSpecView<'_>, value: LuaValue) -> Result<Value, CapabilityError> {
     match (spec, value) {
         (ValueSpecView::Bool, LuaValue::Boolean(value)) => Ok(Value::Bool(value)),
+        (
+            ValueSpecView::Integer {
+                unit: Unit::HalfDecibel,
+                ..
+            },
+            value,
+        ) => runtime::integer(value).map(Value::HalfDecibel),
         (ValueSpecView::Integer { .. }, value) => runtime::integer(value).map(Value::Integer),
         (ValueSpecView::Choice(_), value) => runtime::read_text(value).map(Value::Choice),
         (ValueSpecView::FirmwareVersion, value) => {

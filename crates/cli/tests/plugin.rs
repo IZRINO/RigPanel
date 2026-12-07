@@ -108,6 +108,249 @@ input_report_id = 0x4b
 output_report_id = 0x4b
 "#;
 
+fn mic_gain_plugin_source(half_decibel: bool) -> String {
+    let legacy = include_str!("fixtures/mic-gain-legacy.rgp.luau").replace("\r\n", "\n");
+    if half_decibel {
+        legacy.replace(
+            r#"unit = "decibel", min = -12, max = 12"#,
+            r#"unit = "half_decibel", min = -24, max = 24"#,
+        )
+    } else {
+        legacy
+    }
+}
+
+struct MicGainCase<'a> {
+    before: serde_json::Value,
+    write: Option<serde_json::Value>,
+    reject: &'a [serde_json::Value],
+    exchanges: &'a [serde_json::Value],
+}
+
+fn run_mic_gain_fixture(data: &Path, plugin: &Path, case: MicGainCase<'_>) -> Output {
+    use serde_json::json;
+    let fixture = data.join("mic-gain.fixture.json");
+    std::fs::write(
+        &fixture,
+        serde_json::to_vec(&json!({
+            "version": 2,
+            "cases": [{
+                "target": {"standard": "audio.mic.gain"},
+                "before": case.before,
+                "write": case.write,
+                "reject": case.reject,
+                "exchanges": case.exchanges,
+            }],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    test_fixture(data, plugin, &fixture, &["--trace"])
+}
+
+fn mic_gain_read(reply: &str) -> serde_json::Value {
+    serde_json::json!({"query": {"request": "4b8010", "replies": [reply]}})
+}
+
+#[test]
+fn microphone_gain_round_trips_legacy_decibels_and_recovers_half_decibel_ticks() {
+    use serde_json::json;
+    let data = tempfile::tempdir().unwrap();
+    let plugin = data.path().join("mic-gain.rgp.luau");
+    for (half_decibel, before, zero, out_of_range, off_grid, wrong_type) in [
+        (
+            false,
+            json!({"integer": -3}),
+            json!({"integer": 0}),
+            json!({"integer": 15}),
+            json!({"integer": -2}),
+            json!({"half_decibel": -3}),
+        ),
+        (
+            true,
+            json!({"half_decibel": -3}),
+            json!({"half_decibel": 0}),
+            json!({"half_decibel": 27}),
+            json!({"half_decibel": -2}),
+            json!({"integer": -3}),
+        ),
+    ] {
+        std::fs::write(&plugin, mic_gain_plugin_source(half_decibel)).unwrap();
+        if !half_decibel {
+            let report = ok(check(data.path(), &plugin, &[]));
+            assert_eq!(
+                report
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content_sha256: ")),
+                Some("bc1c4d98317d0b49bd35c071902f25c16b3c532779d61e68f01e6ba8dbd95cc1"),
+                "{report}"
+            );
+        }
+        let reject = [out_of_range, off_grid, wrong_type];
+        for (before, write, initial_report, write_report, final_report) in [
+            (
+                before.clone(),
+                zero.clone(),
+                "4b80fd00",
+                "4b0100",
+                "4b800000",
+            ),
+            (zero, before, "4b800000", "4b01fd", "4b80fd00"),
+        ] {
+            let out = run_mic_gain_fixture(
+                data.path(),
+                &plugin,
+                MicGainCase {
+                    before,
+                    write: Some(write),
+                    reject: &reject,
+                    exchanges: &[
+                        mic_gain_read(initial_report),
+                        json!({"send": {"request": write_report}}),
+                        mic_gain_read(final_report),
+                    ],
+                },
+            );
+            assert!(
+                ok(out).contains("audio.mic.gain：通过"),
+                "half_decibel={half_decibel}"
+            );
+        }
+    }
+}
+
+#[test]
+fn microphone_gain_reads_off_grid_and_refuses_unrecoverable_snapshots_before_send() {
+    use serde_json::json;
+    let data = tempfile::tempdir().unwrap();
+    let plugin = data.path().join("mic-gain.rgp.luau");
+    std::fs::write(&plugin, mic_gain_plugin_source(true)).unwrap();
+
+    for (ticks, reply, failure) in [
+        (-2, "4b80fe00", "预编码，ConstraintViolation"),
+        (6, "4b800600", "预编码，UnsafeWrite"),
+    ] {
+        let out = run_mic_gain_fixture(
+            data.path(),
+            &plugin,
+            MicGainCase {
+                before: json!({"half_decibel": ticks}),
+                write: Some(json!({"half_decibel": 0})),
+                reject: &[json!({"half_decibel": 27})],
+                exchanges: &[mic_gain_read(reply)],
+            },
+        );
+        assert_eq!(out.status.code(), Some(1));
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let trace = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stdout.contains(&format!("audio.mic.gain：失败（{failure}）")),
+            "{stdout}\n{trace}"
+        );
+        assert!(
+            trace
+                .lines()
+                .any(|line| line.contains("audio.mic.gain/read ") && line.contains(reply)),
+            "{trace}"
+        );
+        assert!(!trace.contains("audio.mic.gain/write "), "{trace}");
+    }
+}
+
+#[test]
+fn read_only_microphone_gain_fixture_treats_off_grid_ticks_as_valid_readings() {
+    use serde_json::json;
+    let data = tempfile::tempdir().unwrap();
+    let plugin = data.path().join("mic-gain.rgp.luau");
+    let source = mic_gain_plugin_source(true).replace(r#"access = "adjust""#, r#"access = "read""#);
+    std::fs::write(&plugin, source).unwrap();
+    let run = |invalid| {
+        run_mic_gain_fixture(
+            data.path(),
+            &plugin,
+            MicGainCase {
+                before: json!({"half_decibel": -2}),
+                write: None,
+                reject: &[invalid],
+                exchanges: &[mic_gain_read("4b80fe00")],
+            },
+        )
+    };
+    assert!(ok(run(json!({"half_decibel": -25}))).contains("audio.mic.gain：通过"));
+    let out = run(json!({"half_decibel": 1}));
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("audio.mic.gain：失败（边界校验，ConstraintViolation）"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn microphone_gain_rejects_fractional_out_of_range_and_wrong_type_luau_readings() {
+    use serde_json::json;
+    let data = tempfile::tempdir().unwrap();
+    let plugin = data.path().join("mic-gain.rgp.luau");
+    std::fs::write(&plugin, mic_gain_plugin_source(true)).unwrap();
+
+    for (reply, reason) in [
+        ("4b80fd01", "fractional"),
+        ("4b801900", "above range"),
+        ("4b80e700", "below range"),
+        ("4b80fd02", "string"),
+    ] {
+        let out = run_mic_gain_fixture(
+            data.path(),
+            &plugin,
+            MicGainCase {
+                before: json!({"half_decibel": -3}),
+                write: Some(json!({"half_decibel": 0})),
+                reject: &[json!({"half_decibel": 27})],
+                exchanges: &[mic_gain_read(reply)],
+            },
+        );
+        assert_eq!(out.status.code(), Some(1), "{reason}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let trace = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stdout.contains("audio.mic.gain：失败（读取，InvalidResponse）"),
+            "{reason}: {stdout}\n{trace}"
+        );
+        assert!(!trace.contains("audio.mic.gain/write "), "{trace}");
+    }
+}
+
+#[test]
+fn microphone_gain_requires_exact_half_decibel_readback() {
+    use serde_json::json;
+    let data = tempfile::tempdir().unwrap();
+    let plugin = data.path().join("mic-gain.rgp.luau");
+    std::fs::write(&plugin, mic_gain_plugin_source(true)).unwrap();
+
+    let out = run_mic_gain_fixture(
+        data.path(),
+        &plugin,
+        MicGainCase {
+            before: json!({"half_decibel": -3}),
+            write: Some(json!({"half_decibel": 0})),
+            reject: &[json!({"half_decibel": 27})],
+            exchanges: &[
+                mic_gain_read("4b80fd00"),
+                json!({"send": {"request": "4b0100"}}),
+                mic_gain_read("4b800100"),
+            ],
+        },
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let trace = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stdout.contains("audio.mic.gain：失败（读回，ReadbackMismatch）"),
+        "{stdout}\n{trace}"
+    );
+    assert_eq!(trace.matches("audio.mic.gain/write ").count(), 1, "{trace}");
+}
+
 #[test]
 fn read_only_custom_setting_passes_check_and_offline_trace_without_encode() {
     let data = tempfile::tempdir().unwrap();

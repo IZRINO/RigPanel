@@ -20,6 +20,7 @@ export type RigPanelBattery = {
 export type RigPanelSettingKey = string
 -- 专属整数必须是清单约束内的 i32，档位使用稳定 ID。
 export type RigPanelCustomSettingValue = boolean | number | string
+-- 标准 audio.mic.gain 声明 half_decibel 时，读写数值使用整数刻度，每刻度 0.5 dB。
 export type RigPanelSettingValue = RigPanelCustomSettingValue | RigPanelEqCurve
 export type RigPanelValue = RigPanelSettingValue | RigPanelBattery
 -- Integer 0..2^53-1 or opaque 8-byte little-endian u64.

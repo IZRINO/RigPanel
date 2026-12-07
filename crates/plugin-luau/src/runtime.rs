@@ -886,6 +886,7 @@ pub(crate) fn to_luau(lua: &Lua, value: &Value) -> mlua::Result<LuaValue> {
         Value::Integer(value) if (-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(value) => {
             Ok(LuaValue::Number(*value as f64))
         }
+        Value::HalfDecibel(ticks) => Ok(LuaValue::Number(f64::from(*ticks))),
         Value::Choice(text) | Value::FirmwareVersion(text) => {
             Ok(LuaValue::String(lua.create_string(text)?))
         }

@@ -116,8 +116,8 @@ pub fn setting(value: &Setting) -> String {
             DigitalFilter::NonOversampling => "NON-OS",
         }
         .into(),
-        Setting::MicGain(db) => format!("{db} dB"),
-        Setting::MicGainHalfDb(ticks) => format!("{:+} dB", f32::from(*ticks) / 2.0),
+        Setting::MicGain(db) => microphone_gain(i16::from(*db) * 2),
+        Setting::MicGainHalfDb(ticks) => microphone_gain(i16::from(*ticks)),
         Setting::ChannelBalance(0) => "居中".into(),
         Setting::ChannelBalance(position) => {
             let side = if *position < 0 { "左" } else { "右" };
@@ -125,6 +125,21 @@ pub fn setting(value: &Setting) -> String {
         }
         Setting::Peq(curve) => format!("{} 段，全局增益 {} dB", curve.bands.len(), curve.preamp_db),
     }
+}
+
+fn microphone_gain(ticks: i16) -> String {
+    if ticks == 0 {
+        return "0 dB".into();
+    }
+    let sign = if ticks < 0 { '-' } else { '+' };
+    let magnitude = ticks.unsigned_abs();
+    let whole = magnitude / 2;
+    let fraction = if magnitude.is_multiple_of(2) {
+        ""
+    } else {
+        ".5"
+    };
+    format!("{sign}{whole}{fraction} dB")
 }
 
 pub fn custom_setting(descriptor: &ExternalSetting, value: &CustomValue) -> String {
@@ -263,10 +278,20 @@ mod tests {
     use rigpanel_platform::ObservedState;
 
     #[test]
-    fn microphone_gain_readback_displays_half_decibels_exactly() {
-        assert_eq!(setting(&Setting::MicGainHalfDb(-3)), "-1.5 dB");
-        assert_eq!(setting(&Setting::MicGainHalfDb(6)), "+3 dB");
-        assert_eq!(setting(&Setting::MicGain(-3)), "-3 dB");
+    fn microphone_gain_readback_displays_signed_decibels_and_unsigned_zero() {
+        for (value, expected) in [
+            (Setting::MicGainHalfDb(0), "0 dB"),
+            (Setting::MicGain(0), "0 dB"),
+            (Setting::MicGainHalfDb(-3), "-1.5 dB"),
+            (Setting::MicGainHalfDb(3), "+1.5 dB"),
+            (Setting::MicGainHalfDb(-1), "-0.5 dB"),
+            (Setting::MicGainHalfDb(1), "+0.5 dB"),
+            (Setting::MicGainHalfDb(6), "+3 dB"),
+            (Setting::MicGain(-3), "-3 dB"),
+            (Setting::MicGain(3), "+3 dB"),
+        ] {
+            assert_eq!(setting(&value), expected, "{value:?}");
+        }
     }
 
     #[test]

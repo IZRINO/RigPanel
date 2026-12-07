@@ -51,15 +51,6 @@ impl ScalarDrafts {
         self.sliders.clear();
         for descriptor in &controls.descriptors {
             let id = descriptor.id;
-            let ValueSpecView::Integer {
-                unit,
-                min,
-                max,
-                step,
-            } = descriptor.value.view()
-            else {
-                continue;
-            };
             let Some((_, Ok(current))) = controls.readings.iter().find(|(known, _)| *known == id)
             else {
                 continue;
@@ -67,14 +58,14 @@ impl ScalarDrafts {
             let Some(confirmed) = numeric_value(current) else {
                 continue;
             };
-            let scale = if unit == Unit::HalfDecibel { 0.5 } else { 1.0 };
-            let state = cx.new(|_| {
-                SliderState::new()
-                    .min(min as f32 * scale)
-                    .max(max as f32 * scale)
-                    .step(step as f32 * scale)
-                    .default_value(confirmed)
-            });
+            let Some(slider) = scalar_slider_state(
+                descriptor.value.view(),
+                confirmed,
+                controls.writable.contains(&id),
+            ) else {
+                continue;
+            };
+            let state = cx.new(|_| slider);
             let spec = descriptor.value.clone();
             let subscription = cx.subscribe_in(
                 &state,
@@ -131,6 +122,37 @@ impl ScalarDrafts {
             slider.confirmed = value;
         }
     }
+}
+
+fn scalar_slider_state(
+    spec: ValueSpecView<'_>,
+    confirmed: f32,
+    writable: bool,
+) -> Option<SliderState> {
+    let ValueSpecView::Integer {
+        unit,
+        min,
+        max,
+        step,
+    } = spec
+    else {
+        return None;
+    };
+    let scale = if unit == Unit::HalfDecibel { 0.5 } else { 1.0 };
+    // The slider clamps to its upper end when dragging or pressing End.
+    // Preserve the full reading range when the control is read-only.
+    let slider_max = if unit == Unit::HalfDecibel && writable {
+        spec.last_writable_integer()?
+    } else {
+        max
+    };
+    Some(
+        SliderState::new()
+            .min(min as f32 * scale)
+            .max(slider_max as f32 * scale)
+            .step(step as f32 * scale)
+            .default_value(confirmed),
+    )
 }
 
 fn released_slider_setting(
@@ -413,8 +435,7 @@ fn setting_value(setting: &Setting) -> String {
         Setting::DeviceVolume(value) => return format!("{value}%"),
         Setting::DeviceMute(false) => "未静音",
         Setting::DeviceMute(true) => "静音",
-        Setting::MicGain(value) => return format!("{value:+} dB"),
-        Setting::MicGainHalfDb(_) => return text::setting(setting),
+        Setting::MicGain(_) | Setting::MicGainHalfDb(_) => return text::setting(setting),
         Setting::ChannelBalance(0) => "居中",
         Setting::ChannelBalance(value) if value < 0 => return format!("左 {}", value.abs()),
         Setting::ChannelBalance(value) => return format!("右 {value}"),
@@ -438,7 +459,9 @@ mod tests {
     use gpui_kit::component::slider::{SliderEvent, SliderValue};
     use rigpanel_platform::{ControlPermissions, Controls, Unit, ValueSpecView};
 
-    use super::{CapabilityId, Setting, released_slider_setting, slider_setting};
+    use super::{
+        CapabilityId, Setting, released_slider_setting, scalar_slider_state, slider_setting,
+    };
 
     #[test]
     fn slider_stages_only_on_release_of_a_value_within_the_declared_step() {
@@ -537,6 +560,42 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn microphone_slider_writes_the_last_grid_tick_at_the_upper_end() {
+        let id = CapabilityId::AudioMicGain;
+        let half_db = ValueSpecView::Integer {
+            unit: Unit::HalfDecibel,
+            min: -23,
+            max: 24,
+            step: 3,
+        };
+        let slider = scalar_slider_state(half_db, -11.5, true).unwrap();
+        assert_eq!(slider.min_value(), -11.5);
+        assert_eq!(slider.step_value(), 1.5);
+        assert_eq!(
+            released_slider_setting(
+                id,
+                &half_db,
+                &SliderEvent::Release(SliderValue::Single(slider.max_value())),
+            ),
+            Some(Setting::MicGainHalfDb(22))
+        );
+        let read_only = scalar_slider_state(half_db, 12.0, false).unwrap();
+        assert_eq!(read_only.max_value(), 12.0);
+        assert_eq!(read_only.value(), SliderValue::Single(12.0));
+    }
+
+    #[test]
+    fn microphone_slider_rejects_an_invalid_write_grid() {
+        let half_db = ValueSpecView::Integer {
+            unit: Unit::HalfDecibel,
+            min: -24,
+            max: 24,
+            step: 0,
+        };
+        assert!(scalar_slider_state(half_db, 0.0, true).is_none());
     }
 
     #[test]
