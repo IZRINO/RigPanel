@@ -4,7 +4,45 @@ import argparse
 import hashlib
 import io
 from pathlib import Path
+import stat
 from zipfile import ZIP_STORED, ZipFile, ZipInfo
+
+
+def input_mode(path):
+    info = path.lstat()
+    if (stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError(f"Package inputs cannot be links: {path}")
+    return info.st_mode
+
+
+def resource_files(directory):
+    for path in directory.iterdir():
+        mode = input_mode(path)
+        if stat.S_ISDIR(mode):
+            yield from resource_files(path)
+        elif stat.S_ISREG(mode):
+            yield path
+        else:
+            raise ValueError(f"Expected a regular resource: {path}")
+
+
+def package_files(root):
+    """Use the publisher's paths, POSIX name order and regular-file policy."""
+    sources = [root / "manifest.toml", root / "plugin.luau"]
+    for path in sources:
+        if not stat.S_ISREG(input_mode(path)):
+            raise ValueError(f"Expected a regular source file: {path}")
+    for directory in ("assets", "presets"):
+        path = root / directory
+        try:
+            mode = input_mode(path)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(mode):
+            raise ValueError(f"Expected a resource directory: {path}")
+        sources.extend(resource_files(path))
+    return sorted(path.relative_to(root).as_posix() for path in sources)
 
 
 def main():
@@ -15,7 +53,7 @@ def main():
     package = root / "nicehck.pureaural.rgp"
     output = io.BytesIO()
     with ZipFile(output, "w", compression=ZIP_STORED, allowZip64=False) as archive:
-        for name in ("manifest.toml", "plugin.luau"):
+        for name in package_files(root):
             entry = ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
             entry.create_system = 3
             entry.external_attr = 0o100644 << 16

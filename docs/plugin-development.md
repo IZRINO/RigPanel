@@ -252,7 +252,7 @@ cargo run --locked -p rigpanel-cli -- plugin watch plugins/examples/pureaural-de
 
 `check` 校验清单、已声明的资源、Luau 语法和模块导出，stdout 输出插件 ID、指纹、标准能力及专属键。`test` 使用假 HID 逐项验证读取、编码、写入和读回，stdout 输出插件 ID 和每项结果。两条命令成功返回 `0`，失败返回 `1`，调用受监督的离线 worker 最多 8 秒，包含传输时间。
 
-过渡期间，只有显式加 `--candidate` 的 `check` / `test` 可以离线验证与随附插件同 ID 的 v3 候选。默认仍拒绝冲突。此开关不安装插件，不授予授权，也不改变实机路径。 [PureAural 候选用法](testing.md#pureaural-v3-标量候选)
+过渡期间，只有显式加 `--candidate` 的 `check` / `test` 可以离线验证与随附插件同 ID 的 v3 候选。默认仍拒绝冲突。此开关不安装插件，不授予授权，也不改变实机路径。 [PureAural 候选用法](testing.md#pureaural-v3-固定候选)
 
 日志、失败摘要和可用的 Luau 源码行及调用栈走 stderr。源码位置使用逻辑文件名，单文件包显示 `plugin.rgp.luau`，ZIP 显示 `plugin.luau`。日志等级默认 `info`，`--log-level` 设置采集的最低等级。`test --trace` 单独启用假 HID 时间轴，显示标准能力或专属键、阶段、报文、匹配结果和首个差异字节，报告 ID 的偏移量为 `0`。超出预算的诊断会标记为截断。离线诊断可包含夹具报文和插件自由文本，仅供本地使用，公开材料须限于核对过的型号级信息。[诊断数据边界](adr/0007-offline-plugin-diagnostics.md)
 

@@ -6,7 +6,7 @@ license.workspace = true
 publish = false
 
 [features]
-test-fixtures = ["rigpanel-plugin-host/test-fixtures"]
+test-fixtures = ["rigpanel-plugin-host/test-fixtures", "rigpanel-plugin-luau/test-fixtures"]
 
 [dependencies]
 hex = "0.4"

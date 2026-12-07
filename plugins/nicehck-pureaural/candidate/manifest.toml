@@ -1,11 +1,13 @@
 schema_version = 3
-version = "1.0.0"
-grant_version = 1
+version = "1.1.0"
+grant_version = 2
 plugin_id = "nicehck.pureaural"
 device = "NICEHCK PureAural"
 short_name = "PureAural"
 category = "dac_amp"
 power_source = "wired_only"
+eq_sample_rate_hz = 96000
+eq_presets = "presets/synthetic.json"
 capabilities = [
     { id = "device.firmware_version", type = "firmware_version", access = "read", readback = "exact" },
     { id = "audio.device.volume", type = "integer", unit = "percent", min = 0, max = 100, step = 1, access = "adjust", readback = "exact" },
@@ -14,6 +16,7 @@ capabilities = [
     { id = "audio.digital_filter", type = "choice", values = ["fast_ll", "fast_pc", "slow_ll", "slow_pc", "non_oversampling"], access = "adjust", readback = "exact" },
     { id = "audio.mic.gain", type = "integer", unit = "half_decibel", min = -24, max = 24, step = 3, access = "adjust", readback = "exact" },
     { id = "audio.channel_balance", type = "integer", unit = "percent", min = -50, max = 50, step = 1, access = "adjust", readback = "exact" },
+    { id = "audio.eq.peq", type = "peq", access = ["read", "onboard"], readback = "exact" },
 ]
 
 [match]
@@ -29,3 +32,14 @@ input_bytes = 64
 output_bytes = 64
 input_report_id = 0x4b
 output_report_id = 0x4b
+
+[[settings]]
+id = "peq_preset_index"
+label = "设备回报的 PEQ 预设编号"
+group = "均衡器"
+type = "integer"
+min = 0
+max = 255
+step = 1
+access = "read"
+readback = "exact"

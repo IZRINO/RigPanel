@@ -15,6 +15,9 @@ use rigpanel_plugin_luau::{
 };
 use std::{fs, path::Path};
 
+#[path = "peq.rs"]
+mod peq;
+
 const ID: &str = "nicehck.pureaural";
 const FILE: &str = "nicehck.pureaural.rgp";
 const FIRMWARE: CapabilityId = CapabilityId::DeviceFirmwareVersion;
@@ -188,22 +191,26 @@ impl FakeRegisters {
         // Consume the immediately preceding successful exercise's actual
         // output, never the requested Setting or its expected reply.
         for sent in sent_setting_reports(data) {
-            match sent.as_slice() {
-                [0x4b, 0x01, opcode, 1, value] => {
-                    let register = self
-                        .scalars
-                        .iter_mut()
-                        .find(|register| register.0 == *opcode)
-                        .expect("known byte setting");
-                    register.2 = *value;
-                }
-                [0x4b, 0x01, 0x02, 2, low, high] => self.mic = [*low, *high],
-                [0x4b, 0x01, 0x04] => {} // DAC_DONE is checked separately in the timeline.
-                [0x4b, 0x01, 0x16, 4, channel @ 0..=1, low, high] => {
-                    self.channels[usize::from(*channel)] = [*low, *high];
-                }
-                _ => panic!("unexpected setting report {sent:02x?}"),
+            self.accept(&sent);
+        }
+    }
+
+    fn accept(&mut self, sent: &[u8]) {
+        match sent {
+            [0x4b, 0x01, opcode, 1, value] => {
+                let register = self
+                    .scalars
+                    .iter_mut()
+                    .find(|register| register.0 == *opcode)
+                    .expect("known byte setting");
+                register.2 = *value;
             }
+            [0x4b, 0x01, 0x02, 2, low, high] => self.mic = [*low, *high],
+            [0x4b, 0x01, 0x04] => {} // DAC_DONE is checked separately in the timeline.
+            [0x4b, 0x01, 0x16, 4, channel @ 0..=1, low, high] => {
+                self.channels[usize::from(*channel)] = [*low, *high];
+            }
+            _ => panic!("unexpected setting report {sent:02x?}"),
         }
     }
 
@@ -303,13 +310,17 @@ fn read_batch_using(
     if let Some(probe) = probe {
         steps.insert(1, probe);
     }
+    let peq = peq::PilotCurve::baseline();
+    steps.extend(peq.reads());
+    steps.extend(peq.bands());
     let read = exercise_hid(data, &[session(Target::Discover, steps)], || {
         candidate.read().unwrap()
     });
-    let expected: Vec<_> = profile
+    let mut expected: Vec<_> = profile
         .iter()
         .map(|sample| (sample.setting.capability(), Ok(sample.setting.clone())))
         .collect();
+    expected.push((CapabilityId::AudioPeq, Ok(peq.setting)));
     assert_eq!(read.readings, expected);
     let expected_writable: Vec<_> = profile
         .iter()
@@ -318,7 +329,8 @@ fn read_batch_using(
         .collect();
     assert_eq!(read.writable, expected_writable);
     assert!(read.firmware.is_none());
-    assert!(read.custom_readings.is_empty() && read.eq_sample_rate_hz.is_none());
+    peq::assert_index(&read, 7);
+    assert_eq!(read.eq_sample_rate_hz, Some(96_000));
     read
 }
 
@@ -650,4 +662,5 @@ pub(super) fn exercise_candidate(data: &Path) {
     let read = verify_changes(data, &candidate);
     verify_snapshot_and_firmware(data, &candidate, &read);
     verify_unconfirmed_and_off_grid(data, &candidate);
+    peq::exercise(data, &candidate);
 }

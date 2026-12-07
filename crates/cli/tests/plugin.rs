@@ -83,7 +83,7 @@ fn ok(out: Output) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-const PUREAURAL_CAPABILITIES: [&str; 7] = [
+const PUREAURAL_CAPABILITIES: [&str; 8] = [
     "device.firmware_version",
     "audio.device.volume",
     "audio.output.gain",
@@ -91,7 +91,9 @@ const PUREAURAL_CAPABILITIES: [&str; 7] = [
     "audio.digital_filter",
     "audio.mic.gain",
     "audio.channel_balance",
+    "audio.eq.peq",
 ];
+const PUREAURAL_INDEX: &str = "setting.peq_preset_index";
 
 fn pureaural_candidate(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -113,8 +115,9 @@ fn candidate_case<'a>(fixture: &'a mut serde_json::Value, key: &str) -> &'a mut 
 }
 
 #[test]
-fn pureaural_candidate_checks_and_runs_the_scalar_fixture_offline() {
-    use rigpanel_plugin_api::{CapabilityId, Unit, ValueSpecView};
+fn pureaural_candidate_checks_the_complete_device_and_runs_both_fixtures_offline() {
+    use rigpanel_plugin_api::{CapabilityId, GrantClass, Operation, Unit, ValueSpecView};
+    use rigpanel_plugin_luau::loader::BundledPresetGroupKind::{Game, Music};
 
     let data = tempfile::tempdir().unwrap();
     let plugin = pureaural_candidate("nicehck.pureaural.rgp");
@@ -137,14 +140,27 @@ fn pureaural_candidate_checks_and_runs_the_scalar_fixture_offline() {
             .any(|line| line == "plugin_id: nicehck.pureaural"),
         "{report}"
     );
+    assert!(
+        report.lines().any(|line| line
+            == concat!(
+                "content_sha256: ",
+                "7d3b414df882bb6d754ff161ab10a58b7a21d0ae8fbb6ce387424ac2895cae25"
+            )),
+        "{report}"
+    );
     assert_eq!(
-        report.lines().skip(3).map(str::trim).collect::<Vec<_>>(),
-        PUREAURAL_CAPABILITIES
+        report
+            .lines()
+            .filter_map(|line| line.strip_prefix("  "))
+            .collect::<Vec<_>>(),
+        [&PUREAURAL_CAPABILITIES[..], &[PUREAURAL_INDEX]].concat()
     );
 
     let package = rigpanel_plugin_luau::loader::load(&plugin).unwrap();
     let manifest = package.manifest();
     assert_eq!(manifest.schema_version, 3);
+    assert_eq!(manifest.version.as_deref(), Some("1.1.0"));
+    assert_eq!(manifest.grant_version, 2);
     assert_eq!(manifest.device, "NICEHCK PureAural");
     let usb = manifest.matches.usb();
     assert_eq!((usb.vid, usb.pid), (0x3302, 0x4322));
@@ -161,7 +177,44 @@ fn pureaural_candidate_checks_and_runs_the_scalar_fixture_offline() {
             step: 3,
         }
     ));
-    assert!(manifest.settings.is_empty());
+    assert_eq!(manifest.eq_sample_rate_hz, Some(96_000));
+    assert_eq!(
+        manifest
+            .view()
+            .required_grant(CapabilityId::AudioPeq, Operation::Write),
+        Ok(GrantClass::Onboard)
+    );
+    let [index] = manifest.settings.as_slice() else {
+        panic!("expected a single read-only preset index");
+    };
+    assert_eq!(index.id, "peq_preset_index");
+    assert_eq!(index.write_grant(), None);
+    assert!(matches!(
+        index.value_spec(),
+        ValueSpecView::Integer {
+            min: 0,
+            max: 255,
+            step: 1,
+            ..
+        }
+    ));
+    let groups = package.eq_presets().unwrap();
+    assert_eq!(
+        groups.iter().map(|g| &g.kind).collect::<Vec<_>>(),
+        [&Music, &Game]
+    );
+    assert_ne!(groups[0].presets[0].curve, groups[1].presets[0].curve);
+    for preset in groups.iter().flat_map(|group| &group.presets) {
+        assert!(preset.name.contains("合成示例"), "{}", preset.name);
+        assert!(
+            preset.description.contains("合成示例"),
+            "{}",
+            preset.description
+        );
+        for band in &preset.curve.bands {
+            band.peaking_biquad_q2_30(96_000).unwrap();
+        }
+    }
 
     for name in ["fixture.json", "fixture-restore.json"] {
         let out = test_fixture(
@@ -172,7 +225,7 @@ fn pureaural_candidate_checks_and_runs_the_scalar_fixture_offline() {
         );
         let trace = String::from_utf8_lossy(&out.stderr).into_owned();
         let summary = ok(out);
-        for id in PUREAURAL_CAPABILITIES {
+        for id in PUREAURAL_CAPABILITIES.into_iter().chain([PUREAURAL_INDEX]) {
             assert!(
                 summary.lines().any(|line| line == format!("{id}：通过")),
                 "{name}: {summary}"
@@ -188,20 +241,65 @@ fn pureaural_candidate_checks_and_runs_the_scalar_fixture_offline() {
 
 #[test]
 fn pureaural_candidate_archive_contains_only_the_versioned_sources() {
-    let mut zip =
-        zip::ZipArchive::new(File::open(pureaural_candidate("nicehck.pureaural.rgp")).unwrap())
-            .unwrap();
-    assert_eq!(zip.len(), 2);
-    for name in ["manifest.toml", "plugin.luau"] {
+    let archive = std::fs::read(pureaural_candidate("nicehck.pureaural.rgp")).unwrap();
+    assert_eq!(
+        hex::encode(ring::digest::digest(&ring::digest::SHA256, &archive)),
+        "8073075335760a2178bc0ed7ed368c035a5028a5af37d140d46dbab439dcee29"
+    );
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive)).unwrap();
+    let names = ["manifest.toml", "plugin.luau", "presets/synthetic.json"];
+    assert_eq!(zip.len(), names.len());
+    for (i, name) in names.into_iter().enumerate() {
+        let mut entry = zip.by_index(i).unwrap();
+        assert_eq!(entry.name(), name);
+        assert_eq!(entry.unix_mode(), Some(0o100644));
+        assert_eq!(entry.last_modified(), Some(zip::DateTime::default()));
+        assert_eq!(entry.compression(), zip::CompressionMethod::Stored);
         let mut content = Vec::new();
-        zip.by_name(name)
-            .unwrap()
-            .read_to_end(&mut content)
-            .unwrap();
+        entry.read_to_end(&mut content).unwrap();
         assert_eq!(
             content,
             std::fs::read(pureaural_candidate(name)).unwrap(),
             "{name}"
+        );
+    }
+}
+
+#[test]
+fn pureaural_candidate_reports_missing_or_inconsistent_preset_indices_as_failed_reads() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = pureaural_candidate("nicehck.pureaural.rgp");
+    let path = data.path().join("mixed-index.fixture.json");
+    for missing in [false, true] {
+        let mut fixture = candidate_fixture();
+        let index = fixture["cases"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|case| case["target"]["custom"] == "peq_preset_index")
+            .unwrap();
+        let steps = index["exchanges"].as_array_mut().unwrap();
+        assert_eq!(steps.len(), 10);
+        let replies = steps[9]["query"]["replies"].as_array_mut().unwrap();
+        if missing {
+            replies.clear();
+        } else {
+            let mut bytes = hex::decode(replies[0].as_str().unwrap()).unwrap();
+            bytes[36] ^= 1;
+            replies[0] = hex::encode(bytes).into();
+        }
+        std::fs::write(&path, serde_json::to_vec(&fixture).unwrap()).unwrap();
+        let result = test_fixture(data.path(), &plugin, &path, &["--candidate"]);
+        let summary = String::from_utf8(result.stdout).unwrap();
+        assert_eq!(result.status.code(), Some(1), "{summary}");
+        assert!(
+            summary.contains("setting.peq_preset_index：失败（读取，"),
+            "{summary}"
+        );
+        assert_eq!(
+            summary.matches("：通过").count(),
+            PUREAURAL_CAPABILITIES.len(),
+            "{summary}"
         );
     }
 }
@@ -261,7 +359,11 @@ fn pureaural_candidate_rejects_bad_firmware_and_unrestorable_microphone_without_
         );
         assert!(trace.contains("audio.mic.gain/read "), "{trace}");
         assert!(!trace.contains("audio.mic.gain/write "), "{trace}");
-        assert_eq!(summary.matches("：通过").count(), 6, "{summary}");
+        assert_eq!(
+            summary.matches("：通过").count(),
+            PUREAURAL_CAPABILITIES.len(),
+            "{summary}"
+        );
     }
 }
 

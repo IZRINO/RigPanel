@@ -16,13 +16,9 @@ mod suite {
     use rigpanel_plugin_api::{
         CapabilityError, CapabilityId, CustomSettingKey, CustomValue, Observation, Setting, Value,
     };
-    use rigpanel_plugin_luau::{
-        MockExchange, MockHidTransport,
-        diagnostics::{DiagnosticCollector, ExchangeKind, LogLevel, TraceKind},
-    };
+    use rigpanel_plugin_luau::{MockExchange, MockHidTransport, diagnostics::ExchangeKind};
     use serde::{Deserialize, Serialize};
     use std::{
-        cell::Cell,
         fs,
         io::Write,
         path::{Path, PathBuf},
@@ -167,7 +163,7 @@ return {
     struct Timeline {
         pid: u32,
         reports: Vec<(ExchangeKind, String)>,
-        problems: Vec<TraceKind>,
+        complete: bool,
     }
 
     type Step = (&'static str, Option<u8>);
@@ -253,7 +249,6 @@ return {
         assert_eq!(actual.len(), planned.len(), "{actual:?}");
         for (timeline, session) in actual.into_iter().zip(planned) {
             assert_ne!(timeline.pid, std::process::id());
-            assert!(timeline.problems.is_empty(), "{timeline:?}");
             let expected: Vec<_> = session
                 .exchanges
                 .iter()
@@ -271,13 +266,12 @@ return {
                 })
                 .collect();
             assert_eq!(timeline.reports, expected);
+            assert!(timeline.complete, "{timeline:?}");
         }
     }
 
     fn worker() -> Option<ExitCode> {
-        let opened = Cell::new(false);
-        let diagnostics = DiagnosticCollector::new(LogLevel::Error, true);
-        let code = worker_entry_with_direct_fixture(|binding| {
+        worker_entry_with_direct_fixture(|binding| {
             let data = test_data();
             let script: Vec<Session> =
                 serde_json::from_slice(&fs::read(data.join(SCRIPT)).unwrap()).unwrap();
@@ -287,44 +281,31 @@ return {
                 Target::Discover => assert_eq!(binding, None),
                 Target::Bound => assert_eq!(binding, Some(BINDING)),
             }
-            opened.set(true);
-            Ok(MockHidTransport::new(BINDING, session.exchanges)
-                .with_diagnostics(diagnostics.clone()))
-        });
-        if opened.get() {
-            let mut output = fs::OpenOptions::new()
-                .append(true)
-                .open(test_data().join(TIMELINE))
-                .unwrap();
-            let mut reports = Vec::new();
-            let mut problems = Vec::new();
-            for event in diagnostics.finish().trace.entries {
-                match event.kind {
-                    TraceKind::Output {
-                        operation,
-                        frame,
-                        submitted: true,
-                        ..
-                    } => reports.push((operation, frame.hex)),
-                    problem @ (TraceKind::Difference { .. }
-                    | TraceKind::ExchangeTypeMismatch { .. }
-                    | TraceKind::ExtraCall { .. }
-                    | TraceKind::Unconsumed { .. }) => problems.push(problem),
-                    _ => {}
-                }
-            }
-            serde_json::to_writer(
-                &mut output,
-                &Timeline {
-                    pid: std::process::id(),
-                    reports,
-                    problems,
-                },
+            Ok(
+                MockHidTransport::new(BINDING, session.exchanges).observe_session(
+                    move |outputs, complete| {
+                        let mut output = fs::OpenOptions::new()
+                            .append(true)
+                            .open(data.join(TIMELINE))
+                            .unwrap();
+                        let reports = outputs
+                            .into_iter()
+                            .map(|(kind, bytes)| (kind, hex::encode(bytes)))
+                            .collect();
+                        serde_json::to_writer(
+                            &mut output,
+                            &Timeline {
+                                pid: std::process::id(),
+                                reports,
+                                complete,
+                            },
+                        )
+                        .unwrap();
+                        writeln!(output).unwrap();
+                    },
+                ),
             )
-            .unwrap();
-            writeln!(output).unwrap();
-        }
-        code
+        })
     }
 
     fn grant(sha: &str, inspect: bool, settings: ControlPermissions) {

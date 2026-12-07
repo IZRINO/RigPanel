@@ -283,6 +283,17 @@ pub struct MockHidTransport {
     verification_error: Option<(MockVerification, CapabilityError)>,
     has_output: bool,
     waited: bool,
+    #[cfg(feature = "test-fixtures")]
+    observation: Option<MockObservation>,
+}
+
+#[cfg(feature = "test-fixtures")]
+type MockOutputs = Vec<(ExchangeKind, Vec<u8>)>;
+
+#[cfg(feature = "test-fixtures")]
+struct MockObservation {
+    outputs: MockOutputs,
+    finish: Box<dyn FnOnce(MockOutputs, bool)>,
 }
 
 impl MockHidTransport {
@@ -297,7 +308,20 @@ impl MockHidTransport {
             verification_error: None,
             has_output: false,
             waited: false,
+            #[cfg(feature = "test-fixtures")]
+            observation: None,
         }
+    }
+
+    /// Observe the fake handle's actual calls and exchange/pace checks when it
+    /// closes. Long transactions can exceed the user-visible HID Trace budget.
+    #[cfg(feature = "test-fixtures")]
+    pub fn observe_session(mut self, finish: impl FnOnce(MockOutputs, bool) + 'static) -> Self {
+        self.observation = Some(MockObservation {
+            outputs: Vec::new(),
+            finish: Box::new(finish),
+        });
+        self
     }
 
     pub fn with_diagnostics(mut self, diagnostics: DiagnosticCollector) -> Self {
@@ -326,6 +350,10 @@ impl MockHidTransport {
         operation: ExchangeKind,
         request: &[u8],
     ) -> Result<(MockExchange, Option<u32>), HidQueryError> {
+        #[cfg(feature = "test-fixtures")]
+        if let Some(observation) = &mut self.observation {
+            observation.outputs.push((operation, request.to_vec()));
+        }
         let expected = self.remaining.pop_front();
         let expected_kind = expected.as_ref().map(MockExchange::kind);
         let exchange = self.trace.as_ref().map(|trace| {
@@ -392,6 +420,10 @@ impl MockExchange {
 
 impl Drop for MockHidTransport {
     fn drop(&mut self) {
+        #[cfg(feature = "test-fixtures")]
+        if let Some(observation) = self.observation.take() {
+            (observation.finish)(observation.outputs, self.is_complete());
+        }
         let count = self.remaining.len();
         if count > 0
             && let Some(trace) = &self.trace
