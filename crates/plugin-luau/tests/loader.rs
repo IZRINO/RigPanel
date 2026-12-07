@@ -3,7 +3,8 @@ use rigpanel_plugin_api::{
     GrantClass, Operation, Setting, Unit, Value, ValueSpecView,
 };
 use rigpanel_plugin_luau::loader::{
-    ImageFormat, LoadError, MAX_PACKAGE_BYTES, Package, PackageFormat, ResourceError, parse, scan,
+    BundledPresetGroupKind, ImageFormat, LoadError, MAX_PACKAGE_BYTES, Package, PackageFormat,
+    ResourceError, parse, raw_sha256, scan,
 };
 use serde_json::json;
 use std::{
@@ -11,6 +12,9 @@ use std::{
     io::{Cursor, Write},
 };
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+#[path = "loader/grouped_presets.rs"]
+mod grouped_presets;
 
 const MANIFEST: &str = r#"
 schema_version = 1
@@ -243,15 +247,106 @@ fn plugin_supplied_presets_keep_their_names_and_full_curves() {
     let list = json!({
         "version": 1,
         "sample_rate_hz": 96000,
-        "presets": [{ "name": "清晰人声", "curve": curve }],
+        "presets": [
+            {"name": "清晰人声", "curve": curve},
+            {"name": "Straße", "curve": curve},
+            {"name": "STRASSE", "curve": curve},
+        ],
     });
     let package = preset_package(list.to_string().as_bytes(), 96000, true);
-    let presets = package.eq_presets().unwrap();
+    let groups = package.eq_presets().unwrap();
 
-    assert_eq!(presets.len(), 1);
-    assert_eq!(presets[0].name, "清晰人声");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].kind, BundledPresetGroupKind::Ungrouped);
+    let presets = &groups[0].presets;
+    // V1 keeps its original order and lowercase-based name comparison.
+    assert_eq!(
+        presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+        ["清晰人声", "Straße", "STRASSE"],
+    );
     assert_eq!(presets[0].description, "");
     assert_eq!(presets[0].curve, curve);
+}
+
+#[test]
+fn grouped_preset_v2_can_use_a_v2_manifest_and_v1_grant() {
+    use BundledPresetGroupKind::{Game, Music, Named};
+    let library = json!({
+        "version": 2,
+        "sample_rate_hz": 96000,
+        "groups": [{"id": "game"}, {"id": "speech", "label": "人声"}, {"id": "music"}, {"id": "flat", "label": "参考"}],
+        "presets": [
+            {"name": "Music 1", "group": "music", "curve": test_curve()},
+            {"name": "Game 1", "group": "game", "curve": test_curve()},
+            {"name": "Speech 1", "group": "speech", "curve": test_curve()},
+            {"name": "Game 2", "group": "game", "curve": test_curve()},
+            {"name": "Reference", "group": "flat", "curve": test_curve()},
+        ],
+    });
+    let package = preset_package(library.to_string().as_bytes(), 96000, true);
+    assert_eq!(package.manifest().schema_version, 2);
+    assert_eq!(package.manifest().grant_version, 1);
+    let groups = package.eq_presets().unwrap();
+    let describe = |id: &str, label: &str| Named {
+        id: id.into(),
+        label: label.into(),
+    };
+    assert_eq!(
+        groups
+            .into_iter()
+            .map(|group| {
+                let names = group
+                    .presets
+                    .into_iter()
+                    .map(|p| p.name)
+                    .collect::<Vec<_>>();
+                (group.kind, names)
+            })
+            .collect::<Vec<_>>(),
+        [
+            (Game, vec!["Game 1".into(), "Game 2".into()]),
+            (describe("speech", "人声"), vec!["Speech 1".into()]),
+            (Music, vec!["Music 1".into()]),
+            (describe("flat", "参考"), vec!["Reference".into()]),
+        ],
+    );
+}
+
+#[test]
+fn existing_preset_v1_package_keeps_its_raw_resource_and_content_fingerprint() {
+    let archive = include_bytes!("../../../plugins/examples/pureaural-peq-direct.rgp");
+    let package = parse(PackageFormat::Zip, archive).unwrap();
+    // Fixed digests of the existing archive and its resource before v2 support.
+    assert_eq!(
+        raw_sha256(archive),
+        "e1544ddee4bcf9c4bb50df4c097cac4a762de90ec8bfeca8f5a5ba7cd5cec127"
+    );
+    assert_eq!(
+        raw_sha256(package.asset("presets/synthetic.json").unwrap()),
+        "eea672fbbaaf110ed51101a31843b222ac047dc77270538995a9fb55b5c027be"
+    );
+    assert_eq!(
+        package.content_sha256(),
+        "9c98c70f1d1ce9221f42e0c24950531eff1716a3d174637fcf93a270efe069a7"
+    );
+    assert_eq!(package.manifest().schema_version, 3);
+    let groups = package.eq_presets().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].kind, BundledPresetGroupKind::Ungrouped);
+    assert_eq!(groups[0].presets.len(), 1);
+    assert_eq!(groups[0].presets[0].name, "合成 PEQ 试点");
+}
+
+#[test]
+fn preset_v1_keeps_legacy_positional_records() {
+    // Old V1 used serde's derived struct decoder, which also accepts positions.
+    // Keep previously accepted bytes even though V2 requires JSON objects.
+    let bands = [[12000, 150, 80]; 10];
+    let legacy = json!([1, 96000, [["Legacy", "", [bands, -1]]]]);
+    let package = preset_package(legacy.to_string().as_bytes(), 96000, true);
+    let groups = package.eq_presets().unwrap();
+    assert_eq!(groups[0].kind, BundledPresetGroupKind::Ungrouped);
+    assert_eq!(groups[0].presets[0].curve, test_curve());
 }
 
 #[test]
@@ -302,6 +397,12 @@ fn preset_library_limits_size_count_text_and_duplicate_names() {
     };
     let mut invalid = fixture.clone();
     invalid["version"] = json!(2);
+    assert_eq!(read(invalid), Err(ResourceError::InvalidPresetFile));
+    let mut invalid = fixture.clone();
+    invalid["groups"] = json!([{"id": "music"}]);
+    assert_eq!(read(invalid), Err(ResourceError::InvalidPresetFile));
+    let mut invalid = fixture.clone();
+    invalid["presets"][0]["group"] = serde_json::Value::Null;
     assert_eq!(read(invalid), Err(ResourceError::InvalidPresetFile));
 
     let mut oversized = fixture.to_string().into_bytes();

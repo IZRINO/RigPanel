@@ -30,8 +30,8 @@ pub use package_resources::{
     PluginDeviceImage, PluginImageFormat, load_plugin_device_images, load_plugin_presets,
 };
 pub use presets::{
-    EqPreset, PresetGroup, delete_user_preset, load_presets, refresh_official_presets,
-    save_user_preset,
+    EqPreset, PresetGroup, PresetSource, delete_user_preset, load_presets,
+    refresh_official_presets, save_user_preset,
 };
 pub use registry::TrustPath;
 use registry::{Entry, Registry};

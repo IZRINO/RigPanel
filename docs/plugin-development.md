@@ -2,7 +2,7 @@
 
 本文记录 `0.1.0` 的随附及可分享 Luau 设备插件接口和用法。该版本的随附插件涵盖 H6 Air USB 盒端点、PureAural 固件和 PureAural 单项设置。其余设备域、Profile 和联动仍在规划。[架构](architecture.md) · [PureAural 开发记录](pureaural-development.md) · [H6 Air 原验收表](phase-one.md) · [H6 Air 硬件证据](research/h6-air.md)
 
-4B 以 `0.2.0` 为目标，采用单轨受限 HID 直通，新增预设 JSON v2 分组和标准麦克风增益的半分贝刻度。插件作者可在专项设计查阅目标契约、格式兼容和验收条件。[外部插件能力拉齐](external-plugin-parity-design.md) · [4B 切换计划](milestone4-plugin-registry-and-decoupling.md#4b-pureaural-等内置设备的迁移)
+4B 以 `0.2.0` 为目标。预设 JSON v2 分组和标准麦克风增益的半分贝刻度已支持；单轨受限 HID 直通仍按切换计划验收。[外部插件能力拉齐](external-plugin-parity-design.md) · [4B 切换计划](milestone4-plugin-registry-and-decoupling.md#4b-pureaural-等内置设备的迁移)
 
 ## 三条原则
 
@@ -182,9 +182,12 @@ v2 和 v3 的 `.rgp` 清单可在顶层声明 `device_image = "assets/device.web
 
 设备图使用静态 PNG 或 WebP，建议保留透明背景。每边最多 2048 像素，面积最多 2,097,152 像素。读取或解码无效时，设备卡片显示该类设备的线稿。
 
-预设 JSON 最多 128 KiB。顶层包含 `version`（值为 `1`）、`sample_rate_hz` 和 `presets`。`sample_rate_hz` 要与清单的 `eq_sample_rate_hz` 一致，清单须声明 `audio.eq.peq`。列表接受 1–64 条曲线。每条包含 `name`、可选的 `description` 和 `curve`。名称最多 48 字符，忽略大小写后须唯一，描述最多 240 字符。`curve` 包含十个 `bands`（每段为 `frequency_hz`、`gain_cdb`、`q_centi`）和整数 `preamp_db`。曲线须符合标准 PEQ 描述，并且每段频率低于采样率的一半。桌面将它们标为「插件附带」，选择后在本机预览。
+预设 JSON 最多 128 KiB，版本独立于包清单的 `schema_version` 和 `grant_version`。两版顶层都包含 `version`（`1` 或 `2`）、`sample_rate_hz` 和 `presets`。`sample_rate_hz` 要与清单的 `eq_sample_rate_hz` 一致，清单须声明 `audio.eq.peq`。列表接受 1–64 条曲线。每条包含 `name`、可选的 `description` 和 `curve`。名称最多 48 字符，忽略大小写后在全库唯一，描述最多 240 字符。`curve` 包含十个 `bands`（每段为 `frequency_hz`、`gain_cdb`、`q_centi`）和整数 `preamp_db`。曲线须符合标准 PEQ 描述，并且每段频率严格低于采样率的一半。
 
-预设 JSON v2 的有序分组及既有 v1 包的接续方式见 4B 目标设计。[预设 JSON v2](external-plugin-parity-design.md#预设-json-v2)
+- v1 无 `groups` 或 `group`，继续按原包字节和原指纹加载，依原顺序显示在「插件附带」。
+- v2 顶层增加 `groups`，每条预设增加 `group`，引用一个已声明的组 ID。按声明顺序显示 1–4 个非空组，同组保持曲线原顺序。「自定义」是宿主组，不占四个名额。`music`、`game` 只填 `id`，由宿主显示为「音乐」「游戏」。作者命名组须填 1–32 字符的单行 `label`。v2 的组标签及预设名使用 Unicode 大小写折叠比较；ID、标签、保留名及未知字段的完整约束见[预设 JSON v2](external-plugin-parity-design.md#预设-json-v2)。
+
+桌面独立标注预设来源。即使位于「音乐」或「游戏」组，插件包曲线仍标为「插件附带」。切组和预览只处理本地数据，不发送设置报告；设备应用仍须明确操作、板载授权及读回。采用 v2 的插件源条目应声明最低宿主版本至少为 `0.2.0`。
 
 `plugin check` 在初始化 Luau 之前预检同一份包里声明的资源，完整解码静图并校验预设。损坏的图像像素流、动图和无效预设都会导致检查失败。解码的 RGBA8 像素最多 8 MiB，检查完成后即释放。
 

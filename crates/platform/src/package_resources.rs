@@ -1,7 +1,9 @@
 //! Static package resources selected by the same fingerprint as the device row.
 
-use super::{CapabilityError, EqPreset, PresetGroup, Registry, grant_root, host, plugin_dir};
-use rigpanel_plugin_luau::loader::ImageFormat as PackageImageFormat;
+use super::{
+    CapabilityError, EqPreset, PresetGroup, PresetSource, Registry, grant_root, host, plugin_dir,
+};
+use rigpanel_plugin_luau::loader::{BundledPresetGroupKind, ImageFormat as PackageImageFormat};
 
 #[derive(Clone, Copy)]
 pub enum PluginImageFormat {
@@ -46,7 +48,8 @@ pub fn load_plugin_device_images(requests: &[(String, String)]) -> Vec<PluginDev
         .collect()
 }
 
-/// Validate and load local draft curves without initializing a plugin or contacting a device.
+/// Load static curves for this exact package without initializing a plugin or
+/// contacting a device. Groups are contiguous and in library display order.
 pub fn load_plugin_presets(
     plugin_id: &str,
     expected_sha256: &str,
@@ -58,15 +61,25 @@ pub fn load_plugin_presets(
         .verify(target)?
         .eq_presets()
         .map_err(|_| CapabilityError::InvalidPreset)
-        .map(|presets| {
-            presets
+        .map(|groups| {
+            groups
                 .into_iter()
-                .map(|preset| EqPreset {
-                    name: preset.name,
-                    description: preset.description,
-                    group: PresetGroup::Plugin,
-                    curve: preset.curve,
-                    source_index: None,
+                .flat_map(|group| {
+                    let kind = match group.kind {
+                        BundledPresetGroupKind::Ungrouped => PresetGroup::Plugin,
+                        BundledPresetGroupKind::Music => PresetGroup::Music,
+                        BundledPresetGroupKind::Game => PresetGroup::Game,
+                        BundledPresetGroupKind::Named { id, label } => {
+                            PresetGroup::Named { id, label }
+                        }
+                    };
+                    group.presets.into_iter().map(move |preset| EqPreset {
+                        name: preset.name,
+                        description: preset.description,
+                        group: kind.clone(),
+                        curve: preset.curve,
+                        source: PresetSource::Plugin,
+                    })
                 })
                 .collect()
         })

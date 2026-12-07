@@ -1141,7 +1141,7 @@ impl SettingsPanel {
                 let first_load = matches!(changed, PresetChange::Load);
                 match result {
                     Ok(presets) => {
-                        self.equalizer.presets = presets;
+                        self.equalizer.load_presets(presets);
                         self.preset_status.notice = match changed {
                             PresetChange::Load | PresetChange::Refresh => None,
                             PresetChange::Save(name) => {

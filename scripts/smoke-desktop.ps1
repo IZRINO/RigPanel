@@ -2,7 +2,8 @@
     [string]$OutputDir = (Join-Path $env:TEMP ('rigpanel-ui-' + [guid]::NewGuid().ToString('N'))),
     [ValidateSet('system', 'dark', 'light')][string]$Theme = 'system',
     [switch]$PluginSourcesOnly,
-    [switch]$MicrophoneGainOnly
+    [switch]$MicrophoneGainOnly,
+    [switch]$PresetGroupsOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -605,7 +606,14 @@ function Invoke-TrayMenu([IntPtr]$TrayHost, [string]$Choice) {
     Wait-Condition { ![RigPanelWindow]::IsWindowVisible($popup) } "The tray menu did not dismiss after '$Choice'"
 }
 
-function New-SmokePackage([string]$Path, [string]$Id, [string]$Name, [string]$Extension, [string]$Image) {
+function Get-SmokeDevicePng {
+    return 'iVBORw0KGgoAAAANSUhEUgAAADwAAAAgCAYAAABO6BuSAAAAw0lEQVR4nO2YwQ0DIQwE1yuKILpXarhG0koqoZU0kjKQrookul9yCgmID8aeH8gIr9ZGFoDjOI4ipOfwsl2fGJwck3QL1iC0JJwwBi24+563Ozw7Acp5rLePNe+Xn/FBa08ehR73S8KJicTWxBDGkNNyri7pf/0xirulnHNMYs5hwhiEMcIIfdnCnm9tH/OLNnMOEwqpqcpSjLReNtpk1jJa5phE/Szd+gYRxiCMwd5PMS1kq39a0nN4tBd7pop0HNTxAuamOOXYvid3AAAAAElFTkSuQmCC'
+}
+
+function New-SmokePackage(
+    [string]$Path, [string]$Id, [string]$Name, [string]$Extension, [string]$Image,
+    [switch]$GroupedPresets
+) {
     $manifest = @"
 schema_version = 2
 grant_version = 1
@@ -637,12 +645,36 @@ output_report_id = 1
     $bands = @(31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000 | ForEach-Object {
         @{ frequency_hz = $_; gain_cdb = $(if ($_ -eq 1000) { 175 } else { 0 }); q_centi = 100 }
     })
-    $presets = @{
-        version = 1
-        sample_rate_hz = 96000
-        presets = @(@{ name = '合成插件曲线'; description = '烟测专用 · 1 kHz 提升 1.75 dB'
-                       curve = @{ bands = $bands; preamp_db = -2 } })
-    } | ConvertTo-Json -Compress -Depth 8
+    $presetData = if ($GroupedPresets) {
+        @{
+            version = 2
+            sample_rate_hz = 96000
+            groups = @(
+                @{ id = 'game' }
+                @{ id = 'cinema'; label = '烟测影院' }
+                @{ id = 'music' }
+                @{ id = 'night'; label = '烟测夜间' }
+            )
+            # The two music presets stay in this order even though their names and groups interleave.
+            presets = @(
+                @('music', '烟测音乐乙示例', -2),
+                @('game', '烟测游戏示例', -3),
+                @('night', '烟测夜间示例', -4),
+                @('music', '烟测音乐甲示例', -1),
+                @('cinema', '烟测影院示例', 0)
+            ) | ForEach-Object {
+                @{ group = $_[0]; name = $_[1]; curve = @{ bands = $bands; preamp_db = $_[2] } }
+            }
+        }
+    } else {
+        @{
+            version = 1
+            sample_rate_hz = 96000
+            presets = @(@{ name = '合成插件曲线'; description = '烟测专用 · 1 kHz 提升 1.75 dB'
+                           curve = @{ bands = $bands; preamp_db = -2 } })
+        }
+    }
+    $presets = $presetData | ConvertTo-Json -Compress -Depth 8
     $entries = [ordered]@{
         'manifest.toml' = [Text.Encoding]::UTF8.GetBytes($manifest)
         'plugin.luau' = [Text.Encoding]::UTF8.GetBytes('error("Synthetic resource package must not run during discovery")')
@@ -1500,6 +1532,89 @@ function Add-SmokeSource([string]$Url, [switch]$Official) {
     Wait-PluginResult '插件源已保存'
 }
 
+function Assert-PresetButtonOrder([string[]]$Names) {
+    $previous = $null
+    foreach ($name in $Names) {
+        $button = Wait-Node $name ([System.Windows.Automation.ControlType]::Button) -Enabled
+        $bounds = $button.Current.BoundingRectangle
+        if ($previous -and ($bounds.Top -lt ($previous.Top - 2) -or
+            ([Math]::Abs($bounds.Top - $previous.Top) -le 2 -and $bounds.Left -le $previous.Left))) {
+            throw "Preset buttons were not shown in order: $($Names -join ', ')"
+        }
+        $previous = $bounds
+    }
+}
+
+function Open-SmokePresetPackage([string]$Id, [string]$Name, [switch]$GroupedPresets) {
+    $package = Join-Path $data "$Id.rgp"
+    New-SmokePackage $package $Id $Name 'png' (Get-SmokeDevicePng) -GroupedPresets:$GroupedPresets
+    [IO.File]::WriteAllText($importPathFile, $package, [Text.UTF8Encoding]::new($false))
+    [RigPanelWindow]::Resize($handle, 1250, 830)
+    Click-Element (Wait-SmokeId 'open-plugin-management' -Enabled)
+    Click-Element (Wait-SmokeId 'plugin-import' -Enabled)
+    Click-Element (Wait-SmokeId 'plugin-import-confirm' -Enabled)
+    Wait-PluginResult '插件已导入'
+    [RigPanelWindow]::Key($handle, 0x1b)
+    [void](Wait-Node '我的设备')
+    [RigPanelWindow]::Scroll($handle, 30)
+    Click-Element (Scroll-ToPluginNode "打开 $Name 的设置")
+    [void](Wait-Node '离线')
+}
+
+function Assert-OfflinePresetPreview([string]$Name) {
+    Click-Node $Name
+    [void](Wait-Node '预设预览')
+    if ((Wait-SmokeId 'apply-plugin-preset').Current.IsEnabled) {
+        throw "The offline preset '$Name' enabled device EQ writes"
+    }
+}
+
+function Clear-SmokeReadOnly([IO.DirectoryInfo]$Directory) {
+    foreach ($entry in $Directory.GetFileSystemInfos()) {
+        if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Unexpected reparse point in isolated smoke data'
+        }
+        if ($entry -is [IO.DirectoryInfo]) {
+            Clear-SmokeReadOnly $entry
+        } elseif ($entry.IsReadOnly) {
+            $entry.IsReadOnly = $false
+        }
+    }
+}
+
+function Test-GroupedPluginPresets {
+    $source = '来源：插件附带 · 选择预设开始预览'
+    $music = @('烟测音乐乙示例', '烟测音乐甲示例')
+    $ioBefore = if ([IO.File]::Exists($directIoFile)) { @(Get-Content -LiteralPath $directIoFile) }
+    Open-SmokePresetPackage 'smoke.grouped' '合成分组耳放' -GroupedPresets
+    Assert-PresetButtonOrder @('游戏', '烟测影院', '音乐', '烟测夜间', '自定义')
+    Assert-PresetGroup @('烟测游戏示例') ($music + @('烟测影院示例', '烟测夜间示例')) $true
+    [void](Wait-Node $source)
+    Click-Node '烟测影院'
+    Assert-PresetGroup @('烟测影院示例') ($music + @('烟测游戏示例', '烟测夜间示例')) $true
+    [void](Wait-Node $source)
+    Click-Node '音乐'
+    Assert-PresetGroup $music @('烟测游戏示例', '烟测影院示例', '烟测夜间示例') $true
+    Assert-PresetButtonOrder $music
+    [void](Wait-Node $source)
+    Click-Node '烟测夜间'
+    Assert-PresetGroup @('烟测夜间示例') ($music + @('烟测影院示例', '烟测游戏示例')) $true
+    [void](Wait-Node $source)
+    Click-Node '自定义'
+    [void](Wait-Node '本机自定义')
+    [void](Wait-Node '尚无自定义预设')
+    Click-Node '音乐'
+    [void](Wait-Node $music[0] -Enabled)
+    if (@(Find-Node '预设预览').Count -or @(Find-SmokeId 'apply-plugin-preset').Count) {
+        throw 'Switching preset groups unexpectedly started a preset preview'
+    }
+    Assert-OfflinePresetPreview $music[0]
+    Assert-DirectIo $ioBefore
+    [RigPanelWindow]::Key($handle, 0x1b)
+    [void](Wait-Node '我的设备')
+    Write-Output 'Grouped package presets verified declaration order, within-group order, separate source, and preview-only behavior while offline.'
+}
+
 function Test-PluginManagement {
     $plugins = Join-Path $data 'RigPanel\plugins'
     [void][IO.Directory]::CreateDirectory($plugins)
@@ -1527,7 +1642,7 @@ for i = 1, 40 do rigpanel.log("debug", "budget-" .. i) end
     [IO.File]::WriteAllText((Join-Path $plugins 'conflict-b.rgp.luau'), "$conflict`n-- duplicate ID", $utf8)
 
     # Tiny synthetic transparent shapes. The damaged PNG has intact dimensions and a bad IDAT.
-    $png = 'iVBORw0KGgoAAAANSUhEUgAAADwAAAAgCAYAAABO6BuSAAAAw0lEQVR4nO2YwQ0DIQwE1yuKILpXarhG0koqoZU0kjKQrookul9yCgmID8aeH8gIr9ZGFoDjOI4ipOfwsl2fGJwck3QL1iC0JJwwBi24+563Ozw7Acp5rLePNe+Xn/FBa08ehR73S8KJicTWxBDGkNNyri7pf/0xirulnHNMYs5hwhiEMcIIfdnCnm9tH/OLNnMOEwqpqcpSjLReNtpk1jJa5phE/Szd+gYRxiCMwd5PMS1kq39a0nN4tBd7pop0HNTxAuamOOXYvid3AAAAAElFTkSuQmCC'
+    $png = Get-SmokeDevicePng
     $brokenPng = $png.Replace('08ehR73S8KJ', '08ehR73W8KJ')
     $webp = 'UklGRmwAAABXRUJQVlA4TF8AAAAvO8AHEBcwGwKBJI39jSYSCCSpDLn//AesH1hFktXofSPl+UmgBhNIuLQ2r8gIiOj/BNBhMxp/b0sYgVZeScBoTXK1qZQ+kVITkdXQqlKmJLmYiGoQdGCJtyWMyC20OAA='
     $packed = Join-Path $data 'smoke-device.rgp'
@@ -1775,6 +1890,7 @@ for i = 1, 40 do rigpanel.log("debug", "budget-" .. i) end
     Test-DirectForeground
     Test-CustomReadOnly $plugins
     Test-CustomMixed $plugins
+    Test-GroupedPluginPresets
 }
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -1806,11 +1922,12 @@ $fixturePathFile = Join-Path $data 'plugin-fixture-path.txt'
 $debugClipboardFile = Join-Path $data 'plugin-debug-clipboard.txt'
 $directIoFile = Join-Path $data 'direct-io.txt'
 $runKey = "Software\RigPanel\NativeSmoke\$runId"
-$isolationMarker = '.rigpanel-microphone-smoke'
+$cleanupData = $MicrophoneGainOnly -or $PresetGroupsOnly
+$isolationMarker = '.rigpanel-native-smoke'
 $children = [Collections.Generic.List[object]]::new()
 [void][IO.Directory]::CreateDirectory($data)
 try {
-    if ($MicrophoneGainOnly) {
+    if ($cleanupData) {
         [IO.File]::WriteAllText((Join-Path $data $isolationMarker), $runId)
     }
     $registry = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($runKey)
@@ -1826,6 +1943,18 @@ try {
     if ($MicrophoneGainOnly) {
         Test-MicrophoneGain
         Write-Output "Microphone Gain native smoke passed: $OutputDir"
+        return
+    }
+    if ($PresetGroupsOnly) {
+        Open-SmokePresetPackage 'smoke.legacy-presets' '合成旧版耳放'
+        [void](Wait-Node '插件附带' ([System.Windows.Automation.ControlType]::Button) -Enabled)
+        [void](Wait-Node '来源：插件附带 · 选择预设开始预览')
+        Assert-OfflinePresetPreview '合成插件曲线'
+        [RigPanelWindow]::Key($handle, 0x1b)
+        [void](Wait-Node '我的设备')
+        Assert-DirectIo @()
+        Test-GroupedPluginPresets
+        Write-Output "Preset Groups native smoke passed: $OutputDir"
         return
     }
     if ($PluginSourcesOnly) {
@@ -2215,16 +2344,24 @@ try {
         }
     } finally {
         [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKey($runKey, $false)
-        if ($MicrophoneGainOnly) {
+        if ($cleanupData) {
             $isolated = Get-Item -LiteralPath $data
             $output = Get-Item -LiteralPath $OutputDir
             if ($isolated.Parent.FullName -ine $output.FullName -or
                 $isolated.Name -cne "data-$runId" -or
                 ($isolated.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
                 [IO.File]::ReadAllText((Join-Path $isolated.FullName $isolationMarker)) -cne $runId) {
-                throw 'Could not verify the isolated microphone smoke data directory'
+                throw 'Could not verify the isolated smoke data directory'
             }
-            Remove-Item -LiteralPath $isolated.FullName -Recurse
+            # Snapshot paths include both a commit and content hash; use the
+            # extended path prefix for Windows PowerShell 5.1 on long temp paths.
+            $extendedPath = if ($isolated.FullName.StartsWith('\\')) {
+                '\\?\UNC\' + $isolated.FullName.Substring(2)
+            } else {
+                '\\?\' + $isolated.FullName
+            }
+            Clear-SmokeReadOnly ([IO.DirectoryInfo]::new($extendedPath))
+            Remove-Item -LiteralPath $extendedPath -Recurse
         }
     }
 }
