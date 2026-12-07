@@ -128,9 +128,12 @@ cargo test --locked -p rigpanel-desktop --bin rigpanel-desktop panel::
 cargo test --locked -p rigpanel-cli --test plugin microphone_gain_
 cargo test --locked -p rigpanel-platform --features test-fixtures --test scoped_worker
 cargo test --locked -p rigpanel-presentation microphone_gain_
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.ps1 -MicrophoneGainOnly
 ```
 
 CLI 和受监督的 worker 使用合成 HID 与独立临时 `LOCALAPPDATA`，结束时清理测试数据。用例核对 `0 → -3 → 0` 刻度、精确读回、整分贝包原指纹、值域和写入步长。离格读数及协议无法复编码的原值都可读取，写入预检拒绝发送设置报告。桌面和 CLI 共用格式，呈现测试核对 `-1.5 dB`、`+1.5 dB` 和 `0 dB`。
+
+专项原生烟测用 UI Automation 核对离格的 `-0.5 dB` 读数和禁用滑块，并检查合成设置从 `0 dB` 调至 `-1.5 dB` 再恢复。设备协议的报文顺序由受监督的 worker 夹具独立验证。
 
 ### 正式切换门禁
 

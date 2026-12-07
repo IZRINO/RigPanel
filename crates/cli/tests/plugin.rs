@@ -120,14 +120,14 @@ fn mic_gain_plugin_source(half_decibel: bool) -> String {
     }
 }
 
-fn run_mic_gain_fixture(
-    data: &Path,
-    plugin: &Path,
+struct MicGainCase<'a> {
     before: serde_json::Value,
-    write: serde_json::Value,
-    reject: &[serde_json::Value],
-    exchanges: &[serde_json::Value],
-) -> Output {
+    write: Option<serde_json::Value>,
+    reject: &'a [serde_json::Value],
+    exchanges: &'a [serde_json::Value],
+}
+
+fn run_mic_gain_fixture(data: &Path, plugin: &Path, case: MicGainCase<'_>) -> Output {
     use serde_json::json;
     let fixture = data.join("mic-gain.fixture.json");
     std::fs::write(
@@ -136,7 +136,10 @@ fn run_mic_gain_fixture(
             "version": 2,
             "cases": [{
                 "target": {"standard": "audio.mic.gain"},
-                "before": before, "write": write, "reject": reject, "exchanges": exchanges,
+                "before": case.before,
+                "write": case.write,
+                "reject": case.reject,
+                "exchanges": case.exchanges,
             }],
         }))
         .unwrap(),
@@ -197,14 +200,16 @@ fn microphone_gain_round_trips_legacy_decibels_and_recovers_half_decibel_ticks()
             let out = run_mic_gain_fixture(
                 data.path(),
                 &plugin,
-                before,
-                write,
-                &reject,
-                &[
-                    mic_gain_read(initial_report),
-                    json!({"send": {"request": write_report}}),
-                    mic_gain_read(final_report),
-                ],
+                MicGainCase {
+                    before,
+                    write: Some(write),
+                    reject: &reject,
+                    exchanges: &[
+                        mic_gain_read(initial_report),
+                        json!({"send": {"request": write_report}}),
+                        mic_gain_read(final_report),
+                    ],
+                },
             );
             assert!(
                 ok(out).contains("audio.mic.gain：通过"),
@@ -228,10 +233,12 @@ fn microphone_gain_reads_off_grid_and_refuses_unrecoverable_snapshots_before_sen
         let out = run_mic_gain_fixture(
             data.path(),
             &plugin,
-            json!({"half_decibel": ticks}),
-            json!({"half_decibel": 0}),
-            &[json!({"half_decibel": 27})],
-            &[mic_gain_read(reply)],
+            MicGainCase {
+                before: json!({"half_decibel": ticks}),
+                write: Some(json!({"half_decibel": 0})),
+                reject: &[json!({"half_decibel": 27})],
+                exchanges: &[mic_gain_read(reply)],
+            },
         );
         assert_eq!(out.status.code(), Some(1));
         let stdout = String::from_utf8(out.stdout).unwrap();
@@ -261,10 +268,12 @@ fn read_only_microphone_gain_fixture_treats_off_grid_ticks_as_valid_readings() {
         run_mic_gain_fixture(
             data.path(),
             &plugin,
-            json!({"half_decibel": -2}),
-            json!(null),
-            &[invalid],
-            &[mic_gain_read("4b80fe00")],
+            MicGainCase {
+                before: json!({"half_decibel": -2}),
+                write: None,
+                reject: &[invalid],
+                exchanges: &[mic_gain_read("4b80fe00")],
+            },
         )
     };
     assert!(ok(run(json!({"half_decibel": -25}))).contains("audio.mic.gain：通过"));
@@ -293,10 +302,12 @@ fn microphone_gain_rejects_fractional_out_of_range_and_wrong_type_luau_readings(
         let out = run_mic_gain_fixture(
             data.path(),
             &plugin,
-            json!({"half_decibel": -3}),
-            json!({"half_decibel": 0}),
-            &[json!({"half_decibel": 27})],
-            &[mic_gain_read(reply)],
+            MicGainCase {
+                before: json!({"half_decibel": -3}),
+                write: Some(json!({"half_decibel": 0})),
+                reject: &[json!({"half_decibel": 27})],
+                exchanges: &[mic_gain_read(reply)],
+            },
         );
         assert_eq!(out.status.code(), Some(1), "{reason}");
         let stdout = String::from_utf8(out.stdout).unwrap();
@@ -319,14 +330,16 @@ fn microphone_gain_requires_exact_half_decibel_readback() {
     let out = run_mic_gain_fixture(
         data.path(),
         &plugin,
-        json!({"half_decibel": -3}),
-        json!({"half_decibel": 0}),
-        &[json!({"half_decibel": 27})],
-        &[
-            mic_gain_read("4b80fd00"),
-            json!({"send": {"request": "4b0100"}}),
-            mic_gain_read("4b800100"),
-        ],
+        MicGainCase {
+            before: json!({"half_decibel": -3}),
+            write: Some(json!({"half_decibel": 0})),
+            reject: &[json!({"half_decibel": 27})],
+            exchanges: &[
+                mic_gain_read("4b80fd00"),
+                json!({"send": {"request": "4b0100"}}),
+                mic_gain_read("4b800100"),
+            ],
+        },
     );
     assert_eq!(out.status.code(), Some(1));
     let stdout = String::from_utf8(out.stdout).unwrap();

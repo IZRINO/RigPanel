@@ -1,7 +1,8 @@
 ﻿param(
     [string]$OutputDir = (Join-Path $env:TEMP ('rigpanel-ui-' + [guid]::NewGuid().ToString('N'))),
     [ValidateSet('system', 'dark', 'light')][string]$Theme = 'system',
-    [switch]$PluginSourcesOnly
+    [switch]$PluginSourcesOnly,
+    [switch]$MicrophoneGainOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -533,6 +534,8 @@ function Start-Smoke([switch]$Minimized) {
     $launch.EnvironmentVariables['LOCALAPPDATA'] = $data
     $launch.EnvironmentVariables.Remove('RIGPANEL_SMOKE_MINIMIZED')
     if ($Minimized) { $launch.EnvironmentVariables['RIGPANEL_SMOKE_MINIMIZED'] = '1' }
+    $launch.EnvironmentVariables.Remove('RIGPANEL_SMOKE_MICROPHONE_GAIN_ONLY')
+    if ($MicrophoneGainOnly) { $launch.EnvironmentVariables['RIGPANEL_SMOKE_MICROPHONE_GAIN_ONLY'] = '1' }
     $launch.RedirectStandardOutput = $true
     $launch.RedirectStandardError = $true
     $child = [Diagnostics.Process]::Start($launch)
@@ -1067,6 +1070,54 @@ function Set-CustomConsentOption([string]$Scope, [bool]$Selected) {
         $current = @(Find-SmokeId $id)
         $current.Count -eq 1 -and $current[0].GetCurrentPattern($patternId).Current.ToggleState -eq $after
     } "Consent option '$Scope' did not reach state '$after'"
+}
+
+function Test-MicrophoneGain {
+    $plugins = Join-Path $data 'RigPanel\plugins'
+    [void][IO.Directory]::CreateDirectory($plugins)
+    $package = [IO.File]::ReadAllText((Join-Path $root 'crates\cli\tests\fixtures\mic-gain-legacy.rgp.luau')).
+        Replace('example.mic-gain-fixture', 'smoke.microphone-gain').
+        Replace('device = "Synthetic Microphone Gain"', 'device = "合成麦克风增益设备"').
+        Replace('short_name = "Synthetic"', 'short_name = "合成麦克风增益设备"').
+        Replace('unit = "decibel", min = -12, max = 12', 'unit = "half_decibel", min = -24, max = 24')
+    [IO.File]::WriteAllText((Join-Path $plugins 'microphone-gain.rgp.luau'), $package, [Text.UTF8Encoding]::new($false))
+    $state = Join-Path $data 'microphone-gain-ticks.txt'
+    [IO.File]::WriteAllText($state, '-1')
+    $text = [System.Windows.Automation.ControlType]::Text
+    $slider = [System.Windows.Automation.ControlType]::Slider
+
+    [RigPanelWindow]::Resize($handle, 1100, 800)
+    Click-Node '刷新'
+    Click-Element (Scroll-ToPluginNode '打开 合成麦克风增益设备 的设置')
+    Set-CustomConsentOption 'read' $true
+    Set-CustomConsentOption 'adjust' $true
+    Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
+    [void](Wait-Node '社区直通权限已更新')
+    Click-Node '重新读取设备设置'
+    [void](Wait-Node '-0.5 dB' $text)
+    $blocked = Wait-Node '麦克风增益' $slider
+    if ($blocked.Current.IsEnabled) {
+        throw 'An off-grid microphone gain enabled a device write'
+    }
+    [void](Wait-Node '当前项仅支持查看' $text)
+    Click-Element $blocked
+    Assert-DirectIo @('mic-read')
+
+    [IO.File]::WriteAllText($state, '0')
+    Click-Node '重新读取设备设置'
+    [void](Wait-Node '0 dB' $text)
+    $r = (Wait-Node '麦克风增益' $slider -Enabled).Current.BoundingRectangle
+    [RigPanelWindow]::Click($handle, [int]($r.X + $r.Width * 0.4375), [int]($r.Y + $r.Height/2))
+    [void](Wait-Node '-1.5 dB' $text)
+    $r = (Wait-Node '麦克风增益' $slider -Enabled).Current.BoundingRectangle
+    [RigPanelWindow]::Click($handle, [int]($r.X + $r.Width/2), [int]($r.Y + $r.Height/2))
+    [void](Wait-Node '0 dB' $text)
+    Click-Node '重新读取设备设置'
+    Assert-DirectIo @('mic-read', 'mic-read', 'mic-apply:-3', 'mic-apply:0', 'mic-read')
+    [void](Wait-Node '0 dB' $text)
+    [void](Wait-Node '麦克风增益' $slider -Enabled)
+    Save-Shot 'settings-microphone-gain'
+    Write-Output 'Microphone gain verified off-grid read-only display, signed half decibels, zero, and recovery.'
 }
 
 function Test-CustomMixed([string]$PluginDirectory) {
@@ -1755,9 +1806,13 @@ $fixturePathFile = Join-Path $data 'plugin-fixture-path.txt'
 $debugClipboardFile = Join-Path $data 'plugin-debug-clipboard.txt'
 $directIoFile = Join-Path $data 'direct-io.txt'
 $runKey = "Software\RigPanel\NativeSmoke\$runId"
+$isolationMarker = '.rigpanel-microphone-smoke'
 $children = [Collections.Generic.List[object]]::new()
 [void][IO.Directory]::CreateDirectory($data)
 try {
+    if ($MicrophoneGainOnly) {
+        [IO.File]::WriteAllText((Join-Path $data $isolationMarker), $runId)
+    }
     $registry = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($runKey)
     try {
         $registry.SetValue('KeepForSmoke', 'unchanged')
@@ -1768,6 +1823,11 @@ try {
     $handle = Wait-VisibleSmokeWindow $process
     $quotedExe = '"{0}"' -f $process.MainModule.FileName
     [void](Wait-Node '我的设备')
+    if ($MicrophoneGainOnly) {
+        Test-MicrophoneGain
+        Write-Output "Microphone Gain native smoke passed: $OutputDir"
+        return
+    }
     if ($PluginSourcesOnly) {
         Test-PluginSources
         [RigPanelWindow]::CloseOwnedWindow($handle, $process.Id)
@@ -2155,6 +2215,17 @@ try {
         }
     } finally {
         [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKey($runKey, $false)
+        if ($MicrophoneGainOnly) {
+            $isolated = Get-Item -LiteralPath $data
+            $output = Get-Item -LiteralPath $OutputDir
+            if ($isolated.Parent.FullName -ine $output.FullName -or
+                $isolated.Name -cne "data-$runId" -or
+                ($isolated.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+                [IO.File]::ReadAllText((Join-Path $isolated.FullName $isolationMarker)) -cne $runId) {
+                throw 'Could not verify the isolated microphone smoke data directory'
+            }
+            Remove-Item -LiteralPath $isolated.FullName -Recurse
+        }
     }
 }
 Write-Output "Native smoke passed: $OutputDir"

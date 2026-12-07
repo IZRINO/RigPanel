@@ -113,9 +113,13 @@ impl Panel {
     fn smoke(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut panel = Self::empty(window, cx);
         panel.synthetic = true;
-        panel
-            .plugin_sources
-            .update(cx, |service, cx| service.start(sources::open, cx));
+        if std::env::var_os("RIGPANEL_SMOKE_MICROPHONE_GAIN_ONLY").as_deref()
+            != Some(OsStr::new("1"))
+        {
+            panel
+                .plugin_sources
+                .update(cx, |service, cx| service.start(sources::open, cx));
+        }
         use DeviceCategory::{AudioBox, DacAmp, Keyboard, Mouse};
         use PowerSource::{Battery, WiredOnly};
         let mut keyboard = model(
@@ -224,7 +228,10 @@ impl Panel {
                         for row in dashboard.devices.iter_mut().filter(|row| {
                             matches!(
                                 row.plugin_id.as_str(),
-                                "smoke.webp" | "smoke.custom-read" | "smoke.custom-mixed"
+                                "smoke.webp"
+                                    | "smoke.custom-read"
+                                    | "smoke.custom-mixed"
+                                    | "smoke.microphone-gain"
                             )
                         }) {
                             mark_external_connected(row);

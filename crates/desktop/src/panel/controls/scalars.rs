@@ -142,7 +142,7 @@ fn scalar_slider_state(
     // The slider clamps to its upper end when dragging or pressing End.
     // Preserve the full reading range when the control is read-only.
     let slider_max = if unit == Unit::HalfDecibel && writable {
-        max - (max - min) % step
+        spec.last_writable_integer()?
     } else {
         max
     };
@@ -585,6 +585,17 @@ mod tests {
         let read_only = scalar_slider_state(half_db, 12.0, false).unwrap();
         assert_eq!(read_only.max_value(), 12.0);
         assert_eq!(read_only.value(), SliderValue::Single(12.0));
+    }
+
+    #[test]
+    fn microphone_slider_rejects_an_invalid_write_grid() {
+        let half_db = ValueSpecView::Integer {
+            unit: Unit::HalfDecibel,
+            min: -24,
+            max: 24,
+            step: 0,
+        };
+        assert!(scalar_slider_state(half_db, 0.0, true).is_none());
     }
 
     #[test]

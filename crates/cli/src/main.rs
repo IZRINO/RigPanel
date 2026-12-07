@@ -2,7 +2,7 @@ mod direct;
 mod hid;
 mod plugin;
 
-use rigpanel_platform::{CustomValue, GrantClass};
+use rigpanel_platform::{CapabilityError, CapabilityId, CustomValue, GrantClass, Setting};
 use rigpanel_presentation as text;
 use std::{
     ffi::OsString,
@@ -149,17 +149,8 @@ fn run(args: &[OsString]) -> Result<(), String> {
 }
 
 fn show_settings(controls: rigpanel_platform::Controls) -> Result<(), String> {
-    let mut incomplete = false;
-    for (id, reading) in &controls.readings {
-        let label = text::capability(*id);
-        match reading {
-            Ok(value) => println!("{label}：{}", text::setting(value)),
-            Err(error) => {
-                incomplete = true;
-                println!("{label}：{}", text::error(*error));
-            }
-        }
-    }
+    let mut incomplete = write_standard_settings(&controls.readings, &mut io::stdout().lock())
+        .expect("failed printing to stdout");
     if !controls.custom_readings.is_empty() {
         println!("插件专属设置");
         for (key, reading) in &controls.custom_readings {
@@ -190,6 +181,25 @@ fn show_settings(controls: rigpanel_platform::Controls) -> Result<(), String> {
     Ok(())
 }
 
+fn write_standard_settings(
+    readings: &[(CapabilityId, Result<Setting, CapabilityError>)],
+    out: &mut impl Write,
+) -> io::Result<bool> {
+    let mut incomplete = false;
+    for (id, reading) in readings {
+        let label = text::capability(*id);
+        let value = match reading {
+            Ok(value) => text::setting(value),
+            Err(error) => {
+                incomplete = true;
+                text::error(*error).into()
+            }
+        };
+        writeln!(out, "{label}：{value}")?;
+    }
+    Ok(incomplete)
+}
+
 fn main() -> ExitCode {
     if let Some(status) = rigpanel_platform::worker_entry() {
         return status;
@@ -207,6 +217,38 @@ fn main() -> ExitCode {
                 }
             }
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_stdout_preserves_microphone_gain_readbacks() {
+        for (reading, expected) in [
+            (Ok(Setting::MicGainHalfDb(0)), "0 dB"),
+            (Ok(Setting::MicGainHalfDb(-3)), "-1.5 dB"),
+            (Ok(Setting::MicGainHalfDb(0)), "0 dB"),
+            (Ok(Setting::MicGainHalfDb(-1)), "-0.5 dB"),
+            (Ok(Setting::MicGainHalfDb(3)), "+1.5 dB"),
+            (
+                Err(CapabilityError::InvalidResponse),
+                "设备返回了无法识别的数据",
+            ),
+        ] {
+            let mut stdout = Vec::new();
+            let incomplete = reading.is_err();
+            assert_eq!(
+                write_standard_settings(&[(CapabilityId::AudioMicGain, reading)], &mut stdout)
+                    .unwrap(),
+                incomplete
+            );
+            assert_eq!(
+                String::from_utf8(stdout).unwrap(),
+                format!("麦克风增益：{expected}\n")
+            );
         }
     }
 }

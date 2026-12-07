@@ -2,8 +2,9 @@
 
 use std::{
     collections::HashMap,
-    fs::OpenOptions,
+    fs::{self, OpenOptions},
     io::Write,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -126,6 +127,9 @@ impl Fixture {
     }
 
     pub(super) fn execute(&self, command: Command, row: &ModelRow) -> Update {
+        if row.plugin_id == "smoke.microphone-gain" {
+            return execute_microphone_gain(command, row);
+        }
         let mut state = self.0.lock().unwrap();
         if row.plugin_id == "smoke.webp" {
             return state.execute_direct(command, row);
@@ -216,6 +220,84 @@ impl Fixture {
             Command::Inspect => unreachable!("bundled firmware is checked from its device card"),
             Command::ApplyCustom { .. } => unreachable!("no custom setting on this fixture"),
         }
+    }
+}
+
+fn execute_microphone_gain(command: Command, row: &ModelRow) -> Update {
+    let path = PathBuf::from(
+        std::env::var_os("RIGPANEL_SMOKE_DIRECT_IO_FILE").expect("isolated direct smoke log"),
+    )
+    .with_file_name("microphone-gain-ticks.txt");
+    let id = CapabilityId::AudioMicGain;
+    let permissions = row.direct_permissions.settings;
+    let current = || {
+        Setting::MicGainHalfDb(
+            fs::read_to_string(&path)
+                .expect("read synthetic microphone state")
+                .parse()
+                .expect("synthetic microphone gain in integer ticks"),
+        )
+    };
+    let fixture = |value: Setting| {
+        let mut controls = Controls::fixture(Default::default(), vec![value.clone()], None)
+            .with_fixture_direct(permissions, &[id]);
+        if !permissions.adjust
+            || controls.descriptors[0]
+                .value
+                .validate(&value.to_value())
+                .is_err()
+        {
+            controls.writable.clear();
+        }
+        controls
+    };
+    match command {
+        Command::ReadForeground { .. } if permissions.read => {
+            record_direct_operation("mic-read");
+            Update::read(Ok(fixture(current())))
+        }
+        Command::Read | Command::ReadForeground { .. } => Update::read(Err(ReadFailure {
+            path: Some(TrustPath::DirectHid),
+            error: CapabilityError::PermissionDenied,
+        })),
+        Command::Apply {
+            expected, desired, ..
+        } => {
+            let result = (|| {
+                let Setting::MicGainHalfDb(ticks) = desired else {
+                    return Err(CapabilityError::ConstraintViolation);
+                };
+                record_direct_operation(&format!("mic-apply:{ticks}"));
+                if !permissions.read || !permissions.adjust {
+                    return Err(CapabilityError::PermissionDenied);
+                }
+                let before = current();
+                if before != expected {
+                    return Err(CapabilityError::ExternalChange);
+                }
+                let controls = fixture(before);
+                if !controls.writable.contains(&id) {
+                    return Err(CapabilityError::UnsafeWrite);
+                }
+                controls.descriptors[0]
+                    .value
+                    .validate(&desired.to_value())?;
+                fs::write(&path, ticks.to_string()).expect("write synthetic microphone state");
+                if current() == desired {
+                    Ok(ApplyResult::Applied)
+                } else {
+                    Err(CapabilityError::ReadbackMismatch)
+                }
+            })();
+            Update::Applied {
+                setting: desired,
+                path: TrustPath::DirectHid,
+                write: super::WriteReadback::without_snapshot(result),
+            }
+        }
+        Command::PreviewDirect => command.execute(row),
+        Command::SetDirectPermission { preview, selected } => set_direct(row, &preview, selected),
+        _ => unreachable!("the microphone fixture offers only standard microphone gain"),
     }
 }
 
