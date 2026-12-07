@@ -1,28 +1,123 @@
-![RigPanel 品牌横幅](docs/assets/banner.png)
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/logo-mark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/logo-mark-light.svg">
+    <img alt="RigPanel" src="assets/brand/logo-mark-light.svg" width="68" />
+  </picture>
 
-# RigPanel
+  <h1>RigPanel</h1>
 
-RigPanel 是面向 Windows 11 的游戏外设控制平台，使用 Rust 和 GPUI Kit。当前开发目标为 **NICEHCK PureAural**。Sony INZONE H6 Air 开发暂停，华硕天选磁轴键盘与 ATK 鼠标仍在后续范围。[GPUI Kit](https://github.com/longbridge/gpui-kit) · [PureAural 开发记录](docs/pureaural-development.md)
+  <p>面向 Windows 11 的轻量级外设控制面板，基于 Rust 与 GPUI Kit 构建。<br />脱离音频通路、无厂商驱动、通过受限 Luau 插件扩展硬件支持。</p>
 
-连接 PureAural 后打开设备设置。首次确认「允许操控设备」即可授予该设备支持的设置读取、调节和板载均衡器权限；已有读取权限时，进入设置会自动读回。面板提供音量、输出增益、功放工作模式、数字滤波、麦克风增益、左右平衡和十段参数均衡器。音乐、游戏各 4 套原厂预设在后台获取，优先显示缓存。自定义曲线可在本机创建、改名、保存和删除。
+  <p>
+    <a href="https://github.com/IZRINO/RigPanel/releases"><img alt="Release" src="https://img.shields.io/github/v/release/IZRINO/RigPanel?include_prereleases&style=flat-square&color=2f7cf6" /></a>
+    <a href="https://github.com/IZRINO/RigPanel/actions/workflows/windows.yml"><img alt="Windows CI" src="https://github.com/IZRINO/RigPanel/actions/workflows/windows.yml/badge.svg" /></a>
+    <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2011%20x64-181b20?style=flat-square" />
+    <img alt="Rust" src="https://img.shields.io/badge/rust-1.99.1-181b20?style=flat-square" />
+    <a href="LICENSE"><img alt="License: MPL-2.0" src="https://img.shields.io/badge/license-MPL--2.0-22b573?style=flat-square" /></a>
+  </p>
 
-选择档位或预设会提交修改。拖动滑块时先预览，松手后提交。高级均衡器的有效输入也可停顿片刻或按 Enter 提交。确认设备读回后才算生效。H6 Air 随附 USB 音频盒仍可查询端点清单。
+  <p>
+    <a href="https://github.com/IZRINO/RigPanel/releases">下载安装包</a> ·
+    <a href="#核心特性">核心特性</a> ·
+    <a href="#架构概览">架构概览</a> ·
+    <a href="#快速开始">快速开始</a> ·
+    <a href="#插件开发">插件开发</a> ·
+    <a href="https://github.com/IZRINO/RigPanel/wiki">Wiki</a> ·
+    <a href="https://github.com/IZRINO/RigPanel-Plugins">官方插件源</a>
+  </p>
+</div>
 
-固件 `0.5` 的 2026-12-02 单机内置验收覆盖六项标量调节与恢复，麦克风增益按 `1.5 dB` 档位调节并保留半分贝读回精度。十段 PEQ 与独立 DAC 全局增益经 USB 断电仍保留。[内置实机验收](docs/pureaural-development.md#2026-12-02-实机验收)
+<p align="center">
+  <img alt="RigPanel 横幅" src="docs/assets/banner.png" />
+</p>
 
-2026-12-06，同固件的单机外部直通试点验证了十段 PEQ 与独立 DAC 全局增益的提交、同值跳过、断电保留、拔插后旧绑定拒绝和原值恢复。v3 只读预设编号与内置读回一致。两轮均确认完整退出 RigPanel 前后播放和采集连续。同型号双机隔离、休眠唤醒隔离、新外设免编译接入和可写专属项待实物验收。[外部直通试点](docs/pureaural-development.md#2026-12-06-里程碑-3-单机试点)
+> [!NOTE]
+> 当前公开版本为 `v0.1.0` 预览版。`v0.2.0` 正在推进外部插件能力拉齐、移除随附内置设备（全面转向单轨受限 HID 直通）及桌面 UI 重构，进度跟踪见 [Issue #8](https://github.com/IZRINO/RigPanel/issues/8)。
 
-应用设置支持跟随系统、浅色和深色主题，可设置登录时启动和系统托盘行为。
+## 为什么做 RigPanel
 
-### 运行
+大多数外设配套软件在 Windows 上都存在同样的设计问题：每新增一款设备就要常驻一套重型套件，甚至向系统注入内核驱动或 APO。一旦升级异常或进程崩溃，直接牵连整机音频输出。
 
-需要 Windows 11 x64、Rust MSVC 工具链、Visual Studio 的「使用 C++ 的桌面开发」和 Windows SDK。已验证环境为 Rust 1.99.1，桌面依赖 `gpui-kit = 0.11.0`。从仓库根目录运行，不需要管理员权限：
+我构建 RigPanel 的初衷，是用一套克制、可审查的控制面替代这些厂商套件。整个项目围绕三条硬约束展开：
+
+1. **脱离音频通路（Off the audio path）** — 基础播放与采集完全交由 Windows 原生音频栈和硬件本身。RigPanel 只在需要修改配置时与设备通信，进程退出或异常中断不影响声音输出。
+2. **显式授权与短命隔离** — 发现设备不触发任何读写。首次操作须经当前用户明确授权，实际 HID I/O 运行在受 Windows Job Object 监管的短命子进程中；所有写入均以设备实际读回（read-after-write）为准。
+3. **宿主与协议解耦** — 宿主只负责状态机、权限边界与通用 UI，设备协议与换算规则下沉到独立的 Luau 插件包（`.rgp` / `.rgp.luau`），通过签名静态索引分发，接入新硬件无需重编译主程序。
+
+## 核心特性
+
+- **原生桌面性能**：基于 Rust 与 [GPUI Kit](https://github.com/longbridge/gpui-kit)（`0.11.0`）构建，支持跟随系统、浅色与深色主题、开机自启与系统托盘驻留。
+- **非管理员运行**：全流程在普通 Windows 用户权限下完成，授权记录独立保存在 `%LOCALAPPDATA%\RigPanel\grants`。
+- **完整参数均衡器**：支持 10 段 PEQ 曲线编辑、独立 DAC 全局增益、本地曲线新建 / 改名 / 删除、原厂预设本地缓存（`v0.1.0`），以及断电保留验证。
+- **精确硬件反馈**：滑块拖动本地预览、松手提交；档位、预设与 PEQ 数值须经设备读回确认后才更新为当前状态。
+- **Luau 插件与签名源**：支持 `.rgp` 包内附带设备图像、均衡器预设及清单 v3 插件专属控件（开关、整数、档位）；桌面内置静态 HTTPS 插件源浏览与 Ed25519 验签，已安装插件可完全离线运行。
+- **离线开发与诊断**：CLI 内置 `hid list --toml`、`plugin check`、`plugin test --trace`、`plugin watch` 等离线工具，配合假 HID 夹具与桌面调试抽屉完成免实物回归。
+
+## 设备支持
+
+RigPanel 只声明具备实机验证证据的功能。
+
+| 设备 | 目标固件 / 接口 | 当前状态 | 已验证能力 |
+| --- | --- | --- | --- |
+| **NICEHCK PureAural** | USB-C · 固件 `0.5` | 主力支持 | 音量、输出增益、功放模式、数字滤波、麦克风增益（`1.5 dB` 步进 / `0.5 dB` 读回）、左右平衡、10 段 PEQ 与独立 DAC 全局增益（[内置验收](docs/pureaural-development.md#2026-12-02-实机验收) · [直通试点](docs/pureaural-development.md#2026-12-06-里程碑-3-单机试点)） |
+| **Sony INZONE H6 Air** | USB 音频盒 | 已暂停 | 仅保留端点清单查询；脱离索尼软件与 APO 的原定一期规划暂缓（[一期验收表](docs/phase-one.md)） |
+| 华硕天选磁轴键盘 / ATK 鼠标 | HID | 规划中 | 待 `0.2.0` 单轨插件体系稳定后接入 |
+
+> 待补齐的实机验证项：同型号双机隔离、休眠唤醒隔离、新外设免编译接入及可写专属设置。完整记录见 [PureAural 开发记录](docs/pureaural-development.md)。
+
+## 架构概览
+
+RigPanel 将控制面与音频面彻底隔离，所有设备探测、读取、写入与离线调试均通过固定 IPC 协议（`RGP0` / `RGP1` / `RGP2`）委托给受监督的短命 worker 执行：
+
+```mermaid
+flowchart TB
+  subgraph Control["RigPanel 控制面（普通用户权限）"]
+    UI["rigpanel-desktop (GPUI)"]
+    CLI["rigpanel-cli"]
+    PLAT["rigpanel-platform<br/>状态机 · 授权 · 物理绑定 · 插件源"]
+    UI --> PLAT
+    CLI --> PLAT
+    PLAT -->|"RGP0 / RGP1 / RGP2"| WK["Supervised Worker (Job Object)"]
+    WK --> LUAU["rigpanel-plugin-luau<br/>Luau 沙箱 · Verified / DirectHid"]
+    WK --> BUILTIN["内置适配器 (v0.1.0)"]
+  end
+
+  LUAU -->|"Scoped HID I/O"| HW["USB / HID 外设"]
+  BUILTIN -->|"Win32 HID / PnP"| HW
+  WIN["Windows 原生音频栈<br/>(播放 / 采集独立运行)"] <-->|"不经过 RigPanel"| HW
+```
+
+### Workspace 结构
+
+| Crate | 包名 | 职责 |
+| --- | --- | --- |
+| `crates/desktop` | `rigpanel-desktop` | GPUI 桌面客户端、设备设置、PEQ 编辑器与插件管理界面 |
+| `crates/cli` | `rigpanel-cli` | 设备扫描、授权管理、只读检查与离线插件校验 / 调试 CLI |
+| `crates/platform` | `rigpanel-platform` | 控制引擎、授权持久化、会话物理绑定、预设缓存与插件源同步 |
+| `crates/devices` | `rigpanel-devices` | Win32 PnP / HID 设备枚举与底层系统传输封装 |
+| `crates/plugin-api` | `rigpanel-plugin-api` | 静态与外部清单共享的能力契约、标准设置类型与值域校验 |
+| `crates/plugin-host` | `rigpanel-plugin-host` | worker 进程监管（Job Object）及 `RGP0` / `RGP1` / `RGP2` IPC 协议 |
+| `crates/plugin-luau` | `rigpanel-plugin-luau` | Luau 沙箱运行时、`.rgp` 资源加载与受限 HID 直通封装 |
+| `crates/presentation` | `rigpanel-presentation` | 桌面端与 CLI 共用的读数格式化与展示辅助逻辑 |
+
+## 快速开始
+
+### 1. 安装预编译版本
+
+从 [GitHub Releases](https://github.com/IZRINO/RigPanel/releases) 下载 Windows 11 x64 安装包（`*-setup.exe`），并使用同页提供的 `SHA256SUMS.txt` 核对文件完整性。
+
+### 2. 从源码构建与运行
+
+环境要求：Windows 11 x64、Rust MSVC 工具链（已验证 `1.99.1`）、Visual Studio「使用 C++ 的桌面开发」工作负载及 Windows SDK。无需管理员权限：
 
 ```powershell
+# 启动桌面客户端
 cargo run --locked -p rigpanel-desktop
 ```
 
-命令行可检查固件版本并读取全部设置：
+<details>
+<summary><strong>CLI 常用命令（设备扫描与只读检查）</strong></summary>
 
 ```powershell
 cargo run --locked -p rigpanel-cli -- scan
@@ -33,35 +128,43 @@ cargo run --locked -p rigpanel-cli -- settings nicehck.pureaural
 cargo run --locked -p rigpanel-cli -- remove nicehck.pureaural
 ```
 
-CLI 的 `install` 授予固定检查权限，`grant-read` 单独授予设置读取。桌面「撤销控制权限」终止设置读写，保留已经授予的固定检查许可。授权保存在 `%LOCALAPPDATA%\RigPanel\grants`。设置引擎按阶段启动受监督的短命工作进程，基础音频由 Windows 和设备独立提供。
+`install` 仅授予固定检查权限，`grant-read` 单独授予设置读取权限；在桌面端执行「撤销控制权限」会撤回设置读写，同时保留既有的固定检查许可。
 
-桌面「插件管理」提供 Luau 插件的导入、替换、授权与离线校验，`.rgp` 可附带设备图和均衡器预设。外部设置按项使用宿主核验协议的 `Verified` 路径，或由用户显式确认包指纹与权限的 `DirectHid` 社区直通。清单 v3 支持插件专属的开关、整数和档位。
+</details>
 
-可用 `plugin check`、`plugin test --trace`、`plugin watch` 离线调试包和夹具，用 `hid list --toml` 获取 HID 清单候选，在桌面调试输出抽屉查看诊断。「插件 → 插件源」可浏览静态 HTTPS 索引并选装插件。官方源 `IZRINO/RigPanel-Plugins` 已首发签名索引。下载后走本地导入与独立授权，已安装插件可离线使用，更新由用户确认。
+<details>
+<summary><strong>构建 Windows 安装包</strong></summary>
 
-构建 Windows 11 x64 安装包需要 Python 3.9 及以上版本和 Inno Setup 7.1.1。在仓库根目录运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1`，产物和 SHA-256 校验文件位于 `target\installer`。[Inno Setup 7.1.1](https://github.com/jrsoftware/issrc/releases/tag/is-7_1_1) · [第三方声明生成与安装验证](docs/testing.md#windows-安装器与第三方许可)
+需要 Python 3.9+ 与 [Inno Setup 7.1.1](https://github.com/jrsoftware/issrc/releases/tag/is-7_1_1)：
 
-### H6 Air 原定一期验收（已暂停）
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
+```
 
-目标是在**没有索尼软件、厂商驱动和 APO** 的 Windows 11 上，支持 H6 Air 的原厂预设 EQ、自定义 EQ、动态范围、麦克风控制，以及配置文件和应用联动。空间音频及个性化声场可选。当前测试机已有厂商音频栈，尚未验证干净系统上的能力，**不能承诺已解决全机断声**。
+安装包与 `SHA256SUMS.txt` 输出至 `target\installer`。第三方声明校验与安装门禁见 [测试指南](docs/testing.md#windows-安装器与第三方许可)。
 
-| 从这里开始 | 内容 |
+</details>
+
+## 插件开发
+
+`v0.1.0` 外部插件按操作分别经由宿主核验的 `Verified` 路径，或由用户显式确认包指纹与权限的 `DirectHid` 直通路径运行。示例包与夹具位于 `plugins/examples/`。
+
+- **接口探测**：运行 `rigpanel-cli hid list --toml` 枚举本机 HID 接口并生成清单片段。
+- **离线验证**：使用 `plugin check`、`plugin test --trace`、`plugin watch` 配合假 HID 夹具完成静态校验、报文追踪与热重载，在桌面「调试输出」抽屉查看诊断摘要。
+- **分发与选装**：通过桌面端 **插件 → 插件源** 浏览签名索引。官方插件源维护在 [IZRINO/RigPanel-Plugins](https://github.com/IZRINO/RigPanel-Plugins)，下载后仍须经本地导入与独立授权。
+
+完整入门步骤与 Luau API 参考见 [GitHub Wiki](https://github.com/IZRINO/RigPanel/wiki) 与 [插件开发说明](docs/plugin-development.md)。
+
+## 文档导航
+
+| 主题 | 文档 |
 | --- | --- |
-| [PureAural 开发记录](docs/pureaural-development.md) | 设置入口、代码分工及硬件验收 |
-| [PureAural 网页调研](docs/research/nicehck-pureaural.md) | 网页控件、完整预设配置出处与 HID 读写证据 |
-| [H6 Air 一期验收表](docs/phase-one.md) | 已暂停的一期验收标准与证据 |
-| [架构与职责分工](docs/architecture.md) | 主软件管理状态、授权和恢复策略，设备插件声明能力并适配协议 |
-| [插件开发说明](docs/plugin-development.md) | 标准能力、约束、双向翻译、接入步骤与测试夹具 |
-| [插件开发 Wiki](https://github.com/IZRINO/RigPanel/wiki) | 从编写第一个插件到离线测试与排错 |
-| [插件管理设计](docs/plugin-management-design.md) / [插件调试设计](docs/plugin-debugging-design.md) | 导入、资源、授权及调试工具的约定 |
-| [官方插件源](https://github.com/IZRINO/RigPanel-Plugins) / [源仓发布指南](docs/plugin-source-publishing.md) | 已发布插件、静态索引与离线快照 |
-| [功能大纲与演进路线](docs/feature-roadmap.md) | 当前 PureAural 顺序、原 H6 Air #1–#6、后续键鼠的证据门槛 |
-| [测试与实机验收](docs/testing.md) | 自动化、设置读写验收和原 H6 Air 实物验收 |
-| [H6 Air 证据](docs/research/h6-air.md) / [GPUI Kit 选型](docs/research/gpui.md) | 设备匹配依据、原厂能力、上游依赖和验证局限 |
-| [术语表](GLOSSARY.md) / [决策记录](docs/adr) / [Issues](https://github.com/IZRINO/RigPanel/issues) | 同一份项目范围与待办 |
+| **架构与决策** | [架构与职责分工](docs/architecture.md) · [功能路线图](docs/feature-roadmap.md) · [术语表](GLOSSARY.md) · [ADR 决策记录](docs/adr) |
+| **插件与分发** | [插件开发 Wiki](https://github.com/IZRINO/RigPanel/wiki) · [插件开发说明](docs/plugin-development.md) · [插件管理设计](docs/plugin-management-design.md) · [插件调试设计](docs/plugin-debugging-design.md) · [源仓发布指南](docs/plugin-source-publishing.md) |
+| **测试与设备证据** | [测试与实机验收](docs/testing.md) · [PureAural 开发记录](docs/pureaural-development.md) · [PureAural 调研](docs/research/nicehck-pureaural.md) · [H6 Air 一期表](docs/phase-one.md) · [H6 Air 证据](docs/research/h6-air.md) · [GPUI Kit 选型](docs/research/gpui.md) |
 
-本项目独立开发，未获相关厂商背书；仓库不包含厂商软件、专有音效、预设数据包或签名驱动。
+## 免责声明与许可
 
-### 开源许可
+RigPanel 为独立开源项目，与文中提及的硬件厂商无任何关联或背书。仓库不包含厂商软件、专有音效、原厂预设数据包或签名驱动。
 
-RigPanel 源代码采用 Mozilla Public License 2.0（MPL-2.0）。[项目许可证](LICENSE) · [第三方许可声明](THIRD_PARTY_NOTICES.md)
+源代码基于 [Mozilla Public License 2.0 (MPL-2.0)](LICENSE) 开源，第三方依赖许可声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
