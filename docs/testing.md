@@ -192,6 +192,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.
 
 插件管理流程核对外部、异常和随附三类条目，取消和确认导入及同 ID 替换，并实际运行示例的 RGP0 校验和夹具测试。烟测以隔离路径代替原生选取操作，后续预览、确认和发布使用正式逻辑。合成包验证透明 PNG、WebP 的实际渲染像素、损坏图回退线稿，以及标为「插件附带」的曲线预览和应用按钮的权限门槛。`Esc` 返回「我的设备」。
 
+预设分组专项可用 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.ps1 -PresetGroupsOnly` 单独运行。它导入合成 v1、v2 包，验证离线的「插件附带」入口、v2 声明顺序及组内顺序、独立来源和额外的宿主「自定义」组。切组不启动预览，点击插件预设仅本机预览，设备应用保持禁用。记录实际系统版本；清理专项临时目录前先移除隔离快照文件的只读属性。
+
 调试输出流程使用合成日志和设备结果，分别核对采集与筛选等级、组合重跑两步各自的日志预算、折叠、清空、跨页保留和实机白名单摘要。两种复制写入隔离的测试文件，检查摘要字段、离线原文确认和转义。夹具选择、取消、文件缺失、同 ID 替换、损坏包删除后重新导入都在临时目录验收。
 
 通过时脚本会输出 `Native smoke passed` 和截图目录。默认目录为系统临时文件夹下的新 `rigpanel-ui-*`，也可用 `-OutputDir` 指定。查看 `home-*.png`、`app-settings-*.png`、`settings-*.png`、`equalizer-*.png` 和 `plugins-*.png`，检查文字裁切、对齐、纵轴留白及图片回退。PureAural 实物读写、断电恢复、播放和采集各有独立验收步骤。

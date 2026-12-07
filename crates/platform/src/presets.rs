@@ -22,23 +22,30 @@ const STORE_VERSION: u8 = 1;
 const READ_LOCK_WAIT: Duration = Duration::from_secs(1);
 const READ_LOCK_POLL: Duration = Duration::from_millis(10);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PresetGroup {
     Music,
     Game,
     Custom,
     Plugin,
+    Named { id: String, label: String },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresetSource {
+    VendorOfficial,
+    LocalCustom,
+    Plugin,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EqPreset {
     pub name: String,
     pub description: String,
     pub group: PresetGroup,
     pub curve: EqCurve,
-    pub source_index: Option<u8>,
+    pub source: PresetSource,
 }
 
 pub fn load_presets(plugin_id: &str) -> Result<Vec<EqPreset>, CapabilityError> {
@@ -68,7 +75,30 @@ pub fn delete_user_preset(plugin_id: &str, name: &str) -> Result<(), CapabilityE
 struct PresetFile {
     version: u8,
     source_revision: Option<u32>,
-    presets: Vec<EqPreset>,
+    presets: Vec<StoredPreset>,
+}
+
+// Keep the existing cache and custom files on their original schema.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredPreset {
+    name: String,
+    description: String,
+    group: PresetGroup,
+    curve: EqCurve,
+    source_index: Option<u8>,
+}
+
+impl StoredPreset {
+    fn with_source(self, source: PresetSource) -> EqPreset {
+        EqPreset {
+            name: self.name,
+            description: self.description,
+            group: self.group,
+            curve: self.curve,
+            source,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -177,7 +207,7 @@ fn official_presets(bytes: &[u8]) -> Result<PresetFile, CapabilityError> {
         return Err(bad);
     }
 
-    let mut ordered: [Option<EqPreset>; PRESET_COUNT] = Default::default();
+    let mut ordered: [Option<StoredPreset>; PRESET_COUNT] = Default::default();
     let mut keys = HashSet::new();
     let mut names = HashSet::new();
     for preset in equalizer.presets {
@@ -207,7 +237,7 @@ fn official_presets(bytes: &[u8]) -> Result<PresetFile, CapabilityError> {
         if !valid_text(&name, &description) || !names.insert(name.clone()) {
             return Err(bad);
         }
-        *slot = Some(EqPreset {
+        *slot = Some(StoredPreset {
             group,
             name,
             description,
@@ -396,7 +426,16 @@ impl PresetStore {
             .read(StoreKind::Official)?
             .map_or_else(Vec::new, |file| file.presets);
         let custom = self.custom()?;
-        Ok(official.into_iter().chain(custom.presets).collect())
+        Ok(official
+            .into_iter()
+            .map(|preset| preset.with_source(PresetSource::VendorOfficial))
+            .chain(
+                custom
+                    .presets
+                    .into_iter()
+                    .map(|preset| preset.with_source(PresetSource::LocalCustom)),
+            )
+            .collect())
     }
 
     fn refresh_with(
@@ -446,7 +485,7 @@ impl PresetStore {
         {
             return Err(CapabilityError::DuplicatePreset);
         }
-        let preset = EqPreset {
+        let preset = StoredPreset {
             name: name.into(),
             description: description.into(),
             group: PresetGroup::Custom,
@@ -653,7 +692,7 @@ mod tests {
                 description: "描述".into(),
                 group: PresetGroup::Custom,
                 curve,
-                source_index: None,
+                source: PresetSource::LocalCustom,
             }]
         );
     }
@@ -672,6 +711,12 @@ mod tests {
         let initial = store.load().unwrap();
         assert_eq!(initial.len(), 9);
         assert_eq!(initial.last().unwrap().group, PresetGroup::Custom);
+        assert_eq!(initial.last().unwrap().source, PresetSource::LocalCustom);
+        assert!(
+            initial[..8]
+                .iter()
+                .all(|preset| preset.source == PresetSource::VendorOfficial)
+        );
         assert_eq!(
             store.refresh_with(|| Err(CapabilityError::PresetSource)),
             Err(CapabilityError::PresetSource)

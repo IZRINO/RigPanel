@@ -1323,6 +1323,103 @@ fn check_accepts_zip_and_validates_its_module_exports() {
     assert!(!error.contains("diagnostic-marker"), "{error}");
 }
 
+const DIRECT_PEQ_MANIFEST: &str =
+    include_str!("../../../plugins/examples/pureaural-peq-direct/manifest.toml");
+const DIRECT_PEQ_SOURCE: &str =
+    include_str!("../../../plugins/examples/pureaural-peq-direct/plugin.luau");
+
+fn grouped_peq_presets() -> serde_json::Value {
+    let existing: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../plugins/examples/pureaural-peq-direct/presets/synthetic.json"
+    ))
+    .unwrap();
+    let curve = &existing["presets"][0]["curve"];
+    serde_json::json!({
+        "version": 2,
+        "sample_rate_hz": 96000,
+        "groups": [
+            { "id": "game" },
+            { "id": "voice", "label": "对白" },
+            { "id": "music" },
+            { "id": "flat", "label": "平直" }
+        ],
+        "presets": [
+            { "name": "音乐示例", "group": "music", "curve": curve },
+            { "name": "游戏示例", "group": "game", "curve": curve },
+            { "name": "平直示例", "group": "flat", "curve": curve },
+            { "name": "对白示例", "group": "voice", "curve": curve }
+        ]
+    })
+}
+
+#[test]
+fn grouped_peq_presets_pass_check_and_offline_fixture() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = data.path().join("grouped-peq.rgp");
+    let presets = serde_json::to_vec(&grouped_peq_presets()).unwrap();
+    write_archive(
+        &plugin,
+        DIRECT_PEQ_MANIFEST,
+        DIRECT_PEQ_SOURCE,
+        &[("presets/synthetic.json", &presets)],
+    );
+    assert_peq_example_checks_offline(data.path(), &plugin);
+}
+
+#[test]
+fn legacy_peq_presets_still_pass_check_and_offline_fixture() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = demo("pureaural-peq-direct.rgp");
+    assert_peq_example_checks_offline(data.path(), &plugin);
+}
+
+fn assert_peq_example_checks_offline(data: &Path, plugin: &Path) {
+    let report = ok(check(data, plugin, &[]));
+    assert!(report.contains("plugin_id: example.pureaural-peq-direct"));
+    assert!(report.lines().any(|line| line.trim() == "audio.eq.peq"));
+
+    let fixture = demo("pureaural-peq-direct.fixture.json");
+    let report = ok(test_fixture(data, plugin, &fixture, &[]));
+    assert!(report.lines().any(|line| line == "audio.eq.peq：通过"));
+    assert!(!data.join("RigPanel").exists());
+}
+
+#[test]
+fn check_preflights_grouped_peq_presets_before_initializing_luau() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = data.path().join("invalid-grouped-peq.rgp");
+    let mut duplicate_name = grouped_peq_presets();
+    duplicate_name["presets"][0]["name"] = serde_json::json!("Example");
+    duplicate_name["presets"][1]["name"] = serde_json::json!("eXAMPLE");
+    let mut unknown_group = grouped_peq_presets();
+    let mut orphan = unknown_group["presets"][0].clone();
+    orphan["name"] = serde_json::json!("未声明分组示例");
+    orphan["group"] = serde_json::json!("undeclared");
+    unknown_group["presets"]
+        .as_array_mut()
+        .unwrap()
+        .push(orphan);
+    for (presets, diagnostic) in [
+        (duplicate_name, "plugin preset names must be unique"),
+        (
+            unknown_group,
+            "plugin preset references an undeclared group",
+        ),
+    ] {
+        let presets = serde_json::to_vec(&presets).unwrap();
+        write_archive(
+            &plugin,
+            DIRECT_PEQ_MANIFEST,
+            "error('resources-before-vm')",
+            &[("presets/synthetic.json", &presets)],
+        );
+        assert_resource_failure(
+            check(data.path(), &plugin, &[]),
+            &format!("包内均衡器预设不符合要求（{diagnostic}）"),
+        );
+    }
+}
+
 #[test]
 fn check_preflights_declared_resources_before_initializing_luau() {
     let data = tempfile::tempdir().unwrap();

@@ -1,15 +1,17 @@
 //! Static package resources and offline pixel verification.
 
 use flate2::{Decompress, FlushDecompress, Status};
-use rigpanel_plugin_api::{CapabilityId, EqCurve, ExternalManifest, Value, ValueSpecView};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
-    collections::HashSet,
     fmt,
     io::{self, BufRead, Cursor, Read, Seek, SeekFrom},
     time::Instant,
 };
+
+mod presets;
+pub(crate) use presets::parse_eq_presets;
+pub use presets::{BundledEqPreset, BundledPresetGroup, BundledPresetGroupKind, ResourceError};
 
 const MAX_IMAGE_SIDE: u32 = 2048;
 const MAX_IMAGE_PIXELS: u32 = 2 * 1024 * 1024;
@@ -24,10 +26,6 @@ const PNG_METADATA_LIMIT: usize = 8 * 1024 * 1024;
 // Reader bookkeeping is fixed-size or bounded by the supported RIFF chunk
 // kinds. Leave room for it outside the codec's accounted allocations.
 const WEBP_DECODER_LIMIT: usize = MAX_DECODE_SCRATCH_BYTES - 64 * 1024;
-const MAX_PRESET_BYTES: usize = 128 * 1024;
-const MAX_PRESETS: usize = 64;
-const MAX_NAME_CHARS: usize = 48;
-const MAX_DESCRIPTION_CHARS: usize = 240;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ImageFormat {
@@ -520,107 +518,4 @@ fn vp8l_dimensions(data: &[u8]) -> Option<(u32, u32)> {
         return None;
     }
     bounded_dimensions((header & 0x3fff) + 1, ((header >> 14) & 0x3fff) + 1)
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BundledEqPreset {
-    pub name: String,
-    #[serde(default)]
-    pub description: String,
-    pub curve: EqCurve,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PresetLibrary {
-    version: u16,
-    sample_rate_hz: u32,
-    presets: Vec<BundledEqPreset>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ResourceError {
-    PresetFileTooLarge,
-    InvalidPresetFile,
-    InvalidPresetCount,
-    UnsupportedPeq,
-    SampleRateMismatch,
-    InvalidPresetText,
-    DuplicatePresetName,
-    InvalidCurve,
-}
-
-impl fmt::Display for ResourceError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::PresetFileTooLarge => "plugin preset library exceeds the size limit",
-            Self::InvalidPresetFile => "invalid or unsupported plugin preset library",
-            Self::InvalidPresetCount => "plugin preset library must contain 1 to 64 presets",
-            Self::UnsupportedPeq => "plugin does not declare the parametric equalizer capability",
-            Self::SampleRateMismatch => "plugin presets must use the declared EQ sample rate",
-            Self::InvalidPresetText => "plugin preset name or description is invalid",
-            Self::DuplicatePresetName => "plugin preset names must be unique",
-            Self::InvalidCurve => "plugin preset curve exceeds the parametric equalizer limits",
-        })
-    }
-}
-
-impl std::error::Error for ResourceError {}
-
-pub(crate) fn parse_eq_presets(
-    manifest: &ExternalManifest,
-    bytes: &[u8],
-) -> Result<Vec<BundledEqPreset>, ResourceError> {
-    if bytes.len() > MAX_PRESET_BYTES {
-        return Err(ResourceError::PresetFileTooLarge);
-    }
-    let library: PresetLibrary =
-        serde_json::from_slice(bytes).map_err(|_| ResourceError::InvalidPresetFile)?;
-    if library.version != 1 {
-        return Err(ResourceError::InvalidPresetFile);
-    }
-    if !(1..=MAX_PRESETS).contains(&library.presets.len()) {
-        return Err(ResourceError::InvalidPresetCount);
-    }
-    let descriptor = manifest
-        .view()
-        .descriptor(CapabilityId::AudioPeq)
-        .map_err(|_| ResourceError::UnsupportedPeq)?;
-    if !matches!(descriptor.value, ValueSpecView::Peq) {
-        return Err(ResourceError::UnsupportedPeq);
-    }
-    if manifest.eq_sample_rate_hz != Some(library.sample_rate_hz) {
-        return Err(ResourceError::SampleRateMismatch);
-    }
-    let mut names = HashSet::new();
-    for preset in &library.presets {
-        if preset.name.is_empty()
-            || !valid_preset_text(&preset.name, MAX_NAME_CHARS)
-            || !valid_preset_text(&preset.description, MAX_DESCRIPTION_CHARS)
-        {
-            return Err(ResourceError::InvalidPresetText);
-        }
-        if !names.insert(preset.name.to_lowercase()) {
-            return Err(ResourceError::DuplicatePresetName);
-        }
-        if descriptor
-            .value
-            .validate(&Value::Peq(preset.curve.clone()))
-            .is_err()
-            || preset
-                .curve
-                .bands
-                .iter()
-                .any(|band| 2 * u32::from(band.frequency_hz) >= library.sample_rate_hz)
-        {
-            return Err(ResourceError::InvalidCurve);
-        }
-    }
-    Ok(library.presets)
-}
-
-fn valid_preset_text(text: &str, max_chars: usize) -> bool {
-    text.trim() == text && text.chars().count() <= max_chars && !text.chars().any(char::is_control)
 }

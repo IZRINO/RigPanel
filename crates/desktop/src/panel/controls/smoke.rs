@@ -12,7 +12,7 @@ use std::{
 use gpui_kit::{Context, Window};
 use rigpanel_platform::{
     AmplifierMode, CapabilityId, DigitalFilter, EqBand, FirmwareVersion, GrantClass, OutputGain,
-    PresetGroup, TrustPath,
+    PresetGroup, PresetSource, TrustPath,
 };
 
 use super::{
@@ -107,8 +107,8 @@ impl Fixture {
                 name: name.into(),
                 description: "此曲线来自合成测试。".into(),
                 group,
+                source: PresetSource::VendorOfficial,
                 curve,
-                source_index: Some(index as u8),
             }
         })
         .collect();
@@ -196,8 +196,8 @@ impl Fixture {
                     name: name.clone(),
                     description,
                     group: PresetGroup::Custom,
+                    source: PresetSource::LocalCustom,
                     curve,
-                    source_index: None,
                 };
                 let result = state.save(replacing.as_deref(), preset);
                 Update::Presets {

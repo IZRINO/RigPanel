@@ -12,7 +12,8 @@ use std::{
 };
 
 pub use crate::resources::{
-    BundledEqPreset, DeviceImage, ImageFormat, ResourceError, ResourcePreflightError,
+    BundledEqPreset, BundledPresetGroup, BundledPresetGroupKind, DeviceImage, ImageFormat,
+    ResourceError, ResourcePreflightError,
 };
 
 pub const MAX_PACKAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -148,8 +149,9 @@ impl Package {
         DeviceImage::prepare(path, self.asset(path)?)
     }
 
-    /// Read only the preset library declared by this exact package.
-    pub fn eq_presets(&self) -> Result<Vec<BundledEqPreset>, ResourceError> {
+    /// Read only the preset library declared by this exact package, in display
+    /// order. A v1 library is returned as one ungrouped list.
+    pub fn eq_presets(&self) -> Result<Vec<BundledPresetGroup>, ResourceError> {
         let Some(path) = self.manifest.eq_presets.as_deref() else {
             return Ok(Vec::new());
         };

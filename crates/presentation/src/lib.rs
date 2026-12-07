@@ -2,7 +2,7 @@
 use rigpanel_platform::{
     AmplifierMode, CapabilityError as Error, CapabilityId, Connection, CustomValue, DigitalFilter,
     EndpointCounts, ExternalSetting, FirmwareVersion, Inspection, ModelRow, Observation,
-    OutputGain, PresetGroup, Reason, Setting, Unit, ValueSpecView,
+    OutputGain, PresetSource, Reason, Setting, Unit, ValueSpecView,
 };
 
 mod offline_trace;
@@ -25,25 +25,24 @@ pub fn connection_label(connection: Connection) -> &'static str {
     }
 }
 
-pub fn preset_source(group: PresetGroup) -> &'static str {
-    match group {
-        PresetGroup::Music | PresetGroup::Game => "厂商官方",
-        PresetGroup::Custom => "本机自定义",
-        PresetGroup::Plugin => "插件附带",
+pub fn preset_source(source: PresetSource) -> &'static str {
+    match source {
+        PresetSource::VendorOfficial => "厂商官方",
+        PresetSource::LocalCustom => "本机自定义",
+        PresetSource::Plugin => "插件附带",
     }
 }
 
 #[cfg(test)]
 mod preset_source_tests {
     use super::preset_source;
-    use rigpanel_platform::PresetGroup;
+    use rigpanel_platform::PresetSource;
 
     #[test]
     fn package_presets_have_a_source_distinct_from_vendor_and_user_presets() {
-        assert_eq!(preset_source(PresetGroup::Plugin), "插件附带");
-        assert_eq!(preset_source(PresetGroup::Music), "厂商官方");
-        assert_eq!(preset_source(PresetGroup::Game), "厂商官方");
-        assert_eq!(preset_source(PresetGroup::Custom), "本机自定义");
+        assert_eq!(preset_source(PresetSource::Plugin), "插件附带");
+        assert_eq!(preset_source(PresetSource::VendorOfficial), "厂商官方");
+        assert_eq!(preset_source(PresetSource::LocalCustom), "本机自定义");
     }
 }
 

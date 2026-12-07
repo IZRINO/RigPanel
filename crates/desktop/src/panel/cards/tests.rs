@@ -1,6 +1,7 @@
 use super::*;
 use rigpanel_platform::{
-    Connection, ControlPermissions, EqBand, EqCurve, ObservedState, PresetGroup, Reason,
+    Connection, ControlPermissions, EqBand, EqCurve, ObservedState, PresetGroup, PresetSource,
+    Reason,
 };
 
 fn row(category: DeviceCategory, power_source: PowerSource) -> ModelRow {
@@ -67,8 +68,8 @@ fn fixture() -> CardTelemetry {
         name: "人声".into(),
         description: String::new(),
         group: PresetGroup::Custom,
+        source: PresetSource::LocalCustom,
         curve,
-        source_index: None,
     }];
     let mut telemetry = CardTelemetry::from_settings(&settings, &presets);
     telemetry.observe_inspection(&endpoints([Observation::Known(
@@ -279,8 +280,8 @@ fn verified_settings_prefer_exact_preset_matches_and_fall_back_to_inspected_firm
         name: "匹配预设".into(),
         description: String::new(),
         group: PresetGroup::Custom,
+        source: PresetSource::LocalCustom,
         curve: original.clone(),
-        source_index: None,
     }];
     let with_setting = |curve| CardTelemetry::from_settings(&[Setting::Peq(curve)], &presets);
     telemetry.replace_settings(with_setting(original.clone()));
