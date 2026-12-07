@@ -97,12 +97,15 @@ impl Registry {
     }
 
     pub(super) fn scan(plugins: &Path) -> Self {
-        Self {
-            // An unreadable external directory must not disable bundled devices.
-            packages: Self::detailed_scan(plugins)
-                .map(|scan| scan.packages)
-                .unwrap_or_default(),
-        }
+        // An unreadable external directory must not disable operations on a
+        // bundled device. The dashboard separately reports an unknown count.
+        Self::try_scan(plugins).unwrap_or_default()
+    }
+
+    pub(super) fn try_scan(plugins: &Path) -> Result<Self, loader::LoadError> {
+        Self::detailed_scan(plugins).map(|scan| Self {
+            packages: scan.packages,
+        })
     }
 
     pub(super) fn detailed_scan(plugins: &Path) -> Result<loader::Scan, loader::LoadError> {

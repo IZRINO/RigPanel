@@ -6,12 +6,21 @@ const PILOT: &[u8] = include_bytes!("../../../../plugins/examples/pureaural-peq-
 const DEMO: &str = include_str!("../../../../plugins/examples/pureaural-demo.rgp.luau");
 
 fn legacy_grant(root: &Path, package: &Package, permissions: PluginPermissions) -> PathBuf {
+    grant_without_observation_epochs(root, package, permissions, Format::Legacy)
+}
+
+fn grant_without_observation_epochs(
+    root: &Path,
+    package: &Package,
+    permissions: PluginPermissions,
+    format: Format,
+) -> PathBuf {
     let manifest = package.manifest();
     let id = &manifest.plugin_id;
     let grant = external::reserve_direct_grant(root, id).unwrap();
     let package_revision = external::revision(root, id).unwrap().package;
     let record = json!({
-        "version": 1,
+        "version": format as u8,
         "plugin_id": id,
         "grant_version": manifest.grant_version,
         "content_sha256": package.content_sha256(),
@@ -19,7 +28,7 @@ fn legacy_grant(root: &Path, package: &Package, permissions: PluginPermissions) 
         "generation": { "package": package_revision, "grant": grant },
         "permissions": permissions,
     });
-    let history = root.join(format!("{id}.external.direct-hid.json"));
+    let history = path(root, id, format).unwrap();
     fs::write(&history, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
     history
 }
@@ -44,7 +53,102 @@ fn legacy_peq_and_custom_read_does_not_grant_firmware_inspection() {
     assert!(capabilities.operations.inspect);
     assert_eq!(capabilities.settings[0].capability, CapabilityId::AudioPeq);
     assert_eq!(capabilities.custom_settings[0].key.id, "peq_preset_index");
-    assert_eq!(current(root, &package).unwrap().1, selected);
+    let grant = authorization(root, &package).unwrap();
+    assert_eq!(grant.permissions, selected);
+    assert!(grant.inspect_epoch().is_none());
+    assert!(grant.read_epoch().is_some());
+}
+
+#[test]
+fn revoking_inspection_preserves_the_settings_read_epoch() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path();
+    let package = loader::parse(PackageFormat::Zip, PILOT).unwrap();
+    let initial = authorization(root, &package).unwrap();
+    let both = PluginPermissions {
+        inspect: true,
+        settings: ControlPermissions {
+            read: true,
+            ..ControlPermissions::default()
+        },
+    };
+    save(root, &package, initial.generation, both).unwrap();
+    let before = authorization(root, &package).unwrap();
+    assert!(before.inspect_epoch().is_some());
+    assert!(before.read_epoch().is_some());
+
+    save(
+        root,
+        &package,
+        before.generation,
+        PluginPermissions {
+            inspect: false,
+            ..both
+        },
+    )
+    .unwrap();
+    let after = authorization(root, &package).unwrap();
+    assert_ne!(after.generation, before.generation);
+    assert!(after.inspect_epoch().is_none());
+    assert!(
+        after.read_epoch() == before.read_epoch(),
+        "revoking inspection must not invalidate the settings observation"
+    );
+}
+
+#[test]
+fn observation_epochs_follow_revocation_and_regrant_after_a_scoped_record_upgrade() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path();
+    let package = loader::parse(PackageFormat::Zip, PILOT).unwrap();
+    let both = PluginPermissions {
+        inspect: true,
+        settings: ControlPermissions {
+            read: true,
+            ..ControlPermissions::default()
+        },
+    };
+    let history = grant_without_observation_epochs(root, &package, both, Format::Scoped);
+    let original = fs::read(&history).unwrap();
+    let before = authorization(root, &package).unwrap();
+    assert_eq!(before.permissions, both);
+    assert!(before.inspect_epoch().is_some());
+    assert!(before.read_epoch().is_some());
+    assert_eq!(fs::read(history).unwrap(), original);
+
+    let inspect_only = PluginPermissions {
+        inspect: true,
+        ..PluginPermissions::default()
+    };
+    save(root, &package, before.generation, inspect_only).unwrap();
+    let revoked = authorization(root, &package).unwrap();
+    assert!(revoked.inspect_epoch() == before.inspect_epoch());
+    assert!(revoked.read_epoch().is_none());
+
+    save(root, &package, revoked.generation, both).unwrap();
+    let regranted = authorization(root, &package).unwrap();
+    assert!(regranted.inspect_epoch() == before.inspect_epoch());
+    assert!(regranted.read_epoch().is_some());
+    assert!(regranted.read_epoch() != before.read_epoch());
+    assert_ne!(revoked.generation, regranted.generation);
+
+    let with_onboard = PluginPermissions {
+        settings: ControlPermissions {
+            onboard: true,
+            ..both.settings
+        },
+        ..both
+    };
+    save(root, &package, regranted.generation, with_onboard).unwrap();
+    let write_granted = authorization(root, &package).unwrap();
+    assert!(write_granted.inspect_epoch() == regranted.inspect_epoch());
+    assert!(write_granted.read_epoch() == regranted.read_epoch());
+    assert_ne!(write_granted.generation, regranted.generation);
+
+    save(root, &package, write_granted.generation, with_onboard).unwrap();
+    let reaffirmed = authorization(root, &package).unwrap();
+    assert!(reaffirmed.inspect_epoch() != write_granted.inspect_epoch());
+    assert!(reaffirmed.read_epoch() != write_granted.read_epoch());
 }
 
 #[test]
@@ -181,7 +285,7 @@ fn failed_scoped_publication_preserves_active_permissions_and_epoch() {
         ..PluginPermissions::default()
     };
     save(root, &package, initial, read).unwrap();
-    let (current_generation, _) = current(root, &package).unwrap();
+    let before = authorization(root, &package).unwrap();
 
     let id = &package.manifest().plugin_id;
     let active = root.join(format!("{id}.external.direct-hid.v2.json"));
@@ -196,11 +300,15 @@ fn failed_scoped_publication_preserves_active_permissions_and_epoch() {
     };
 
     assert!(matches!(
-        save(root, &package, current_generation, inspect),
+        save(root, &package, before.generation, inspect),
         Err(PlatformError::SaveGrant)
     ));
-    assert_eq!(current(root, &package).unwrap(), (current_generation, read));
+    let failed = authorization(root, &package).unwrap();
+    assert_eq!(failed.generation, before.generation);
+    assert_eq!(failed.permissions, read);
+    assert!(failed.inspect_epoch().is_none());
+    assert!(failed.read_epoch() == before.read_epoch());
     drop(held);
-    save(root, &package, current_generation, inspect).unwrap();
+    save(root, &package, before.generation, inspect).unwrap();
     assert_eq!(current(root, &package).unwrap().1, inspect);
 }

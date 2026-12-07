@@ -50,19 +50,7 @@ fn an_explicit_direct_inspection_grant_enables_the_existing_model_and_only_inspe
     let inspection = inspect_direct_with(&root, package, |body| {
         worker_using(&root, &plugins, target, body, |package, binding, d| {
             assert!(binding.is_none());
-            let mut reply = vec![0; 64];
-            reply[..7].copy_from_slice(&[0x4b, 0x80, 0x0c, 3, b'0', b'.', b'5']);
-            LuauControl::new_direct_simulated(
-                package,
-                MockHidTransport::new(
-                    TARGET,
-                    vec![MockExchange::Query {
-                        request: vec![0x4b, 0x80, 0x0c],
-                        replies: vec![reply],
-                    }],
-                ),
-                d,
-            )
+            demo_firmware_session(package, TARGET, d)
         })
     })
     .unwrap();
@@ -71,6 +59,171 @@ fn an_explicit_direct_inspection_grant_enables_the_existing_model_and_only_inspe
         Observation::Known(Value::FirmwareVersion("0.5".parse().unwrap()))
     );
     assert!(!external::installed(&root, package));
+}
+
+#[test]
+fn a_fixed_inspection_for_a_device_page_rejects_a_changed_physical_target() {
+    let (_local_app_data, root, plugins, registry) = installed_fixture("demo.rgp.luau", DEMO);
+    let Some(Entry::External(package)) = registry.find(DEMO_ID) else {
+        panic!("expected the existing external sample");
+    };
+    let (initial, _) = direct_details(&root, package).unwrap();
+    direct_grants::save(
+        &root,
+        package,
+        initial,
+        PluginPermissions {
+            inspect: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (generation, _) = direct_details(&root, package).unwrap();
+    let request = encode(&Body::new(
+        TrustPath::DirectHid,
+        vec![Key::Standard(FIRMWARE)],
+        Command::InspectForModel {
+            epoch: DiscoveryEvidence {
+                power: [0, 0],
+                arrivals: vec![(14, 19)],
+            },
+        },
+        Some(Stamp::DirectHid(generation)),
+    ))
+    .unwrap();
+    let reply = worker_using(
+        &root,
+        &plugins,
+        target_for(package).unwrap(),
+        &request,
+        |package, _, deadline| {
+            LuauControl::new_direct_simulated(
+                package,
+                MockHidTransport::new(TARGET, Vec::new()),
+                deadline,
+            )
+        },
+    )
+    .unwrap();
+    let reply = decode::<Body<Result<Outcome, CapabilityError>>>(&reply)
+        .unwrap()
+        .body()
+        .outcome;
+    assert!(matches!(reply, Err(CapabilityError::TargetInvalid)));
+}
+
+#[test]
+fn foreground_inspection_rejects_an_old_grant_even_when_inspect_is_allowed_again() {
+    let (_local_app_data, root, _, registry) = installed_fixture("demo.rgp.luau", DEMO);
+    let Some(Entry::External(package)) = registry.find(DEMO_ID) else {
+        panic!("expected the existing external sample");
+    };
+    let allow = PluginPermissions {
+        inspect: true,
+        ..Default::default()
+    };
+    let (initial, _) = direct_details(&root, package).unwrap();
+    direct_grants::save(&root, package, initial, allow).unwrap();
+    let row = demo_model_row(&root);
+    let (enabled, _) = direct_details(&root, package).unwrap();
+    direct_grants::save(&root, package, enabled, PluginPermissions::default()).unwrap();
+    let (revoked, _) = direct_details(&root, package).unwrap();
+    direct_grants::save(&root, package, revoked, allow).unwrap();
+    assert_eq!(
+        inspect_foreground_direct(&root, &row, |_, _| {
+            panic!("an expired inspection grant must not dispatch a worker")
+        }),
+        Err(CapabilityError::PermissionDenied)
+    );
+}
+
+#[test]
+fn foreground_firmware_inspection_requires_the_observed_hid_collection() {
+    let (_local_app_data, root, plugins, registry) = installed_fixture("demo.rgp.luau", DEMO);
+    let Some(Entry::External(package)) = registry.find(DEMO_ID) else {
+        panic!("expected the existing external sample");
+    };
+    let (initial, _) = direct_details(&root, package).unwrap();
+    direct_grants::save(
+        &root,
+        package,
+        initial,
+        PluginPermissions {
+            inspect: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let row = demo_model_row(&root);
+    let inspect = |binding| {
+        inspect_foreground_direct(&root, &row, |package, body| {
+            worker_using(
+                &root,
+                &plugins,
+                target_for(package).unwrap(),
+                body,
+                |package, _, deadline| demo_firmware_session(package, binding, deadline),
+            )
+        })
+    };
+    let inspection = inspect(TARGET).unwrap();
+    assert_eq!(
+        inspection.observations[0].result,
+        Observation::Known(Value::FirmwareVersion("0.5".parse().unwrap()))
+    );
+    let mut reattached_collection = TARGET;
+    reattached_collection[5] += 1;
+    assert_eq!(
+        inspect(reattached_collection),
+        Err(CapabilityError::Unconfirmed)
+    );
+}
+
+fn demo_firmware_session(
+    package: &Package,
+    target: [u64; 8],
+    deadline: Instant,
+) -> Result<LuauControl<ScopedDirectHidTransport<MockHidTransport>>, CapabilityError> {
+    let mut reply = vec![0; 64];
+    reply[..7].copy_from_slice(&[0x4b, 0x80, 0x0c, 3, b'0', b'.', b'5']);
+    LuauControl::new_direct_simulated(
+        package,
+        MockHidTransport::new(
+            target,
+            vec![MockExchange::Query {
+                request: vec![0x4b, 0x80, 0x0c],
+                replies: vec![reply],
+            }],
+        ),
+        deadline,
+    )
+}
+
+fn demo_model_row(root: &Path) -> ModelRow {
+    let mut row = Platform::new(root.to_path_buf(), Windows)
+        .dashboard(Discovery {
+            version: DISCOVERY_VERSION,
+            models: Vec::new(),
+            connected_models: Vec::new(),
+            external: vec![(
+                0x3302,
+                0x4322,
+                ConnectedModel {
+                    count: 1,
+                    epoch: Some(DiscoveryEvidence {
+                        power: [0, 0],
+                        arrivals: vec![(14, 20)],
+                    }),
+                },
+            )],
+        })
+        .unwrap()
+        .devices
+        .into_iter()
+        .find(|row| row.plugin_id == DEMO_ID)
+        .unwrap();
+    row.hid_topology = Some(HidTopologyEpoch::fixture(TARGET));
+    row
 }
 
 #[test]

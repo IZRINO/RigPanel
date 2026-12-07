@@ -1,13 +1,19 @@
 use rigpanel_platform::{
-    AmplifierMode, CapabilityId, DeviceCategory, EndpointCounts, EqPreset, FirmwareVersion,
-    Inspection, ModelRow, Observation, OutputGain, PowerSource, Setting,
+    AmplifierMode, CapabilityId, Controls, DeviceCategory, EndpointCounts, EqPreset,
+    FirmwareVersion, Inspection, ModelRow, Observation, OutputGain, PowerSource, Setting,
+    TrustPath,
 };
 use rigpanel_presentation as text;
 
-#[derive(Clone, Debug, Default)]
+use crate::panel::readbacks::{ReadEvidence, Scope};
+
+#[derive(Clone, Default)]
 pub(in crate::panel) struct CardTelemetry {
     inspection: Option<InspectionTelemetry>,
+    inspection_evidence: Option<ReadEvidence>,
     settings: SettingsTelemetry,
+    settings_evidence: Option<ReadEvidence>,
+    direct_settings: Option<(ReadEvidence, SettingsTelemetry)>,
     pub(in crate::panel) battery: Option<BatteryTelemetry>,
     pub(in crate::panel) mouse: MouseTelemetry,
     pub(in crate::panel) keyboard: KeyboardTelemetry,
@@ -39,7 +45,6 @@ struct SettingsTelemetry {
     amplifier: Option<AmplifierMode>,
     gain: Option<OutputGain>,
     eq: Option<String>,
-    firmware: Option<FirmwareVersion>,
 }
 
 #[derive(Clone, Debug)]
@@ -104,15 +109,26 @@ impl InspectionTelemetry {
 }
 
 impl CardTelemetry {
+    #[cfg(test)]
     pub(in crate::panel) fn observe_inspection(&mut self, inspection: &Inspection) {
         self.inspection = InspectionTelemetry::new(inspection);
     }
 
-    pub(in crate::panel) fn clear_inspection(&mut self) {
-        self.inspection = None;
+    pub(in crate::panel) fn record_inspection(
+        &mut self,
+        inspection: &Inspection,
+        evidence: ReadEvidence,
+    ) {
+        self.inspection = InspectionTelemetry::new(inspection);
+        self.inspection_evidence = self.inspection.as_ref().map(|_| evidence);
     }
 
-    pub(in crate::panel) fn inspected_firmware(&self) -> Option<&FirmwareVersion> {
+    pub(in crate::panel) fn clear_inspection(&mut self) {
+        self.inspection = None;
+        self.inspection_evidence = None;
+    }
+
+    fn inspected_firmware(&self) -> Option<&FirmwareVersion> {
         match &self.inspection {
             Some(InspectionTelemetry::Firmware {
                 devices: 1,
@@ -122,62 +138,119 @@ impl CardTelemetry {
         }
     }
 
+    pub(in crate::panel) fn firmware_readback(&self) -> Option<(FirmwareVersion, ReadEvidence)> {
+        Some((
+            self.inspected_firmware()?.clone(),
+            self.inspection_evidence.clone()?,
+        ))
+    }
+
+    pub(in crate::panel) fn record_firmware(
+        &mut self,
+        firmware: FirmwareVersion,
+        evidence: ReadEvidence,
+    ) {
+        self.inspection = Some(InspectionTelemetry::Firmware {
+            devices: 1,
+            version: firmware,
+        });
+        self.inspection_evidence = Some(evidence);
+    }
+
+    pub(in crate::panel) fn retain_for(&mut self, row: &ModelRow, same_connection: bool) {
+        if !self.inspection_evidence.as_ref().map_or(
+            row.content_sha256.is_none() && same_connection && row.installed,
+            |evidence| evidence.matches(row),
+        ) {
+            self.clear_inspection();
+        }
+        if !self.settings_evidence.as_ref().map_or(
+            row.content_sha256.is_none()
+                && same_connection
+                && row.control_permissions.read
+                && row.connected_count == 1,
+            |evidence| evidence.matches(row),
+        ) {
+            self.settings = SettingsTelemetry::default();
+            self.settings_evidence = None;
+            self.battery = None;
+            self.mouse = MouseTelemetry::default();
+            self.keyboard = KeyboardTelemetry::default();
+        }
+        if self
+            .direct_settings
+            .as_ref()
+            .is_some_and(|(evidence, _)| !evidence.matches(row))
+        {
+            self.direct_settings = None;
+        }
+    }
+
+    #[cfg(test)]
     pub(in crate::panel) fn from_settings<'a>(
         values: impl IntoIterator<Item = &'a Setting>,
-        firmware: Option<&FirmwareVersion>,
         presets: &[EqPreset],
     ) -> Self {
-        let mut telemetry = Self::default();
-        telemetry.set_firmware(firmware.cloned());
-        telemetry.observe_settings(values, presets);
-        telemetry
+        Self {
+            settings: SettingsTelemetry::from_values(values, Some(presets)),
+            ..Self::default()
+        }
     }
 
-    pub(in crate::panel) fn set_firmware(&mut self, firmware: Option<FirmwareVersion>) {
-        self.settings.firmware = firmware;
-    }
-
-    pub(in crate::panel) fn observe_settings<'a>(
+    pub(in crate::panel) fn record_settings<'a>(
         &mut self,
+        evidence: ReadEvidence,
         values: impl IntoIterator<Item = &'a Setting>,
         presets: &[EqPreset],
     ) {
-        for value in values {
-            match value {
-                Setting::DeviceVolume(value) => self.settings.volume = Some(*value),
-                Setting::AmplifierMode(value) => self.settings.amplifier = Some(*value),
-                Setting::OutputGain(value) => self.settings.gain = Some(*value),
-                Setting::Peq(curve) => {
-                    self.settings.eq = Some(
-                        presets
-                            .iter()
-                            .find(|preset| &preset.curve == curve)
-                            .map_or_else(|| "自定义".into(), |preset| preset.name.clone()),
-                    );
-                }
-                _ => {}
+        match evidence.scope() {
+            Scope::Read(TrustPath::Verified) => {
+                self.settings = SettingsTelemetry::from_values(values, Some(presets));
+                self.settings_evidence = Some(evidence);
+            }
+            Scope::Read(TrustPath::DirectHid) => {
+                self.direct_settings =
+                    Some((evidence, SettingsTelemetry::from_values(values, None)));
+            }
+            Scope::Inspect(_) => unreachable!("settings need read evidence"),
+        }
+    }
+
+    pub(in crate::panel) fn from_controls(
+        row: &ModelRow,
+        confirmed: &Controls,
+        presets: &[EqPreset],
+    ) -> Self {
+        let mut telemetry = Self::default();
+        for path in [TrustPath::Verified, TrustPath::DirectHid] {
+            if let Some(evidence) = ReadEvidence::capture(row, Scope::Read(path)) {
+                telemetry.record_settings(
+                    evidence,
+                    confirmed
+                        .readings
+                        .iter()
+                        .filter(|(id, _)| confirmed.binding.trust_path(*id) == path)
+                        .filter_map(|(_, reading)| reading.as_ref().ok()),
+                    presets,
+                );
             }
         }
+        telemetry
     }
 
     pub(in crate::panel) fn replace_settings(&mut self, fresh: Self) {
         self.settings = fresh.settings;
-    }
-
-    pub(in crate::panel) fn clear_settings(&mut self) {
-        self.settings = SettingsTelemetry::default();
-        self.battery = None;
-        self.mouse = MouseTelemetry::default();
-        self.keyboard = KeyboardTelemetry::default();
+        self.settings_evidence = fresh.settings_evidence;
+        self.direct_settings = fresh.direct_settings;
     }
 
     pub(in crate::panel) fn is_empty(&self) -> bool {
         self.inspection.is_none()
-            && self.settings.volume.is_none()
-            && self.settings.amplifier.is_none()
-            && self.settings.gain.is_none()
-            && self.settings.eq.is_none()
-            && self.settings.firmware.is_none()
+            && self.settings.is_empty()
+            && self
+                .direct_settings
+                .as_ref()
+                .is_none_or(|(_, settings)| settings.is_empty())
             && self.battery.is_none()
             && self.mouse.dpi.is_none()
             && self.mouse.report_rate_hz.is_none()
@@ -185,6 +258,40 @@ impl CardTelemetry {
             && self.keyboard.actuation_hundredths_mm.is_none()
             && self.keyboard.rapid_trigger.is_none()
             && self.keyboard.profile.is_none()
+    }
+}
+
+impl SettingsTelemetry {
+    fn from_values<'a>(
+        values: impl IntoIterator<Item = &'a Setting>,
+        presets: Option<&[EqPreset]>,
+    ) -> Self {
+        let mut settings = Self::default();
+        for value in values {
+            match value {
+                Setting::DeviceVolume(value) => settings.volume = Some(*value),
+                Setting::AmplifierMode(value) => settings.amplifier = Some(*value),
+                Setting::OutputGain(value) => settings.gain = Some(*value),
+                Setting::Peq(curve) => {
+                    settings.eq = Some(match presets {
+                        Some(presets) => presets
+                            .iter()
+                            .find(|preset| &preset.curve == curve)
+                            .map_or_else(|| "自定义".into(), |preset| preset.name.clone()),
+                        None => "已确认曲线".into(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        settings
+    }
+
+    fn is_empty(&self) -> bool {
+        self.volume.is_none()
+            && self.amplifier.is_none()
+            && self.gain.is_none()
+            && self.eq.is_none()
     }
 }
 
@@ -259,18 +366,22 @@ pub(super) struct CardSummary {
 }
 
 pub(super) fn summary(row: &ModelRow, telemetry: Option<&CardTelemetry>) -> Option<CardSummary> {
-    let telemetry = telemetry.filter(|_| row.installed && row.connected)?;
+    let telemetry = telemetry.filter(|_| row.connected)?;
     let single = row.connected_count == 1;
-    let single_readable = single && row.control_permissions.read;
+    let single_readable = single && row.installed && row.control_permissions.read;
     let battery = if row.power_source == PowerSource::Battery && single_readable {
         telemetry.battery.and_then(BatteryReadout::new)
     } else {
         None
     };
     let mut metrics = Vec::new();
+    let inspection_available = telemetry
+        .inspection_evidence
+        .as_ref()
+        .map_or(row.installed, |evidence| evidence.matches(row));
     let inspected_firmware = match &telemetry.inspection {
         Some(InspectionTelemetry::Firmware { devices, version })
-            if *devices == row.connected_count =>
+            if inspection_available && *devices == row.connected_count =>
         {
             Some(version)
         }
@@ -278,40 +389,41 @@ pub(super) fn summary(row: &ModelRow, telemetry: Option<&CardTelemetry>) -> Opti
     };
     let detail = match row.category {
         DeviceCategory::DacAmp => {
-            let mut eq = None;
-            let mut firmware = inspected_firmware;
-            if single_readable {
-                let settings = &telemetry.settings;
-                if let Some(value) = settings.volume {
-                    metrics.push(Metric::number("音量", format!("{value}%")));
-                }
-                if let Some(value) = settings.amplifier {
-                    metrics.push(Metric::text(
-                        "功放",
-                        text::setting(&Setting::AmplifierMode(value)),
-                    ));
-                }
-                if let Some(value) = settings.gain {
-                    metrics.push(Metric::text(
-                        "增益",
-                        text::setting(&Setting::OutputGain(value)),
-                    ));
-                }
-                eq = settings.eq.as_deref();
-                firmware = settings.firmware.as_ref().or(firmware);
+            let verified = telemetry
+                .settings_evidence
+                .as_ref()
+                .map_or(single_readable, |evidence| evidence.matches(row))
+                .then_some(&telemetry.settings);
+            let direct = telemetry
+                .direct_settings
+                .as_ref()
+                .filter(|(evidence, _)| evidence.matches(row))
+                .map(|(_, settings)| settings);
+            let routes = verified.into_iter().chain(direct);
+            if let Some(value) = routes.clone().find_map(|settings| settings.volume) {
+                metrics.push(Metric::number("音量", format!("{value}%")));
             }
+            if let Some(value) = routes.clone().find_map(|settings| settings.amplifier) {
+                metrics.push(Metric::text(
+                    "功放",
+                    text::setting(&Setting::AmplifierMode(value)),
+                ));
+            }
+            if let Some(value) = routes.clone().find_map(|settings| settings.gain) {
+                metrics.push(Metric::text(
+                    "增益",
+                    text::setting(&Setting::OutputGain(value)),
+                ));
+            }
+            let eq = routes.clone().find_map(|settings| settings.eq.as_deref());
             eq.map(|eq| CardDetail::Metric(Metric::text("EQ", eq)))
-                .or_else(|| {
-                    firmware
-                        .map(|version| CardDetail::Metric(Metric::number("固件", version.as_str())))
-                })
         }
         DeviceCategory::AudioBox => match &telemetry.inspection {
             Some(InspectionTelemetry::Endpoints {
                 devices,
                 playback,
                 capture,
-            }) if *devices == row.connected_count => {
+            }) if inspection_available && *devices == row.connected_count => {
                 metrics.push(Metric::number("播放", playback.to_string()));
                 metrics.push(Metric::number("麦克风", capture.to_string()));
                 Some(CardDetail::Status(match (*devices, *playback, *capture) {
@@ -344,6 +456,14 @@ pub(super) fn summary(row: &ModelRow, telemetry: Option<&CardTelemetry>) -> Opti
             telemetry.keyboard.profile.as_deref().map(profile)
         }
         DeviceCategory::Mouse | DeviceCategory::Keyboard => None,
+    };
+    let detail = match (detail, inspected_firmware) {
+        (None, Some(version)) => Some(CardDetail::Metric(Metric::number("固件", version.as_str()))),
+        (Some(detail), Some(version)) if row.content_sha256.is_some() => {
+            metrics.push(Metric::number("固件", version.as_str()));
+            Some(detail)
+        }
+        (detail, _) => detail,
     };
     if metrics.is_empty() && detail.is_none() && battery.is_none() {
         return None;

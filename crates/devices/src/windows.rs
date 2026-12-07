@@ -19,7 +19,8 @@ use super::{DiscoveryError, Flow, Inventory, UsbDevice, UsbId, UsbPresence};
 
 mod hid;
 pub(super) use hid::{
-    DirectHidSession, HidSession, list_hid_collections, open_direct_hid, open_hid, query_hid,
+    DirectHidSession, HidSession, hid_collection_topologies, list_hid_collections, open_direct_hid,
+    open_hid, query_hid,
 };
 
 pub(super) fn connected_usb(models: &[UsbId]) -> Result<Vec<UsbId>, DiscoveryError> {
@@ -33,9 +34,10 @@ pub(super) fn connected_usb(models: &[UsbId]) -> Result<Vec<UsbId>, DiscoveryErr
 
 pub(super) fn usb_presence_and_models(
     models: &[UsbId],
+    require_all_ids: bool,
 ) -> Result<(Vec<UsbPresence>, Vec<UsbId>), DiscoveryError> {
     let before = hid::power_generation().ok();
-    let inventory = scan_usb(models)?;
+    let inventory = scan_usb_with_evidence(models, require_all_ids)?;
     let mut models = inventory.presence(models, before, |node| hid::arrival(node).ok());
     if before.is_some() && hid::power_generation().ok() != before {
         for model in &mut models {

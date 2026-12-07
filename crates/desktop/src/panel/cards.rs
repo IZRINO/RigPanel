@@ -9,7 +9,7 @@ use rigpanel_platform::ModelRow;
 use rigpanel_presentation as text;
 use std::sync::Arc;
 
-use super::{Command, Panel, illustrations};
+use super::{Command, Panel, illustrations, readbacks::can_inspect_now};
 use crate::theme::{
     BODY, CAPTION, CARD_TITLE, Palette, RADIUS_CARD, RADIUS_PILL, RADIUS_XS, mono_font, ui_font,
 };
@@ -44,13 +44,7 @@ impl BodyAction {
         }
         match self {
             Self::Settings => panel.open_settings(id, expected_sha256, window, cx),
-            Self::Inspect => panel.begin(
-                Command::Inspect {
-                    id: id.into(),
-                    expected_sha256,
-                },
-                cx,
-            ),
+            Self::Inspect => panel.inspect_device(id, expected_sha256.as_deref(), cx),
         }
     }
 
@@ -72,7 +66,7 @@ pub(super) fn card(
     let p = Palette::new(cx);
     let action = if row.settings_available() {
         Some(BodyAction::Settings)
-    } else if row.installed && row.connected && row.inspect_available {
+    } else if can_inspect_now(row) {
         Some(BodyAction::Inspect)
     } else {
         None
@@ -127,7 +121,7 @@ pub(super) fn card(
         .h(px(256.))
         .flex_shrink_0()
         .child(card_body)
-        .when(row.installed, |tile| {
+        .when(row.installed || row.direct_permissions.inspect, |tile| {
             // The overlay is a sibling of the click target, not its descendant.
             tile.child(
                 div()
@@ -208,7 +202,8 @@ fn header(row: &ModelRow, p: Palette, cx: &App) -> impl IntoElement + use<> {
 fn actions(row: &ModelRow, busy: bool, cx: &Context<Panel>) -> impl IntoElement + use<> {
     let id = row.plugin_id.clone();
     let panel = cx.entity().downgrade();
-    let can_inspect = row.connected && row.inspect_available;
+    let can_inspect = can_inspect_now(row);
+    let can_disable = row.installed;
     let hash = row.content_sha256.clone();
     Button::new("card-menu")
         .accessibility_id(format!("device-actions-{id}"))
@@ -232,19 +227,14 @@ fn actions(row: &ModelRow, busy: bool, cx: &Context<Panel>) -> impl IntoElement 
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         let _ = inspect.update(cx, |panel, cx| {
-                            panel.begin(
-                                Command::Inspect {
-                                    id: inspect_id.clone(),
-                                    expected_sha256: expected_sha256.clone(),
-                                },
-                                cx,
-                            );
+                            panel.inspect_device(&inspect_id, expected_sha256.as_deref(), cx);
                         });
                     }),
             )
             .item(
                 PopupMenuItem::new("停用设备")
                     .icon(IconName::Minus)
+                    .disabled(!can_disable)
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         let _ = disable.update(cx, |panel, cx| {
@@ -281,6 +271,7 @@ fn footer(
         .pt_2();
     if row.content_sha256.is_some()
         && !row.inspect_available
+        && !row.direct_available.inspect
         && !row.direct_available.settings.read
         && !row.controls_available
         && !row.installed
@@ -294,7 +285,7 @@ fn footer(
             p.muted,
         ));
     }
-    if !row.installed {
+    if !row.installed && data.is_none() && !row.direct_permissions.inspect {
         let id = row.plugin_id.clone();
         let expected_sha256 = row.content_sha256.clone();
         let row_has_controls = row.settings_available();
@@ -349,7 +340,7 @@ fn footer(
             let hint = match (
                 row.connected,
                 row.settings_available(),
-                row.inspect_available,
+                row.inspect_available || row.direct_available.inspect,
             ) {
                 (true, true, _) => "打开设置",
                 (false, true, _) => "打开本地设置",

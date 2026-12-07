@@ -5,8 +5,8 @@ use gpui_kit::{
 };
 use rigpanel_platform::{
     ApplyResult, CapabilityError, CapabilityId, ControlPermissions, Controls, CustomSettingKey,
-    CustomValue, EqCurve, EqPreset, FirmwareVersion, GrantClass, ModelRow, Operation,
-    SessionBinding, Setting, SettingsReadError, TrustPath,
+    CustomValue, EqCurve, EqPreset, GrantClass, ModelRow, Operation, SessionBinding, Setting,
+    SettingsReadError, TrustPath,
     plugin_management::{self as plugins, DirectGrantPreview, ManagementError, PluginPermissions},
 };
 use rigpanel_presentation as text;
@@ -23,11 +23,14 @@ use super::{
     Notice,
     cards::{CardTelemetry, connection_label},
     debug_output::{DebugOutput, LiveFailure, LiveOperation, LiveOutcome},
-    direct_consent, finish_live_debug, plugin_confirmation, start_live_debug,
+    direct_consent, finish_live_debug, plugin_confirmation,
+    readbacks::{FirmwareReadback, ReadEvidence, Scope},
+    start_live_debug,
 };
 
 mod custom;
 mod equalizer;
+mod readbacks;
 mod scalars;
 #[cfg(test)]
 mod smoke;
@@ -93,7 +96,10 @@ impl ReadRecovery {
     fn observe(&self, row: &ModelRow, update: &Update, manual: bool) {
         let target = (row.vendor_id, row.product_id);
         let read_row = match update {
-            Update::Read { fresh, .. } => fresh.as_deref().unwrap_or(row),
+            Update::Read {
+                fresh: Some(Ok(fresh)),
+                ..
+            } => fresh.as_ref(),
             _ => row,
         };
         let mut pending = self.0.borrow_mut();
@@ -203,6 +209,7 @@ enum Command {
     ReadForeground {
         refresh_target: bool,
     },
+    Inspect,
     SetControlPermission {
         allow: bool,
     },
@@ -261,6 +268,7 @@ impl Command {
         match self {
             Self::Read
             | Self::ReadForeground { .. }
+            | Self::Inspect
             | Self::SetControlPermission { .. }
             | Self::PreviewDirect
             | Self::SetDirectPermission { .. }
@@ -276,6 +284,7 @@ impl Command {
     fn pending(&self) -> &'static str {
         match self {
             Self::Read | Self::ReadForeground { .. } => "正在读取设备设置…",
+            Self::Inspect => "正在检查固件…",
             Self::SetControlPermission { allow: true } => "正在授权设备…",
             Self::SetControlPermission { allow: false } => "正在撤销设备控制权限…",
             Self::PreviewDirect => "正在核对直通授权范围…",
@@ -293,47 +302,11 @@ impl Command {
         let id = &row.plugin_id;
         let expected_sha256 = row.content_sha256.as_deref();
         match self {
-            Self::Read => Update::read(platform::controls_version(id, expected_sha256).map_err(
-                |error| ReadFailure {
-                    path: Some(TrustPath::Verified),
-                    error,
-                },
-            )),
+            Self::Read => readbacks::read_device(row, false, true),
             Self::ReadForeground { refresh_target } => {
-                if !refresh_target {
-                    return Update::read(
-                        platform::controls_for_settings(row).map_err(ReadFailure::from),
-                    );
-                }
-                let current = match refresh_device(id) {
-                    Ok(current) => current,
-                    Err(error) => return Update::read(Err(ReadFailure { path: None, error })),
-                };
-                let result = if current.content_sha256 != row.content_sha256 {
-                    Err(ReadFailure {
-                        path: None,
-                        error: CapabilityError::PermissionDenied,
-                    })
-                } else {
-                    platform::controls_for_settings(&current)
-                        .map_err(ReadFailure::from)
-                        .and_then(|controls| {
-                            if current.content_sha256.is_some()
-                                && !controls.binding.matches_model(&current)
-                            {
-                                return Err(ReadFailure {
-                                    path: None,
-                                    error: CapabilityError::TargetInvalid,
-                                });
-                            }
-                            Ok(controls)
-                        })
-                };
-                Update::Read {
-                    result: Box::new(result),
-                    fresh: row.content_sha256.is_some().then(|| Box::new(current)),
-                }
+                readbacks::read_device(row, refresh_target, false)
             }
+            Self::Inspect => readbacks::fixed_inspection(row),
             Self::SetControlPermission { allow } => Update::Permission {
                 allow,
                 result: platform::set_device_control_permission(id, expected_sha256, allow),
@@ -344,10 +317,13 @@ impl Command {
                     .and_then(|hash| plugins::preview_direct_grant(id, hash))
                     .map(Box::new),
             ),
-            Self::SetDirectPermission { preview, selected } => Update::DirectPermission {
-                selected,
-                result: plugins::set_direct_permissions(&preview, selected),
-            },
+            Self::SetDirectPermission { preview, selected } => {
+                let result = plugins::set_direct_permissions(&preview, selected);
+                Update::DirectPermission {
+                    result,
+                    current: refresh_device(id).map(Box::new),
+                }
+            }
             Self::Apply {
                 binding,
                 expected,
@@ -446,7 +422,11 @@ impl From<SettingsReadError> for ReadFailure {
 enum Update {
     Read {
         result: Box<Result<Controls, ReadFailure>>,
-        fresh: Option<Box<ModelRow>>,
+        fresh: Option<Result<Box<ModelRow>, CapabilityError>>,
+    },
+    Inspected {
+        result: Result<FirmwareReadback, CapabilityError>,
+        current: Result<Box<ModelRow>, CapabilityError>,
     },
     Permission {
         allow: bool,
@@ -454,8 +434,8 @@ enum Update {
     },
     DirectPreview(Result<Box<DirectGrantPreview>, ManagementError>),
     DirectPermission {
-        selected: PluginPermissions,
         result: Result<(), ManagementError>,
+        current: Result<Box<ModelRow>, CapabilityError>,
     },
     Applied {
         setting: Setting,
@@ -526,6 +506,21 @@ impl Update {
 
     fn live_result(&self) -> Option<LiveOutcome> {
         match self {
+            Self::Inspected { result, current } => Some(
+                match result {
+                    Ok(reading)
+                        if readbacks::firmware_is_current(
+                            reading,
+                            current.as_deref().map_err(|&error| error),
+                        ) =>
+                    {
+                        Ok(())
+                    }
+                    Ok(_) => Err(CapabilityError::TargetInvalid),
+                    Err(error) => Err(*error),
+                }
+                .into(),
+            ),
             Self::Read { result, .. } => Some(
                 match result.as_ref() {
                     Ok(controls)
@@ -665,7 +660,8 @@ pub(super) struct SettingsPanel {
     connected: bool,
     single_target: bool,
     connection_unverified: bool,
-    inspected_firmware: Option<FirmwareVersion>,
+    inspected_firmware: Option<FirmwareReadback>,
+    inspect_on_entry: bool,
     tab: Tab,
     device_status: OperationStatus,
     preset_status: OperationStatus,
@@ -678,7 +674,7 @@ pub(super) struct SettingsPanel {
     scalars: ScalarDrafts,
     custom_inputs: CustomInputs,
     pending_custom: Option<CustomSettingKey>,
-    custom_snapshot_watch: Option<Task<()>>,
+    readback_watch: Option<Task<()>>,
     equalizer: EqualizerEditor,
     debug_output: Entity<DebugOutput>,
     #[cfg(test)]
@@ -692,7 +688,7 @@ impl EventEmitter<TargetStateUnknown> for SettingsPanel {}
 impl SettingsPanel {
     pub(super) fn new(
         device: &ModelRow,
-        firmware: Option<FirmwareVersion>,
+        firmware: Option<FirmwareReadback>,
         prompt_on_entry: bool,
         debug_output: Entity<DebugOutput>,
         recovery: ReadRecovery,
@@ -706,7 +702,7 @@ impl SettingsPanel {
 
     fn initial_view(
         device: &ModelRow,
-        firmware: Option<FirmwareVersion>,
+        firmware: Option<FirmwareReadback>,
         debug_output: Entity<DebugOutput>,
         recovery: ReadRecovery,
         cx: &App,
@@ -717,9 +713,13 @@ impl SettingsPanel {
             connection: connection_label(device),
             connected: device.connected,
             single_target: device.connected_count == 1,
-            connection_unverified: false,
-            inspected_firmware: firmware
-                .filter(|_| device.connected && device.connected_count == 1 && device.installed),
+            connection_unverified: device.content_sha256.is_some()
+                && device.connected
+                && (device.connected_count != 1
+                    || device.connection_epoch.is_none()
+                    || device.hid_topology.is_none()),
+            inspected_firmware: firmware.filter(|(_, evidence)| evidence.matches(device)),
+            inspect_on_entry: false,
             tab: Tab::Adjust,
             device_status: OperationStatus::default(),
             preset_status: OperationStatus::default(),
@@ -732,13 +732,13 @@ impl SettingsPanel {
             scalars: ScalarDrafts::default(),
             custom_inputs: CustomInputs::default(),
             pending_custom: None,
-            custom_snapshot_watch: None,
+            readback_watch: None,
             equalizer: EqualizerEditor::new(device.package_presets_declared),
             debug_output,
             #[cfg(test)]
             fixture: None,
         };
-        if !view.has_adjust_tab() {
+        if !view.has_adjust_tab() && view.has_equalizer() {
             view.tab = Tab::Equalizer;
         }
         view
@@ -751,7 +751,8 @@ impl SettingsPanel {
         }
         if self.recovery.required(&self.row) {
             self.show_recovery_notice();
-        } else if self.can_read() && self.single_target {
+        } else if self.can_read() && self.single_target && !self.connection_unverified {
+            self.inspect_on_entry = self.inspected_firmware.is_none() && self.can_inspect();
             self.dispatch(
                 Command::ReadForeground {
                     refresh_target: false,
@@ -764,6 +765,8 @@ impl SettingsPanel {
                 window,
                 cx,
             );
+        } else if self.inspected_firmware.is_none() && self.can_inspect() {
+            self.begin(Command::Inspect, window, cx);
         } else if prompt_on_entry && self.single_target {
             cx.defer_in(window, |view, window, cx| {
                 if view.row.direct_available.settings.read {
@@ -784,6 +787,12 @@ impl SettingsPanel {
 
     fn can_read(&self) -> bool {
         self.row.control_permissions.read || self.row.direct_permissions.settings.read
+    }
+
+    fn can_inspect(&self) -> bool {
+        self.single_target
+            && !self.recovery.required(&self.row)
+            && ReadEvidence::capture(&self.row, Scope::Inspect(TrustPath::DirectHid)).is_some()
     }
 
     fn has_live_settings(&self) -> bool {
@@ -819,38 +828,22 @@ impl SettingsPanel {
             .covers(self.row.adjust_available, self.row.onboard_available)
     }
 
-    pub(super) fn card_telemetry(&self) -> Option<CardTelemetry> {
-        if !self.row.control_permissions.read || !self.connected || self.needs_read {
-            return None;
-        }
-        let controls = self.controls.as_ref()?;
-        let telemetry = CardTelemetry::from_settings(
-            controls
-                .readings
-                .iter()
-                .filter(|(id, _)| controls.binding.trust_path(*id) == TrustPath::Verified)
-                .filter_map(|(_, setting)| setting.as_ref().ok()),
-            controls.firmware.as_ref(),
-            &self.equalizer.presets,
-        );
-        (!telemetry.is_empty()).then_some(telemetry)
-    }
-
-    pub(super) fn firmware(&self) -> Option<&FirmwareVersion> {
-        self.inspected_firmware.as_ref()
-    }
-
-    fn connection_firmware(&self) -> Option<&FirmwareVersion> {
-        if self.row.control_permissions.read
+    pub(super) fn card_telemetry(&self) -> CardTelemetry {
+        if let Some(controls) = &self.controls
             && !self.needs_read
-            && let Some(firmware) = self
-                .controls
-                .as_ref()
-                .and_then(|controls| controls.firmware.as_ref())
+            && !self.recovery.required(&self.row)
         {
-            return Some(firmware);
+            CardTelemetry::from_controls(&self.row, controls, &self.equalizer.presets)
+        } else {
+            CardTelemetry::default()
         }
-        self.firmware()
+    }
+
+    pub(super) fn firmware_readback(&self) -> Option<FirmwareReadback> {
+        self.inspected_firmware
+            .as_ref()
+            .filter(|(_, evidence)| evidence.matches(&self.row))
+            .cloned()
     }
 
     fn device_busy(&self) -> bool {
@@ -873,7 +866,11 @@ impl SettingsPanel {
     }
 
     fn begin(&mut self, command: Command, window: &Window, cx: &mut Context<Self>) {
-        let live = matches!(&command, Command::Apply { .. }).then_some(LiveOperation::Apply);
+        let live = match command {
+            Command::Apply { .. } => Some(LiveOperation::Apply),
+            Command::Inspect => Some(LiveOperation::Inspect),
+            _ => None,
+        };
         self.dispatch(command, live, window, cx);
     }
 
@@ -890,7 +887,7 @@ impl SettingsPanel {
         let ticket = live.map(|operation| start_live_debug(&self.debug_output, operation, cx));
         let channel = command.channel();
         if matches!(channel, Channel::Device) {
-            self.custom_snapshot_watch = None;
+            self.readback_watch = None;
         }
         if matches!(
             command,
@@ -938,13 +935,14 @@ impl SettingsPanel {
                     finish_live_debug(&view.debug_output, ticket, result, cx);
                 }
                 if update.state_unknown() {
+                    view.inspected_firmware = None;
                     cx.emit(TargetStateUnknown {
                         vendor_id: view.row.vendor_id,
                         product_id: view.row.product_id,
                     });
                 }
                 view.update_settings(update, window, cx);
-                view.watch_custom_snapshot(window, cx);
+                view.watch_readbacks(window, cx);
                 cx.notify();
             });
         })
@@ -956,9 +954,28 @@ impl SettingsPanel {
         match update {
             Update::Read { result, fresh } => {
                 if let Some(current) = fresh {
-                    self.adopt_current_model(*current);
+                    self.reconcile_readbacks(current.map(|row| *row), window, cx);
                 }
                 self.receive_readings(*result, window, cx);
+                if std::mem::take(&mut self.inspect_on_entry) && self.can_inspect() {
+                    self.begin(Command::Inspect, window, cx);
+                }
+            }
+            Update::Inspected { result, current } => {
+                let result = result.and_then(|reading| {
+                    readbacks::firmware_is_current(
+                        &reading,
+                        current.as_deref().map_err(|&error| error),
+                    )
+                    .then_some(reading)
+                    .ok_or(CapabilityError::TargetInvalid)
+                });
+                self.reconcile_readbacks(current.map(|row| *row), window, cx);
+                self.inspected_firmware = None;
+                match result {
+                    Ok(reading) => self.inspected_firmware = Some(reading),
+                    Err(err) => self.error("未能检查固件", err),
+                }
             }
             Update::Permission { allow, result } => match result {
                 Ok(()) if allow => {
@@ -1010,14 +1027,13 @@ impl SettingsPanel {
                         Some(Notice::error("未能核对直通授权", err.to_string()));
                 }
             },
-            Update::DirectPermission { selected, result } => {
+            Update::DirectPermission { result, current } => {
+                self.reconcile_readbacks(current.map(|row| *row), window, cx);
                 match result {
                     Ok(()) => {
-                        self.row.direct_permissions = selected;
-                        self.invalidate_path(TrustPath::DirectHid, window, cx);
                         self.device_status.notice = Some(Notice::info(
                             "社区直通权限已更新",
-                            if selected.settings.read {
+                            if self.row.direct_permissions.settings.read {
                                 "重新读取可更新直通设置的设备值。".into()
                             } else {
                                 String::new()
@@ -1025,18 +1041,6 @@ impl SettingsPanel {
                         ));
                     }
                     Err(err) => {
-                        self.row.direct_permissions = PluginPermissions::default();
-                        if matches!(
-                            err,
-                            ManagementError::Changed
-                                | ManagementError::PluginUnavailable
-                                | ManagementError::Package(_)
-                        ) {
-                            self.invalidate_readings();
-                            self.inspected_firmware = None;
-                        } else {
-                            self.invalidate_path(TrustPath::DirectHid, window, cx);
-                        }
                         self.device_status.notice =
                             Some(Notice::error("未能更新社区直通权限", err.to_string()));
                     }
@@ -1187,12 +1191,6 @@ impl SettingsPanel {
                     }
                     return;
                 }
-                if let (Some(inspected), Some(current)) =
-                    (&self.inspected_firmware, &controls.firmware)
-                    && inspected != current
-                {
-                    self.inspected_firmware = None;
-                }
                 self.replace_readings(controls, window, cx);
                 self.connected = true;
                 self.single_target = true;
@@ -1234,24 +1232,7 @@ impl SettingsPanel {
         let Some(mut controls) = self.controls.take() else {
             return;
         };
-        let keep = |id| controls.binding.trust_path(id) != path;
-        controls.readings.retain(|(id, _)| keep(*id));
-        controls
-            .descriptors
-            .retain(|descriptor| keep(descriptor.id));
-        controls.writable.retain(|id| keep(*id));
-        match path {
-            TrustPath::Verified => {
-                controls.permissions = self.row.control_permissions;
-                controls.firmware = None;
-            }
-            TrustPath::DirectHid => {
-                controls.direct_permissions = self.row.direct_permissions.settings;
-                controls.custom_descriptors.clear();
-                controls.custom_readings.clear();
-                controls.custom_writable.clear();
-            }
-        }
+        readbacks::discard_route(&mut controls, path);
         if controls.readings.is_empty() && controls.custom_readings.is_empty() {
             self.invalidate_readings();
         } else {
@@ -1260,7 +1241,7 @@ impl SettingsPanel {
     }
 
     fn invalidate_readings(&mut self) {
-        self.custom_snapshot_watch = None;
+        self.readback_watch = None;
         self.discard_staged();
         self.controls = None;
         self.needs_read = true;
@@ -1280,10 +1261,9 @@ impl SettingsPanel {
         }
         if matches!(
             err,
-            CapabilityError::PermissionDenied
-                | CapabilityError::GrantUnavailable
-                | CapabilityError::Unconfirmed
+            CapabilityError::Unconfirmed
                 | CapabilityError::CleanupPending
+                | CapabilityError::EnumerationFailed
                 | CapabilityError::TargetInvalid
                 | CapabilityError::TargetAmbiguous
         ) {
@@ -1576,7 +1556,9 @@ impl SettingsPanel {
     }
 
     fn ask_direct(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.row.direct_available.settings.read && !self.finishing_settings() {
+        if (self.row.direct_available.settings.read || self.row.direct_available.inspect)
+            && !self.finishing_settings()
+        {
             self.begin(Command::PreviewDirect, window, cx);
         }
     }
@@ -1608,7 +1590,7 @@ impl SettingsPanel {
                         if view.recovery.required(&view.row) {
                             view.show_recovery_notice();
                         }
-                        view.watch_custom_snapshot(window, cx);
+                        view.watch_readbacks(window, cx);
                     }
                     cx.notify();
                 });
@@ -1789,7 +1771,7 @@ impl SettingsPanel {
                         label.font(mono_font(cx))
                     }),
             )
-            .children(self.connection_firmware().map(|version| {
+            .children(self.firmware_readback().map(|(version, _)| {
                 div()
                     .id("settings-firmware")
                     .flex()
@@ -1835,7 +1817,7 @@ impl Render for SettingsPanel {
                 1040.
             }))
             .mx_auto();
-        if self.row.direct_available.settings.read {
+        if self.row.direct_available.settings.read || self.row.direct_available.inspect {
             body = body.child(self.direct_permission_hint(cx));
         }
         body = match active {
@@ -1946,6 +1928,16 @@ impl Render for SettingsPanel {
                                 .disabled(self.finishing_settings() || !self.can_read())
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.read_settings(window, cx);
+                                })),
+                        )
+                    })
+                    .when(self.row.direct_available.inspect, |bar| {
+                        bar.child(
+                            Button::new("inspect-device-firmware")
+                                .label("检查固件")
+                                .disabled(self.finishing_settings() || !self.can_inspect())
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.begin(Command::Inspect, window, cx);
                                 })),
                         )
                     }),
@@ -2199,7 +2191,7 @@ mod tests {
                 path: Some(TrustPath::DirectHid),
                 error: CapabilityError::Unconfirmed,
             })),
-            fresh: Some(Box::new(row.clone())),
+            fresh: Some(Ok(Box::new(row.clone()))),
         };
         let recovery = ReadRecovery::default();
         recovery.observe(&previous, &failure, true);
@@ -2272,7 +2264,7 @@ mod tests {
                 }
                 Update::Read {
                     result: Box::new(Ok(controls)),
-                    fresh: Some(Box::new(current.clone())),
+                    fresh: Some(Ok(Box::new(current.clone()))),
                 }
             };
             for (path, authorized, known, manual) in [

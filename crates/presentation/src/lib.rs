@@ -246,6 +246,7 @@ pub fn platform_error(err: rigpanel_platform::PlatformError) -> &'static str {
         Worker(cause) => error(cause),
         DiscoveryFormat => "无法识别设备列表，请刷新后重试",
         CatalogMismatch => "无法确认设备型号，请刷新后重试",
+        PluginInventory => "无法读取本机插件列表，请刷新后重试",
         UnknownPlugin => "当前版本不支持这台设备",
         NoConnectedMatch => "未找到这台设备，请确认连接后刷新",
         MissingLocalData => "找不到本机设置目录，无法更改设备权限",

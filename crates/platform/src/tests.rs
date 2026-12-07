@@ -6,30 +6,35 @@ struct Fake {
     count: Cell<usize>,
     pureaural_count: Cell<usize>,
     pureaural_epoch: Cell<Option<u64>>,
+    hid_members: RefCell<BTreeMap<u8, Vec<[u64; 8]>>>,
+    worker_discoveries: Cell<usize>,
     inspections: Cell<usize>,
     pureaural_reply: RefCell<String>,
 }
 
 impl Backend for Fake {
     fn connected(&self) -> Result<Discovery, PlatformError> {
-        let models = vec![
-            ConnectedModel {
-                count: self.count.get(),
-                epoch: None,
-            },
-            ConnectedModel {
-                count: self.pureaural_count.get(),
-                epoch: self
-                    .pureaural_epoch
-                    .get()
-                    .map(|stamp| ConnectionEpoch::fixture(stamp).0),
-            },
-        ];
-        Ok(Discovery {
-            version: DISCOVERY_VERSION,
-            external: vec![(0x3302, 0x4322, models[1].clone())],
-            connected_models: Vec::new(),
+        self.worker_discoveries
+            .set(self.worker_discoveries.get() + 1);
+        Ok(self.discovery())
+    }
+
+    fn passive_discovery(&self, registry: &Registry) -> Result<PassiveDiscovery, PlatformError> {
+        let models = self.discovery();
+        let hid_topologies = collect_hid_topologies(&models, registry, |requests| {
+            requests
+                .iter()
+                .map(|request| {
+                    self.hid_members
+                        .borrow()
+                        .get(&request.interface_number)
+                        .cloned()
+                })
+                .collect()
+        });
+        Ok(PassiveDiscovery {
             models,
+            hid_topologies,
         })
     }
 
@@ -62,6 +67,30 @@ impl Backend for Fake {
     ) -> Result<String, CapabilityError> {
         self.inspections.set(self.inspections.get() + 1);
         Err(CapabilityError::TargetInvalid)
+    }
+}
+
+impl Fake {
+    fn discovery(&self) -> Discovery {
+        let models = vec![
+            ConnectedModel {
+                count: self.count.get(),
+                epoch: None,
+            },
+            ConnectedModel {
+                count: self.pureaural_count.get(),
+                epoch: self
+                    .pureaural_epoch
+                    .get()
+                    .map(|stamp| ConnectionEpoch::fixture(stamp).0),
+            },
+        ];
+        Discovery {
+            version: DISCOVERY_VERSION,
+            external: vec![(0x3302, 0x4322, models[1].clone())],
+            connected_models: Vec::new(),
+            models,
+        }
     }
 }
 
@@ -269,6 +298,136 @@ fn discovery_reads_external_manifest_without_starting_the_adapter() {
 }
 
 #[test]
+fn discovery_counts_physical_matches_across_imported_packages_before_authorization() {
+    let local_app_data = tempfile::tempdir().unwrap();
+    let panel = Platform::new(
+        local_app_data.path().join("RigPanel").join("grants"),
+        Fake::default(),
+    );
+    fs::create_dir_all(&panel.plugins).unwrap();
+    fs::write(panel.plugins.join("first.rgp.luau"), EXTERNAL_SOURCE).unwrap();
+    let second_id = "test.second";
+    let second = EXTERNAL_SOURCE.replace(EXTERNAL_ID, second_id);
+    fs::write(panel.plugins.join("second.rgp.luau"), second).unwrap();
+    let rejected = EXTERNAL_SOURCE
+        .replace(EXTERNAL_ID, "test.rejected")
+        .replace("0x3302", "0x054c")
+        .replace("0x4322", "0x0fc0")
+        .replace("schema_version = 1", "schema_version = 99");
+    fs::write(panel.plugins.join("rejected.rgp.luau"), rejected).unwrap();
+    panel.backend.count.set(1);
+
+    for physical_count in [1, 2, 0] {
+        panel.backend.pureaural_count.set(physical_count);
+        let dashboard = panel.refresh().unwrap();
+        for id in [EXTERNAL_ID, second_id] {
+            let row = dashboard
+                .devices
+                .iter()
+                .find(|row| row.plugin_id == id)
+                .unwrap();
+            assert_eq!(row.connected_count, physical_count);
+            assert!(!row.installed);
+        }
+        assert_eq!(dashboard.connected_device_count(), physical_count);
+    }
+    assert!(!panel.grants.exists());
+}
+
+#[test]
+fn discovery_refresh_never_dispatches_a_worker() {
+    let local_app_data = tempfile::tempdir().unwrap();
+    let panel = Platform::new(
+        local_app_data.path().join("RigPanel").join("grants"),
+        Fake::default(),
+    );
+    fs::create_dir_all(&panel.plugins).unwrap();
+    // The undispatched adapter would never return.
+    fs::write(panel.plugins.join("inert.rgp.luau"), EXTERNAL_SOURCE).unwrap();
+    panel.backend.pureaural_count.set(1);
+
+    for _ in 0..2 {
+        let dashboard = panel.refresh().unwrap();
+        assert!(
+            dashboard
+                .devices
+                .iter()
+                .any(|row| row.plugin_id == EXTERNAL_ID && row.connected)
+        );
+    }
+    assert_eq!(panel.backend.worker_discoveries.get(), 0);
+    assert_eq!(panel.backend.inspections.get(), 0);
+    assert!(!panel.grants.exists());
+}
+
+#[test]
+fn discovery_keeps_package_interface_evidence_separate_from_physical_presence() {
+    let local_app_data = tempfile::tempdir().unwrap();
+    let panel = Platform::new(
+        local_app_data.path().join("RigPanel").join("grants"),
+        Fake::default(),
+    );
+    fs::create_dir_all(&panel.plugins).unwrap();
+    fs::write(panel.plugins.join("first.rgp.luau"), EXTERNAL_SOURCE).unwrap();
+    let second_id = "test.second";
+    let second = EXTERNAL_SOURCE
+        .replace(EXTERNAL_ID, second_id)
+        .replace("interface = 0", "interface = 1");
+    fs::write(panel.plugins.join("second.rgp.luau"), second).unwrap();
+    panel.backend.pureaural_count.set(1);
+    panel.backend.pureaural_epoch.set(Some(9));
+    let first_target = [1, 9, 2, 11, 3, 12, 0, 0];
+    let second_target = [1, 9, 4, 13, 5, 14, 0, 0];
+    panel.backend.hid_members.replace(BTreeMap::from([
+        (0, vec![first_target]),
+        (1, vec![second_target]),
+    ]));
+
+    let dashboard = panel.refresh().unwrap();
+    assert_eq!(dashboard.connected_device_count(), 1);
+    for (id, target, other_target) in [
+        (EXTERNAL_ID, first_target, second_target),
+        (second_id, second_target, first_target),
+    ] {
+        let topology = dashboard
+            .devices
+            .iter()
+            .find(|row| row.plugin_id == id)
+            .unwrap()
+            .hid_topology
+            .as_ref()
+            .unwrap();
+        assert!(topology.contains_target(target));
+        assert!(!topology.contains_target(other_target));
+    }
+
+    panel.backend.pureaural_count.set(2);
+    let dashboard = panel.refresh().unwrap();
+    assert_eq!(dashboard.connected_device_count(), 2);
+    assert!(
+        dashboard
+            .devices
+            .iter()
+            .all(|row| row.hid_topology.is_none())
+    );
+}
+
+#[test]
+fn discovery_cannot_report_a_count_for_an_unreadable_package_directory() {
+    let local_app_data = tempfile::tempdir().unwrap();
+    let panel = Platform::new(
+        local_app_data.path().join("RigPanel").join("grants"),
+        Fake::default(),
+    );
+    fs::create_dir_all(panel.plugins.parent().unwrap()).unwrap();
+    fs::write(&panel.plugins, b"not a directory").unwrap();
+    assert!(matches!(
+        panel.refresh(),
+        Err(PlatformError::PluginInventory)
+    ));
+}
+
+#[test]
 fn edited_external_package_denies_inspection_on_both_sides() {
     let temp = tempfile::tempdir().unwrap();
     let panel = Platform::new(temp.path().join("grants"), Fake::default());
@@ -393,7 +552,12 @@ fn discovery_pipe_preserves_complete_evidence_and_rejects_partial_evidence() {
                 .collect(),
         }),
     };
-    let wire = encode_discovery((0..CATALOG.len()).map(|_| presence()).collect()).unwrap();
+    let wire = encode_discovery(discovery_from_presence(
+        (0..CATALOG.len()).map(|_| presence()).collect(),
+        &[],
+        &[],
+    ))
+    .unwrap();
     assert!(wire.len() < host::MAX_REPLY_BYTES);
     let decoded = decode_discovery(&wire).unwrap().models;
     assert!(decoded.iter().all(|row| {
@@ -427,13 +591,13 @@ fn discovery_pipe_preserves_complete_evidence_and_rejects_partial_evidence() {
     let external: Vec<_> = (0..64)
         .map(|pid| rigpanel_devices::UsbId { vid: 0xffff, pid })
         .collect();
-    let oversized_catalog = encode_discovery_with(
+    let oversized_catalog = encode_discovery(discovery_from_presence(
         (0..(CATALOG.len() + external.len()))
             .map(|_| presence())
             .collect(),
         &external,
         &[],
-    )
+    ))
     .unwrap();
     let count_only = decode_discovery(&oversized_catalog).unwrap();
     assert_eq!(count_only.external.len(), external.len());

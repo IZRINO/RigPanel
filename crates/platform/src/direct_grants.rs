@@ -21,11 +21,86 @@ pub(super) struct Generation {
     unavailable: bool,
 }
 
+impl Generation {
+    pub(super) fn active(package: u64, grant: u64) -> Self {
+        Self {
+            package,
+            grant,
+            unavailable: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Authorization {
+    pub(super) generation: Generation,
+    pub(super) permissions: PluginPermissions,
+    observations: ObservationGenerations,
+}
+
+impl Authorization {
+    pub(super) fn inspect_epoch(self) -> Option<DirectAuthorizationEpoch> {
+        self.epoch(self.observations.inspect)
+    }
+
+    pub(super) fn read_epoch(self) -> Option<DirectAuthorizationEpoch> {
+        self.epoch(self.observations.read)
+    }
+
+    fn epoch(self, sequence: Option<u64>) -> Option<DirectAuthorizationEpoch> {
+        sequence.map(|grant| {
+            DirectAuthorizationEpoch(Generation::active(self.generation.package, grant))
+        })
+    }
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ObservationGenerations {
+    inspect: Option<u64>,
+    read: Option<u64>,
+}
+
+impl ObservationGenerations {
+    fn inherited(permissions: PluginPermissions, grant: u64) -> Self {
+        Self {
+            inspect: permissions.inspect.then_some(grant),
+            read: permissions.settings.read.then_some(grant),
+        }
+    }
+
+    fn valid(self, permissions: PluginPermissions, grant: u64) -> bool {
+        let valid_scope = |sequence, enabled| match sequence {
+            Some(sequence) => enabled && (1..=grant).contains(&sequence),
+            None => !enabled,
+        };
+        valid_scope(self.inspect, permissions.inspect)
+            && valid_scope(self.read, permissions.settings.read)
+    }
+
+    fn advance(previous: Authorization, permissions: PluginPermissions, grant: u64) -> Self {
+        // Explicitly reaffirming the entire selection renews each active
+        // scope. Changes exclusive to another scope preserve its readings.
+        let reaffirmed = previous.permissions == permissions;
+        let update = |enabled, prior| match (enabled, prior) {
+            (true, Some(sequence)) if !reaffirmed => Some(sequence),
+            (true, _) => Some(grant),
+            (false, _) => None,
+        };
+        Self {
+            inspect: update(permissions.inspect, previous.observations.inspect),
+            read: update(permissions.settings.read, previous.observations.read),
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RecordGeneration {
     package: u64,
     grant: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observations: Option<ObservationGenerations>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -146,6 +221,7 @@ fn load(root: &Path, id: &str, format: Format) -> Result<Option<Record>, Platfor
     if record.version != format as u8
         || record.plugin_id != id
         || record.trust != TrustPath::DirectHid
+        || (matches!(format, Format::Legacy) && record.generation.observations.is_some())
     {
         return Err(PlatformError::InvalidGrant);
     }
@@ -218,16 +294,25 @@ pub(super) fn current(
     root: &Path,
     package: &Package,
 ) -> Result<(Generation, PluginPermissions), PlatformError> {
+    let authorization = authorization(root, package)?;
+    Ok((authorization.generation, authorization.permissions))
+}
+
+pub(super) fn authorization(
+    root: &Path,
+    package: &Package,
+) -> Result<Authorization, PlatformError> {
     let m = package.manifest();
     let revision = external::revision(root, &m.plugin_id)?;
-    let unavailable = (
-        Generation {
+    let unavailable = Authorization {
+        generation: Generation {
             package: revision.package,
             grant: revision.direct_sequence,
             unavailable: true,
         },
-        PluginPermissions::default(),
-    );
+        permissions: PluginPermissions::default(),
+        observations: ObservationGenerations::default(),
+    };
     let (record, legacy) = match load(root, &m.plugin_id, Format::Scoped)? {
         Some(record) => (record, false),
         None => match load(root, &m.plugin_id, Format::Legacy) {
@@ -249,14 +334,19 @@ pub(super) fn current(
     {
         return Ok(unavailable);
     }
-    Ok((
-        Generation {
-            package: record.generation.package,
-            grant: record.generation.grant,
-            unavailable: false,
-        },
-        record.permissions,
-    ))
+    let grant = record.generation.grant;
+    let observations = record
+        .generation
+        .observations
+        .unwrap_or_else(|| ObservationGenerations::inherited(record.permissions, grant));
+    if !observations.valid(record.permissions, grant) {
+        return Err(PlatformError::InvalidGrant);
+    }
+    Ok(Authorization {
+        generation: Generation::active(record.generation.package, grant),
+        permissions: record.permissions,
+        observations,
+    })
 }
 
 /// Caller owns both plugin authorization locks for the full compare-and-save.
@@ -267,8 +357,8 @@ pub(super) fn save(
     permissions: PluginPermissions,
 ) -> Result<(), PlatformError> {
     let m = package.manifest();
-    let (generation, _) = current(root, package)?;
-    if generation != previous {
+    let current = authorization(root, package)?;
+    if current.generation != previous {
         return Err(PlatformError::Worker(CapabilityError::PermissionDenied));
     }
     if !valid_selection(permissions, support(package).operations) {
@@ -276,6 +366,7 @@ pub(super) fn save(
     }
     let active_path = path(root, &m.plugin_id, Format::Scoped)?;
     let prior_revision = external::revision(root, &m.plugin_id)?;
+    let grant = external::reserve_direct_grant(root, &m.plugin_id)?;
     let record = Record {
         version: Format::Scoped as u8,
         plugin_id: m.plugin_id.clone(),
@@ -283,8 +374,9 @@ pub(super) fn save(
         content_sha256: package.content_sha256().into(),
         trust: TrustPath::DirectHid,
         generation: RecordGeneration {
-            package: generation.package,
-            grant: external::reserve_direct_grant(root, &m.plugin_id)?,
+            package: current.generation.package,
+            grant,
+            observations: Some(ObservationGenerations::advance(current, permissions, grant)),
         },
         permissions,
     };

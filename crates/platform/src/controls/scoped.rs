@@ -219,6 +219,9 @@ impl<T> Body<T> {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
     Inspect,
+    InspectForModel {
+        epoch: DiscoveryEvidence,
+    },
     ReadAll {
         epoch: Option<DiscoveryEvidence>,
         target: Option<[u64; 8]>,
@@ -242,7 +245,7 @@ impl Command {
     fn discovery_evidence(&self) -> Option<&DiscoveryEvidence> {
         match self {
             Self::ReadAll { epoch, .. } => epoch.as_ref(),
-            Self::ReadAfterVerified { epoch, .. } => Some(epoch),
+            Self::InspectForModel { epoch } | Self::ReadAfterVerified { epoch, .. } => Some(epoch),
             _ => None,
         }
     }
@@ -252,6 +255,10 @@ impl Command {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Outcome {
     Inspection(Inspection),
+    Inspected {
+        inspection: Inspection,
+        target: [u64; 8],
+    },
     Settings(ScopedBatch),
     Snapshot(ScopedReadback),
     Committed(ApplyResult),
@@ -648,6 +655,74 @@ pub fn inspect_direct(id: &str, sha256: &str) -> Result<Inspection, CapabilityEr
     })
 }
 
+/// A device-page inspection whose reply is tied to the requesting model's
+/// fixed inspection authorization and its current, uniquely connected target.
+pub fn inspect_direct_for_model(row: &ModelRow) -> Result<Inspection, CapabilityError> {
+    let root = root()?;
+    inspect_foreground_direct(&root, row, |package, body| {
+        call_worker(&root, Entry::External(package), body, direct_host_error)
+    })
+}
+
+fn inspect_foreground_direct(
+    root: &Path,
+    row: &ModelRow,
+    call: impl FnOnce(&Package, &str) -> Result<String, CapabilityError>,
+) -> Result<Inspection, CapabilityError> {
+    if !row.direct_permissions.inspect {
+        return Err(CapabilityError::PermissionDenied);
+    }
+    if row.connected_count > 1 {
+        return Err(CapabilityError::TargetAmbiguous);
+    }
+    let epoch = row
+        .connection_epoch
+        .as_ref()
+        .filter(|epoch| row.connected_count == 1 && epoch.0.valid_for(1))
+        .ok_or(CapabilityError::TargetInvalid)?;
+    let topology = row
+        .hid_topology
+        .as_ref()
+        .ok_or(CapabilityError::TargetInvalid)?;
+    let sha = row
+        .content_sha256
+        .as_deref()
+        .ok_or(CapabilityError::PermissionDenied)?;
+    let registry = Registry::for_id(&plugin_dir(root), &row.plugin_id);
+    let package = direct_package(root, &registry, &row.plugin_id, sha)?;
+    let usb = package.manifest().matches.usb();
+    if (usb.vid, usb.pid) != (row.vendor_id, row.product_id) {
+        return Err(CapabilityError::TargetInvalid);
+    }
+    let _lock = lock(root, Entry::External(package), false)?;
+    external::recheck(root, package)?;
+    let authorization = direct_grants::authorization(root, package)
+        .map_err(|_| CapabilityError::GrantUnavailable)?;
+    if !authorization.permissions.inspect
+        || row.direct_inspect_authorization.is_none()
+        || row.direct_inspect_authorization != authorization.inspect_epoch()
+    {
+        return Err(CapabilityError::PermissionDenied);
+    }
+    let Outcome::Inspected { inspection, target } = exchange_scoped_with(
+        TrustPath::DirectHid,
+        vec![Key::Standard(FIRMWARE)],
+        Stamp::DirectHid(authorization.generation),
+        Command::InspectForModel {
+            epoch: epoch.0.clone(),
+        },
+        |body| call(package, body),
+    )?
+    else {
+        return Err(CapabilityError::Unconfirmed);
+    };
+    if !epoch.0.matches_hid_target(target) || !topology.contains_target(target) {
+        return Err(CapabilityError::Unconfirmed);
+    }
+    validate_inspection(package, &inspection).map_err(|_| CapabilityError::Unconfirmed)?;
+    Ok(inspection)
+}
+
 fn inspect_direct_with(
     root: &Path,
     package: &Package,
@@ -999,9 +1074,17 @@ fn authorize_command(
         return Err(CapabilityError::PermissionDenied);
     }
     match &body.outcome {
-        Command::Inspect => {
+        Command::Inspect | Command::InspectForModel { .. } => {
             if !inspect {
                 return Err(CapabilityError::PermissionDenied);
+            }
+            if let Command::InspectForModel { epoch } = &body.outcome {
+                if body.trust != TrustPath::DirectHid {
+                    return Err(CapabilityError::UnsupportedOperation);
+                }
+                if !epoch.valid_for(1) {
+                    return Err(CapabilityError::TargetInvalid);
+                }
             }
             let declared = match body.trust {
                 TrustPath::DirectHid => direct_grants::support(package).operations.inspect,
@@ -1068,7 +1151,7 @@ fn request_target(command: &Command) -> Option<[u64; 8]> {
         Command::ReadAfterVerified { target, .. }
         | Command::Snapshot { target }
         | Command::Commit { target, .. } => Some(*target),
-        Command::Inspect => None,
+        Command::Inspect | Command::InspectForModel { .. } => None,
     }
 }
 
@@ -1107,7 +1190,9 @@ fn run_verified(
         Command::ReadAll { .. } => read_all(entry, &mut device)
             .map(Into::into)
             .map(Outcome::Settings),
-        Command::ReadAfterVerified { .. } => Err(CapabilityError::UnsupportedOperation),
+        Command::InspectForModel { .. } | Command::ReadAfterVerified { .. } => {
+            Err(CapabilityError::UnsupportedOperation)
+        }
         Command::Snapshot { .. } => {
             let Key::Standard(cap) = body.keys[0] else {
                 return Err(CapabilityError::UnsupportedCapability);
@@ -1142,10 +1227,18 @@ fn run_direct<T: HidTransport>(
     guard: &dyn Fn() -> Result<(), CapabilityError>,
 ) -> Result<Outcome, CapabilityError> {
     let result = match &body.outcome {
-        Command::Inspect => device.inspect().and_then(|inspection| {
-            validate_inspection(package, &inspection)?;
-            Ok(Outcome::Inspection(inspection))
-        }),
+        command @ (Command::Inspect | Command::InspectForModel { .. }) => {
+            device.inspect().and_then(|inspection| {
+                validate_inspection(package, &inspection)?;
+                match command {
+                    Command::InspectForModel { .. } => Ok(Outcome::Inspected {
+                        inspection,
+                        target: device.binding(),
+                    }),
+                    _ => Ok(Outcome::Inspection(inspection)),
+                }
+            })
+        }
         Command::ReadAll { .. } | Command::ReadAfterVerified { .. } => {
             direct_batch(package, device, &body.keys, permissions)
         }

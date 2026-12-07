@@ -5,7 +5,8 @@ use std::{ffi::OsStr, process::ExitCode};
 use gpui_kit::{Context, Window, component::ThemeMode};
 use rigpanel_platform::{
     CapabilityId, Connection, ConnectionEpoch, ControlPermissions, Dashboard, DeviceCategory,
-    EndpointCounts, FirmwareVersion, Inspection, ModelRow, Observation, ObservedState, PowerSource,
+    EndpointCounts, FirmwareVersion, HidTopologyEpoch, Inspection, ModelRow, Observation,
+    ObservedState, PowerSource,
 };
 
 use crate::{app_settings::AppSettingsStore, lifecycle::PrimaryInstance};
@@ -44,6 +45,7 @@ pub(super) fn model(
         package_presets_declared: false,
         connected_count,
         connection_epoch: (connected_count != 0).then(|| ConnectionEpoch::fixture(1)),
+        hid_topology: None,
         plugin_id: id.into(),
         short_name: name.into(),
         inspect_capability: match category {
@@ -66,12 +68,22 @@ pub(super) fn model(
         },
         direct_permissions: Default::default(),
         direct_authorization: None,
+        direct_inspect_authorization: None,
+        direct_read_authorization: None,
         verified_settings: Vec::new(),
         verified_authorization: None,
+        verified_inspect_authorization: None,
         direct_available: Default::default(),
         direct_settings: Vec::new(),
         eq_sample_rate_hz: controls_available.then_some(96_000),
     }
+}
+
+pub(super) fn mark_external_connected(row: &mut ModelRow) {
+    row.connected = true;
+    row.connected_count = 1;
+    row.connection_epoch = Some(ConnectionEpoch::fixture(2));
+    row.hid_topology = Some(HidTopologyEpoch::fixture([1, 2, 2, 2, 3, 2, 0, 0]));
 }
 
 fn inspection(row: &ModelRow) -> (String, Inspection) {
@@ -118,6 +130,7 @@ impl Panel {
         );
         keyboard.content_sha256 =
             Some("a536c2f759e1bc84367a3d5b9dfe8434a8bc012c3b458a27cc8fd5d9f5e11976".into());
+        keyboard.hid_topology = Some(HidTopologyEpoch::fixture([1, 1, 2, 1, 3, 1, 0, 0]));
         keyboard.declared_capabilities = vec![
             CapabilityId::DeviceFirmwareVersion,
             CapabilityId::AudioDeviceVolume,
@@ -202,9 +215,7 @@ impl Panel {
                                 "smoke.webp" | "smoke.custom-read" | "smoke.custom-mixed"
                             )
                         }) {
-                            row.connected = true;
-                            row.connected_count = 1;
-                            row.connection_epoch = Some(ConnectionEpoch::fixture(2));
+                            mark_external_connected(row);
                         }
                         let _ = view.update(cx, |view, cx| {
                             if let Some(current) = &mut view.dashboard {
@@ -257,18 +268,20 @@ impl Panel {
                     });
                 }
             }
-            Command::Inspect { id, .. } => {
-                if matches!(id.as_str(), "smoke.custom-read" | "smoke.custom-mixed") {
+            Command::Inspect(row) => {
+                if matches!(
+                    row.plugin_id.as_str(),
+                    "smoke.custom-read" | "smoke.custom-mixed"
+                ) {
                     super::controls::record_direct_operation("custom-inspect");
                 }
-                let result = self
-                    .dashboard
-                    .as_ref()
-                    .unwrap()
-                    .devices
-                    .iter()
-                    .find(|row| row.plugin_id == id && row.connected && row.installed)
-                    .map(inspection)
+                let evidence = super::ReadEvidence::capture(
+                    &row,
+                    super::Scope::Inspect(rigpanel_platform::TrustPath::Verified),
+                );
+                let result = row
+                    .connected
+                    .then(|| inspection(&row))
                     .ok_or(rigpanel_platform::CapabilityError::TargetInvalid);
                 if let Some(ticket) = inspection_ticket {
                     finish_live_debug(
@@ -278,7 +291,7 @@ impl Panel {
                         cx,
                     );
                 }
-                self.record_inspection(id, result, true, true);
+                self.record_inspection(row.plugin_id, result, evidence, true);
             }
         }
         cx.notify();

@@ -111,6 +111,17 @@ cargo test --locked -p rigpanel-platform --features test-fixtures --test scoped_
 
 跨版本竞争沿用型号锁。新版的单独直通改权由新版宿主执行，`0.1.0` 仍按其原授权解释历史记录。全撤或同 ID 替换推进共享的包代次，使两版宿主拒绝原记录。包回退的验收范围见 [4B 切换](milestone4-plugin-registry-and-decoupling.md#4b-pureaural-等内置设备的迁移)。
 
+### 物理计数与确认读数
+
+```powershell
+cargo test --locked -p rigpanel-devices --lib
+cargo test --locked -p rigpanel-platform --lib discovery_
+cargo test --locked -p rigpanel-platform --lib controls::scoped::expansion_tests
+cargo test --locked -p rigpanel-desktop --bin rigpanel-desktop panel::
+```
+
+合成 PnP 和桌面事件覆盖同机多包、同型号双机、复合接口、发现失败、被动刷新零 worker 和检查调用。缓存按包身份、对应操作的授权代次、唯一物理连接和 HID 集合证据核对。测试分别撤销固定检查和设置读取，也覆盖同指纹重授、替换、重插、唤醒及不明写回。固定检查通过有界 worker 核对目标。设置路径的兼容探测只参与写入判断。
+
 ### 正式切换门禁
 
 4B 尚待实现与验收。执行完整矩阵时固定 `0.2.0` 宿主构建、`nicehck.pureaural` 包原字节和完整内容指纹。分别记录自动化、实物与安装门禁的结果。[4B 验收矩阵](milestone4-plugin-registry-and-decoupling.md#验收矩阵) · [正式切换发布](plugin-source-publishing.md#4b-正式切换发布)
