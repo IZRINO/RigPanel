@@ -204,6 +204,14 @@ return {
             .collect()
     }
 
+    pub(super) fn sent_setting_reports(data: &Path) -> impl Iterator<Item = Vec<u8>> {
+        timeline(data)
+            .into_iter()
+            .flat_map(|session| session.reports)
+            .filter(|(kind, _)| *kind == ExchangeKind::Send)
+            .map(|(_, frame)| hex::decode(frame).unwrap())
+    }
+
     fn exercise<T>(data: &Path, planned: &[&[Step]], run: impl FnOnce() -> T) -> T {
         let sessions: Vec<_> = planned
             .iter()

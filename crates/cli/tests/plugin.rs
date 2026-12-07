@@ -99,6 +99,19 @@ fn pureaural_candidate(name: &str) -> PathBuf {
         .join(name)
 }
 
+fn candidate_fixture() -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(pureaural_candidate("fixture.json")).unwrap()).unwrap()
+}
+
+fn candidate_case<'a>(fixture: &'a mut serde_json::Value, key: &str) -> &'a mut serde_json::Value {
+    fixture["cases"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|case| case["target"]["standard"] == key)
+        .unwrap()
+}
+
 #[test]
 fn pureaural_candidate_checks_and_runs_the_scalar_fixture_offline() {
     use rigpanel_plugin_api::{CapabilityId, Unit, ValueSpecView};
@@ -196,22 +209,15 @@ fn pureaural_candidate_archive_contains_only_the_versioned_sources() {
 #[test]
 fn pureaural_candidate_rejects_bad_firmware_and_unrestorable_microphone_without_sending() {
     use rigpanel_plugin_api::CapabilityError;
-    use serde_json::{Value as Json, json};
+    use serde_json::json;
 
     let data = tempfile::tempdir().unwrap();
     let plugin = pureaural_candidate("nicehck.pureaural.rgp");
-    let fixture = pureaural_candidate("fixture.json");
-    let all: Json = serde_json::from_slice(&std::fs::read(fixture).unwrap()).unwrap();
-    let mic_index = all["cases"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .position(|case| case["target"]["standard"] == "audio.mic.gain")
-        .unwrap();
+    let mut all = candidate_fixture();
 
     // RGP0 requires one write for an adjustable case. A correctly decoded
     // off-grid original must instead fail at preflight, not during decoding.
-    let mic_read = &all["cases"][mic_index]["exchanges"][0];
+    let mic_read = &candidate_case(&mut all, "audio.mic.gain")["exchanges"][0];
     let unsupported = "4b800c00302e313000".to_owned() + &"00".repeat(55);
     let malformed = "4b800c00302e7800".to_owned() + &"00".repeat(56);
     let off_grid = "4b80020280ff".to_owned() + &"00".repeat(58);
@@ -224,7 +230,7 @@ fn pureaural_candidate_rejects_bad_firmware_and_unrestorable_microphone_without_
         (
             json!([mic_read, {"query": {"request": "4b800c", "replies": [malformed]}}]),
             0,
-            CapabilityError::InvalidResponse,
+            CapabilityError::UnsupportedFirmware,
         ),
         (
             json!([mic_read, {"clean_input_timeout": {"request": "4b800c"}}]),
@@ -240,7 +246,7 @@ fn pureaural_candidate_rejects_bad_firmware_and_unrestorable_microphone_without_
     let path = data.path().join("negative.fixture.json");
     for (exchanges, before, error) in cases {
         let mut candidate = all.clone();
-        let mic = &mut candidate["cases"][mic_index];
+        let mic = candidate_case(&mut candidate, "audio.mic.gain");
         mic["exchanges"] = exchanges;
         mic["before"]["half_decibel"] = json!(before);
         std::fs::write(&path, serde_json::to_vec(&candidate).unwrap()).unwrap();
@@ -256,6 +262,48 @@ fn pureaural_candidate_rejects_bad_firmware_and_unrestorable_microphone_without_
         assert!(trace.contains("audio.mic.gain/read "), "{trace}");
         assert!(!trace.contains("audio.mic.gain/write "), "{trace}");
         assert_eq!(summary.matches("：通过").count(), 6, "{summary}");
+    }
+}
+
+#[test]
+fn pureaural_candidate_does_not_retry_a_snapshot_or_an_unverified_write_readback() {
+    use serde_json::json;
+
+    let data = tempfile::tempdir().unwrap();
+    let plugin = pureaural_candidate("nicehck.pureaural.rgp");
+    let path = data.path().join("timeout.fixture.json");
+    for (key, request, position, phase, label) in [
+        ("audio.mic.gain", "4b8002", 0, "read", "读取"),
+        ("audio.device.volume", "4b8085", 3, "readback", "读回"),
+    ] {
+        let mut fixture = candidate_fixture();
+        let steps = candidate_case(&mut fixture, key)["exchanges"]
+            .as_array_mut()
+            .unwrap();
+        // Make a retry appear to succeed if the wrong phase permits it.
+        let confirmation = steps[position].clone();
+        steps.insert(
+            position,
+            json!({"clean_input_timeout": {"request": request}}),
+        );
+        steps.insert(position + 1, confirmation);
+        std::fs::write(&path, serde_json::to_vec(&fixture).unwrap()).unwrap();
+        let result = test_fixture(data.path(), &plugin, &path, &["--candidate", "--trace"]);
+        let summary = String::from_utf8(result.stdout).unwrap();
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status.code(), Some(1), "{summary}\n{trace}");
+        assert!(
+            summary.contains(&format!("{key}：失败（{label}，TimedOut）")),
+            "{summary}\n{trace}"
+        );
+        assert_eq!(
+            trace
+                .lines()
+                .filter(|line| line.contains(&format!("{key}/{phase} ")) && line.contains(" query "))
+                .count(),
+            1,
+            "{trace}"
+        );
     }
 }
 

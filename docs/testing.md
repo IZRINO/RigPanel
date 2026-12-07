@@ -148,6 +148,8 @@ python plugins/nicehck-pureaural/candidate/build-package.py --check
 
 CLI 用例在独立临时 `LOCALAPPDATA` 复用 `plugin check <制品> --candidate` 及 `plugin test <制品> --candidate --fixture <夹具>`，分别运行 `fixture.json` 和 `fixture-restore.json`。两份合成夹具逐帧对照内置 Rust 编解码器，覆盖固件点分字段、六项改值与恢复、越界与错误类型、麦克风 `0 → -3 → 0` 刻度，以及功放和麦克风的写后有界补询。默认命令仍拒绝保留 ID。
 
+标量只在批读时允许有界补询；写后仅功放、麦克风允许。写前不补询。声道平衡在右声道发生干净超时后，先按直通契约补相同查询，再完整读两路两次并比较。收到完整匹配的固件帧但版本字段无效时，保留已确认的标量为只读；传输超时等不明结果仍由宿主停写并要求重新确认。
+
 受监督的 Windows worker 只在测试程序的隔离目录用假 HID 验证同一制品。测试覆盖独立的固定检查许可、同绑定句柄上的 `0.5` 写入门禁、同值跳过、快照变化、离格读数与不可恢复时零设置报告、读回不符后停写及其余标量不变。不改变随附槽、`ExternalHidPolicy` 或 `Verified`。Windows 工作区测试包含这些入口；这仅是层 1 软件结果，不是候选实物验收。
 
 ### 正式切换门禁

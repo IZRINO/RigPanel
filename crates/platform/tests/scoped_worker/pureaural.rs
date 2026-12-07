@@ -1,4 +1,4 @@
-use super::suite::{Session, Target, exercise_hid};
+use super::suite::{Session, Target, exercise_hid, sent_setting_reports};
 use rigpanel_nicehck_pureaural::shareable::POLICY;
 use rigpanel_platform::{
     ApplyResult, ControlPermissions, Controls, PureAuralCandidateFixture, SessionBinding,
@@ -168,6 +168,70 @@ const CHANGED: [Sample; 6] = [
 
 const OFF_GRID_MIC: Sample = Sample::new(Setting::MicGainHalfDb(-1), &["4b80020280ff"], &[]);
 
+struct FakeRegisters {
+    // (opcode, reply length byte, current value)
+    scalars: [(u8, u8, u8); 4],
+    mic: [u8; 2],
+    channels: [[u8; 2]; 2],
+}
+
+impl FakeRegisters {
+    fn at_baseline() -> Self {
+        Self {
+            scalars: [(0x85, 2, 100), (0x19, 0, 0), (0x1d, 0, 1), (0x11, 0, 1)],
+            mic: [0; 2],
+            channels: [[0; 2]; 2],
+        }
+    }
+
+    fn accept_commit(&mut self, data: &Path) {
+        // Consume the immediately preceding successful exercise's actual
+        // output, never the requested Setting or its expected reply.
+        for sent in sent_setting_reports(data) {
+            match sent.as_slice() {
+                [0x4b, 0x01, opcode, 1, value] => {
+                    let register = self
+                        .scalars
+                        .iter_mut()
+                        .find(|register| register.0 == *opcode)
+                        .expect("known byte setting");
+                    register.2 = *value;
+                }
+                [0x4b, 0x01, 0x02, 2, low, high] => self.mic = [*low, *high],
+                [0x4b, 0x01, 0x04] => {} // DAC_DONE is checked separately in the timeline.
+                [0x4b, 0x01, 0x16, 4, channel @ 0..=1, low, high] => {
+                    self.channels[usize::from(*channel)] = [*low, *high];
+                }
+                _ => panic!("unexpected setting report {sent:02x?}"),
+            }
+        }
+    }
+
+    fn reads(&self) -> Vec<MockExchange> {
+        let query = |request: &[u8], data: &[u8]| {
+            let mut reply = request.to_vec();
+            reply.extend_from_slice(data);
+            reply.resize(64, 0);
+            MockExchange::Query {
+                request: request.to_vec(),
+                replies: vec![reply],
+            }
+        };
+        let mut exchanges: Vec<_> = self
+            .scalars
+            .iter()
+            .map(|&(opcode, length, value)| query(&[0x4b, 0x80, opcode], &[length, value]))
+            .collect();
+        exchanges.push(query(&[0x4b, 0x80, 0x02], &[2, self.mic[0], self.mic[1]]));
+        exchanges.extend(
+            (0..=1)
+                .zip(&self.channels)
+                .map(|(channel, gain)| query(&[0x4b, 0x80, 0x16, 4, channel], gain)),
+        );
+        exchanges
+    }
+}
+
 fn report(hex: &str) -> Vec<u8> {
     let mut reply = hex::decode(hex).unwrap();
     assert!(reply.len() <= 64);
@@ -218,7 +282,24 @@ fn read_batch(
     probe: Option<MockExchange>,
     writable: bool,
 ) -> Controls {
-    let mut steps: Vec<_> = profile.iter().flat_map(Sample::reads).collect();
+    read_batch_using(
+        data,
+        candidate,
+        profile,
+        profile.iter().flat_map(Sample::reads).collect(),
+        probe,
+        writable,
+    )
+}
+
+fn read_batch_using(
+    data: &Path,
+    candidate: &PureAuralCandidateFixture,
+    profile: &[Sample; 6],
+    mut steps: Vec<MockExchange>,
+    probe: Option<MockExchange>,
+    writable: bool,
+) -> Controls {
     if let Some(probe) = probe {
         steps.insert(1, probe);
     }
@@ -310,7 +391,13 @@ fn verify_scopes(data: &Path, candidate: &PureAuralCandidateFixture) {
         );
     }
     authorize(candidate, false, READ);
-    read_batch(data, candidate, &BASE, None, false);
+    let mut batch = FakeRegisters::at_baseline().reads();
+    let amplifier = batch[2].clone();
+    batch.splice(
+        2..3,
+        [BASE[2].clean_timeout(), amplifier.clone(), amplifier],
+    );
+    read_batch_using(data, candidate, &BASE, batch, None, false);
     exercise_hid(data, &[], || {
         assert_eq!(candidate.inspect(), Err(CapabilityError::PermissionDenied));
     });
@@ -319,7 +406,18 @@ fn verify_scopes(data: &Path, candidate: &PureAuralCandidateFixture) {
 fn verify_changes(data: &Path, candidate: &PureAuralCandidateFixture) -> Controls {
     authorize(candidate, false, ADJUST);
     let baseline = BASE;
-    let mut read = read_batch(data, candidate, &baseline, Some(compatible()), true);
+    let mut device = FakeRegisters::at_baseline();
+    let read_device = |device: &FakeRegisters, expected: &[Sample; 6]| {
+        read_batch_using(
+            data,
+            candidate,
+            expected,
+            device.reads(),
+            Some(compatible()),
+            true,
+        )
+    };
+    let mut read = read_device(&device, &baseline);
     for (index, selected) in CHANGED.iter().enumerate() {
         let original = &baseline[index];
         assert_eq!(
@@ -335,11 +433,12 @@ fn verify_changes(data: &Path, candidate: &PureAuralCandidateFixture) -> Control
             "{:?}",
             selected.setting,
         );
-        // An independent full read verifies the exact target and the other
-        // five readings. The output trace also forbids unrelated writes.
+        // Independently read registers updated from the actual output and
+        // compare the exact target as well as the other five baseline values.
+        device.accept_commit(data);
         let mut profile = baseline.clone();
         profile[index] = selected.clone();
-        read = read_batch(data, candidate, &profile, Some(compatible()), true);
+        read = read_device(&device, &profile);
         assert_eq!(
             submit(
                 data,
@@ -353,7 +452,8 @@ fn verify_changes(data: &Path, candidate: &PureAuralCandidateFixture) -> Control
             "{:?}",
             original.setting,
         );
-        read = read_batch(data, candidate, &baseline, Some(compatible()), true);
+        device.accept_commit(data);
+        read = read_device(&device, &baseline);
     }
     read
 }
@@ -417,25 +517,38 @@ fn verify_snapshot_and_firmware(
     );
     let malformed = report("4b800c03302e58"); // "0.X" is not a version.
     assert_eq!((POLICY.decode_read)(FIRMWARE, &malformed), None);
-    for replies in [vec![malformed], Vec::new()] {
-        let fresh = read_batch(data, candidate, &BASE, Some(compatible()), true);
-        let failure = MockExchange::Query {
-            request: firmware_request(),
-            replies,
-        };
-        assert_eq!(
-            exercise_hid(
-                data,
-                &[snapshot(before, compatible()), snapshot(before, failure)],
-                || candidate.apply(
-                    &fresh.binding,
-                    before.setting.clone(),
-                    changed.setting.clone()
-                ),
-            ),
-            Ok(ApplyResult::Unconfirmed)
-        );
-    }
+    let bad_version = || MockExchange::Query {
+        request: firmware_request(),
+        replies: vec![malformed.clone()],
+    };
+    assert_eq!(
+        exercise_hid(
+            data,
+            &[
+                snapshot(before, compatible()),
+                snapshot(before, bad_version()),
+            ],
+            || apply(changed),
+        ),
+        Err(CapabilityError::UnsupportedFirmware)
+    );
+    read_batch(data, candidate, &BASE, Some(bad_version()), false);
+
+    let no_response = MockExchange::Query {
+        request: firmware_request(),
+        replies: Vec::new(),
+    };
+    assert_eq!(
+        exercise_hid(
+            data,
+            &[
+                snapshot(before, compatible()),
+                snapshot(before, no_response),
+            ],
+            || apply(changed),
+        ),
+        Ok(ApplyResult::Unconfirmed)
+    );
 }
 
 fn verify_unconfirmed_and_off_grid(data: &Path, candidate: &PureAuralCandidateFixture) {

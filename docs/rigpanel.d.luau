@@ -41,6 +41,8 @@ export type HidHandle = {
     --- Direct HID only. Nil proves a clean input wait timeout after the output
     --- completed. The same request may be retried once in this setting and phase.
     try_query: ((request: buffer, matches: (buffer) -> boolean) -> buffer?)?,
+    --- Direct HID read callback metadata. Absent for snapshots and other calls.
+    read_phase: ("batch" | "readback")?,
     --- During `write`, sends the next prechecked report in order.
     send: (request: buffer) -> (),
 }

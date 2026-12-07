@@ -176,7 +176,7 @@ impl Runtime {
             vm_diagnostics: self.vm_diagnostics.as_ref(),
         };
         let result = self.lua.scope(|scope| {
-            let hid = self.lua.create_table_with_capacity(0, 3)?;
+            let hid = self.lua.create_table_with_capacity(0, 4)?;
             hid.raw_set(
                 "query",
                 scope.create_function(|lua, args| access.query(lua, args, false))?,
@@ -186,6 +186,12 @@ impl Runtime {
                     "try_query",
                     scope.create_function(|lua, args| access.query(lua, args, true))?,
                 )?;
+                // Read-only metadata; both phases keep their existing I/O authority.
+                match policy.phase {
+                    HidPhase::BatchRead => hid.raw_set("read_phase", "batch")?,
+                    HidPhase::Readback => hid.raw_set("read_phase", "readback")?,
+                    _ => {}
+                }
             }
             hid.raw_set("send", scope.create_function(|_, req| access.send(req))?)?;
             hid.set_readonly(true);

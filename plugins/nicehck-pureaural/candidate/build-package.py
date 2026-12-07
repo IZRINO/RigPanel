@@ -19,7 +19,7 @@ def main():
             entry = ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
             entry.create_system = 3
             entry.external_attr = 0o100644 << 16
-            archive.writestr(entry, (root / name).read_text(encoding="utf-8").encode("utf-8"))
+            archive.writestr(entry, (root / name).read_bytes())
     data = output.getvalue()
     if args.check:
         if package.read_bytes() != data:

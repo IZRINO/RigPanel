@@ -6,17 +6,18 @@ local VERSION, MIC_GAIN, DAC_DONE, BALANCE = 0x0c, 0x02, 0x04, 0x16
 local REPORT_BYTES = 64
 local INTER_REPORT_MS = 20
 local FIRMWARE_CAP = "device.firmware_version"
+local AMPLIFIER_CAP = "audio.amplifier.mode"
 local MIC_CAP = "audio.mic.gain"
 local BALANCE_CAP = "audio.channel_balance"
 
-type ByteSetting = { opcode: number, replyLength: number, choices: { string }?, firstChoice: number? }
+type ByteSetting = { opcode: number, replyLength: number, choices: { [number]: string }? }
 local BYTE_SETTINGS: { [string]: ByteSetting } = {
     ["audio.device.volume"] = { opcode = 0x85, replyLength = 2 },
-    ["audio.output.gain"] = { opcode = 0x19, replyLength = 0, firstChoice = 0,
-        choices = { "low", "medium", "high" } },
-    ["audio.amplifier.mode"] = { opcode = 0x1d, replyLength = 0, firstChoice = 0,
-        choices = { "class_h", "class_ab" } },
-    ["audio.digital_filter"] = { opcode = 0x11, replyLength = 0, firstChoice = 1,
+    ["audio.output.gain"] = { opcode = 0x19, replyLength = 0,
+        choices = { [0] = "low", [1] = "medium", [2] = "high" } },
+    [AMPLIFIER_CAP] = { opcode = 0x1d, replyLength = 0,
+        choices = { [0] = "class_h", [1] = "class_ab" } },
+    ["audio.digital_filter"] = { opcode = 0x11, replyLength = 0,
         choices = { "fast_ll", "fast_pc", "slow_ll", "slow_pc", "non_oversampling" } },
 }
 
@@ -44,34 +45,40 @@ local function exchange(hid: HidHandle, opcode: number, channel: number?, recove
     return hid.query(request, matches)
 end
 
-local function firmware(hid: HidHandle): string
+local function firmwareVersion(hid: HidHandle): string?
     local reply = exchange(hid, VERSION, nil, nil)
     local declared = buffer.readu8(reply, 3)
     local available = REPORT_BYTES - 4
     if declared > available then
-        rigpanel.err("invalid_response")
+        return nil
     end
     local text = buffer.readstring(reply, 4, if declared == 0 then available else declared)
     local nul = string.find(text, "\0", 1, true)
     if nul ~= nil then
         text = string.sub(text, 1, nul - 1)
     elseif declared == 0 then
-        rigpanel.err("invalid_response")
+        return nil
     end
     if #text > 32 or not string.match(text, "^[0-9][0-9.]*$")
         or string.sub(text, -1) == "." or string.find(text, "..", 1, true)
     then
-        rigpanel.err("invalid_response")
+        return nil
     end
     return text
 end
 
+local function firmware(hid: HidHandle): string
+    return firmwareVersion(hid) or rigpanel.err("invalid_response")
+end
+
 local function checkWriteSupport(hid: HidHandle): string
-    local version = firmware(hid)
-    if version ~= "0.5" then
-        rigpanel.err("unsupported_firmware")
+    local version = firmwareVersion(hid)
+    if version == "0.5" then
+        return version
     end
-    return version
+    -- A complete matching reply can still have an unknown version. This is a
+    -- resolved compatibility refusal, not an inspection value or a transport failure.
+    return rigpanel.err("unsupported_firmware")
 end
 
 local function requireLength(reply: buffer, length: number)
@@ -112,8 +119,8 @@ local function scalar(hid: HidHandle, key: RigPanelSettingKey, recovery: Recover
         local reply = exchange(hid, spec.opcode, nil, recovery)
         requireLength(reply, spec.replyLength)
         local byte = buffer.readu8(reply, 4)
-        if spec.choices ~= nil and spec.firstChoice ~= nil then
-            local choice = spec.choices[byte - spec.firstChoice + 1]
+        if spec.choices ~= nil then
+            local choice = spec.choices[byte]
             if choice == nil then
                 rigpanel.err("invalid_response")
             end
@@ -141,6 +148,11 @@ local function read(hid: HidHandle, key: RigPanelSettingKey): (RigPanelValue, Ri
     if key == FIRMWARE_CAP then
         return firmware(hid), nil
     end
+    local canRecover = hid.read_phase == "batch"
+        or (hid.read_phase == "readback" and (key == MIC_CAP or key == AMPLIFIER_CAP))
+    if not canRecover then
+        return scalar(hid, key, nil), nil
+    end
     local recovery = { used = false }
     local value = scalar(hid, key, recovery)
     if recovery.used and scalar(hid, key, nil) ~= value then
@@ -157,10 +169,10 @@ local function integer(value: RigPanelSettingValue, minimum: number, maximum: nu
 end
 
 local function byteValue(spec: ByteSetting, value: RigPanelSettingValue): number
-    if spec.choices ~= nil and spec.firstChoice ~= nil then
-        for index, choice in ipairs(spec.choices) do
+    if spec.choices ~= nil then
+        for byte, choice in pairs(spec.choices) do
             if choice == value then
-                return spec.firstChoice + index - 1
+                return byte
             end
         end
         return rigpanel.err("constraint_violation")
