@@ -179,13 +179,24 @@ impl DirectHidSession {
     }
 }
 
+/// Evidence used to open one DirectHid control collection.
+#[derive(Clone, Copy)]
+pub enum DirectHidTarget<'a> {
+    /// Find a unique collection using the manifest.
+    Discover,
+    /// Reopen an established binding.
+    Bound([u64; 8]),
+    /// Require the complete PnP collection set of the composite USB interface.
+    Topology(&'a [[u64; 8]]),
+}
+
 /// Open one exact control collection. Initial bind and reopen both require
 /// exactly one physical device of the model. Reopen never substitutes another
 /// attachment. The absolute deadline covers discovery and all reports.
 pub fn open_direct_hid(
     model: UsbId,
     collection: HidCollection,
-    target: Option<[u64; 8]>,
+    target: DirectHidTarget<'_>,
     deadline: Instant,
 ) -> Result<DirectHidSession, DirectHidError> {
     #[cfg(windows)]

@@ -16,6 +16,7 @@ fn row(category: DeviceCategory, power_source: PowerSource) -> ModelRow {
         package_presets_declared: false,
         connected_count: 1,
         connection_epoch: None,
+        hid_interface: None,
         hid_topology: None,
         plugin_id: "fixture.device".into(),
         short_name: "Fixture".into(),

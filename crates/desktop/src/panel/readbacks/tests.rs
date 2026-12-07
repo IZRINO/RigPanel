@@ -1,7 +1,7 @@
 use super::*;
 use crate::panel::{
-    CardTelemetry, ReadRecovery, discard_uncertain_model, home_snapshot_changed, retain_connected,
-    smoke,
+    CardTelemetry, ReadRecovery, TargetStateUnknown, discard_uncertain_model,
+    home_snapshot_changed, retain_connected, smoke,
 };
 use rigpanel_platform::{CapabilityId, Dashboard, DeviceCategory, PowerSource, Setting};
 use std::collections::HashMap;
@@ -80,10 +80,10 @@ fn unconfirmed_write_discards_every_cache_for_its_model() {
         (second.plugin_id.clone(), readings(&second)),
         (separate.plugin_id.clone(), readings(&separate)),
     ]);
-    let target = (first.vendor_id, first.product_id);
+    let target = TargetStateUnknown::for_model(&first);
     let inventory = dashboard([first, second, separate]);
 
-    discard_uncertain_model(&mut cache, Some(&inventory), target);
+    discard_uncertain_model(&mut cache, Some(&inventory), &target);
     retain_connected(
         &mut cache,
         Some(&inventory),

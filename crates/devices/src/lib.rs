@@ -2,8 +2,8 @@
 
 mod hid;
 pub use hid::{
-    DirectHidError, DirectHidQuery, DirectHidSession, HidCollection, HidQueryError,
-    HidQueryResults, HidSession, open_direct_hid, open_hid, query_hid,
+    DirectHidError, DirectHidQuery, DirectHidSession, DirectHidTarget, HidCollection,
+    HidQueryError, HidQueryResults, HidSession, open_direct_hid, open_hid, query_hid,
 };
 
 mod hid_metadata;

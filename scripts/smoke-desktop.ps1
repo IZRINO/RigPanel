@@ -1051,6 +1051,24 @@ function Select-CustomChoice([string]$Id, [string]$Label) {
     Invoke-NodeKey $choice 0x0d
 }
 
+function Set-CustomConsentOption([string]$Scope, [bool]$Selected) {
+    $id = "direct-consent-$Scope"
+    $option = Wait-SmokeId $id -Enabled
+    $patternId = [System.Windows.Automation.TogglePattern]::Pattern
+    $on = [System.Windows.Automation.ToggleState]::On
+    $off = [System.Windows.Automation.ToggleState]::Off
+    $before = if ($Selected) { $off } else { $on }
+    $after = if ($Selected) { $on } else { $off }
+    if ($option.GetCurrentPattern($patternId).Current.ToggleState -ne $before) {
+        throw "Consent option '$Scope' did not start in state '$before'"
+    }
+    Invoke-NodeKey $option 0x20
+    Wait-Condition {
+        $current = @(Find-SmokeId $id)
+        $current.Count -eq 1 -and $current[0].GetCurrentPattern($patternId).Current.ToggleState -eq $after
+    } "Consent option '$Scope' did not reach state '$after'"
+}
+
 function Test-CustomMixed([string]$PluginDirectory) {
     New-SmokeCustomPackage $PluginDirectory -Mixed
     $journal = @('read', 'read', 'apply', 'read', 'custom-read')
@@ -1061,7 +1079,7 @@ function Test-CustomMixed([string]$PluginDirectory) {
     if (!(Wait-SmokeId 'direct-consent-settings').Current.Name.Contains('setting.offset')) {
         throw 'The consent omitted a custom setting key'
     }
-    Invoke-NodeKey (Wait-SmokeId 'direct-consent-read' -Enabled) 0x20
+    Set-CustomConsentOption 'read' $true
     Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
     Wait-PluginResult '社区直通权限已更新'
     [RigPanelWindow]::Key($handle, 0x1b)
@@ -1086,10 +1104,16 @@ function Test-CustomMixed([string]$PluginDirectory) {
     Assert-DirectIo $journal
 
     Click-Element (Wait-SmokeId 'settings-direct' -Enabled)
-    Click-Element (Wait-SmokeId 'direct-consent-adjust' -Enabled)
-    Click-Element (Wait-SmokeId 'direct-consent-onboard' -Enabled)
+    Set-CustomConsentOption 'adjust' $true
+    Set-CustomConsentOption 'onboard' $true
     Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
     [void](Wait-Node '社区直通权限已更新')
+    Wait-Condition {
+        $adjust = @(Find-SmokeId 'custom-access:standby')
+        $onboard = @(Find-SmokeId 'custom-access:mode')
+        $adjust.Count -eq 1 -and $adjust[0].Current.Name -ceq '可调节' -and
+            $onboard.Count -eq 1 -and $onboard[0].Current.Name -ceq '可保存到设备'
+    } 'The settings panel did not confirm both saved write scopes'
     # The read grant still proves these values; writes need a fresh binding.
     Assert-CustomValue 'standby' '设备值 关闭'
     if ((Wait-Node '待机开关' ([System.Windows.Automation.ControlType]::Button)).Current.IsEnabled -or
@@ -1167,7 +1191,7 @@ function Test-CustomMixed([string]$PluginDirectory) {
 
     Set-CustomInteger '2147483647'
     Click-Element (Wait-SmokeId 'settings-direct' -Enabled)
-    Invoke-NodeKey (Wait-SmokeId 'direct-consent-read' -Enabled) 0x20
+    Set-CustomConsentOption 'read' $false
     Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
     [void](Wait-Node '社区直通权限已更新')
     Assert-CustomValue 'offset' '设备值未确认'

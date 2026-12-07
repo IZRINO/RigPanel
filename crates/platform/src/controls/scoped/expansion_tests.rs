@@ -2,7 +2,7 @@ use super::*;
 use crate::plugin_management::PluginPermissions;
 use rigpanel_plugin_api::{CustomValue, OutputGain, Value};
 use rigpanel_plugin_luau::{MockExchange, MockHidTransport};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 const DEMO: &[u8] = include_bytes!("../../../../../plugins/examples/pureaural-demo.rgp.luau");
 const DEMO_ID: &str = "example.pureaural-demo";
@@ -49,7 +49,7 @@ fn an_explicit_direct_inspection_grant_enables_the_existing_model_and_only_inspe
     assert!(matches!(result, Err(CapabilityError::PermissionDenied)));
     let inspection = inspect_direct_with(&root, package, |body| {
         worker_using(&root, &plugins, target, body, |package, binding, d| {
-            assert!(binding.is_none());
+            assert!(matches!(binding, DirectHidTarget::Discover));
             demo_firmware_session(package, TARGET, d)
         })
     })
@@ -158,6 +158,7 @@ fn foreground_firmware_inspection_requires_the_observed_hid_collection() {
     let mut row = demo_model_row(&root);
     let other_collection = [14, 20, 16, 40, 19, 70, 0, 0];
     row.hid_topology = Some(HidTopologyEpoch(vec![TARGET, other_collection]));
+    let data_opens = Cell::new(0);
     let inspect = |binding| {
         inspect_foreground_direct(&root, &row, |package, body| {
             worker_using(
@@ -165,7 +166,15 @@ fn foreground_firmware_inspection_requires_the_observed_hid_collection() {
                 &plugins,
                 target_for(package).unwrap(),
                 body,
-                |package, _, deadline| {
+                |package, expected, deadline| {
+                    let DirectHidTarget::Topology(expected) = expected else {
+                        panic!("fixed inspection must supply the complete topology to the opener");
+                    };
+                    assert_eq!(expected, [TARGET, other_collection]);
+                    if !expected.contains(&binding) {
+                        return Err(CapabilityError::TargetInvalid);
+                    }
+                    data_opens.set(data_opens.get() + 1);
                     if binding == TARGET {
                         demo_firmware_session(package, binding, deadline)
                     } else {
@@ -184,11 +193,17 @@ fn foreground_firmware_inspection_requires_the_observed_hid_collection() {
         inspection.observations[0].result,
         Observation::Known(Value::FirmwareVersion("0.5".parse().unwrap()))
     );
+    assert_eq!(data_opens.replace(0), 1);
     let mut reattached_collection = TARGET;
     reattached_collection[5] += 1;
     assert_eq!(
         inspect(reattached_collection),
         Err(CapabilityError::TargetInvalid)
+    );
+    assert_eq!(
+        data_opens.get(),
+        0,
+        "a reattached HID collection was opened before checking the requested topology"
     );
 }
 
@@ -323,7 +338,7 @@ fn a_bound_direct_batch_can_read_the_same_keys_as_an_initial_batch() {
             target_for(package).unwrap(),
             body,
             |package, binding, deadline| {
-                assert_eq!(binding, Some(TARGET));
+                assert!(matches!(binding, DirectHidTarget::Bound(TARGET)));
                 let query = |code, length, value| {
                     let mut reply = vec![0; 64];
                     reply[..5].copy_from_slice(&[0x4b, 0x80, code, length, value]);
@@ -464,7 +479,7 @@ readback = "exact"
                 target_for(package).unwrap(),
                 body,
                 |package, binding, deadline| {
-                    assert_eq!(binding, Some(TARGET));
+                    assert!(matches!(binding, DirectHidTarget::Bound(TARGET)));
                     let mut reply = vec![0; 64];
                     reply[..5].copy_from_slice(&[0x4b, 0x80, 0xa1, 1, 1]);
                     LuauControl::new_direct_simulated(

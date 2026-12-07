@@ -167,6 +167,26 @@ fn lost_shared_connection(
     }
 }
 
+fn invalidated_target(
+    previous: &ModelRow,
+    current: Result<&ModelRow, CapabilityError>,
+) -> Option<TargetStateUnknown> {
+    if lost_shared_connection(previous, current) {
+        return Some(TargetStateUnknown::for_model(previous));
+    }
+    let current = current.ok()?;
+    let hid_interface = previous.hid_interface?;
+    // Multiple packages can share the same PnP collection evidence.
+    (same_physical_connection(previous, current)
+        && current.hid_interface == Some(hid_interface)
+        && previous.hid_topology.is_some()
+        && previous.hid_topology != current.hid_topology)
+        .then(|| TargetStateUnknown {
+            hid_interface: Some(hid_interface),
+            ..TargetStateUnknown::for_model(previous)
+        })
+}
+
 pub(super) fn discard_route(controls: &mut Controls, path: TrustPath) {
     discard_write_authority(controls, path);
     let keep = |id| controls.binding.trust_path(id) != path;
@@ -279,11 +299,8 @@ impl SettingsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if lost_shared_connection(&self.row, current.as_ref().map_err(|&err| err)) {
-            cx.emit(TargetStateUnknown {
-                vendor_id: self.row.vendor_id,
-                product_id: self.row.product_id,
-            });
+        if let Some(target) = invalidated_target(&self.row, current.as_ref().map_err(|&err| err)) {
+            cx.emit(target);
         }
         let Ok(current) = current else {
             let had_readbacks = self.controls.is_some() || self.inspected_firmware.is_some();
@@ -333,11 +350,49 @@ impl SettingsPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{CapabilityError, TrustPath, check_write_readback, lost_shared_connection};
+    use super::{
+        CapabilityError, TrustPath, check_write_readback, invalidated_target,
+        lost_shared_connection,
+    };
     use crate::panel::smoke::model;
     use rigpanel_platform::{
         ConnectionEpoch, DeviceCategory, DirectAuthorizationEpoch, HidTopologyEpoch, PowerSource,
     };
+
+    #[test]
+    fn missing_interface_evidence_discards_only_caches_for_that_interface() {
+        let mut previous = model(
+            "fixture.first",
+            "Synthetic",
+            DeviceCategory::DacAmp,
+            PowerSource::WiredOnly,
+            1,
+            false,
+        );
+        previous.content_sha256 = Some("1".repeat(64));
+        previous.hid_interface = Some(3);
+        previous.hid_topology = Some(HidTopologyEpoch::fixture([1, 1, 2, 1, 3, 1, 0, 0]));
+        let mut unproven = previous.clone();
+        unproven.hid_topology = None;
+
+        let mut same_interface = previous.clone();
+        same_interface.plugin_id = "fixture.same-interface".into();
+        same_interface.content_sha256 = Some("2".repeat(64));
+        let mut other_interface = same_interface.clone();
+        other_interface.plugin_id = "fixture.other-interface".into();
+        other_interface.hid_interface = Some(4);
+        other_interface.hid_topology = Some(HidTopologyEpoch::fixture([1, 1, 4, 1, 5, 1, 0, 0]));
+
+        let mut rebuilt = previous.clone();
+        rebuilt.hid_topology = Some(HidTopologyEpoch::fixture([1, 1, 2, 1, 3, 2, 0, 0]));
+        for current in [&unproven, &rebuilt] {
+            let target = invalidated_target(&previous, Ok(current))
+                .expect("an observed evidence loss must invalidate its interface");
+            assert!(target.affects(&same_interface));
+            assert!(!target.affects(&other_interface));
+        }
+        assert!(invalidated_target(&previous, Ok(&previous)).is_none());
+    }
 
     #[test]
     fn late_write_readback_cannot_refresh_settings_on_another_connection_or_grant() {

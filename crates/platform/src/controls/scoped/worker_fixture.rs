@@ -11,7 +11,12 @@ pub(crate) fn worker_direct_fixture(
     if decode::<Body<Command>>(text)?.body().trust != TrustPath::DirectHid {
         return Err(CapabilityError::UnsupportedOperation);
     }
-    worker_using(root, plugins, target, text, |package, binding, deadline| {
+    worker_using(root, plugins, target, text, |package, target, deadline| {
+        let binding = match target {
+            DirectHidTarget::Bound(binding) => Some(binding),
+            DirectHidTarget::Topology([binding]) => Some(*binding),
+            DirectHidTarget::Discover | DirectHidTarget::Topology(_) => None,
+        };
         LuauControl::new_direct_simulated(package, open(binding)?, deadline)
     })
 }

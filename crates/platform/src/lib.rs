@@ -98,6 +98,8 @@ pub struct ModelRow {
     pub connected_count: usize,
     /// Evidence for keeping cached information across scans in this session.
     pub connection_epoch: Option<ConnectionEpoch>,
+    /// The interface declared by an external package, even when PnP evidence is missing.
+    pub hid_interface: Option<u8>,
     /// The current composite interface's complete candidate collection bindings.
     pub hid_topology: Option<HidTopologyEpoch>,
     pub plugin_id: String,
@@ -721,12 +723,12 @@ impl<B: Backend> Platform<B> {
                 ),
                 Entry::Bundled(_) => Default::default(),
             };
-            let hid_topology = match entry {
-                Entry::External(package) => hid_topologies
-                    .get(&(m.usb(), package.manifest().hid.interface))
-                    .cloned(),
+            let hid_interface = match entry {
+                Entry::External(package) => Some(package.manifest().hid.interface),
                 Entry::Bundled(_) => None,
             };
+            let hid_topology = hid_interface
+                .and_then(|interface| hid_topologies.get(&(m.usb(), interface)).cloned());
             devices.push(ModelRow {
                 name: m.device().into(),
                 vendor_id: m.usb().vid,
@@ -739,6 +741,7 @@ impl<B: Backend> Platform<B> {
                 package_presets_declared: matches!(entry, Entry::External(package) if package.manifest().eq_presets.is_some()),
                 connected_count: count,
                 connection_epoch: epoch.map(ConnectionEpoch),
+                hid_interface,
                 hid_topology,
                 plugin_id: m.plugin_id().into(),
                 short_name: m.short_name().into(),

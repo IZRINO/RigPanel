@@ -419,11 +419,11 @@ fn home_snapshot_changed(before: &Dashboard, after: &Dashboard) -> bool {
 fn discard_uncertain_model(
     telemetry: &mut HashMap<String, CardTelemetry>,
     dashboard: Option<&Dashboard>,
-    model: (u16, u16),
+    target: &TargetStateUnknown,
 ) {
     if let Some(dashboard) = dashboard {
         for row in &dashboard.devices {
-            if (row.vendor_id, row.product_id) == model {
+            if target.affects(row) {
                 telemetry.remove(&row.plugin_id);
             }
         }
@@ -1097,23 +1097,10 @@ impl Panel {
                 }
             },
         );
-        let unknown = cx.subscribe(
-            &settings,
-            |view,
-             _,
-             TargetStateUnknown {
-                 vendor_id,
-                 product_id,
-             },
-             cx| {
-                discard_uncertain_model(
-                    &mut view.telemetry,
-                    view.dashboard.as_ref(),
-                    (*vendor_id, *product_id),
-                );
-                cx.notify();
-            },
-        );
+        let unknown = cx.subscribe(&settings, |view, _, target: &TargetStateUnknown, cx| {
+            discard_uncertain_model(&mut view.telemetry, view.dashboard.as_ref(), target);
+            cx.notify();
+        });
         let back = cx.subscribe_in(
             &settings,
             window,

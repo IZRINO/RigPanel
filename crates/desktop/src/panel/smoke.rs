@@ -45,6 +45,7 @@ pub(super) fn model(
         package_presets_declared: false,
         connected_count,
         connection_epoch: (connected_count != 0).then(|| ConnectionEpoch::fixture(1)),
+        hid_interface: None,
         hid_topology: None,
         plugin_id: id.into(),
         short_name: name.into(),
@@ -83,6 +84,7 @@ pub(super) fn mark_external_connected(row: &mut ModelRow) {
     row.connected = true;
     row.connected_count = 1;
     row.connection_epoch = Some(ConnectionEpoch::fixture(2));
+    row.hid_interface = Some(0);
     row.hid_topology = Some(HidTopologyEpoch::fixture([1, 2, 2, 2, 3, 2, 0, 0]));
 }
 

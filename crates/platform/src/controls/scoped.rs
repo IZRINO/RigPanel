@@ -2,6 +2,7 @@
 //! the declared keys, trust path, grant generation and physical target.
 use super::*;
 use crate::direct_grants::{self, Generation};
+use rigpanel_devices::DirectHidTarget;
 use rigpanel_plugin_luau::{
     HidTransport, LuauControl, ScopedDirectHidTransport, direct_hid_error, loader::Package,
 };
@@ -1004,7 +1005,7 @@ fn worker_using<T: HidTransport>(
     plugins: &Path,
     target: host::ExternalTarget<'_>,
     text: &str,
-    open: impl FnOnce(&Package, Option<[u64; 8]>, Instant) -> Result<LuauControl<T>, CapabilityError>,
+    open: impl FnOnce(&Package, DirectHidTarget<'_>, Instant) -> Result<LuauControl<T>, CapabilityError>,
 ) -> Result<String, CapabilityError> {
     let deadline = Instant::now() + DEVICE_BUDGET;
     let body = decode::<Body<Command>>(text)?.body();
@@ -1035,8 +1036,15 @@ fn worker_using<T: HidTransport>(
         if body.trust == TrustPath::Verified {
             return run_verified(entry, package, &body, deadline, &guard);
         }
-        let binding = request_target(&body.outcome);
-        let mut device = open(package, binding, deadline)?;
+        let target = match &body.outcome {
+            Command::InspectForModel {
+                expected_targets, ..
+            } => DirectHidTarget::Topology(expected_targets),
+            command => {
+                request_target(command).map_or(DirectHidTarget::Discover, DirectHidTarget::Bound)
+            }
+        };
+        let mut device = open(package, target, deadline)?;
         guard()?;
         prove_request_target(&body.outcome, &device)?;
         let (_, grants) = direct_details(root, package)?;
@@ -1167,13 +1175,7 @@ fn request_target(command: &Command) -> Option<[u64; 8]> {
         Command::ReadAfterVerified { target, .. }
         | Command::Snapshot { target }
         | Command::Commit { target, .. } => Some(*target),
-        Command::Inspect => None,
-        Command::InspectForModel {
-            expected_targets, ..
-        } => match expected_targets.as_slice() {
-            [target] => Some(*target),
-            _ => None,
-        },
+        Command::Inspect | Command::InspectForModel { .. } => None,
     }
 }
 

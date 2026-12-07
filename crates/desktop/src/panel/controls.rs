@@ -68,8 +68,27 @@ pub(super) struct ControlReadPermissionChanged {
 }
 
 pub(super) struct TargetStateUnknown {
-    pub(super) vendor_id: u16,
-    pub(super) product_id: u16,
+    vendor_id: u16,
+    product_id: u16,
+    hid_interface: Option<u8>,
+}
+
+impl TargetStateUnknown {
+    pub(super) fn for_model(row: &ModelRow) -> Self {
+        Self {
+            vendor_id: row.vendor_id,
+            product_id: row.product_id,
+            hid_interface: None,
+        }
+    }
+
+    pub(super) fn affects(&self, row: &ModelRow) -> bool {
+        self.vendor_id == row.vendor_id
+            && self.product_id == row.product_id
+            && self
+                .hid_interface
+                .is_none_or(|interface| row.hid_interface == Some(interface))
+    }
 }
 
 /// Kept for the desktop session, independently of the current settings entity
@@ -991,10 +1010,7 @@ impl SettingsPanel {
                 }
                 if update.state_unknown() {
                     view.inspected_firmware = None;
-                    cx.emit(TargetStateUnknown {
-                        vendor_id: view.row.vendor_id,
-                        product_id: view.row.product_id,
-                    });
+                    cx.emit(TargetStateUnknown::for_model(&view.row));
                 }
                 view.update_settings(update, window, cx);
                 view.watch_readbacks(window, cx);

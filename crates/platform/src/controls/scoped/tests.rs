@@ -155,7 +155,7 @@ fn pure_custom_package_reads_once_with_only_direct_read_grant() {
         target_for(package).unwrap(),
         &request,
         |package, binding, deadline| {
-            assert!(binding.is_none());
+            assert!(matches!(binding, DirectHidTarget::Discover));
             LuauControl::new_direct_simulated(
                 package,
                 MockHidTransport::new(BINDING, vec![beacon_read(true, 0)]),
@@ -809,7 +809,7 @@ return { read = read, encode = encode }
                     let diagnostic = DiagnosticCollector::new(LogLevel::Debug, true);
                     let response =
                         worker_using(&root, &plugins, target, request, |p, bind, deadline| {
-                            assert_eq!(bind, Some(BINDING));
+                            assert!(matches!(bind, DirectHidTarget::Bound(BINDING)));
                             let mut mock = MockHidTransport::new(BINDING, steps);
                             if target_lost {
                                 // Lose the connection generation in the wait after the setting.
@@ -1113,7 +1113,7 @@ fn pureaural_direct_write_shares_legacy_model_locks_across_plugin_ids() {
                 ));
                 worker_using(&root, &plugins, target, request, |p, bound, deadline| {
                     opens.set(opens.get() + 1);
-                    assert_eq!(bound, Some(BINDING));
+                    assert!(matches!(bound, DirectHidTarget::Bound(BINDING)));
                     assert!(matches!(
                         lock(&root, other, true),
                         Err(CapabilityError::Busy)
