@@ -23,6 +23,7 @@ use std::{
 const MAX_FIXTURE_BYTES: usize = 512 * 1024;
 const WIRE_VERSION: u8 = 2;
 const HID_TRACE: u8 = 1;
+const CANDIDATE: u8 = 2;
 // Version, mode, format, level, options, little-endian package length.
 const WIRE_HEADER: usize = 5 + size_of::<u32>();
 const SUPERVISOR_BUDGET: Duration = Duration::from_secs(8);
@@ -52,12 +53,21 @@ pub struct OfflineSnapshot {
     package: Vec<u8>,
     fixture: Option<Vec<u8>>,
     expected: Option<(String, String)>,
+    candidate: bool,
 }
 
 impl OfflineSnapshot {
     pub fn read(path: &Path, fixture: Option<&Path>) -> Result<Self, ManagementError> {
         let (format, package) = read_authoring_package(path)?;
         Self::new(format, package, fixture, None)
+    }
+
+    /// Validate a v3 replacement in the mock-only worker without making it
+    /// eligible for import, grants, or device operations in this host.
+    pub fn read_candidate(path: &Path, fixture: Option<&Path>) -> Result<Self, ManagementError> {
+        let mut snapshot = Self::read(path, fixture)?;
+        snapshot.candidate = true;
+        Ok(snapshot)
     }
 
     pub(super) fn new(
@@ -71,6 +81,7 @@ impl OfflineSnapshot {
             package,
             fixture: fixture.map(read_fixture).transpose()?,
             expected: expected.map(|(id, sha256)| (id.into(), sha256.into())),
+            candidate: false,
         })
     }
 
@@ -148,7 +159,7 @@ impl OfflineSnapshot {
         options: OfflineOptions,
         worker: impl FnOnce(&[u8], Duration) -> Result<String, HostError>,
     ) -> Result<OfflineReport, ManagementError> {
-        let report = exchange(self.format, &self.package, fixture, options, worker)?;
+        let report = exchange(self, fixture, options, worker)?;
         if let Some((id, sha256)) = &self.expected {
             let valid = match &report.result {
                 OfflineResult::Checked(result) => {
@@ -175,22 +186,24 @@ fn offline_worker(
 }
 
 fn exchange(
-    format: PackageFormat,
-    package: &[u8],
+    snapshot: &OfflineSnapshot,
     fixture: Option<&[u8]>,
     options: OfflineOptions,
     worker: impl FnOnce(&[u8], Duration) -> Result<String, HostError>,
 ) -> Result<OfflineReport, ManagementError> {
+    let package = &snapshot.package;
+    let flags = (if options.trace { HID_TRACE } else { 0 })
+        | (if snapshot.candidate { CANDIDATE } else { 0 });
     let mut body = Vec::with_capacity(WIRE_HEADER + package.len() + fixture.map_or(0, <[u8]>::len));
     body.extend_from_slice(&[
         WIRE_VERSION,
         u8::from(fixture.is_some()),
-        match format {
+        match snapshot.format {
             PackageFormat::SingleFile => 0,
             PackageFormat::Zip => 1,
         },
         options.log_level.wire_byte(),
-        if options.trace { HID_TRACE } else { 0 },
+        flags,
     ]);
     body.extend_from_slice(&(package.len() as u32).to_le_bytes());
     body.extend_from_slice(package);
@@ -260,7 +273,10 @@ pub(crate) fn worker(body: &[u8]) -> Result<String, HostError> {
         .ok_or(HostError::InvalidResponse)?;
     let &[version, mode, format, level, options, size @ ..] =
         <&[u8; WIRE_HEADER]>::try_from(header).map_err(|_| HostError::InvalidResponse)?;
-    if version != WIRE_VERSION || options & !HID_TRACE != 0 || (mode != 1 && options != 0) {
+    if version != WIRE_VERSION
+        || options & !(HID_TRACE | CANDIDATE) != 0
+        || (mode != 1 && options & HID_TRACE != 0)
+    {
         return Err(HostError::InvalidResponse);
     }
     let level = LogLevel::try_from(level).map_err(|_| HostError::InvalidResponse)?;
@@ -282,8 +298,15 @@ pub(crate) fn worker(body: &[u8]) -> Result<String, HostError> {
         _ => return Err(HostError::InvalidResponse),
     };
     let diagnostics = DiagnosticCollector::new(level, options & HID_TRACE != 0);
-    let result = evaluate(format, package, fixture, deadline, &diagnostics)
-        .unwrap_or_else(OfflineResult::Failed);
+    let result = evaluate(
+        format,
+        package,
+        fixture,
+        options & CANDIDATE != 0,
+        deadline,
+        &diagnostics,
+    )
+    .unwrap_or_else(OfflineResult::Failed);
     OfflineReport {
         version: WIRE_VERSION,
         result,
@@ -296,12 +319,13 @@ fn evaluate(
     format: PackageFormat,
     package: &[u8],
     fixture: Option<&[u8]>,
+    candidate: bool,
     deadline: Instant,
     diagnostics: &DiagnosticCollector,
 ) -> Result<OfflineResult, OfflineFailure> {
     let package = loader::parse(format, package).map_err(OfflineFailure::Package)?;
     let plugin_id = &package.manifest().plugin_id;
-    if is_bundled_plugin(plugin_id) {
+    if is_bundled_plugin(plugin_id) && !(candidate && package.manifest().schema_version == 3) {
         return Err(OfflineFailure::Package(LoadError::ReservedPluginId));
     }
     if let Some(fixture) = fixture {

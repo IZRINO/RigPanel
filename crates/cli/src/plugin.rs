@@ -1,7 +1,8 @@
 //! Developer commands over the shared offline worker route.
 use rigpanel_platform::SettingKey;
 use rigpanel_platform::plugin_management::{
-    self, Diagnostics, LogLevel, ManagementError, OfflineOptions, OfflineReport, OfflineResult,
+    Diagnostics, LogLevel, ManagementError, OfflineOptions, OfflineReport, OfflineResult,
+    OfflineSnapshot,
 };
 use std::{
     ffi::OsString,
@@ -13,8 +14,8 @@ mod source;
 #[cfg(windows)]
 mod watch;
 
-const USAGE: &str = "用法：plugin check <路径> [--log-level <级别>] 或 \
-    plugin test <路径> --fixture <JSON 路径> [--trace] [--log-level <级别>] 或 \
+const USAGE: &str = "用法：plugin check <路径> [--candidate] [--log-level <级别>] 或 \
+    plugin test <路径> --fixture <JSON 路径> [--candidate] [--trace] [--log-level <级别>] 或 \
     plugin watch <路径> [--fixture <JSON 路径>] [--no-trace] [--log-level <级别>]";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,6 +29,7 @@ struct Command<'a> {
     mode: Mode,
     package: &'a Path,
     fixture: Option<&'a Path>,
+    candidate: bool,
     options: OfflineOptions,
 }
 
@@ -42,12 +44,19 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, String> {
         _ => return Err(USAGE.into()),
     };
     let mut fixture = None;
+    let mut candidate = false;
     let mut log_level: Option<LogLevel> = None;
     let mut trace = false;
     let mut no_trace = false;
     let mut flags = flags.iter();
     while let Some(flag) = flags.next() {
         match flag.to_str() {
+            Some("--candidate") if mode != Mode::Watch => {
+                if candidate {
+                    return Err("--candidate 只能指定一次".into());
+                }
+                candidate = true;
+            }
             Some("--fixture") if mode != Mode::Check => {
                 if fixture.is_some() {
                     return Err("--fixture 只能指定一次".into());
@@ -95,6 +104,7 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, String> {
         mode,
         package: Path::new(package),
         fixture,
+        candidate,
         options: OfflineOptions {
             log_level: log_level.unwrap_or(match mode {
                 Mode::Watch => LogLevel::Debug,
@@ -121,12 +131,20 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     let Command {
         package,
         fixture,
+        candidate,
         options,
         ..
     } = command;
-    let report = match fixture {
-        None => plugin_management::check_path_with_options(package, options),
-        Some(fixture) => plugin_management::test_path_with_options(package, fixture, options),
+    let snapshot = if candidate {
+        OfflineSnapshot::read_candidate(package, fixture)
+    } else {
+        OfflineSnapshot::read(package, fixture)
+    }
+    .map_err(management_error)?;
+    let report = if fixture.is_some() {
+        snapshot.test(options, None)
+    } else {
+        snapshot.check(options.log_level, None)
     }
     .map_err(management_error)?;
     show_report(report, options.trace)

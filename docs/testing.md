@@ -135,6 +135,23 @@ CLI 和受监督的 worker 使用合成 HID 与独立临时 `LOCALAPPDATA`，结
 
 专项原生烟测用 UI Automation 核对离格的 `-0.5 dB` 读数和禁用滑块，并检查合成设置从 `0 dB` 调至 `-1.5 dB` 再恢复。设备协议的报文顺序由受监督的 worker 夹具独立验证。
 
+### PureAural v3 标量候选
+
+[#21](https://github.com/IZRINO/RigPanel/issues/21) 的制品位于 [`plugins/nicehck-pureaural/candidate/`](../plugins/nicehck-pureaural/candidate/)。包 ID 为 `nicehck.pureaural`，只有独立固件检查和六项标量，不进入主仓插件目录、分发索引或安装快照。以 `build-package.py` 重建制品；加 `--check` 只核对版本化 ZIP 与源码的确切字节。
+
+```powershell
+cargo test --locked -p rigpanel-cli --test plugin pureaural_candidate_
+cargo test --locked -p rigpanel-platform --features test-fixtures --test scoped_worker
+cargo test --locked -p rigpanel-nicehck-pureaural candidate_scalar_fixtures_match_bundled_codec_byte_for_byte
+python plugins/nicehck-pureaural/candidate/build-package.py --check
+```
+
+CLI 用例在独立临时 `LOCALAPPDATA` 复用 `plugin check <制品> --candidate` 及 `plugin test <制品> --candidate --fixture <夹具>`，分别运行 `fixture.json` 和 `fixture-restore.json`。两份合成夹具逐帧对照内置 Rust 编解码器，覆盖固件点分字段、六项改值与恢复、越界与错误类型、麦克风 `0 → -3 → 0` 刻度，以及功放和麦克风的写后有界补询。默认命令仍拒绝保留 ID。
+
+标量只在批读时允许有界补询；写后仅功放、麦克风允许。写前不补询。声道平衡在右声道发生干净超时后，先按直通契约补相同查询，再完整读两路两次并比较。收到完整匹配的固件帧但版本字段无效时，保留已确认的标量为只读；传输超时等不明结果仍由宿主停写并要求重新确认。
+
+受监督的 Windows worker 只在测试程序的隔离目录用假 HID 验证同一制品。测试覆盖独立的固定检查许可、同绑定句柄上的 `0.5` 写入门禁、同值跳过、快照变化、离格读数与不可恢复时零设置报告、读回不符后停写及其余标量不变。不改变随附槽、`ExternalHidPolicy` 或 `Verified`。Windows 工作区测试包含这些入口；这仅是层 1 软件结果，不是候选实物验收。
+
 ### 正式切换门禁
 
 4B 尚待实现与验收。执行完整矩阵时固定 `0.2.0` 宿主构建、`nicehck.pureaural` 包原字节和完整内容指纹。分别记录自动化、实物与安装门禁的结果。[4B 验收矩阵](milestone4-plugin-registry-and-decoupling.md#验收矩阵) · [正式切换发布](plugin-source-publishing.md#4b-正式切换发布)

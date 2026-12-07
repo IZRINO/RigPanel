@@ -339,7 +339,7 @@ impl<B: ScopedBackend> HidTransport for ScopedDirectHidTransport<B> {
     }
 
     fn discard_pre_io_rejection(&mut self, phase: HidPhase, error: CapabilityError) -> bool {
-        if !matches!(phase, HidPhase::Read | HidPhase::Compatibility)
+        if !matches!(phase, HidPhase::BatchRead | HidPhase::Compatibility)
             || !error.is_item_read_rejection()
             || self.stopped != Some(error)
             || !matches!(self.phase, Some((_, active)) if active == phase)

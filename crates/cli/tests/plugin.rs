@@ -4,7 +4,7 @@
 use std::{
     ffi::OsStr,
     fs::File,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
@@ -81,6 +81,230 @@ fn ok(out: Output) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8(out.stdout).unwrap()
+}
+
+const PUREAURAL_CAPABILITIES: [&str; 7] = [
+    "device.firmware_version",
+    "audio.device.volume",
+    "audio.output.gain",
+    "audio.amplifier.mode",
+    "audio.digital_filter",
+    "audio.mic.gain",
+    "audio.channel_balance",
+];
+
+fn pureaural_candidate(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins/nicehck-pureaural/candidate")
+        .join(name)
+}
+
+fn candidate_fixture() -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(pureaural_candidate("fixture.json")).unwrap()).unwrap()
+}
+
+fn candidate_case<'a>(fixture: &'a mut serde_json::Value, key: &str) -> &'a mut serde_json::Value {
+    fixture["cases"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|case| case["target"]["standard"] == key)
+        .unwrap()
+}
+
+#[test]
+fn pureaural_candidate_checks_and_runs_the_scalar_fixture_offline() {
+    use rigpanel_plugin_api::{CapabilityId, Unit, ValueSpecView};
+
+    let data = tempfile::tempdir().unwrap();
+    let plugin = pureaural_candidate("nicehck.pureaural.rgp");
+    for rejected in [
+        check(data.path(), &plugin, &[]),
+        test_fixture(
+            data.path(),
+            &plugin,
+            &pureaural_candidate("fixture.json"),
+            &[],
+        ),
+    ] {
+        assert_eq!(rejected.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("插件 ID 与随附插件冲突"));
+    }
+    let report = ok(check(data.path(), &plugin, &["--candidate"]));
+    assert!(
+        report
+            .lines()
+            .any(|line| line == "plugin_id: nicehck.pureaural"),
+        "{report}"
+    );
+    assert_eq!(
+        report.lines().skip(3).map(str::trim).collect::<Vec<_>>(),
+        PUREAURAL_CAPABILITIES
+    );
+
+    let package = rigpanel_plugin_luau::loader::load(&plugin).unwrap();
+    let manifest = package.manifest();
+    assert_eq!(manifest.schema_version, 3);
+    assert_eq!(manifest.device, "NICEHCK PureAural");
+    let usb = manifest.matches.usb();
+    assert_eq!((usb.vid, usb.pid), (0x3302, 0x4322));
+    let mic = manifest
+        .view()
+        .descriptor(CapabilityId::AudioMicGain)
+        .unwrap();
+    assert!(matches!(
+        mic.value,
+        ValueSpecView::Integer {
+            unit: Unit::HalfDecibel,
+            min: -24,
+            max: 24,
+            step: 3,
+        }
+    ));
+    assert!(manifest.settings.is_empty());
+
+    for name in ["fixture.json", "fixture-restore.json"] {
+        let out = test_fixture(
+            data.path(),
+            &plugin,
+            &pureaural_candidate(name),
+            &["--candidate", "--trace"],
+        );
+        let trace = String::from_utf8_lossy(&out.stderr).into_owned();
+        let summary = ok(out);
+        for id in PUREAURAL_CAPABILITIES {
+            assert!(
+                summary.lines().any(|line| line == format!("{id}：通过")),
+                "{name}: {summary}"
+            );
+        }
+        assert!(
+            trace.contains("device.firmware_version/inspect "),
+            "{trace}"
+        );
+    }
+    assert!(!data.path().join("RigPanel").exists());
+}
+
+#[test]
+fn pureaural_candidate_archive_contains_only_the_versioned_sources() {
+    let mut zip =
+        zip::ZipArchive::new(File::open(pureaural_candidate("nicehck.pureaural.rgp")).unwrap())
+            .unwrap();
+    assert_eq!(zip.len(), 2);
+    for name in ["manifest.toml", "plugin.luau"] {
+        let mut content = Vec::new();
+        zip.by_name(name)
+            .unwrap()
+            .read_to_end(&mut content)
+            .unwrap();
+        assert_eq!(
+            content,
+            std::fs::read(pureaural_candidate(name)).unwrap(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn pureaural_candidate_rejects_bad_firmware_and_unrestorable_microphone_without_sending() {
+    use rigpanel_plugin_api::CapabilityError;
+    use serde_json::json;
+
+    let data = tempfile::tempdir().unwrap();
+    let plugin = pureaural_candidate("nicehck.pureaural.rgp");
+    let mut all = candidate_fixture();
+
+    // RGP0 requires one write for an adjustable case. A correctly decoded
+    // off-grid original must instead fail at preflight, not during decoding.
+    let mic_read = &candidate_case(&mut all, "audio.mic.gain")["exchanges"][0];
+    let unsupported = "4b800c00302e313000".to_owned() + &"00".repeat(55);
+    let malformed = "4b800c00302e7800".to_owned() + &"00".repeat(56);
+    let off_grid = "4b80020280ff".to_owned() + &"00".repeat(58);
+    let cases = [
+        (
+            json!([mic_read, {"query": {"request": "4b800c", "replies": [unsupported]}}]),
+            0,
+            CapabilityError::UnsupportedFirmware,
+        ),
+        (
+            json!([mic_read, {"query": {"request": "4b800c", "replies": [malformed]}}]),
+            0,
+            CapabilityError::UnsupportedFirmware,
+        ),
+        (
+            json!([mic_read, {"clean_input_timeout": {"request": "4b800c"}}]),
+            0,
+            CapabilityError::TimedOut,
+        ),
+        (
+            json!([{"query": {"request": "4b8002", "replies": [off_grid]}}]),
+            -1,
+            CapabilityError::ConstraintViolation,
+        ),
+    ];
+    let path = data.path().join("negative.fixture.json");
+    for (exchanges, before, error) in cases {
+        let mut candidate = all.clone();
+        let mic = candidate_case(&mut candidate, "audio.mic.gain");
+        mic["exchanges"] = exchanges;
+        mic["before"]["half_decibel"] = json!(before);
+        std::fs::write(&path, serde_json::to_vec(&candidate).unwrap()).unwrap();
+
+        let result = test_fixture(data.path(), &plugin, &path, &["--candidate", "--trace"]);
+        assert_eq!(result.status.code(), Some(1));
+        let summary = String::from_utf8(result.stdout).unwrap();
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert!(
+            summary.contains(&format!("audio.mic.gain：失败（预编码，{error}）")),
+            "{summary}\n{trace}"
+        );
+        assert!(trace.contains("audio.mic.gain/read "), "{trace}");
+        assert!(!trace.contains("audio.mic.gain/write "), "{trace}");
+        assert_eq!(summary.matches("：通过").count(), 6, "{summary}");
+    }
+}
+
+#[test]
+fn pureaural_candidate_does_not_retry_a_snapshot_or_an_unverified_write_readback() {
+    use serde_json::json;
+
+    let data = tempfile::tempdir().unwrap();
+    let plugin = pureaural_candidate("nicehck.pureaural.rgp");
+    let path = data.path().join("timeout.fixture.json");
+    for (key, request, position, phase, label) in [
+        ("audio.mic.gain", "4b8002", 0, "read", "读取"),
+        ("audio.device.volume", "4b8085", 3, "readback", "读回"),
+    ] {
+        let mut fixture = candidate_fixture();
+        let steps = candidate_case(&mut fixture, key)["exchanges"]
+            .as_array_mut()
+            .unwrap();
+        // Make a retry appear to succeed if the wrong phase permits it.
+        let confirmation = steps[position].clone();
+        steps.insert(
+            position,
+            json!({"clean_input_timeout": {"request": request}}),
+        );
+        steps.insert(position + 1, confirmation);
+        std::fs::write(&path, serde_json::to_vec(&fixture).unwrap()).unwrap();
+        let result = test_fixture(data.path(), &plugin, &path, &["--candidate", "--trace"]);
+        let summary = String::from_utf8(result.stdout).unwrap();
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status.code(), Some(1), "{summary}\n{trace}");
+        assert!(
+            summary.contains(&format!("{key}：失败（{label}，TimedOut）")),
+            "{summary}\n{trace}"
+        );
+        assert_eq!(
+            trace
+                .lines()
+                .filter(|line| line.contains(&format!("{key}/{phase} ")) && line.contains(" query "))
+                .count(),
+            1,
+            "{trace}"
+        );
+    }
 }
 
 const CUSTOM_MANIFEST: &str = r#"

@@ -1,5 +1,9 @@
 //! Exercise host controls through a short-lived Windows worker and a fake HID session.
 #[cfg(windows)]
+#[path = "scoped_worker/pureaural.rs"]
+mod pureaural;
+
+#[cfg(windows)]
 mod suite {
     use rigpanel_platform::plugin_management::{
         PluginPermissions, commit_import, preview_direct_grant, preview_import,
@@ -16,6 +20,7 @@ mod suite {
         MockExchange, MockHidTransport,
         diagnostics::{DiagnosticCollector, ExchangeKind, LogLevel, TraceKind},
     };
+    use serde::{Deserialize, Serialize};
     use std::{
         cell::Cell,
         fs,
@@ -145,7 +150,26 @@ return {
 }
 "#;
 
-    type Session = (u32, Vec<(ExchangeKind, String)>);
+    #[derive(Serialize, Deserialize)]
+    pub(super) enum Target {
+        Either,
+        Discover,
+        Bound,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    pub(super) struct Session {
+        pub(super) target: Target,
+        pub(super) exchanges: Vec<MockExchange>,
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    struct Timeline {
+        pid: u32,
+        reports: Vec<(ExchangeKind, String)>,
+        problems: Vec<TraceKind>,
+    }
+
     type Step = (&'static str, Option<u8>);
     const FIRMWARE: Step = ("4ba0", Some(5));
     const INITIAL_VOLUME: Step = ("4ba1", Some(20));
@@ -172,7 +196,7 @@ return {
         path
     }
 
-    fn timeline(data: &Path) -> Vec<Session> {
+    fn timeline(data: &Path) -> Vec<Timeline> {
         fs::read_to_string(data.join(TIMELINE))
             .unwrap()
             .lines()
@@ -180,7 +204,43 @@ return {
             .collect()
     }
 
+    pub(super) fn sent_setting_reports(data: &Path) -> impl Iterator<Item = Vec<u8>> {
+        timeline(data)
+            .into_iter()
+            .flat_map(|session| session.reports)
+            .filter(|(kind, _)| *kind == ExchangeKind::Send)
+            .map(|(_, frame)| hex::decode(frame).unwrap())
+    }
+
     fn exercise<T>(data: &Path, planned: &[&[Step]], run: impl FnOnce() -> T) -> T {
+        let sessions: Vec<_> = planned
+            .iter()
+            .map(|&steps| Session {
+                target: Target::Either,
+                exchanges: steps
+                    .iter()
+                    .map(|&(request, response)| {
+                        let request = hex::decode(request).unwrap();
+                        match response {
+                            Some(response) => {
+                                let mut reply = request.clone();
+                                reply.push(response);
+                                reply.resize(64, 0);
+                                MockExchange::Query {
+                                    request,
+                                    replies: vec![reply],
+                                }
+                            }
+                            None => MockExchange::Send { request },
+                        }
+                    })
+                    .collect(),
+            })
+            .collect();
+        exercise_hid(data, &sessions, run)
+    }
+
+    pub(super) fn exercise_hid<T>(data: &Path, planned: &[Session], run: impl FnOnce() -> T) -> T {
         fs::write(data.join(SCRIPT), serde_json::to_vec(planned).unwrap()).unwrap();
         fs::write(data.join(TIMELINE), []).unwrap();
         let result = run();
@@ -188,23 +248,29 @@ return {
         result
     }
 
-    fn verify_timeline(data: &Path, planned: &[&[Step]]) {
+    fn verify_timeline(data: &Path, planned: &[Session]) {
         let actual = timeline(data);
         assert_eq!(actual.len(), planned.len(), "{actual:?}");
-        for ((pid, reports), steps) in actual.into_iter().zip(planned) {
-            assert_ne!(pid, std::process::id());
-            let expected: Vec<_> = steps
+        for (timeline, session) in actual.into_iter().zip(planned) {
+            assert_ne!(timeline.pid, std::process::id());
+            assert!(timeline.problems.is_empty(), "{timeline:?}");
+            let expected: Vec<_> = session
+                .exchanges
                 .iter()
-                .map(|&(request, reply)| {
-                    let kind = if reply.is_some() {
-                        ExchangeKind::Query
-                    } else {
-                        ExchangeKind::Send
+                .map(|step| {
+                    let (kind, request) = match step {
+                        MockExchange::Query { request, .. }
+                        | MockExchange::CleanInputTimeout { request }
+                        | MockExchange::FailedQuery { request, .. } => {
+                            (ExchangeKind::Query, request)
+                        }
+                        MockExchange::Send { request }
+                        | MockExchange::TimedSend { request, .. } => (ExchangeKind::Send, request),
                     };
-                    (kind, request.to_owned())
+                    (kind, hex::encode(request))
                 })
                 .collect();
-            assert_eq!(reports, expected);
+            assert_eq!(timeline.reports, expected);
         }
     }
 
@@ -212,52 +278,50 @@ return {
         let opened = Cell::new(false);
         let diagnostics = DiagnosticCollector::new(LogLevel::Error, true);
         let code = worker_entry_with_direct_fixture(|binding| {
-            assert!(binding.is_none() || binding == Some(BINDING));
             let data = test_data();
-            let script: Vec<Vec<(String, Option<u8>)>> =
+            let script: Vec<Session> =
                 serde_json::from_slice(&fs::read(data.join(SCRIPT)).unwrap()).unwrap();
-            let steps = &script[timeline(&data).len()];
-            let steps = steps
-                .iter()
-                .map(|(request, response)| {
-                    let request = hex::decode(request).unwrap();
-                    if let Some(response) = response {
-                        let mut reply = request.clone();
-                        reply.push(*response);
-                        reply.resize(64, 0);
-                        MockExchange::Query {
-                            request,
-                            replies: vec![reply],
-                        }
-                    } else {
-                        MockExchange::Send { request }
-                    }
-                })
-                .collect();
+            let session = script.into_iter().nth(timeline(&data).len()).unwrap();
+            match session.target {
+                Target::Either => assert!(binding.is_none() || binding == Some(BINDING)),
+                Target::Discover => assert_eq!(binding, None),
+                Target::Bound => assert_eq!(binding, Some(BINDING)),
+            }
             opened.set(true);
-            Ok(MockHidTransport::new(BINDING, steps).with_diagnostics(diagnostics.clone()))
+            Ok(MockHidTransport::new(BINDING, session.exchanges)
+                .with_diagnostics(diagnostics.clone()))
         });
         if opened.get() {
             let mut output = fs::OpenOptions::new()
                 .append(true)
                 .open(test_data().join(TIMELINE))
                 .unwrap();
-            let reports: Vec<_> = diagnostics
-                .finish()
-                .trace
-                .entries
-                .into_iter()
-                .filter_map(|event| match event.kind {
+            let mut reports = Vec::new();
+            let mut problems = Vec::new();
+            for event in diagnostics.finish().trace.entries {
+                match event.kind {
                     TraceKind::Output {
                         operation,
                         frame,
                         submitted: true,
                         ..
-                    } => Some((operation, frame.hex)),
-                    _ => None,
-                })
-                .collect();
-            serde_json::to_writer(&mut output, &(std::process::id(), reports)).unwrap();
+                    } => reports.push((operation, frame.hex)),
+                    problem @ (TraceKind::Difference { .. }
+                    | TraceKind::ExchangeTypeMismatch { .. }
+                    | TraceKind::ExtraCall { .. }
+                    | TraceKind::Unconsumed { .. }) => problems.push(problem),
+                    _ => {}
+                }
+            }
+            serde_json::to_writer(
+                &mut output,
+                &Timeline {
+                    pid: std::process::id(),
+                    reports,
+                    problems,
+                },
+            )
+            .unwrap();
             writeln!(output).unwrap();
         }
         code
@@ -557,6 +621,7 @@ return {
         if std::env::args().nth(1).as_deref() == Some("client") {
             scopes_are_independent(&test_data());
             half_decibel_gain_survives_supervised_worker(&test_data());
+            super::pureaural::exercise_candidate(&test_data());
         } else {
             let data = tempfile::tempdir().unwrap();
             fs::write(data.path().join(SCRATCH), []).unwrap();
@@ -566,8 +631,9 @@ return {
                 .status()
                 .unwrap();
             assert!(status.success(), "supervised DirectHid test failed");
+            data.close().unwrap();
             println!(
-                "passed: independent DirectHid scopes, recovery and half-decibel gain through the Windows worker"
+                "passed: independent DirectHid scopes, recovery, half-decibel gain and the PureAural candidate through the Windows worker"
             );
         }
         ExitCode::SUCCESS

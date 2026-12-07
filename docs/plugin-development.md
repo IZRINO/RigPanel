@@ -198,6 +198,8 @@ v2 和 v3 的 `.rgp` 清单可在顶层声明 `device_image = "assets/device.web
 
 直通 worker 从包复核开始共用 3400 ms。每次交换最多等待 650 ms，受剩余期限约束。每个 worker 最多发送 64 次查询和 32 次设置报告，最多处理 512 帧输入。每次查询最多清理 32 帧旧报告，并检查最多 32 帧候选。`hid.try_query(request, match_fn)` 只在已完整提交输出、仅输入等待超时、取消已回收且目标和总期限仍有效时返回 `nil`。同一设置和阶段只允许紧接着补询一次完全相同的请求，每 worker 最多补询三次。进入设置计划后，两种查询都禁止发送与任何冻结设置报告相同的内容，含补零等价形式。
 
+直通 `read` 回调传入的 `hid.read_phase` 在批读时为 `"batch"`，在写后确认时为 `"readback"`，写前快照及其他调用不提供此字段。此只读标记允许适配器仅在有证据的阶段补询，不增加 I/O 权限或额度。
+
 模块初始化和各回调均可用 `rigpanel.log("debug", "当前处理分支")` 记录离线诊断。等级须为小写的 `trace`、`debug`、`info`、`warn` 或 `error`，消息须为 Luau 字符串。实机不采集这些文本，仍校验参数。全局 `print` 不可用。
 
 当前已核验协议策略覆盖 PureAural `3302:4322` 的已核实 HID 集合和固件版本、设备音量、输出增益三个能力，写入只准固件 `0.5`。宿主独立验证查询、回复、目标和预编码写入报文。[PureAural 协议证据](research/nicehck-pureaural.md#hid-请求与设备读回)
@@ -234,8 +236,8 @@ rigpanel-cli settings <插件 ID> --direct-hid --sha256 <内容指纹>
 ### 离线开发命令
 
 ```text
-rigpanel-cli plugin check <插件路径> [--log-level <级别>]
-rigpanel-cli plugin test <插件路径> --fixture <夹具路径> [--trace] [--log-level <级别>]
+rigpanel-cli plugin check <插件路径> [--candidate] [--log-level <级别>]
+rigpanel-cli plugin test <插件路径> --fixture <夹具路径> [--candidate] [--trace] [--log-level <级别>]
 rigpanel-cli plugin watch <插件路径> [--fixture <夹具路径>] [--no-trace] [--log-level <级别>]
 ```
 
@@ -246,6 +248,8 @@ cargo run --locked -p rigpanel-cli -- plugin watch plugins/examples/pureaural-de
 ```
 
 `check` 校验清单、已声明的资源、Luau 语法和模块导出，stdout 输出插件 ID、指纹、标准能力及专属键。`test` 使用假 HID 逐项验证读取、编码、写入和读回，stdout 输出插件 ID 和每项结果。两条命令成功返回 `0`，失败返回 `1`，调用受监督的离线 worker 最多 8 秒，包含传输时间。
+
+过渡期间，只有显式加 `--candidate` 的 `check` / `test` 可以离线验证与随附插件同 ID 的 v3 候选。默认仍拒绝冲突。此开关不安装插件，不授予授权，也不改变实机路径。 [PureAural 候选用法](testing.md#pureaural-v3-标量候选)
 
 日志、失败摘要和可用的 Luau 源码行及调用栈走 stderr。源码位置使用逻辑文件名，单文件包显示 `plugin.rgp.luau`，ZIP 显示 `plugin.luau`。日志等级默认 `info`，`--log-level` 设置采集的最低等级。`test --trace` 单独启用假 HID 时间轴，显示标准能力或专属键、阶段、报文、匹配结果和首个差异字节，报告 ID 的偏移量为 `0`。超出预算的诊断会标记为截断。离线诊断可包含夹具报文和插件自由文本，仅供本地使用，公开材料须限于核对过的型号级信息。[诊断数据边界](adr/0007-offline-plugin-diagnostics.md)
 

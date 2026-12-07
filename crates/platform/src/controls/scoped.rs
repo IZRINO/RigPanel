@@ -735,8 +735,17 @@ fn inspect_direct_with(
     package: &Package,
     call: impl FnOnce(&str) -> Result<String, CapabilityError>,
 ) -> Result<Inspection, CapabilityError> {
+    inspect_direct_rechecked(root, package, || external::recheck(root, package), call)
+}
+
+fn inspect_direct_rechecked(
+    root: &Path,
+    package: &Package,
+    recheck: impl FnOnce() -> Result<(), CapabilityError>,
+    call: impl FnOnce(&str) -> Result<String, CapabilityError>,
+) -> Result<Inspection, CapabilityError> {
     let _lock = lock(root, Entry::External(package), false)?;
-    external::recheck(root, package)?;
+    recheck()?;
     let (generation, grants) = direct_details(root, package)?;
     if !grants.inspect {
         return Err(CapabilityError::PermissionDenied);
@@ -838,6 +847,26 @@ fn apply_direct_with(
     desired: SettingValue,
     call: impl Fn(&str) -> Result<String, CapabilityError>,
 ) -> Result<ApplyResult, CapabilityError> {
+    apply_direct_rechecked(
+        root,
+        package,
+        binding,
+        expected,
+        desired,
+        || external::recheck(root, package),
+        call,
+    )
+}
+
+fn apply_direct_rechecked(
+    root: &Path,
+    package: &Package,
+    binding: &SessionBinding,
+    expected: SettingValue,
+    desired: SettingValue,
+    recheck: impl FnOnce() -> Result<(), CapabilityError>,
+    call: impl Fn(&str) -> Result<String, CapabilityError>,
+) -> Result<ApplyResult, CapabilityError> {
     let entry = Entry::External(package);
     let key = desired.key();
     let wire_key = match &key {
@@ -850,7 +879,7 @@ fn apply_direct_with(
     let result = (|| {
         let _lock = lock(root, entry, false)?;
         binding.check_active()?;
-        external::recheck(root, package)?;
+        recheck()?;
         let (generation, grants) = direct_details(root, package)?;
         if !binding
             .direct
@@ -1007,22 +1036,38 @@ fn worker_using<T: HidTransport>(
     text: &str,
     open: impl FnOnce(&Package, DirectHidTarget<'_>, Instant) -> Result<LuauControl<T>, CapabilityError>,
 ) -> Result<String, CapabilityError> {
+    worker_using_store(
+        root,
+        text,
+        || Registry::scan(plugins),
+        |registry| registry.verify(target),
+        open,
+    )
+}
+
+fn worker_using_store<T: HidTransport, Store>(
+    root: &Path,
+    text: &str,
+    scan: impl Fn() -> Store,
+    verify: impl Fn(&Store) -> Result<&Package, CapabilityError>,
+    open: impl FnOnce(&Package, DirectHidTarget<'_>, Instant) -> Result<LuauControl<T>, CapabilityError>,
+) -> Result<String, CapabilityError> {
     let deadline = Instant::now() + DEVICE_BUDGET;
     let body = decode::<Body<Command>>(text)?.body();
     let reply = (|| {
         if body.version != VERSION {
             return Err(CapabilityError::UnsupportedOperation);
         }
-        let registry = Registry::scan(plugins);
-        let package = registry.verify(target)?;
+        let registry = scan();
+        let package = verify(&registry)?;
         let entry = Entry::External(package);
         let _lock = lock(root, entry, true)?;
         let guard = || {
             if Instant::now() >= deadline {
                 return Err(CapabilityError::TimedOut);
             }
-            let live = Registry::scan(plugins);
-            let current = live.verify(target)?;
+            let live = scan();
+            let current = verify(&live)?;
             if current.path() != package.path() {
                 return Err(CapabilityError::PermissionDenied);
             }
@@ -1447,5 +1492,7 @@ mod expansion_tests;
 mod tests;
 #[cfg(all(windows, feature = "test-fixtures"))]
 mod worker_fixture;
+#[cfg(all(windows, feature = "test-fixtures"))]
+pub use worker_fixture::PureAuralCandidateFixture;
 #[cfg(all(windows, feature = "test-fixtures"))]
 pub(crate) use worker_fixture::worker_direct_fixture;

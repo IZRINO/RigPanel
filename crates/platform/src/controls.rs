@@ -10,6 +10,8 @@ use std::time::Instant;
 
 mod scoped;
 #[cfg(all(windows, feature = "test-fixtures"))]
+pub use scoped::PureAuralCandidateFixture;
+#[cfg(all(windows, feature = "test-fixtures"))]
 pub(crate) use scoped::worker_direct_fixture;
 pub use scoped::{
     SettingsReadError, apply_custom_setting, controls_direct, controls_for_settings,

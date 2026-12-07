@@ -8,3 +8,7 @@ publish = false
 [dependencies]
 rigpanel-devices = { path = "../../crates/devices" }
 rigpanel-plugin-api = { path = "../../crates/plugin-api" }
+
+[dev-dependencies]
+hex = "0.4"
+serde_json = "1"

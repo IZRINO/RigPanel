@@ -54,7 +54,8 @@ mod suite {
             [2, 0, 2, 2, 0],    // bad format
             [2, 0, 0, 5, 0],    // bad level
             [2, 0, 0, 2, 1],    // Trace in check mode
-            [2, 1, 0, 2, 2],    // reserved options bit
+            [2, 0, 0, 2, 3],    // Trace in candidate check mode
+            [2, 1, 0, 2, 4],    // reserved options bit
             [2, 1, 0, 2, 0xff], // known and reserved bits combined
         ] {
             assert!(matches!(

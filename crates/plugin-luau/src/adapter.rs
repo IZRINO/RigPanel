@@ -95,12 +95,12 @@ impl<T: HidTransport> LuauControl<T> {
         &mut self,
         key: &SettingKey,
     ) -> Result<Result<SettingValue, CapabilityError>, CapabilityError> {
-        match self.read_setting(key) {
+        match self.read_setting_in(key, HidPhase::BatchRead) {
             Ok(value) => Ok(Ok(value)),
             Err(error)
                 if self
                     .transport
-                    .discard_pre_io_rejection(HidPhase::Read, error) =>
+                    .discard_pre_io_rejection(HidPhase::BatchRead, error) =>
             {
                 Ok(Err(error))
             }

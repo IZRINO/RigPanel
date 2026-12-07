@@ -20,6 +20,7 @@ pub struct LuauHidReply {
 pub enum HidPhase {
     Inspect,
     Read,
+    BatchRead,
     Compatibility,
     Write,
     Readback,
