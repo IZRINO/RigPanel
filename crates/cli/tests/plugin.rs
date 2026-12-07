@@ -144,7 +144,7 @@ fn pureaural_candidate_checks_the_complete_device_and_runs_both_fixtures_offline
         report.lines().any(|line| line
             == concat!(
                 "content_sha256: ",
-                "735f4072cf694b8d4f976183ff8024a66f5203ee636b355e20554b5a27e56d24"
+                "7d3b414df882bb6d754ff161ab10a58b7a21d0ae8fbb6ce387424ac2895cae25"
             )),
         "{report}"
     );
@@ -244,7 +244,7 @@ fn pureaural_candidate_archive_contains_only_the_versioned_sources() {
     let archive = std::fs::read(pureaural_candidate("nicehck.pureaural.rgp")).unwrap();
     assert_eq!(
         hex::encode(ring::digest::digest(&ring::digest::SHA256, &archive)),
-        "406e2d2ad6f82f9be70c502e5742697643af32078df8d02457ab7f72e416d1f2"
+        "8073075335760a2178bc0ed7ed368c035a5028a5af37d140d46dbab439dcee29"
     );
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive)).unwrap();
     let names = ["manifest.toml", "plugin.luau", "presets/synthetic.json"];

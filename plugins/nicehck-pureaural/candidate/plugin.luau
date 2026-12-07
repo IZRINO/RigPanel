@@ -4,6 +4,7 @@ local REPORT_ID, READ, WRITE = 0x4b, 0x80, 0x01
 local VERSION, MIC_GAIN, DAC_DONE, BALANCE = 0x0c, 0x02, 0x04, 0x16
 local EQ, EQ_DONE, EQ_FLASH, DAC_GAIN = 0x09, 0x0a, 0x01, 0x03
 local BAND_COUNT, PEAK, SAMPLE_RATE = 10, 2, 96000
+local FLASH_FRAME = BAND_COUNT + 2 -- after the bands and EQ_DONE
 local REPORT_BYTES = 64
 local INTER_REPORT_MS = 20
 local FIRMWARE_CAP = "device.firmware_version"
@@ -242,13 +243,24 @@ local function readPeq(hid: HidHandle): (RigPanelEqCurve, number)
     return curve, preset
 end
 
+-- A settings batch has one VM and one bound handle. If it reads both keys,
+-- the independently confirmed index must still identify the curve it just read.
+local batchCurveIndex: number? = nil
+
 local function read(hid: HidHandle, key: RigPanelSettingKey): (RigPanelValue, RigPanelReadContext?)
     if key == FIRMWARE_CAP then
         return firmware(hid), nil
     elseif key == PEQ_CAP then
-        return readPeq(hid)
+        local curve, index = readPeq(hid)
+        batchCurveIndex = if hid.read_phase == "batch" then index else nil
+        return curve, index
     elseif key == PEQ_INDEX then
-        return presetIndex(hid), nil
+        local index = presetIndex(hid)
+        if hid.read_phase == "batch" and batchCurveIndex ~= nil and index ~= batchCurveIndex then
+            rigpanel.err("invalid_response")
+        end
+        batchCurveIndex = nil
+        return index, nil
     end
     local canRecover = hid.read_phase == "batch"
         or (hid.read_phase == "readback" and (key == MIC_CAP or key == AMPLIFIER_CAP))
@@ -302,7 +314,7 @@ local function peqPlan(value: RigPanelSettingValue, context: RigPanelReadContext
         frames[i] = { report = bandReport(band, i - 1, value.preamp_db, context), after_ms = INTER_REPORT_MS }
     end
     frames[11] = { report = output(EQ_DONE, 4, 0, 0, 0xff, 0xff), after_ms = INTER_REPORT_MS }
-    frames[12] = { report = output(EQ_FLASH), after_ms = INTER_REPORT_MS }
+    frames[FLASH_FRAME] = { report = output(EQ_FLASH), after_ms = INTER_REPORT_MS }
     local gain = output(DAC_GAIN, 2, 0, 0)
     buffer.writei16(gain, 4, value.preamp_db * 256)
     frames[13] = { report = gain, after_ms = INTER_REPORT_MS }
@@ -336,7 +348,7 @@ local function write(hid: HidHandle, key: RigPanelSettingKey, _value: RigPanelSe
     end
     for i, frame in ipairs(frames) do
         hid.send(frame)
-        if key == PEQ_CAP and i == 12 then
+        if key == PEQ_CAP and i == FLASH_FRAME then
             -- Flash has been sent. Wait for a valid DAC response before committing the gain.
             local recovery = { used = false }
             local ready = dacGain(hid, recovery)

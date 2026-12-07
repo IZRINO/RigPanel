@@ -8,27 +8,41 @@ import stat
 from zipfile import ZIP_STORED, ZipFile, ZipInfo
 
 
-def package_files(root):
-    """Use the publisher's paths, POSIX name order and regular-file policy."""
-    files = ["manifest.toml", "plugin.luau"]
+def input_mode(path):
+    info = path.lstat()
+    if (stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError(f"Package inputs cannot be links: {path}")
+    return info.st_mode
 
-    def add_resources(path):
-        mode = path.lstat()
-        if getattr(mode, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            raise ValueError(f"Expected a regular resource: {path}")
-        if stat.S_ISDIR(mode.st_mode):
-            for child in path.iterdir():
-                add_resources(child)
-        elif stat.S_ISREG(mode.st_mode):
-            files.append(path.relative_to(root).as_posix())
+
+def resource_files(directory):
+    for path in directory.iterdir():
+        mode = input_mode(path)
+        if stat.S_ISDIR(mode):
+            yield from resource_files(path)
+        elif stat.S_ISREG(mode):
+            yield path
         else:
             raise ValueError(f"Expected a regular resource: {path}")
 
+
+def package_files(root):
+    """Use the publisher's paths, POSIX name order and regular-file policy."""
+    sources = [root / "manifest.toml", root / "plugin.luau"]
+    for path in sources:
+        if not stat.S_ISREG(input_mode(path)):
+            raise ValueError(f"Expected a regular source file: {path}")
     for directory in ("assets", "presets"):
         path = root / directory
-        if path.is_dir():
-            add_resources(path)
-    return sorted(files)
+        try:
+            mode = input_mode(path)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(mode):
+            raise ValueError(f"Expected a resource directory: {path}")
+        sources.extend(resource_files(path))
+    return sorted(path.relative_to(root).as_posix() for path in sources)
 
 
 def main():

@@ -315,6 +315,8 @@ fn interruptions(
         error: CapabilityError::TargetInvalid,
         submitted: true,
     });
+    let mut not_ready = normal()[..THROUGH_FLASH].to_vec();
+    not_ready.extend([timeout(&[0x4b, 0x80, 3]), timeout(&[0x4b, 0x80, 3])]);
     let mut changed_at_flash = normal()[..THROUGH_FLASH].to_vec();
     changed_at_flash.extend([
         timeout(&[0x4b, 0x80, 3]),
@@ -329,6 +331,17 @@ fn interruptions(
     }
     let mut changed_after_write = normal()[..THROUGH_DAC_DONE].to_vec();
     changed_after_write.extend(wrong_index.reads());
+    // A fifth-band mismatch must stop this snapshot immediately. A missing
+    // fifth band permits exactly one repeat of that same query.
+    let mut first_four = normal()[..THROUGH_DAC_DONE].to_vec();
+    first_four.extend(after.bands().into_iter().take(4));
+    let fifth = &after.registers.bands[4];
+    let mut mixed_target = first_four.clone();
+    let mut other = fifth.clone();
+    other[36] = 17;
+    mixed_target.push(query(&fifth[..6], &other));
+    let mut missing_fifth = first_four;
+    missing_fifth.extend([timeout(&fifth[..6]), timeout(&fifth[..6])]);
     // Individually valid readbacks with exactly one different band while the
     // target, all offsets and the independent DAC still match.
     let mut wrong_band = after.registers.clone();
@@ -341,9 +354,12 @@ fn interruptions(
     inconsistent_confirmation.extend(wrong_band.reads());
     for commit in [
         lost_at_flash,
+        not_ready,
         changed_at_flash,
         wrong_dac,
         changed_after_write,
+        mixed_target,
+        missing_fifth,
         wrong_last_filter,
         inconsistent_confirmation,
     ] {
@@ -386,4 +402,18 @@ fn interruptions(
         });
         assert!(matches!(result, Err(CapabilityError::Unconfirmed)));
     }
+    // Ten internally consistent replies can still belong to a different
+    // active preset than the complete curve on this same batch handle.
+    let mut steps = scalars.reads();
+    steps.insert(1, compatible());
+    steps.extend(registers.reads());
+    let mut other_target = registers.clone();
+    for band in &mut other_target.bands {
+        band[36] = 17;
+    }
+    steps.extend(other_target.bands());
+    let result = exercise_hid(data, &[session(Target::Discover, steps)], || {
+        candidate.read().map(|controls| controls.custom_readings)
+    });
+    assert_eq!(result, Err(CapabilityError::Unconfirmed));
 }

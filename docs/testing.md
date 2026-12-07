@@ -145,10 +145,10 @@ CLI 和受监督的 worker 使用合成 HID 与独立临时 `LOCALAPPDATA`，结
 
 | 固定制品 | 层 1 验收值 |
 | --- | --- |
-| 文件 | `plugins/nicehck-pureaural/candidate/nicehck.pureaural.rgp`，18,054 字节 |
+| 文件 | `plugins/nicehck-pureaural/candidate/nicehck.pureaural.rgp`，18,663 字节 |
 | 包版本 / 清单版本 / 授权版本 | `1.1.0` / `3` / `2` |
-| 原始 ZIP SHA-256 | `406e2d2ad6f82f9be70c502e5742697643af32078df8d02457ab7f72e416d1f2` |
-| 完整内容指纹（CLI `content_sha256`） | `735f4072cf694b8d4f976183ff8024a66f5203ee636b355e20554b5a27e56d24` |
+| 原始 ZIP SHA-256 | `8073075335760a2178bc0ed7ed368c035a5028a5af37d140d46dbab439dcee29` |
+| 完整内容指纹（CLI `content_sha256`） | `7d3b414df882bb6d754ff161ab10a58b7a21d0ae8fbb6ce387424ac2895cae25` |
 
 ```powershell
 cargo test --locked -p rigpanel-cli --test plugin pureaural_candidate_
@@ -158,13 +158,13 @@ python plugins/nicehck-pureaural/candidate/build-package.py --check
 python plugins/nicehck-pureaural/candidate/test-package.py
 ```
 
-`build-package.py` 以二进制读取 `manifest.toml`、`plugin.luau` 和 `presets/`、`assets/` 下的静态文件。ZIP 条目按相对路径（`/`）排序，采用 STORE、`1980-01-01 00:00:00`、Unix 普通文件 `100644`。夹具留在包外。`--check` 在内存中重建并逐字节核对已提交的 ZIP。打包回归还使用嵌套资源、混合换行、二进制数据和修改过的文件时间复验这一规则。
+`build-package.py` 以二进制读取 `manifest.toml`、`plugin.luau` 和 `presets/`、`assets/` 下的静态文件。入口须为普通文件，可选资源根须为目录，遇到链接或 Windows 重解析点即报错。ZIP 条目按相对路径（`/`）排序，采用 STORE、`1980-01-01 00:00:00`、Unix 普通文件 `100644`。夹具留在包外。`--check` 在内存中重建并逐字节核对已提交的 ZIP。打包回归还使用嵌套资源、混合换行、二进制数据和修改过的文件时间复验这一规则。
 
 CLI 用例在独立临时 `LOCALAPPDATA` 运行 `plugin check <制品> --candidate`，再把同一个 `.rgp` 交给 `plugin test <制品> --candidate --fixture <夹具>`。`fixture.json`（改值）和 `fixture-restore.json`（恢复）各通过 9/9，覆盖固件、六项标量、PEQ 及设备编号。夹具使用固定的合成报文，独立的随附 Rust 编解码器逐帧核对 Luau 所用的请求、响应及 14 帧计划。正常导入仍按槽 `2` 拒绝保留 ID。
 
 标量只在批读时允许有界补询；写后仅功放、麦克风允许。写前不补询。声道平衡在右声道发生干净超时后，先按直通契约补相同查询，再完整读两路两次并比较。收到完整匹配的固件帧但版本字段无效时，保留已确认的标量为只读；传输超时等不明结果仍由宿主停写并要求重新确认。
 
-受监督的 Windows worker 在隔离目录用同一制品和假 HID 读取、改值和恢复。PEQ 的比较标记来自十段一致的编号。提交预检十段峰值滤波器的 Q2.30 系数，按当前编号发送 14 帧，含 13 个 `20 ms` 间隔。Flash 后先查独立 DAC，设备恢复应答才继续。写后在同一句柄核对十段、独立 DAC 增益和编号，另做完整读取比对六项标量。首询干净超时只允许补相同请求一次，PEQ 快照还需复读整组并比较。读回不明时停写并废弃绑定。固件检查、同句柄 `0.5` 兼容门禁、同值跳过及麦克风 `0 → -3 → 0` 半分贝刻度继续走相同的 worker 接口。[试点时序与预算](milestone3-direct-hid-and-custom-settings.md#pureaural-完整-peq-试点)
+受监督的 Windows worker 在隔离目录用同一制品和假 HID 读取、改值和恢复。PEQ 的比较标记来自十段一致的编号。同一批次若还读取只读编号，须与曲线快照的编号一致。提交预检十段峰值滤波器的 Q2.30 系数，按当前编号发送 14 帧，含 13 个 `20 ms` 间隔。Flash 后先查独立 DAC，设备恢复应答才继续。首问和唯一补询都超时时，时间线在第二次查询终止。写后在同一句柄核对十段、独立 DAC 增益和编号，另做完整读取比对六项标量。首询干净超时只允许补相同请求一次，PEQ 快照还需复读整组并比较。读回不明时停写并废弃绑定。固件检查、同句柄 `0.5` 兼容门禁、同值跳过及麦克风 `0 → -3 → 0` 半分贝刻度继续走相同的 worker 接口。[试点时序与预算](milestone3-direct-hid-and-custom-settings.md#pureaural-完整-peq-试点)
 
 以上为本机层 1 软件验收。Windows PR 工作流对提交的制品运行工作区测试及打包复现。单机实物验收须在切换宿主上重新记录这份包的断电保留、恢复、拔插及基础播放和采集，再以相同双摘要核对不可变制品。[实物验收 #28](https://github.com/IZRINO/RigPanel/issues/28) · [制品发布 #29](https://github.com/IZRINO/RigPanel/issues/29)
 
