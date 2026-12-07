@@ -38,10 +38,12 @@ fn focus_scroll_offset(
     max_offset: Pixels,
     viewport: Range<Pixels>,
     item: Range<Pixels>,
+    scale_factor: f32,
 ) -> Pixels {
-    // The outermost focus-ring pixel is 3px from the control's bounds.
-    let top = item.start - px(3.);
-    let bottom = item.end + px(3.);
+    // The 2px ring and its 1px gap paint onto whole device pixels.
+    let clearance = (px(3.) * scale_factor).ceil() / scale_factor;
+    let top = item.start - clearance;
+    let bottom = item.end + clearance;
     let delta = if top < viewport.start || bottom - top > viewport.end - viewport.start {
         viewport.start - top
     } else if bottom > viewport.end {
@@ -143,6 +145,7 @@ impl Element for FocusBounds {
                     port.scroll.max_offset().y,
                     bounds.top()..bounds.bottom(),
                     item.top()..item.bottom(),
+                    window.scale_factor(),
                 );
                 if y != old.y {
                     port.scroll.set_offset(point(old.x, y));
@@ -188,12 +191,35 @@ mod tests {
         use super::focus_scroll_offset;
         // Viewport runs from y=80 to y=280, with 900px of scrollable overflow.
         let scroll = |offset, top, bottom| {
-            focus_scroll_offset(px(offset), px(900.), px(80.)..px(280.), px(top)..px(bottom))
+            focus_scroll_offset(
+                px(offset),
+                px(900.),
+                px(80.)..px(280.),
+                px(top)..px(bottom),
+                1.,
+            )
         };
         assert_eq!(scroll(0., 310., 342.), px(-65.));
         assert_eq!(scroll(-160., 42., 74.), px(-119.));
         assert_eq!(scroll(-160., 83., 277.), px(-160.));
         assert_eq!(scroll(-880., 310., 342.), px(-900.));
+    }
+
+    #[test]
+    fn fractional_dpi_keeps_every_physical_focus_pixel_in_view() {
+        use super::focus_scroll_offset;
+        // The 1px gap and 2px ring cover five physical rows at 150% DPI.
+        for scale in [1.25_f32, 1.5] {
+            let offset = focus_scroll_offset(
+                px(0.),
+                px(900.),
+                px(0.)..px(400.),
+                px(410.)..px(442.),
+                scale,
+            );
+            let last_edge = ((px(442.) + offset) * scale).round();
+            assert!((px(400.) * scale) - last_edge >= (px(3.) * scale).ceil());
+        }
     }
 
     #[test]
