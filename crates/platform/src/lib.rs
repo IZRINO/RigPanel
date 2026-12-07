@@ -1,5 +1,6 @@
 //! Shared lifecycle for the native panel and diagnostics CLI.
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -19,8 +20,8 @@ mod registry;
 pub use controls::{
     ApplyResult, ControlPermissions, Controls, SessionBinding, SettingsReadError,
     apply_custom_setting, apply_setting, check_eq_band_encoding, controls, controls_direct,
-    controls_for_settings, controls_version, inspect_direct, read_device_battery,
-    set_control_permission, set_control_permission_version,
+    controls_for_settings, controls_version, inspect_direct, inspect_direct_for_model,
+    read_device_battery, set_control_permission, set_control_permission_version,
 };
 pub use direct_grants::{DirectCustomSetting, DirectSetting};
 pub use package_resources::{
@@ -32,6 +33,7 @@ pub use presets::{
 };
 pub use registry::TrustPath;
 use registry::{Entry, Registry};
+use rigpanel_devices::{DiscoveryError, HidTopologyRequest, UsbId, UsbPresence};
 pub use rigpanel_plugin_api::{
     AmplifierMode, BatteryReading, CapabilityDescriptor, CapabilityError, CapabilityId, Connection,
     CustomSettingKey, CustomValue, DeviceCategory, DigitalFilter, EndpointCounts, EqBand, EqCurve,
@@ -65,7 +67,23 @@ pub struct Dashboard {
     pub connected_models: Vec<(u16, u16)>,
 }
 
-/// One candidate per model, not per USB interface. The grant covers the model.
+impl Dashboard {
+    /// Physical devices matched by at least one valid imported package.
+    pub fn connected_device_count(&self) -> usize {
+        // PnP assigns each physical USB node to a single model. Several
+        // imported packages can repeat that model's complete count.
+        let mut counted = BTreeSet::new();
+        self.devices
+            .iter()
+            .filter(|row| {
+                row.content_sha256.is_some() && counted.insert((row.vendor_id, row.product_id))
+            })
+            .map(|row| row.connected_count)
+            .sum()
+    }
+}
+
+/// One candidate per plugin. Presence and grants are scoped to the plugin's model.
 #[derive(Clone)]
 pub struct ModelRow {
     pub name: String,
@@ -80,6 +98,10 @@ pub struct ModelRow {
     pub connected_count: usize,
     /// Evidence for keeping cached information across scans in this session.
     pub connection_epoch: Option<ConnectionEpoch>,
+    /// The interface declared by an external package, even when PnP evidence is missing.
+    pub hid_interface: Option<u8>,
+    /// The current composite interface's complete candidate collection bindings.
+    pub hid_topology: Option<HidTopologyEpoch>,
     pub plugin_id: String,
     pub short_name: String,
     pub inspect_capability: CapabilityId,
@@ -96,9 +118,16 @@ pub struct ModelRow {
     pub adjust_available: bool,
     pub onboard_available: bool,
     pub control_permissions: ControlPermissions,
+    /// Standard settings recognized by the transitional Verified route.
+    pub verified_settings: Vec<CapabilityId>,
     pub verified_authorization: Option<VerifiedAuthorizationEpoch>,
+    pub verified_inspect_authorization: Option<VerifiedAuthorizationEpoch>,
     pub direct_permissions: plugin_management::PluginPermissions,
+    /// Full generation for scoped workers and writes.
     pub direct_authorization: Option<DirectAuthorizationEpoch>,
+    /// Independent epochs for fixed inspection and settings observations.
+    pub direct_inspect_authorization: Option<DirectAuthorizationEpoch>,
+    pub direct_read_authorization: Option<DirectAuthorizationEpoch>,
     pub direct_available: plugin_management::PluginPermissions,
     pub direct_settings: Vec<DirectSetting>,
     pub eq_sample_rate_hz: Option<u32>,
@@ -109,7 +138,24 @@ impl ModelRow {
     pub fn settings_available(&self) -> bool {
         self.controls_available
             || self.package_presets_declared
+            || self.direct_available.inspect
             || self.direct_available.settings.read
+    }
+
+    /// Predicts the foreground route until a read supplies a session binding.
+    pub fn setting_trust_path(&self, capability: CapabilityId) -> TrustPath {
+        if self.control_permissions.read && self.verified_settings.contains(&capability) {
+            return TrustPath::Verified;
+        }
+        if self
+            .direct_settings
+            .iter()
+            .any(|setting| setting.capability == capability)
+        {
+            TrustPath::DirectHid
+        } else {
+            TrustPath::Verified
+        }
     }
 }
 
@@ -118,9 +164,35 @@ impl ModelRow {
 #[derive(Clone, PartialEq, Eq)]
 pub struct ConnectionEpoch(DiscoveryEvidence);
 
+/// Equality-only, process-local evidence for an external package's composite interface.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HidTopologyEpoch(Vec<[u64; 8]>);
+
+impl HidTopologyEpoch {
+    pub(crate) fn contains_target(&self, target: [u64; 8]) -> bool {
+        self.0.binary_search(&target).is_ok()
+    }
+}
+
+#[cfg(any(test, feature = "test-fixtures"))]
+impl HidTopologyEpoch {
+    #[doc(hidden)]
+    pub fn fixture(target: [u64; 8]) -> Self {
+        Self(vec![target])
+    }
+}
+
 /// Equality-only, process-local evidence for a product's current authorization.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct DirectAuthorizationEpoch(direct_grants::Generation);
+
+#[cfg(any(test, feature = "test-fixtures"))]
+impl DirectAuthorizationEpoch {
+    #[doc(hidden)]
+    pub fn fixture(sequence: u64) -> Self {
+        Self(direct_grants::Generation::active(0, sequence))
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedAuthorizationEpoch(u64);
@@ -184,6 +256,13 @@ struct Discovery {
     connected_models: Vec<(u16, u16)>,
 }
 
+type HidTopologies = BTreeMap<(UsbId, u8), HidTopologyEpoch>;
+
+struct PassiveDiscovery {
+    models: Discovery,
+    hid_topologies: HidTopologies,
+}
+
 fn decode_discovery(wire: &str) -> Result<Discovery, PlatformError> {
     if wire.len() > host::MAX_REPLY_BYTES {
         return Err(PlatformError::DiscoveryFormat);
@@ -213,16 +292,11 @@ fn decode_discovery(wire: &str) -> Result<Discovery, PlatformError> {
     Ok(value)
 }
 
-#[cfg(test)]
-fn encode_discovery(presence: Vec<rigpanel_devices::UsbPresence>) -> Result<String, String> {
-    encode_discovery_with(presence, &[], &[])
-}
-
-fn encode_discovery_with(
+fn discovery_from_presence(
     presence: Vec<rigpanel_devices::UsbPresence>,
     external_models: &[rigpanel_devices::UsbId],
     present_models: &[rigpanel_devices::UsbId],
-) -> Result<String, String> {
+) -> Discovery {
     let mut models = presence.into_iter().map(|model| ConnectedModel {
         count: model.count,
         epoch: model
@@ -233,7 +307,7 @@ fn encode_discovery_with(
             })
             .filter(|epoch| epoch.valid_for(model.count)),
     });
-    let mut discovery = Discovery {
+    Discovery {
         version: DISCOVERY_VERSION,
         models: models.by_ref().take(CATALOG.len()).collect(),
         external: external_models
@@ -241,8 +315,83 @@ fn encode_discovery_with(
             .zip(models)
             .map(|(id, result)| (id.vid, id.pid, result))
             .collect(),
-        connected_models: Vec::new(),
-    };
+        connected_models: present_models
+            .iter()
+            .take(256)
+            .map(|id| (id.vid, id.pid))
+            .collect(),
+    }
+}
+
+fn collect_discovery(
+    registry: &Registry,
+    scan: impl FnOnce(&[UsbId]) -> Result<(Vec<UsbPresence>, Vec<UsbId>), DiscoveryError>,
+) -> Result<Discovery, DiscoveryError> {
+    let mut ids: Vec<_> = CATALOG
+        .iter()
+        .map(|(_, p)| p.manifest.matches.usb)
+        .collect();
+    let external = registry.external_models();
+    ids.extend(&external);
+    let (presence, present_models) = scan(&ids)?;
+    Ok(discovery_from_presence(
+        presence,
+        &external,
+        &present_models,
+    ))
+}
+
+fn collect_hid_topologies(
+    models: &Discovery,
+    registry: &Registry,
+    scan: impl FnOnce(&[HidTopologyRequest]) -> Vec<Option<Vec<[u64; 8]>>>,
+) -> HidTopologies {
+    let interfaces = registry
+        .entries()
+        .filter_map(|entry| match entry {
+            Entry::External(package) => Some((
+                package.manifest().matches.usb(),
+                package.manifest().hid.interface,
+            )),
+            Entry::Bundled(_) => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let requests = interfaces
+        .into_iter()
+        .filter_map(|(model, interface_number)| {
+            let key = (model.vid, model.pid);
+            let index = models
+                .external
+                .binary_search_by_key(&key, |(vid, pid, _)| (*vid, *pid))
+                .ok()?;
+            let presence = &models.external[index].2;
+            let epoch = presence.epoch.as_ref()?;
+            let &[owner] = epoch.arrivals.as_slice() else {
+                return None;
+            };
+            (presence.count == 1).then_some(HidTopologyRequest {
+                model,
+                interface_number,
+                owner,
+                power: epoch.power,
+            })
+        })
+        .collect::<Vec<_>>();
+    let bindings = scan(&requests);
+    requests
+        .into_iter()
+        .zip(bindings)
+        .filter_map(|(request, bindings)| {
+            Some((
+                (request.model, request.interface_number),
+                HidTopologyEpoch(bindings?),
+            ))
+        })
+        .collect()
+}
+
+fn encode_discovery(mut discovery: Discovery) -> Result<String, String> {
+    let recommendations = std::mem::take(&mut discovery.connected_models);
     let encode = |value: &Discovery| serde_json::to_string(value).map_err(|_| String::new());
     let mut wire = encode(&discovery)?;
     if wire.len() > host::MAX_REPLY_BYTES {
@@ -257,11 +406,7 @@ fn encode_discovery_with(
         wire = encode(&discovery)?;
     }
     // Recommendations must never displace evidence for an active session.
-    discovery.connected_models = present_models
-        .iter()
-        .take(256)
-        .map(|id| (id.vid, id.pid))
-        .collect();
+    discovery.connected_models = recommendations;
     let with_recommendations = encode(&discovery)?;
     if with_recommendations.len() <= host::MAX_REPLY_BYTES {
         Ok(with_recommendations)
@@ -275,6 +420,7 @@ pub enum PlatformError {
     Worker(CapabilityError),
     DiscoveryFormat,
     CatalogMismatch,
+    PluginInventory,
     UnknownPlugin,
     NoConnectedMatch,
     MissingLocalData,
@@ -287,6 +433,7 @@ pub enum PlatformError {
 
 trait Backend {
     fn connected(&self) -> Result<Discovery, PlatformError>;
+    fn passive_discovery(&self, registry: &Registry) -> Result<PassiveDiscovery, PlatformError>;
     fn inspect(
         &self,
         worker: host::DeviceWorkerKey<'_>,
@@ -308,6 +455,26 @@ impl Backend for Windows {
     fn connected(&self) -> Result<Discovery, PlatformError> {
         let wire = host::discover(TIMEOUT).map_err(|e| PlatformError::Worker(host_error(e)))?;
         decode_discovery(&wire)
+    }
+
+    fn passive_discovery(&self, registry: &Registry) -> Result<PassiveDiscovery, PlatformError> {
+        let models =
+            collect_discovery(registry, rigpanel_devices::complete_usb_presence_and_models)
+                .map_err(|error| {
+                    PlatformError::Worker(match error {
+                        DiscoveryError::UnsupportedPlatform => CapabilityError::UnsupportedPlatform,
+                        DiscoveryError::Windows { .. } => CapabilityError::EnumerationFailed,
+                    })
+                })?;
+        let hid_topologies = collect_hid_topologies(
+            &models,
+            registry,
+            rigpanel_devices::hid_collection_topologies,
+        );
+        Ok(PassiveDiscovery {
+            models,
+            hid_topologies,
+        })
     }
 
     fn inspect(
@@ -495,11 +662,24 @@ impl<B: Backend> Platform<B> {
     }
 
     fn refresh(&self) -> Result<Dashboard, PlatformError> {
-        self.dashboard(self.connected_models()?)
+        let registry =
+            Registry::try_scan(&self.plugins).map_err(|_| PlatformError::PluginInventory)?;
+        let discovery = self.backend.passive_discovery(&registry)?;
+        self.dashboard_for_registry(discovery.models, &registry, &discovery.hid_topologies)
     }
 
+    #[cfg(any(test, feature = "test-fixtures"))]
     fn dashboard(&self, connected: Discovery) -> Result<Dashboard, PlatformError> {
         let registry = Registry::scan(&self.plugins);
+        self.dashboard_for_registry(connected, &registry, &HidTopologies::new())
+    }
+
+    fn dashboard_for_registry(
+        &self,
+        connected: Discovery,
+        registry: &Registry,
+        hid_topologies: &HidTopologies,
+    ) -> Result<Dashboard, PlatformError> {
         let mut devices = Vec::new();
         let mut bundled = connected.models.into_iter();
         for entry in registry.entries() {
@@ -535,23 +715,20 @@ impl<B: Backend> Platform<B> {
             let (controls_available, control_permissions) =
                 controls::permissions(&self.grants, entry, installed)
                     .map_err(PlatformError::Worker)?;
-            let (direct, direct_permissions, direct_authorization, verified_authorization) =
-                match entry {
-                    Entry::External(package) => {
-                        let current = direct_grants::current(&self.grants, package).ok();
-                        (
-                            direct_grants::support(package),
-                            current
-                                .map(|(_, permissions)| permissions)
-                                .unwrap_or_default(),
-                            current.map(|(generation, _)| DirectAuthorizationEpoch(generation)),
-                            external::revision(&self.grants, &package.manifest().plugin_id)
-                                .ok()
-                                .map(|revision| VerifiedAuthorizationEpoch(revision.session)),
-                        )
-                    }
-                    Entry::Bundled(_) => Default::default(),
-                };
+            let (direct, direct_authorization, verified_revision) = match entry {
+                Entry::External(package) => (
+                    direct_grants::support(package),
+                    direct_grants::authorization(&self.grants, package).ok(),
+                    external::revision(&self.grants, &package.manifest().plugin_id).ok(),
+                ),
+                Entry::Bundled(_) => Default::default(),
+            };
+            let hid_interface = match entry {
+                Entry::External(package) => Some(package.manifest().hid.interface),
+                Entry::Bundled(_) => None,
+            };
+            let hid_topology = hid_interface
+                .and_then(|interface| hid_topologies.get(&(m.usb(), interface)).cloned());
             devices.push(ModelRow {
                 name: m.device().into(),
                 vendor_id: m.usb().vid,
@@ -564,6 +741,8 @@ impl<B: Backend> Platform<B> {
                 package_presets_declared: matches!(entry, Entry::External(package) if package.manifest().eq_presets.is_some()),
                 connected_count: count,
                 connection_epoch: epoch.map(ConnectionEpoch),
+                hid_interface,
+                hid_topology,
                 plugin_id: m.plugin_id().into(),
                 short_name: m.short_name().into(),
                 inspect_capability,
@@ -581,9 +760,20 @@ impl<B: Backend> Platform<B> {
                 adjust_available: controls::supports_scope(entry, GrantClass::Adjust),
                 onboard_available: controls::supports_scope(entry, GrantClass::Onboard),
                 control_permissions,
-                verified_authorization,
-                direct_permissions,
-                direct_authorization,
+                verified_settings: entry.setting_ids().collect(),
+                verified_authorization: verified_revision
+                    .map(|revision| VerifiedAuthorizationEpoch(revision.session)),
+                verified_inspect_authorization: verified_revision
+                    .map(|revision| VerifiedAuthorizationEpoch(revision.package)),
+                direct_permissions: direct_authorization
+                    .map(|authorization| authorization.permissions)
+                    .unwrap_or_default(),
+                direct_authorization: direct_authorization
+                    .map(|authorization| DirectAuthorizationEpoch(authorization.generation)),
+                direct_inspect_authorization: direct_authorization
+                    .and_then(direct_grants::Authorization::inspect_epoch),
+                direct_read_authorization: direct_authorization
+                    .and_then(direct_grants::Authorization::read_epoch),
                 direct_available: direct.operations,
                 direct_settings: direct.settings,
                 eq_sample_rate_hz: entry.eq_sample_rate(),
@@ -794,7 +984,8 @@ impl<B: Backend> Platform<B> {
     }
 }
 
-/// Blocking operations: run on a background executor, not the GPUI thread.
+/// Refresh using only local PnP, static packages and consent records.
+/// Synchronous Windows enumeration must run off the GPUI thread.
 pub fn refresh() -> Result<Dashboard, PlatformError> {
     Platform::new(grant_root()?, Windows).refresh()
 }
@@ -870,18 +1061,14 @@ pub fn set_device_control_permission(
 pub fn worker_entry() -> Option<ExitCode> {
     host::worker_entry_with_routes(
         || {
-            let mut ids: Vec<_> = CATALOG
-                .iter()
-                .map(|(_, p)| p.manifest.matches.usb)
-                .collect();
-            let external = grant_root()
+            let registry = grant_root()
                 .ok()
-                .map(|root| Registry::scan(&plugin_dir(&root)).external_models())
+                .map(|root| Registry::scan(&plugin_dir(&root)))
                 .unwrap_or_default();
-            ids.extend(&external);
-            let (presence, present_models) =
-                rigpanel_devices::usb_presence_and_models(&ids).map_err(|_| String::new())?;
-            encode_discovery_with(presence, &external, &present_models)
+            encode_discovery(
+                collect_discovery(&registry, rigpanel_devices::usb_presence_and_models)
+                    .map_err(|_| String::new())?,
+            )
         },
         |key| {
             let entry = CATALOG
@@ -919,6 +1106,28 @@ pub fn worker_entry() -> Option<ExitCode> {
                 .map_err(|_| String::new())
         },
         Some(plugin_management::offline::worker),
+    )
+}
+
+/// Embed in the scoped-worker fixture executable to exercise supervised RGP2.
+#[cfg(all(windows, feature = "test-fixtures"))]
+#[doc(hidden)]
+pub fn worker_entry_with_direct_fixture(
+    open: impl FnOnce(
+        Option<[u64; 8]>,
+    ) -> Result<rigpanel_plugin_luau::MockHidTransport, CapabilityError>,
+) -> Option<ExitCode> {
+    host::worker_entry_with_routes(
+        || Err(String::new()),
+        |_| Err(String::new()),
+        |_, _| Err(String::new()),
+        |_| Err(String::new()),
+        |target, body| {
+            let root = grant_root().map_err(|_| String::new())?;
+            controls::worker_direct_fixture(&root, &plugin_dir(&root), target, body, open)
+                .map_err(|_| String::new())
+        },
+        None::<fn(&[u8]) -> Result<String, HostError>>,
     )
 }
 

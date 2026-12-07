@@ -99,6 +99,31 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.
 
 ## 4B 切换验收
 
+### 直通扩展与授权迁移
+
+```powershell
+cargo test --locked -p rigpanel-platform --lib direct_grants::
+cargo test --locked -p rigpanel-platform --lib controls::scoped::
+cargo test --locked -p rigpanel-platform --features test-fixtures --test scoped_worker
+```
+
+`scoped_worker` 在临时 `LOCALAPPDATA` 通过 Windows Job Object 与 RGP2 启动 worker，按会话核对合成 HID 输出。工作区测试包含该入口。平台测试另覆盖旧试点仅读时拒绝固定检查、历史记录字节保留、旧授权和绑定失效、同型号旧宿主及 worker 锁竞争、写前快照与写后读回。设置页同时持有两种读取授权时，已核验的设置沿用对应路径，其余设置走直通。
+
+跨版本竞争沿用型号锁。新版的单独直通改权由新版宿主执行，`0.1.0` 仍按其原授权解释历史记录。全撤或同 ID 替换推进共享的包代次，使两版宿主拒绝原记录。包回退的验收范围见 [4B 切换](milestone4-plugin-registry-and-decoupling.md#4b-pureaural-等内置设备的迁移)。
+
+### 物理计数与确认读数
+
+```powershell
+cargo test --locked -p rigpanel-devices --lib
+cargo test --locked -p rigpanel-platform --lib discovery_
+cargo test --locked -p rigpanel-platform --lib controls::scoped::expansion_tests
+cargo test --locked -p rigpanel-desktop --bin rigpanel-desktop panel::
+```
+
+合成 PnP 和桌面事件覆盖同机多包、同型号双机、复合接口、发现失败、被动刷新零 worker 和检查调用。缓存按包身份、对应操作的授权代次、唯一物理连接和 HID 集合证据核对。测试分别撤销固定检查和设置读取，也覆盖同指纹重授、替换、重插、唤醒及不明写回。固定检查通过有界 worker 核对目标。设置路径的兼容探测只参与写入判断。
+
+### 正式切换门禁
+
 4B 尚待实现与验收。执行完整矩阵时固定 `0.2.0` 宿主构建、`nicehck.pureaural` 包原字节和完整内容指纹。分别记录自动化、实物与安装门禁的结果。[4B 验收矩阵](milestone4-plugin-registry-and-decoupling.md#验收矩阵) · [正式切换发布](plugin-source-publishing.md#4b-正式切换发布)
 
 - **切换与离线。** 使用隔离的 `LOCALAPPDATA`，覆盖断网干净安装、旧版原位升级、同 ID 本地包冲突、正式索引与离线快照一致性、旧槽 `1` / `2` 请求拒绝和同型号互斥。验证旧随附授权、旧 `Verified` 授权及可能扩大操作范围的旧直通授权在切换宿主中失效。可证明范围未扩大的本地包直通授权可接续。用兼容的同 ID 制品核对替换后的重新授权与绑定。断网启动时核对预设列表使用随包合成预设和本机自定义预设，忽略旧厂商缓存。

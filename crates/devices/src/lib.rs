@@ -2,8 +2,8 @@
 
 mod hid;
 pub use hid::{
-    DirectHidError, DirectHidQuery, DirectHidSession, HidCollection, HidQueryError,
-    HidQueryResults, HidSession, open_direct_hid, open_hid, query_hid,
+    DirectHidError, DirectHidQuery, DirectHidSession, DirectHidTarget, HidCollection,
+    HidQueryError, HidQueryResults, HidSession, open_direct_hid, open_hid, query_hid,
 };
 
 mod hid_metadata;
@@ -48,6 +48,14 @@ pub struct UsbPresence {
 pub struct UsbConnectionEvidence {
     pub power: [u64; 2],
     pub arrivals: Vec<(u32, u64)>,
+}
+
+/// A PnP-only view of the HID collections beneath one unique physical owner.
+pub struct HidTopologyRequest {
+    pub model: UsbId,
+    pub interface_number: u8,
+    pub owner: (u32, u64),
+    pub power: [u64; 2],
 }
 
 /// A discovery-stage error. Contains no instance identifiers or device paths.
@@ -98,14 +106,43 @@ pub fn usb_presence(models: &[UsbId]) -> Result<Vec<UsbPresence>, DiscoveryError
 pub fn usb_presence_and_models(
     models: &[UsbId],
 ) -> Result<(Vec<UsbPresence>, Vec<UsbId>), DiscoveryError> {
+    usb_presence_snapshot(models, false)
+}
+
+/// Read the complete USB inventory for a physical count. A missing hardware
+/// ID makes that count unprovable; missing arrival evidence only affects cache retention.
+pub fn complete_usb_presence_and_models(
+    models: &[UsbId],
+) -> Result<(Vec<UsbPresence>, Vec<UsbId>), DiscoveryError> {
+    usb_presence_snapshot(models, true)
+}
+
+fn usb_presence_snapshot(
+    models: &[UsbId],
+    require_all_ids: bool,
+) -> Result<(Vec<UsbPresence>, Vec<UsbId>), DiscoveryError> {
     #[cfg(windows)]
     {
-        windows::usb_presence_and_models(models)
+        windows::usb_presence_and_models(models, require_all_ids)
     }
     #[cfg(not(windows))]
     {
-        let _ = models;
+        let _ = (models, require_all_ids);
         Err(DiscoveryError::UnsupportedPlatform)
+    }
+}
+
+/// Return the complete current collection bindings for each requested USB
+/// interface, in input order. Missing evidence yields `None` for that request.
+/// This only enumerates local PnP metadata and opens no HID handles.
+pub fn hid_collection_topologies(requests: &[HidTopologyRequest]) -> Vec<Option<Vec<[u64; 8]>>> {
+    #[cfg(windows)]
+    {
+        windows::hid_collection_topologies(requests)
+    }
+    #[cfg(not(windows))]
+    {
+        vec![None; requests.len()]
     }
 }
 
@@ -355,6 +392,28 @@ mod tests {
         let large = inventory.presence(&[SONY], Some([10, 20]), |_| Some(500));
         assert_eq!(large[0].count, MAX_CONNECTION_EVIDENCE_DEVICES + 3);
         assert!(large[0].evidence.is_none());
+    }
+
+    #[test]
+    fn composite_interfaces_do_not_inflate_single_and_dual_device_presence() {
+        let models = [SONY, SONY];
+        let mut inventory = Inventory::new(&models);
+        inventory.usb(10, [r"USB\VID_054C&PID_0FC0"]);
+        inventory.usb(11, [r"USB\VID_054C&PID_0FC0&MI_00"]);
+        inventory.usb(12, [r"HID\VID_054C&PID_0FC0&MI_00"]);
+        inventory.usb(13, [r"USB\VID_054C&PID_0FC0&MI_01"]);
+        let counts = |inventory: &Inventory| {
+            inventory
+                .presence(&models, None, |_| None)
+                .into_iter()
+                .map(|presence| presence.count)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(counts(&inventory), [1, 1]);
+
+        inventory.usb(20, [r"USB\VID_054C&PID_0FC0"]);
+        inventory.usb(21, [r"USB\VID_054C&PID_0FC0&MI_00"]);
+        assert_eq!(counts(&inventory), [2, 2]);
     }
 
     #[test]

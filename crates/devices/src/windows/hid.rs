@@ -51,6 +51,9 @@ pub(crate) use metadata::list_hid_collections;
 mod direct;
 pub(crate) use direct::{DirectHidSession, open_direct_hid};
 
+mod topology;
+pub(crate) use topology::hid_collection_topologies;
+
 #[cfg(test)]
 mod probe;
 
@@ -239,17 +242,52 @@ fn collection_paths_with(
     deadline: Instant,
     owner_of: impl Fn(u32) -> Result<Option<(u32, u32)>, HidQueryError>,
 ) -> Result<Candidates, HidQueryError> {
+    let interface_id = composite_interface_id(model, collection.interface_number);
+    let mut candidates: Candidates = BTreeMap::new();
+    visit_hid_interfaces(deadline, |set, entry, device, bytes| {
+        let Some((owner, interface)) = owner_of(device)? else {
+            return Ok(());
+        };
+        let Some(&Ok(owner_arrival)) = owners.get(&owner) else {
+            return Ok(());
+        };
+        let path = match has_interface_id(interface, &interface_id) {
+            Ok(false) => return Ok(()),
+            Err(error) => Err(error),
+            Ok(true) => (|| {
+                Ok(CollectionPath {
+                    attachment: Attachment {
+                        owner: (owner, owner_arrival),
+                        interface: (interface, arrival(interface)?),
+                        collection: (device, arrival(device)?),
+                    },
+                    path: interface_path(set, entry, bytes, device)?,
+                })
+            })(),
+        };
+        candidates.entry(owner).or_default().push(path);
+        Ok(())
+    })?;
+    Ok(candidates)
+}
+
+fn composite_interface_id(model: UsbId, interface_number: u8) -> Vec<u16> {
+    format!(
+        r"USB\VID_{:04X}&PID_{:04X}&MI_{:02X}",
+        model.vid, model.pid, interface_number,
+    )
+    .encode_utf16()
+    .collect()
+}
+
+fn visit_hid_interfaces(
+    deadline: Instant,
+    mut visit: impl FnMut(&DeviceSet, &SP_DEVICE_INTERFACE_DATA, u32, u32) -> Result<(), HidQueryError>,
+) -> Result<(), HidQueryError> {
     let mut guid = GUID::default();
     // SAFETY: Windows writes the HID class GUID into our output buffer.
     unsafe { HidD_GetHidGuid(&mut guid) };
     let set = DeviceSet::present(&guid).map_err(discovery_error)?;
-    let interface_id: Vec<u16> = format!(
-        r"USB\VID_{:04X}&PID_{:04X}&MI_{:02X}",
-        model.vid, model.pid, collection.interface_number,
-    )
-    .encode_utf16()
-    .collect();
-    let mut candidates: Candidates = BTreeMap::new();
     for index in 0.. {
         check_deadline(deadline)?;
         let mut entry = SP_DEVICE_INTERFACE_DATA {
@@ -261,32 +299,12 @@ fn collection_paths_with(
         if unsafe { SetupDiEnumDeviceInterfaces(set.0, null(), &guid, index, &mut entry) } == 0 {
             let code = last_error();
             if code == ERROR_NO_MORE_ITEMS {
-                return Ok(candidates);
+                return Ok(());
             }
             return Err(win_error("SetupDiEnumDeviceInterfaces", code));
         }
         let (device, bytes) = interface_device(&set, &entry)?;
-        let Some((owner, interface)) = owner_of(device)? else {
-            continue;
-        };
-        let Some(&Ok(owner_arrival)) = owners.get(&owner) else {
-            continue;
-        };
-        let path = match has_interface_id(interface, &interface_id) {
-            Ok(false) => continue,
-            Err(error) => Err(error),
-            Ok(true) => (|| {
-                Ok(CollectionPath {
-                    attachment: Attachment {
-                        owner: (owner, owner_arrival),
-                        interface: (interface, arrival(interface)?),
-                        collection: (device, arrival(device)?),
-                    },
-                    path: interface_path(&set, &entry, bytes, device)?,
-                })
-            })(),
-        };
-        candidates.entry(owner).or_default().push(path);
+        visit(&set, &entry, device, bytes)?;
     }
     unreachable!()
 }

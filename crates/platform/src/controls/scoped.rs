@@ -2,12 +2,14 @@
 //! the declared keys, trust path, grant generation and physical target.
 use super::*;
 use crate::direct_grants::{self, Generation};
+use rigpanel_devices::DirectHidTarget;
 use rigpanel_plugin_luau::{
     HidTransport, LuauControl, ScopedDirectHidTransport, direct_hid_error, loader::Package,
 };
 
 const VERSION: u8 = 1;
 const FIRMWARE: CapabilityId = CapabilityId::DeviceFirmwareVersion;
+const MAX_INSPECTION_TARGETS: usize = 64;
 
 #[derive(Clone)]
 pub(super) struct DirectBinding {
@@ -219,9 +221,17 @@ impl<T> Body<T> {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
     Inspect,
+    InspectForModel {
+        epoch: DiscoveryEvidence,
+        expected_targets: Vec<[u64; 8]>,
+    },
     ReadAll {
         epoch: Option<DiscoveryEvidence>,
         target: Option<[u64; 8]>,
+    },
+    ReadAfterVerified {
+        epoch: DiscoveryEvidence,
+        target: [u64; 8],
     },
     Snapshot {
         target: [u64; 8],
@@ -234,10 +244,26 @@ enum Command {
     },
 }
 
+impl Command {
+    fn discovery_evidence(&self) -> Option<&DiscoveryEvidence> {
+        match self {
+            Self::ReadAll { epoch, .. } => epoch.as_ref(),
+            Self::InspectForModel { epoch, .. } | Self::ReadAfterVerified { epoch, .. } => {
+                Some(epoch)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Outcome {
     Inspection(Inspection),
+    Inspected {
+        inspection: Inspection,
+        target: [u64; 8],
+    },
     Settings(ScopedBatch),
     Snapshot(ScopedReadback),
     Committed(ApplyResult),
@@ -261,23 +287,6 @@ fn direct_host_error(error: HostError) -> CapabilityError {
 
 /// An IPC failure after dispatch cannot establish whether queries or settings
 /// reached a DirectHid target, even for a nominal read.
-fn exchange_scoped(
-    root: &Path,
-    package: &Package,
-    trust: TrustPath,
-    keys: Vec<Key>,
-    generation: Stamp,
-    command: Command,
-) -> Result<Outcome, CapabilityError> {
-    let map_error = match trust {
-        TrustPath::Verified => host_error,
-        TrustPath::DirectHid => direct_host_error,
-    };
-    exchange_scoped_with(trust, keys, generation, command, |body| {
-        call_worker(root, Entry::External(package), body, map_error)
-    })
-}
-
 fn exchange_scoped_with(
     trust: TrustPath,
     keys: Vec<Key>,
@@ -340,18 +349,36 @@ pub struct SettingsReadError {
 /// This is the only automatic device-page entry. Discovery, home and tray
 /// callers continue to use the static dashboard or the Verified-only APIs.
 pub fn controls_for_settings(row: &ModelRow) -> Result<Controls, SettingsReadError> {
-    let verified_error = |error| SettingsReadError {
-        path: TrustPath::Verified,
+    if !row.direct_permissions.settings.read {
+        return controls_version(&row.plugin_id, row.content_sha256.as_deref()).map_err(|error| {
+            SettingsReadError {
+                path: TrustPath::Verified,
+                error,
+            }
+        });
+    }
+    let root = root().map_err(|error| SettingsReadError {
+        path: TrustPath::DirectHid,
         error,
-    };
+    })?;
+    read_foreground_direct(&root, row, |package, path, body| {
+        let map_error = match path {
+            TrustPath::Verified => host_error,
+            TrustPath::DirectHid => direct_host_error,
+        };
+        call_worker(&root, Entry::External(package), body, map_error)
+    })
+}
+
+fn read_foreground_direct(
+    root: &Path,
+    row: &ModelRow,
+    call: impl Fn(&Package, TrustPath, &str) -> Result<String, CapabilityError>,
+) -> Result<Controls, SettingsReadError> {
     let direct_error = |error| SettingsReadError {
         path: TrustPath::DirectHid,
         error,
     };
-    if !row.direct_permissions.settings.read {
-        return controls_version(&row.plugin_id, row.content_sha256.as_deref())
-            .map_err(verified_error);
-    }
     if row.connected_count > 1 {
         return Err(direct_error(CapabilityError::TargetAmbiguous));
     }
@@ -360,10 +387,9 @@ pub fn controls_for_settings(row: &ModelRow) -> Result<Controls, SettingsReadErr
         .as_ref()
         .filter(|epoch| row.connected_count == 1 && epoch.0.valid_for(1))
         .ok_or_else(|| direct_error(CapabilityError::TargetInvalid))?;
-    let root = root().map_err(direct_error)?;
-    let registry = Registry::for_id(&plugin_dir(&root), &row.plugin_id);
+    let registry = Registry::for_id(&plugin_dir(root), &row.plugin_id);
     let package = direct_package(
-        &root,
+        root,
         &registry,
         &row.plugin_id,
         row.content_sha256
@@ -377,46 +403,64 @@ pub fn controls_for_settings(row: &ModelRow) -> Result<Controls, SettingsReadErr
         return Err(direct_error(CapabilityError::TargetInvalid));
     }
     let entry = Entry::External(package);
-    let _lock = lock(&root, entry, false).map_err(direct_error)?;
-    external::recheck(&root, package).map_err(direct_error)?;
-    let verified = if row.control_permissions.read {
-        Some(read_verified(&root, package, &epoch.0).map_err(verified_error)?)
-    } else {
-        None
-    };
-    let target = verified.as_ref().map(|controls| controls.binding.target);
-    let direct =
-        read_direct(&root, package, Some(epoch.0.clone()), target).map_err(direct_error)?;
-    let Some(mut verified) = verified else {
-        return Ok(direct);
-    };
-    if verified.binding.target != direct.binding.target {
-        return Err(direct_error(CapabilityError::Unconfirmed));
+    let _lock = lock(root, entry, false).map_err(direct_error)?;
+    external::recheck(root, package).map_err(direct_error)?;
+    let (generation, grants) = direct_details(root, package).map_err(direct_error)?;
+    if !grants.settings.read
+        || row.direct_authorization != Some(DirectAuthorizationEpoch(generation))
+    {
+        return Err(direct_error(CapabilityError::PermissionDenied));
     }
-    verified.binding.direct = direct.binding.direct;
-    verified.binding.contexts.extend(direct.binding.contexts);
-    verified.direct_permissions = direct.direct_permissions;
-    verified.descriptors.extend(direct.descriptors);
-    verified.readings.extend(direct.readings);
-    verified.writable.extend(direct.writable);
-    verified.custom_descriptors = direct.custom_descriptors;
-    verified.custom_readings = direct.custom_readings;
-    verified.custom_writable = direct.custom_writable;
-    Ok(verified)
+    if row.control_permissions.read {
+        let mut verified = read_verified(root, package, &epoch.0, |body| {
+            call(package, TrustPath::Verified, body)
+        })
+        .map_err(|error| SettingsReadError {
+            path: TrustPath::Verified,
+            error,
+        })?;
+        // Preserve the Verified binding for the keys already read by that
+        // route, including its write authority. Never query them twice.
+        let command = Command::ReadAfterVerified {
+            epoch: epoch.0.clone(),
+            target: verified.binding.target,
+        };
+        if direct_read_keys(package, &command).is_empty() {
+            verified.direct_permissions = grants.settings;
+            return Ok(verified);
+        }
+        let direct = read_direct_batch_with(root, package, command, |body| {
+            call(package, TrustPath::DirectHid, body)
+        })
+        .map_err(direct_error)?;
+        verified.binding.direct = direct.binding.direct;
+        verified.binding.contexts.extend(direct.binding.contexts);
+        verified.direct_permissions = direct.direct_permissions;
+        verified.descriptors.extend(direct.descriptors);
+        verified.readings.extend(direct.readings);
+        verified.writable.extend(direct.writable);
+        verified.custom_descriptors = direct.custom_descriptors;
+        verified.custom_readings = direct.custom_readings;
+        verified.custom_writable = direct.custom_writable;
+        return Ok(verified);
+    }
+    read_direct_with(root, package, Some(epoch.0.clone()), None, |body| {
+        call(package, TrustPath::DirectHid, body)
+    })
+    .map_err(direct_error)
 }
 
 fn read_verified(
     root: &Path,
     package: &Package,
     epoch: &DiscoveryEvidence,
+    call: impl FnOnce(&str) -> Result<String, CapabilityError>,
 ) -> Result<Controls, CapabilityError> {
     let entry = Entry::External(package);
     authorize(root, entry, GrantClass::Inspect)?;
     let revision = grant_revision(root, entry)?.ok_or(CapabilityError::PermissionDenied)?;
     let keys = entry.setting_ids().map(Key::Standard).collect();
-    let Outcome::Settings(batch) = exchange_scoped(
-        root,
-        package,
+    let Outcome::Settings(batch) = exchange_scoped_with(
         TrustPath::Verified,
         keys,
         Stamp::Verified(revision.session),
@@ -424,6 +468,7 @@ fn read_verified(
             epoch: Some(epoch.clone()),
             target: None,
         },
+        call,
     )?
     else {
         return Err(CapabilityError::InvalidResponse);
@@ -454,10 +499,17 @@ fn read_direct(
     })
 }
 
-fn direct_keys(support: &direct_grants::Support) -> Vec<Key> {
+fn direct_read_keys(package: &Package, command: &Command) -> Vec<Key> {
+    let support = direct_grants::support(package);
+    let verified = if matches!(command, Command::ReadAfterVerified { .. }) {
+        Entry::External(package).setting_ids().collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     support
         .settings
         .iter()
+        .filter(|setting| !verified.contains(&setting.capability))
         .map(|setting| Key::Standard(setting.capability))
         .chain(
             support
@@ -475,23 +527,31 @@ fn read_direct_with(
     target: Option<[u64; 8]>,
     call: impl FnOnce(&str) -> Result<String, CapabilityError>,
 ) -> Result<Controls, CapabilityError> {
+    read_direct_batch_with(root, package, Command::ReadAll { epoch, target }, call)
+}
+
+fn read_direct_batch_with(
+    root: &Path,
+    package: &Package,
+    command: Command,
+    call: impl FnOnce(&str) -> Result<String, CapabilityError>,
+) -> Result<Controls, CapabilityError> {
     let entry = Entry::External(package);
     let (generation, grants) = direct_details(root, package)?;
     if !grants.settings.read {
         return Err(CapabilityError::PermissionDenied);
     }
-    let keys = direct_keys(&direct_grants::support(package));
+    let keys = direct_read_keys(package, &command);
     if keys.is_empty() {
         return Err(CapabilityError::UnsupportedCapability);
     }
+    let epoch = command.discovery_evidence().cloned();
+    let target = request_target(&command);
     let Outcome::Settings(batch) = exchange_scoped_with(
         TrustPath::DirectHid,
         keys.clone(),
         Stamp::DirectHid(generation),
-        Command::ReadAll {
-            epoch: epoch.clone(),
-            target,
-        },
+        command,
         call,
     )?
     else {
@@ -595,19 +655,98 @@ pub fn inspect_direct(id: &str, sha256: &str) -> Result<Inspection, CapabilityEr
     let root = root()?;
     let registry = Registry::for_id(&plugin_dir(&root), id);
     let package = direct_package(&root, &registry, id, sha256)?;
-    let _lock = lock(&root, Entry::External(package), false)?;
-    external::recheck(&root, package)?;
-    let (generation, grants) = direct_details(&root, package)?;
+    inspect_direct_with(&root, package, |body| {
+        call_worker(&root, Entry::External(package), body, direct_host_error)
+    })
+}
+
+/// A device-page inspection whose reply is tied to the requesting model's
+/// fixed inspection authorization and its current, uniquely connected target.
+pub fn inspect_direct_for_model(row: &ModelRow) -> Result<Inspection, CapabilityError> {
+    let root = root()?;
+    inspect_foreground_direct(&root, row, |package, body| {
+        call_worker(&root, Entry::External(package), body, direct_host_error)
+    })
+}
+
+fn inspect_foreground_direct(
+    root: &Path,
+    row: &ModelRow,
+    call: impl FnOnce(&Package, &str) -> Result<String, CapabilityError>,
+) -> Result<Inspection, CapabilityError> {
+    if !row.direct_permissions.inspect {
+        return Err(CapabilityError::PermissionDenied);
+    }
+    if row.connected_count > 1 {
+        return Err(CapabilityError::TargetAmbiguous);
+    }
+    let epoch = row
+        .connection_epoch
+        .as_ref()
+        .filter(|epoch| row.connected_count == 1 && epoch.0.valid_for(1))
+        .ok_or(CapabilityError::TargetInvalid)?;
+    let topology = row
+        .hid_topology
+        .as_ref()
+        .filter(|topology| !topology.0.is_empty() && topology.0.len() <= MAX_INSPECTION_TARGETS)
+        .ok_or(CapabilityError::TargetInvalid)?;
+    let sha = row
+        .content_sha256
+        .as_deref()
+        .ok_or(CapabilityError::PermissionDenied)?;
+    let registry = Registry::for_id(&plugin_dir(root), &row.plugin_id);
+    let package = direct_package(root, &registry, &row.plugin_id, sha)?;
+    let usb = package.manifest().matches.usb();
+    if (usb.vid, usb.pid) != (row.vendor_id, row.product_id) {
+        return Err(CapabilityError::TargetInvalid);
+    }
+    let _lock = lock(root, Entry::External(package), false)?;
+    external::recheck(root, package)?;
+    let authorization = direct_grants::authorization(root, package)
+        .map_err(|_| CapabilityError::GrantUnavailable)?;
+    if !authorization.permissions.inspect
+        || row.direct_inspect_authorization.is_none()
+        || row.direct_inspect_authorization != authorization.inspect_epoch()
+    {
+        return Err(CapabilityError::PermissionDenied);
+    }
+    let Outcome::Inspected { inspection, target } = exchange_scoped_with(
+        TrustPath::DirectHid,
+        vec![Key::Standard(FIRMWARE)],
+        Stamp::DirectHid(authorization.generation),
+        Command::InspectForModel {
+            epoch: epoch.0.clone(),
+            expected_targets: topology.0.clone(),
+        },
+        |body| call(package, body),
+    )?
+    else {
+        return Err(CapabilityError::Unconfirmed);
+    };
+    if !epoch.0.matches_hid_target(target) || !topology.contains_target(target) {
+        return Err(CapabilityError::Unconfirmed);
+    }
+    validate_inspection(package, &inspection).map_err(|_| CapabilityError::Unconfirmed)?;
+    Ok(inspection)
+}
+
+fn inspect_direct_with(
+    root: &Path,
+    package: &Package,
+    call: impl FnOnce(&str) -> Result<String, CapabilityError>,
+) -> Result<Inspection, CapabilityError> {
+    let _lock = lock(root, Entry::External(package), false)?;
+    external::recheck(root, package)?;
+    let (generation, grants) = direct_details(root, package)?;
     if !grants.inspect {
         return Err(CapabilityError::PermissionDenied);
     }
-    let Outcome::Inspection(inspection) = exchange_scoped(
-        &root,
-        package,
+    let Outcome::Inspection(inspection) = exchange_scoped_with(
         TrustPath::DirectHid,
         vec![Key::Standard(FIRMWARE)],
         Stamp::DirectHid(generation),
         Command::Inspect,
+        call,
     )?
     else {
         return Err(CapabilityError::Unconfirmed);
@@ -835,12 +974,7 @@ fn exchange_apply(
 fn direct_write_scope(package: &Package, key: &SettingKey) -> Result<GrantClass, CapabilityError> {
     let class = match key {
         SettingKey::Standard(id) => direct_grants::standard_setting(package, *id)?.write,
-        SettingKey::Custom(key) => {
-            if !crate::registry::custom_route_available(package) {
-                return Err(CapabilityError::TargetAmbiguous);
-            }
-            package.manifest().custom_setting(key)?.write_grant()
-        }
+        SettingKey::Custom(key) => package.manifest().custom_setting(key)?.write_grant(),
     };
     class
         .filter(|class| matches!(class, GrantClass::Adjust | GrantClass::Onboard))
@@ -871,7 +1005,7 @@ fn worker_using<T: HidTransport>(
     plugins: &Path,
     target: host::ExternalTarget<'_>,
     text: &str,
-    open: impl FnOnce(&Package, Option<[u64; 8]>, Instant) -> Result<LuauControl<T>, CapabilityError>,
+    open: impl FnOnce(&Package, DirectHidTarget<'_>, Instant) -> Result<LuauControl<T>, CapabilityError>,
 ) -> Result<String, CapabilityError> {
     let deadline = Instant::now() + DEVICE_BUDGET;
     let body = decode::<Body<Command>>(text)?.body();
@@ -902,8 +1036,15 @@ fn worker_using<T: HidTransport>(
         if body.trust == TrustPath::Verified {
             return run_verified(entry, package, &body, deadline, &guard);
         }
-        let binding = request_target(&body.outcome);
-        let mut device = open(package, binding, deadline)?;
+        let target = match &body.outcome {
+            Command::InspectForModel {
+                expected_targets, ..
+            } => DirectHidTarget::Topology(expected_targets),
+            command => {
+                request_target(command).map_or(DirectHidTarget::Discover, DirectHidTarget::Bound)
+            }
+        };
+        let mut device = open(package, target, deadline)?;
         guard()?;
         prove_request_target(&body.outcome, &device)?;
         let (_, grants) = direct_details(root, package)?;
@@ -947,9 +1088,27 @@ fn authorize_command(
         return Err(CapabilityError::PermissionDenied);
     }
     match &body.outcome {
-        Command::Inspect => {
+        Command::Inspect | Command::InspectForModel { .. } => {
             if !inspect {
                 return Err(CapabilityError::PermissionDenied);
+            }
+            if let Command::InspectForModel {
+                epoch,
+                expected_targets,
+            } = &body.outcome
+            {
+                if body.trust != TrustPath::DirectHid {
+                    return Err(CapabilityError::UnsupportedOperation);
+                }
+                if !epoch.valid_for(1)
+                    || expected_targets.is_empty()
+                    || expected_targets.len() > MAX_INSPECTION_TARGETS
+                    || expected_targets
+                        .iter()
+                        .any(|&target| !epoch.matches_hid_target(target))
+                {
+                    return Err(CapabilityError::TargetInvalid);
+                }
             }
             let declared = match body.trust {
                 TrustPath::DirectHid => direct_grants::support(package).operations.inspect,
@@ -959,24 +1118,26 @@ fn authorize_command(
                 return Err(CapabilityError::UnsupportedCapability);
             }
         }
-        Command::ReadAll { epoch, target } => {
+        command @ (Command::ReadAll { .. } | Command::ReadAfterVerified { .. }) => {
             if !settings.read {
                 return Err(CapabilityError::PermissionDenied);
             }
             let expected = match body.trust {
-                TrustPath::DirectHid => direct_keys(&direct_grants::support(package)),
-                TrustPath::Verified => entry.setting_ids().map(Key::Standard).collect(),
+                TrustPath::DirectHid => direct_read_keys(package, command),
+                TrustPath::Verified if matches!(command, Command::ReadAll { .. }) => {
+                    entry.setting_ids().map(Key::Standard).collect()
+                }
+                TrustPath::Verified => return Err(CapabilityError::UnsupportedOperation),
             };
             if expected.is_empty() || body.keys != expected {
                 return Err(CapabilityError::UnsupportedCapability);
             }
-            if epoch.as_ref().is_some_and(|epoch| !epoch.valid_for(1)) {
+            let epoch = command.discovery_evidence();
+            if epoch.is_some_and(|epoch| !epoch.valid_for(1)) {
                 return Err(CapabilityError::TargetInvalid);
             }
-            if let Some(target) = target
-                && !epoch
-                    .as_ref()
-                    .is_some_and(|epoch| epoch.matches_hid_target(*target))
+            if let Some(target) = request_target(command)
+                && !epoch.is_some_and(|epoch| epoch.matches_hid_target(target))
             {
                 return Err(CapabilityError::TargetInvalid);
             }
@@ -1011,8 +1172,10 @@ fn authorize_command(
 fn request_target(command: &Command) -> Option<[u64; 8]> {
     match command {
         Command::ReadAll { target, .. } => *target,
-        Command::Snapshot { target } | Command::Commit { target, .. } => Some(*target),
-        Command::Inspect => None,
+        Command::ReadAfterVerified { target, .. }
+        | Command::Snapshot { target }
+        | Command::Commit { target, .. } => Some(*target),
+        Command::Inspect | Command::InspectForModel { .. } => None,
     }
 }
 
@@ -1022,8 +1185,15 @@ fn prove_request_target(
 ) -> Result<(), CapabilityError> {
     let binding = device.binding();
     if request_target(command).is_some_and(|expected| expected != binding)
-        || matches!(command, Command::ReadAll { epoch: Some(epoch), .. }
-            if !epoch.matches_hid_target(binding))
+        || command
+            .discovery_evidence()
+            .is_some_and(|epoch| !epoch.matches_hid_target(binding))
+        || matches!(
+            command,
+            Command::InspectForModel {
+                expected_targets, ..
+            } if !expected_targets.contains(&binding)
+        )
     {
         return Err(CapabilityError::TargetInvalid);
     }
@@ -1050,6 +1220,9 @@ fn run_verified(
         Command::ReadAll { .. } => read_all(entry, &mut device)
             .map(Into::into)
             .map(Outcome::Settings),
+        Command::InspectForModel { .. } | Command::ReadAfterVerified { .. } => {
+            Err(CapabilityError::UnsupportedOperation)
+        }
         Command::Snapshot { .. } => {
             let Key::Standard(cap) = body.keys[0] else {
                 return Err(CapabilityError::UnsupportedCapability);
@@ -1084,11 +1257,21 @@ fn run_direct<T: HidTransport>(
     guard: &dyn Fn() -> Result<(), CapabilityError>,
 ) -> Result<Outcome, CapabilityError> {
     let result = match &body.outcome {
-        Command::Inspect => device.inspect().and_then(|inspection| {
-            validate_inspection(package, &inspection)?;
-            Ok(Outcome::Inspection(inspection))
-        }),
-        Command::ReadAll { .. } => direct_batch(package, device, &body.keys, permissions),
+        command @ (Command::Inspect | Command::InspectForModel { .. }) => {
+            device.inspect().and_then(|inspection| {
+                validate_inspection(package, &inspection)?;
+                match command {
+                    Command::InspectForModel { .. } => Ok(Outcome::Inspected {
+                        inspection,
+                        target: device.binding(),
+                    }),
+                    _ => Ok(Outcome::Inspection(inspection)),
+                }
+            })
+        }
+        Command::ReadAll { .. } | Command::ReadAfterVerified { .. } => {
+            direct_batch(package, device, &body.keys, permissions)
+        }
         Command::Snapshot { .. } => {
             let key = body.keys[0].attach(package);
             direct_snapshot(package, device, &key).map(Outcome::Snapshot)
@@ -1163,7 +1346,8 @@ fn direct_batch<T: HidTransport>(
         let writable = direct_write_scope(package, &key)
             .is_ok_and(|class| permissions.permits(class))
             && device.check_setting_encoding(&value).is_ok()
-            && device.check_batch_setting_write_support(&key)?;
+            && device.check_batch_setting_write_support(&key)?
+            && expanded_write_firmware_compatible(package, &key, device.observed_firmware());
         readings.push((
             BatchKey::from(wire_key),
             Ok(ScopedReadback {
@@ -1188,7 +1372,7 @@ fn direct_snapshot<T: HidTransport>(
     let value = device.read_setting(key)?;
     validate_typed_value(package, &value, Operation::Read)?;
     let context = device.setting_context(key);
-    device.check_setting_write_support(key)?;
+    check_direct_write_support(package, device, key)?;
     let writable = device.check_setting_encoding(&value).is_ok();
     Ok(ScopedReadback {
         value: value.into(),
@@ -1211,7 +1395,7 @@ fn direct_commit<T: HidTransport>(
     if &current != before || device.setting_context(key) != context {
         return Err(CapabilityError::ExternalChange);
     }
-    device.check_setting_write_support(key)?;
+    check_direct_write_support(package, device, key)?;
     device.prepare_direct_setting_write(before, desired)?;
     if before == desired {
         return Ok(ApplyResult::AlreadySet);
@@ -1225,5 +1409,43 @@ fn direct_commit<T: HidTransport>(
     Ok(ApplyResult::Applied)
 }
 
+fn check_direct_write_support<T: HidTransport>(
+    package: &Package,
+    device: &mut LuauControl<T>,
+    key: &SettingKey,
+) -> Result<(), CapabilityError> {
+    device.check_setting_write_support(key)?;
+    if !expanded_write_firmware_compatible(package, key, device.observed_firmware()) {
+        return Err(CapabilityError::UnsupportedFirmware);
+    }
+    Ok(())
+}
+
+fn expanded_write_firmware_compatible(
+    package: &Package,
+    key: &SettingKey,
+    firmware: Option<&FirmwareVersion>,
+) -> bool {
+    // Keep the existing firmware limit for newly exposed writes during the
+    // transition. The compatibility callback runs on this DirectHid handle,
+    // under the setting's read grant, and never feeds fixed inspection.
+    let SettingKey::Standard(id) = key else {
+        return true;
+    };
+    let Some(policy) = registry::external_hid_policy(package) else {
+        return true;
+    };
+    !(policy.supports_write)(*id)
+        || (policy.read_request)(*id).is_none()
+        || firmware.is_some_and(policy.supported_firmware)
+}
+
+#[cfg(test)]
+#[path = "scoped/expansion_tests.rs"]
+mod expansion_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(all(windows, feature = "test-fixtures"))]
+mod worker_fixture;
+#[cfg(all(windows, feature = "test-fixtures"))]
+pub(crate) use worker_fixture::worker_direct_fixture;

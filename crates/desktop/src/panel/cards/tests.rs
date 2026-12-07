@@ -16,6 +16,8 @@ fn row(category: DeviceCategory, power_source: PowerSource) -> ModelRow {
         package_presets_declared: false,
         connected_count: 1,
         connection_epoch: None,
+        hid_interface: None,
+        hid_topology: None,
         plugin_id: "fixture.device".into(),
         short_name: "Fixture".into(),
         inspect_capability: CapabilityId::DeviceFirmwareVersion,
@@ -35,7 +37,11 @@ fn row(category: DeviceCategory, power_source: PowerSource) -> ModelRow {
         },
         direct_permissions: Default::default(),
         direct_authorization: None,
+        direct_inspect_authorization: None,
+        direct_read_authorization: None,
+        verified_settings: Vec::new(),
         verified_authorization: None,
+        verified_inspect_authorization: None,
         direct_available: Default::default(),
         direct_settings: Vec::new(),
         eq_sample_rate_hz: None,
@@ -64,7 +70,7 @@ fn fixture() -> CardTelemetry {
         curve,
         source_index: None,
     }];
-    let mut telemetry = CardTelemetry::from_settings(&settings, None, &presets);
+    let mut telemetry = CardTelemetry::from_settings(&settings, &presets);
     telemetry.observe_inspection(&endpoints([Observation::Known(
         EndpointCounts {
             playback: 0,
@@ -276,13 +282,7 @@ fn verified_settings_prefer_exact_preset_matches_and_fall_back_to_inspected_firm
         curve: original.clone(),
         source_index: None,
     }];
-    let with_setting = |curve| {
-        CardTelemetry::from_settings(
-            &[Setting::Peq(curve)],
-            Some(&FirmwareVersion::parse("0.11").unwrap()),
-            &presets,
-        )
-    };
+    let with_setting = |curve| CardTelemetry::from_settings(&[Setting::Peq(curve)], &presets);
     telemetry.replace_settings(with_setting(original.clone()));
     assert_eq!(
         summary(&device, Some(&telemetry)).unwrap().detail,
@@ -300,4 +300,23 @@ fn verified_settings_prefer_exact_preset_matches_and_fall_back_to_inspected_firm
         summary(&device, Some(&telemetry)).unwrap().detail,
         Some(CardDetail::Metric(Metric::number("固件", "0.10")))
     );
+}
+
+#[test]
+fn compatibility_probe_is_not_a_fixed_firmware_inspection() {
+    use rigpanel_platform::{ConnectionEpoch, Controls};
+
+    let mut device = row(DeviceCategory::DacAmp, PowerSource::WiredOnly);
+    device.connection_epoch = Some(ConnectionEpoch::fixture(1));
+    let controls = Controls::fixture(
+        device.control_permissions,
+        vec![Setting::DeviceVolume(42)],
+        Some(FirmwareVersion::parse("0.5").unwrap()),
+    );
+
+    let cache = CardTelemetry::from_controls(&device, &controls, &[]);
+    let visible = summary(&device, Some(&cache)).unwrap();
+    assert_eq!(visible.metrics, [Metric::number("音量", "42%")]);
+    assert_eq!(visible.detail, None);
+    assert!(cache.firmware_readback().is_none());
 }

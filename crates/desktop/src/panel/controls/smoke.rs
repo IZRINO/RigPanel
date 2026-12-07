@@ -10,14 +10,14 @@ use std::{
 
 use gpui_kit::{Context, Window};
 use rigpanel_platform::{
-    AmplifierMode, CapabilityId, ConnectionEpoch, DigitalFilter, EqBand, GrantClass, OutputGain,
+    AmplifierMode, CapabilityId, DigitalFilter, EqBand, FirmwareVersion, GrantClass, OutputGain,
     PresetGroup, TrustPath,
 };
 
 use super::{
     ApplyResult, CapabilityError, Command, ControlPermissions, Controls, CustomSettingKey,
-    CustomValue, DebugOutput, EqCurve, EqPreset, FirmwareVersion, ModelRow, PresetChange,
-    ReadFailure, ReadRecovery, Setting, SettingsPanel, Update,
+    CustomValue, DebugOutput, EqCurve, EqPreset, ModelRow, PresetChange, ReadFailure, ReadRecovery,
+    Setting, SettingsPanel, Update,
 };
 
 pub(super) fn refresh_custom_model(id: &str) -> Result<ModelRow, CapabilityError> {
@@ -27,9 +27,7 @@ pub(super) fn refresh_custom_model(id: &str) -> Result<ModelRow, CapabilityError
         .into_iter()
         .find(|row| row.plugin_id == id)
         .ok_or(CapabilityError::TargetInvalid)?;
-    row.connected = true;
-    row.connected_count = 1;
-    row.connection_epoch = Some(ConnectionEpoch::fixture(2));
+    super::super::smoke::mark_external_connected(&mut row);
     Ok(row)
 }
 
@@ -51,7 +49,7 @@ impl SettingsPanel {
 
     pub(in crate::panel) fn smoke(
         device: &ModelRow,
-        firmware: Option<FirmwareVersion>,
+        firmware: Option<super::FirmwareReadback>,
         prompt_on_entry: bool,
         debug_output: gpui_kit::Entity<DebugOutput>,
         recovery: ReadRecovery,
@@ -168,7 +166,7 @@ impl Fixture {
                 expected, desired, ..
             } => Update::Applied {
                 path: TrustPath::Verified,
-                result: state.apply(&expected, &desired),
+                write: super::WriteReadback::without_snapshot(state.apply(&expected, &desired)),
                 setting: desired,
             },
             Command::LoadPresets => Update::Presets {
@@ -215,6 +213,7 @@ impl Fixture {
             Command::PreviewDirect | Command::SetDirectPermission { .. } => Update::DirectPreview(
                 Err(rigpanel_platform::plugin_management::ManagementError::PluginUnavailable),
             ),
+            Command::Inspect => unreachable!("bundled firmware is checked from its device card"),
             Command::ApplyCustom { .. } => unreachable!("no custom setting on this fixture"),
         }
     }
@@ -304,12 +303,15 @@ impl State {
                     Ok(ApplyResult::Applied)
                 })();
                 Update::CustomApplied {
-                    result,
+                    write: super::WriteReadback::without_snapshot(result),
                     key,
                     value: desired,
                 }
             }
-            Command::PreviewDirect | Command::SetDirectPermission { .. } => command.execute(row),
+            Command::PreviewDirect => command.execute(row),
+            Command::SetDirectPermission { preview, selected } => {
+                set_direct(row, &preview, selected)
+            }
             Command::Read | Command::ReadForeground { .. } => {
                 record_direct_operation("custom-unexpected-read");
                 Update::read(Err(ReadFailure {
@@ -363,13 +365,14 @@ impl State {
                 Update::Applied {
                     setting: desired,
                     path: TrustPath::DirectHid,
-                    result,
+                    write: super::WriteReadback::without_snapshot(result),
                 }
             }
             // Consent and package preview use the production functions against
             // the isolated LOCALAPPDATA. These command variants do not run HID.
-            Command::PreviewDirect | Command::SetDirectPermission { .. } | Command::LoadPresets => {
-                command.execute(row)
+            Command::PreviewDirect | Command::LoadPresets => command.execute(row),
+            Command::SetDirectPermission { preview, selected } => {
+                set_direct(row, &preview, selected)
             }
             Command::Read => Update::read(Err(ReadFailure {
                 path: Some(TrustPath::Verified),
@@ -435,6 +438,17 @@ impl State {
             self.presets.push(preset);
         }
         Ok(())
+    }
+}
+
+fn set_direct(
+    row: &ModelRow,
+    preview: &super::DirectGrantPreview,
+    selected: super::PluginPermissions,
+) -> Update {
+    Update::DirectPermission {
+        result: rigpanel_platform::plugin_management::set_direct_permissions(preview, selected),
+        current: refresh_custom_model(&row.plugin_id).map(Box::new),
     }
 }
 

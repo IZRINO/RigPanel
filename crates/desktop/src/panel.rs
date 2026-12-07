@@ -3,6 +3,7 @@ use std::{
     collections::{HashMap, HashSet},
     process::ExitCode,
     rc::Rc,
+    time::Duration,
 };
 
 use gpui_kit::component::{
@@ -11,7 +12,7 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::*, *};
 use rigpanel_platform::{
     CapabilityError, CapabilityId, Dashboard, Inspection, ModelRow, Observation, PlatformError,
-    Reason,
+    Reason, TrustPath,
 };
 use rigpanel_presentation as text;
 
@@ -30,6 +31,7 @@ mod direct_consent;
 mod illustrations;
 mod plugin_management;
 mod plugin_sources;
+mod readbacks;
 #[cfg(test)]
 mod smoke;
 
@@ -41,6 +43,7 @@ use controls::{
 use debug_output::{DebugOutput, DebugTicket, LiveOperation, LiveOutcome};
 use plugin_management::{FixturePaths, PluginManagement, PluginManagementEvent, PluginTab};
 use plugin_sources::SourceService;
+use readbacks::{ReadEvidence, Scope};
 
 actions!(rigpanel, [RefreshDevices]);
 
@@ -164,10 +167,7 @@ enum Command {
         installed: bool,
         expected_sha256: Option<String>,
     },
-    Inspect {
-        id: String,
-        expected_sha256: Option<String>,
-    },
+    Inspect(Box<ModelRow>),
 }
 
 impl Command {
@@ -180,7 +180,7 @@ impl Command {
             Self::SetInstalled {
                 installed: false, ..
             } => "正在停用设备…",
-            Self::Inspect { .. } => "正在检测设备状态…",
+            Self::Inspect(_) => "正在检测设备状态…",
         }
     }
 
@@ -215,14 +215,18 @@ impl Command {
                     )),
                 }
             }
-            Self::Inspect {
-                id,
-                expected_sha256,
-            } => {
-                let result = rigpanel_platform::inspect_version(&id, expected_sha256.as_deref())
-                    .and_then(|report| Ok((text::inspection(&report)?, report)));
+            Self::Inspect(row) => {
+                let result = if row.direct_permissions.inspect {
+                    rigpanel_platform::inspect_direct_for_model(&row)
+                } else {
+                    rigpanel_platform::inspect_version(
+                        &row.plugin_id,
+                        row.content_sha256.as_deref(),
+                    )
+                }
+                .and_then(|report| Ok((text::inspection(&report)?, report)));
                 Update::Inspection {
-                    id,
+                    row,
                     dashboard: rigpanel_platform::refresh(),
                     result,
                 }
@@ -234,7 +238,7 @@ impl Command {
 enum Update {
     Snapshot(Result<Dashboard, PlatformError>, Option<&'static str>),
     Inspection {
-        id: String,
+        row: Box<ModelRow>,
         dashboard: Result<Dashboard, PlatformError>,
         result: Result<(String, Inspection), rigpanel_platform::CapabilityError>,
     },
@@ -374,22 +378,56 @@ fn retain_connected(
     telemetry: &mut HashMap<String, CardTelemetry>,
     before: Option<&Dashboard>,
     after: &Dashboard,
+    recovery: &ReadRecovery,
 ) {
     telemetry.retain(|id, cache| {
-        let Some(row) = model(after, id) else {
+        let Some(row) = model(after, id).filter(|row| !recovery.required(row)) else {
             return false;
         };
-        if !before
+        let unchanged = before
             .and_then(|before| model(before, id))
-            .is_some_and(|previous| same_connection(previous, row))
-        {
-            return false;
-        }
-        if !row.control_permissions.read || row.connected_count != 1 {
-            cache.clear_settings();
-        }
+            .is_some_and(|previous| same_connection(previous, row));
+        cache.retain_for(row, unchanged);
         !cache.is_empty()
     });
+}
+
+fn home_snapshot_changed(before: &Dashboard, after: &Dashboard) -> bool {
+    before.connected_models != after.connected_models
+        || before.devices.len() != after.devices.len()
+        || before
+            .devices
+            .iter()
+            .zip(&after.devices)
+            .any(|(before, after)| {
+                before.plugin_id != after.plugin_id
+                    || before.content_sha256 != after.content_sha256
+                    || before.connected != after.connected
+                    || before.connected_count != after.connected_count
+                    || before.connection_epoch != after.connection_epoch
+                    || before.hid_topology != after.hid_topology
+                    || before.installed != after.installed
+                    || before.control_permissions != after.control_permissions
+                    || before.verified_authorization != after.verified_authorization
+                    || before.verified_inspect_authorization != after.verified_inspect_authorization
+                    || before.direct_permissions != after.direct_permissions
+                    || before.direct_read_authorization != after.direct_read_authorization
+                    || before.direct_inspect_authorization != after.direct_inspect_authorization
+            })
+}
+
+fn discard_uncertain_model(
+    telemetry: &mut HashMap<String, CardTelemetry>,
+    dashboard: Option<&Dashboard>,
+    target: &TargetStateUnknown,
+) {
+    if let Some(dashboard) = dashboard {
+        for row in &dashboard.devices {
+            if target.affects(row) {
+                telemetry.remove(&row.plugin_id);
+            }
+        }
+    }
 }
 
 struct Panel {
@@ -397,6 +435,8 @@ struct Panel {
     busy: Option<&'static str>,
     notice: Option<Notice>,
     telemetry: HashMap<String, CardTelemetry>,
+    home_readback_watch: Option<Task<()>>,
+    home_scan_failed: bool,
     device_images: illustrations::DeviceImages,
     battery: battery::Monitor,
     prompted_controls: HashSet<(String, Option<String>)>,
@@ -571,6 +611,8 @@ impl Panel {
             busy: None,
             notice: None,
             telemetry: HashMap::new(),
+            home_readback_watch: None,
+            home_scan_failed: false,
             device_images: illustrations::DeviceImages::default(),
             battery: battery::Monitor::default(),
             prompted_controls: HashSet::new(),
@@ -635,7 +677,6 @@ impl Panel {
                     cx.notify();
                 }
                 PluginManagementEvent::CatalogChanged => {
-                    view.telemetry.clear();
                     view.prompted_controls.clear();
                     view.request_plugin_catalog_refresh(cx);
                 }
@@ -692,7 +733,8 @@ impl Panel {
         if self.busy.is_some() {
             return;
         }
-        let inspection = matches!(&command, Command::Inspect { .. })
+        self.home_readback_watch = None;
+        let inspection = matches!(&command, Command::Inspect(_))
             .then(|| start_live_debug(&self.debug_output, LiveOperation::Inspect, cx));
         #[cfg(test)]
         if self.synthetic {
@@ -719,6 +761,97 @@ impl Panel {
         cx.notify();
     }
 
+    fn home_readbacks_visible(&self) -> bool {
+        self.busy.is_none()
+            && self.settings.is_none()
+            && !self.app_settings_open
+            && self.plugin_management.is_none()
+            && self.telemetry.values().any(|cache| !cache.is_empty())
+    }
+
+    fn sync_home_readback_watch(&mut self, window: &Window, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if self.synthetic {
+            return;
+        }
+        if !self.home_readbacks_visible() {
+            self.home_readback_watch = None;
+            return;
+        }
+        if self.home_readback_watch.is_some() {
+            return;
+        }
+        let executor = cx.background_executor().clone();
+        self.home_readback_watch = Some(cx.spawn_in(window, async move |view, cx| {
+            loop {
+                executor.timer(Duration::from_secs(2)).await;
+                let Ok(visible) = view.update_in(cx, |view, window, _| {
+                    window.is_visible() && view.home_readbacks_visible()
+                }) else {
+                    break;
+                };
+                if !visible {
+                    continue;
+                }
+                let snapshot = executor.spawn(async { rigpanel_platform::refresh() }).await;
+                if view
+                    .update_in(cx, |view, window, cx| {
+                        if window.is_visible() && view.home_readbacks_visible() {
+                            view.reconcile_home_readback_snapshot(snapshot, cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn reconcile_home_readback_snapshot(
+        &mut self,
+        snapshot: Result<Dashboard, PlatformError>,
+        cx: &mut Context<Self>,
+    ) {
+        match snapshot {
+            Ok(dashboard)
+                if self
+                    .dashboard
+                    .as_ref()
+                    .is_some_and(|before| !home_snapshot_changed(before, &dashboard)) =>
+            {
+                return;
+            }
+            Ok(dashboard) => self.accept_dashboard(dashboard, cx),
+            Err(_) => {
+                self.telemetry.clear();
+                self.home_scan_failed = true;
+                self.battery_dashboard_changed(None, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn accept_dashboard(&mut self, dashboard: Dashboard, cx: &mut Context<Self>) {
+        retain_connected(
+            &mut self.telemetry,
+            self.dashboard.as_ref(),
+            &dashboard,
+            &self.read_recovery,
+        );
+        self.battery_dashboard_changed(Some(&dashboard), cx);
+        self.dashboard = Some(dashboard);
+        self.home_scan_failed = false;
+        self.update_plugin_source_matches(cx);
+        self.load_device_images(cx);
+    }
+
+    fn card_readbacks(&self, row: &ModelRow) -> Option<&CardTelemetry> {
+        self.telemetry
+            .get(&row.plugin_id)
+            .filter(|_| !self.read_recovery.required(row))
+    }
+
     fn receive(&mut self, update: Update, cx: &mut Context<Self>) {
         self.receive_operation(update, None, cx);
     }
@@ -731,17 +864,14 @@ impl Panel {
     ) {
         match update {
             Update::Snapshot(Ok(dashboard), done) => {
-                retain_connected(&mut self.telemetry, self.dashboard.as_ref(), &dashboard);
-                self.battery_dashboard_changed(Some(&dashboard), cx);
-                self.dashboard = Some(dashboard);
-                self.update_plugin_source_matches(cx);
-                self.load_device_images(cx);
+                self.accept_dashboard(dashboard, cx);
                 if let Some(title) = done {
                     self.notice = Some(Notice::info(title, String::new()));
                 }
             }
             Update::Snapshot(Err(err), done) => {
                 self.dashboard = None;
+                self.home_scan_failed = false;
                 self.update_plugin_source_matches(cx);
                 self.load_device_images(cx);
                 self.telemetry.clear();
@@ -754,34 +884,44 @@ impl Panel {
                 self.notice = Some(Notice::error("设备列表不可用", detail));
             }
             Update::Inspection {
-                id,
+                row,
                 dashboard,
                 result,
             } => {
-                let previous = self.dashboard.as_ref().and_then(|d| model(d, &id));
-                let current = dashboard.as_ref().ok().and_then(|d| model(d, &id));
-                let verified = previous
-                    .zip(current)
-                    .is_some_and(|(a, b)| same_connection(a, b));
-                let changed = previous.zip(current).is_some_and(|(a, b)| {
-                    a.connected_count != b.connected_count
-                        || a.content_sha256 != b.content_sha256
-                        || (a.connection_epoch.is_some()
-                            && b.connection_epoch.is_some()
-                            && a.connection_epoch != b.connection_epoch)
+                let recovering = self.read_recovery.required(&row);
+                let current = dashboard
+                    .as_ref()
+                    .ok()
+                    .and_then(|dashboard| model(dashboard, &row.plugin_id));
+                let scope = Scope::Inspect(if row.direct_permissions.inspect {
+                    TrustPath::DirectHid
+                } else {
+                    TrustPath::Verified
                 });
-                let still_available =
-                    !changed && current.is_some_and(|row| row.connected && row.installed);
+                let evidence = ReadEvidence::capture(&row, scope).filter(|evidence| {
+                    !recovering && current.is_some_and(|row| evidence.matches(row))
+                });
+                let still_available = !recovering
+                    && row.content_sha256.is_none()
+                    && current.is_some_and(|current| {
+                        row.connected_count == current.connected_count
+                            && current.connected
+                            && current.installed
+                            && (row.connection_epoch.is_none()
+                                || current.connection_epoch.is_none()
+                                || row.connection_epoch == current.connection_epoch)
+                    });
                 if let Some(ticket) = inspection {
                     finish_live_debug(
                         &self.debug_output,
                         ticket,
-                        inspection_debug_result(&result, verified || still_available).into(),
+                        inspection_debug_result(&result, evidence.is_some() || still_available)
+                            .into(),
                         cx,
                     );
                 }
                 self.receive(Update::Snapshot(dashboard, None), cx);
-                self.record_inspection(id, result, verified, still_available);
+                self.record_inspection(row.plugin_id, result, evidence, still_available);
             }
             Update::Notice(notice) => self.notice = Some(notice),
         }
@@ -791,27 +931,59 @@ impl Panel {
         &mut self,
         id: String,
         result: Result<(String, Inspection), rigpanel_platform::CapabilityError>,
-        verified: bool,
+        evidence: Option<ReadEvidence>,
         still_available: bool,
     ) {
-        self.notice = Some(match result {
-            Ok((detail, report)) if verified => {
+        self.notice = Some(match (result, evidence) {
+            (Ok((detail, report)), Some(evidence)) => {
                 self.telemetry
                     .entry(id)
                     .or_default()
-                    .observe_inspection(&report);
+                    .record_inspection(&report, evidence);
                 Notice::info("检测结果", detail)
             }
-            Ok((detail, _)) if still_available => Notice::info("本次检测结果", detail),
-            Ok(_) => Notice::error(
+            (Ok((detail, _)), _) if still_available => Notice::info("本次检测结果", detail),
+            (Ok(_), _) => Notice::error(
                 "未能确认设备状态",
                 "请检查设备连接和权限，刷新后重新检测。".into(),
             ),
-            Err(err) => {
-                self.telemetry.remove(&id);
+            (Err(err), _) => {
+                if let Some(cache) = self.telemetry.get_mut(&id) {
+                    cache.clear_inspection();
+                }
                 Notice::error("未能检测设备状态", text::error(err).into())
             }
         });
+    }
+
+    fn inspect_device(&mut self, id: &str, expected_sha256: Option<&str>, cx: &mut Context<Self>) {
+        let Some(row) = self
+            .dashboard
+            .as_ref()
+            .and_then(|snapshot| model(snapshot, id))
+            .filter(|row| row.content_sha256.as_deref() == expected_sha256)
+        else {
+            return;
+        };
+        if self.read_recovery.required(row) {
+            self.notice = Some(Notice::error(
+                "设备状态待确认",
+                "请打开设备设置并手动重新读取。".into(),
+            ));
+            cx.notify();
+            return;
+        }
+        if self.home_scan_failed {
+            self.notice = Some(Notice::error(
+                "无法确认设备连接",
+                "请刷新设备列表后重新检测。".into(),
+            ));
+            cx.notify();
+            return;
+        }
+        if readbacks::can_inspect_now(row) {
+            self.begin(Command::Inspect(Box::new(row.clone())), cx);
+        }
     }
 
     fn open_settings(
@@ -829,6 +1001,7 @@ impl Panel {
             self.show_settings(id, expected_sha256.as_deref(), window, cx);
             return;
         }
+        self.home_readback_watch = None;
         self.busy = Some("正在确认设备连接…");
         let id = id.to_owned();
         let work = cx
@@ -872,10 +1045,9 @@ impl Panel {
             return;
         };
         let firmware = self
-            .telemetry
-            .get(id)
-            .and_then(CardTelemetry::inspected_firmware)
-            .cloned();
+            .card_readbacks(device)
+            .and_then(CardTelemetry::firmware_readback)
+            .filter(|(_, evidence)| evidence.matches(device));
         let prompt_on_entry = (device.controls_available || device.direct_available.settings.read)
             && !device.control_permissions.read
             && !device.direct_permissions.settings.read
@@ -925,25 +1097,10 @@ impl Panel {
                 }
             },
         );
-        let unknown = cx.subscribe(
-            &settings,
-            |view,
-             _,
-             TargetStateUnknown {
-                 vendor_id,
-                 product_id,
-             },
-             cx| {
-                if let Some(dashboard) = &view.dashboard {
-                    for row in &dashboard.devices {
-                        if (row.vendor_id, row.product_id) == (*vendor_id, *product_id) {
-                            view.telemetry.remove(&row.plugin_id);
-                        }
-                    }
-                }
-                cx.notify();
-            },
-        );
+        let unknown = cx.subscribe(&settings, |view, _, target: &TargetStateUnknown, cx| {
+            discard_uncertain_model(&mut view.telemetry, view.dashboard.as_ref(), target);
+            cx.notify();
+        });
         let back = cx.subscribe_in(
             &settings,
             window,
@@ -952,12 +1109,22 @@ impl Panel {
                 if view.synthetic {
                     view.sync_smoke_permissions(&id, source.read(cx).smoke_permissions());
                 }
-                let settings = source.read(cx).card_telemetry().unwrap_or_default();
-                let cache = view.telemetry.entry(id.clone()).or_default();
-                if cache.inspected_firmware().is_some() && source.read(cx).firmware().is_none() {
-                    cache.clear_inspection();
+                if view
+                    .dashboard
+                    .as_ref()
+                    .and_then(|dashboard| model(dashboard, &id))
+                    .is_some_and(|row| !view.read_recovery.required(row))
+                {
+                    let detail = source.read(cx);
+                    let cache = view.telemetry.entry(id.clone()).or_default();
+                    match detail.firmware_readback() {
+                        Some((version, evidence)) => cache.record_firmware(version, evidence),
+                        None => cache.clear_inspection(),
+                    }
+                    cache.replace_settings(detail.card_telemetry());
+                } else {
+                    view.telemetry.remove(&id);
                 }
-                cache.replace_settings(settings);
                 view.settings = None;
                 view._settings_events = None;
                 view.focus.focus(window, cx);
@@ -998,17 +1165,13 @@ impl Panel {
                 for rows in dashboard.devices.chunks(columns) {
                     let mut line = div().flex().gap(px(16.)).w_full();
                     for row in rows {
-                        line = line.child(
-                            div().flex_1().min_w_0().child(cards::card(
-                                row,
-                                self.device_images.get(row),
-                                self.telemetry
-                                    .get(&row.plugin_id)
-                                    .filter(|_| self.busy.is_none()),
-                                self.busy.is_some(),
-                                cx,
-                            )),
-                        );
+                        line = line.child(div().flex_1().min_w_0().child(cards::card(
+                            row,
+                            self.device_images.get(row),
+                            self.card_readbacks(row).filter(|_| self.busy.is_none()),
+                            self.busy.is_some(),
+                            cx,
+                        )));
                     }
                     for _ in rows.len()..columns {
                         line = line.child(div().flex_1().min_w_0());
@@ -1024,6 +1187,7 @@ impl Panel {
 
 impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_home_readback_watch(window, cx);
         if let Some(settings) = &self.settings {
             return settings.clone().into_any_element();
         }
@@ -1037,7 +1201,8 @@ impl Render for Panel {
         let inventory = self
             .dashboard
             .as_ref()
-            .map(|d| d.devices.iter().map(|r| r.connected_count).sum::<usize>());
+            .filter(|_| !self.home_scan_failed)
+            .map(Dashboard::connected_device_count);
         let columns = grid_columns(window.viewport_size().width);
         let connected = self.connected_models();
         let has_recommendations = !connected.is_empty()
@@ -1088,6 +1253,13 @@ impl Render for Panel {
                             .when_some(self.busy, |line, pending| {
                                 line.child(
                                     Label::new(pending).text_size(CAPTION).text_color(p.muted),
+                                )
+                            })
+                            .when(self.busy.is_none() && self.home_scan_failed, |line| {
+                                line.child(
+                                    Label::new("设备数量待确认")
+                                        .text_size(CAPTION)
+                                        .text_color(p.muted),
                                 )
                             })
                             .when(self.busy.is_none(), |line| {
@@ -1223,11 +1395,15 @@ mod tests {
     use std::collections::HashMap;
 
     use rigpanel_platform::{
-        CapabilityId, ConnectionEpoch, Dashboard, DeviceCategory, FirmwareVersion, Inspection,
-        Observation, ObservedState, PowerSource, Setting,
+        CapabilityId, ConnectionEpoch, Dashboard, DeviceCategory, DirectAuthorizationEpoch,
+        FirmwareVersion, HidTopologyEpoch, Inspection, Observation, ObservedState, PowerSource,
+        Setting, TrustPath,
     };
 
-    use super::{CardTelemetry, grid_columns, px, retain_connected, smoke::model};
+    use super::{
+        CardTelemetry, ReadEvidence, ReadRecovery, Scope, grid_columns, px, retain_connected,
+        smoke::model,
+    };
 
     #[test]
     fn card_grid_changes_columns_at_the_two_viewport_breakpoints() {
@@ -1237,6 +1413,45 @@ mod tests {
         assert_eq!(grid_columns(px(1039.)), 2);
         assert_eq!(grid_columns(px(1040.)), 3);
         assert_eq!(grid_columns(px(1800.)), 3);
+    }
+
+    #[test]
+    fn a_passive_refresh_keeps_a_confirmed_direct_read_without_verified_read() {
+        let mut row = model(
+            "a",
+            "Synthetic",
+            DeviceCategory::DacAmp,
+            PowerSource::WiredOnly,
+            1,
+            false,
+        );
+        row.content_sha256 = Some("a".repeat(64));
+        row.direct_permissions.settings.read = true;
+        row.direct_read_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+        row.hid_topology = Some(HidTopologyEpoch::fixture([1, 1, 2, 1, 3, 1, 0, 0]));
+        let mut telemetry = CardTelemetry::default();
+        telemetry.record_settings(
+            ReadEvidence::capture(&row, Scope::Read(TrustPath::DirectHid)).unwrap(),
+            [&Setting::DeviceVolume(30)],
+            &[],
+        );
+        let dashboard = Dashboard {
+            devices: vec![row],
+            connected_models: Vec::new(),
+        };
+        let mut cache = HashMap::from([("a".into(), telemetry)]);
+
+        retain_connected(
+            &mut cache,
+            Some(&dashboard),
+            &dashboard,
+            &ReadRecovery::default(),
+        );
+
+        assert!(
+            !cache["a"].is_empty(),
+            "the home summary must survive the refresh"
+        );
     }
 
     #[test]
@@ -1258,14 +1473,18 @@ mod tests {
         let version = FirmwareVersion::parse("0.10").unwrap();
         let known = || {
             let mut item = CardTelemetry::default();
-            item.observe_inspection(&Inspection {
-                total: 1,
-                observations: vec![ObservedState {
-                    capability: CapabilityId::DeviceFirmwareVersion,
-                    selector: None,
-                    result: Observation::Known(version.clone().into()),
-                }],
-            });
+            item.record_inspection(
+                &Inspection {
+                    total: 1,
+                    observations: vec![ObservedState {
+                        capability: CapabilityId::DeviceFirmwareVersion,
+                        selector: None,
+                        result: Observation::Known(version.clone().into()),
+                    }],
+                },
+                ReadEvidence::capture(&before.devices[0], Scope::Inspect(TrustPath::Verified))
+                    .unwrap(),
+            );
             item
         };
         for row in [device(0, true), device(2, true), device(1, false)] {
@@ -1277,13 +1496,17 @@ mod tests {
                     devices: vec![row],
                     connected_models: Vec::new(),
                 },
+                &ReadRecovery::default(),
             );
             assert!(cache.is_empty());
         }
 
         let mut cache = HashMap::from([("a".into(), known())]);
-        retain_connected(&mut cache, Some(&before), &before);
-        assert_eq!(cache["a"].inspected_firmware(), Some(&version));
+        retain_connected(&mut cache, Some(&before), &before, &ReadRecovery::default());
+        assert_eq!(
+            cache["a"].firmware_readback().map(|(version, _)| version),
+            Some(version.clone())
+        );
 
         for epoch in [Some(ConnectionEpoch::fixture(2)), None] {
             let mut row = device(1, true);
@@ -1295,6 +1518,7 @@ mod tests {
                     devices: vec![row],
                     connected_models: Vec::new(),
                 },
+                &ReadRecovery::default(),
             );
             assert!(
                 cache.is_empty(),
@@ -1307,9 +1531,14 @@ mod tests {
         // revoke the separately consented firmware inspection.
         let mut settings = HashMap::from([(
             "a".into(),
-            CardTelemetry::from_settings([&Setting::DeviceVolume(30)], None, &[]),
+            CardTelemetry::from_settings([&Setting::DeviceVolume(30)], &[]),
         )]);
-        retain_connected(&mut settings, Some(&before), &before);
+        retain_connected(
+            &mut settings,
+            Some(&before),
+            &before,
+            &ReadRecovery::default(),
+        );
         assert!(settings.is_empty());
     }
 }

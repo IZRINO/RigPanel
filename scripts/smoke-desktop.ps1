@@ -1051,6 +1051,24 @@ function Select-CustomChoice([string]$Id, [string]$Label) {
     Invoke-NodeKey $choice 0x0d
 }
 
+function Set-CustomConsentOption([string]$Scope, [bool]$Selected) {
+    $id = "direct-consent-$Scope"
+    $option = Wait-SmokeId $id -Enabled
+    $patternId = [System.Windows.Automation.TogglePattern]::Pattern
+    $on = [System.Windows.Automation.ToggleState]::On
+    $off = [System.Windows.Automation.ToggleState]::Off
+    $before = if ($Selected) { $off } else { $on }
+    $after = if ($Selected) { $on } else { $off }
+    if ($option.GetCurrentPattern($patternId).Current.ToggleState -ne $before) {
+        throw "Consent option '$Scope' did not start in state '$before'"
+    }
+    Invoke-NodeKey $option 0x20
+    Wait-Condition {
+        $current = @(Find-SmokeId $id)
+        $current.Count -eq 1 -and $current[0].GetCurrentPattern($patternId).Current.ToggleState -eq $after
+    } "Consent option '$Scope' did not reach state '$after'"
+}
+
 function Test-CustomMixed([string]$PluginDirectory) {
     New-SmokeCustomPackage $PluginDirectory -Mixed
     $journal = @('read', 'read', 'apply', 'read', 'custom-read')
@@ -1061,7 +1079,7 @@ function Test-CustomMixed([string]$PluginDirectory) {
     if (!(Wait-SmokeId 'direct-consent-settings').Current.Name.Contains('setting.offset')) {
         throw 'The consent omitted a custom setting key'
     }
-    Invoke-NodeKey (Wait-SmokeId 'direct-consent-read' -Enabled) 0x20
+    Set-CustomConsentOption 'read' $true
     Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
     Wait-PluginResult '社区直通权限已更新'
     [RigPanelWindow]::Key($handle, 0x1b)
@@ -1086,11 +1104,23 @@ function Test-CustomMixed([string]$PluginDirectory) {
     Assert-DirectIo $journal
 
     Click-Element (Wait-SmokeId 'settings-direct' -Enabled)
-    Click-Element (Wait-SmokeId 'direct-consent-adjust' -Enabled)
-    Click-Element (Wait-SmokeId 'direct-consent-onboard' -Enabled)
+    Set-CustomConsentOption 'adjust' $true
+    Set-CustomConsentOption 'onboard' $true
     Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
     [void](Wait-Node '社区直通权限已更新')
-    Assert-CustomValue 'standby' '设备值未确认'
+    Wait-Condition {
+        $adjust = @(Find-SmokeId 'custom-access:standby')
+        $onboard = @(Find-SmokeId 'custom-access:mode')
+        $adjust.Count -eq 1 -and $adjust[0].Current.Name -ceq '可调节' -and
+            $onboard.Count -eq 1 -and $onboard[0].Current.Name -ceq '可保存到设备'
+    } 'The settings panel did not confirm both saved write scopes'
+    # The read grant still proves these values; writes need a fresh binding.
+    Assert-CustomValue 'standby' '设备值 关闭'
+    if ((Wait-Node '待机开关' ([System.Windows.Automation.ControlType]::Button)).Current.IsEnabled -or
+        (Wait-SmokeId 'custom-choice:mode:studio').Current.IsEnabled -or
+        @(Find-SmokeId 'custom-edit:offset' | Where-Object { $_.Current.IsEnabled }).Count -ne 0) {
+        throw 'Expanded write scopes enabled custom edits before a fresh read'
+    }
     Assert-DirectIo $journal
     Click-Node '重新读取设备设置'
     $journal += 'custom-mixed-read'
@@ -1161,7 +1191,7 @@ function Test-CustomMixed([string]$PluginDirectory) {
 
     Set-CustomInteger '2147483647'
     Click-Element (Wait-SmokeId 'settings-direct' -Enabled)
-    Invoke-NodeKey (Wait-SmokeId 'direct-consent-read' -Enabled) 0x20
+    Set-CustomConsentOption 'read' $false
     Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
     [void](Wait-Node '社区直通权限已更新')
     Assert-CustomValue 'offset' '设备值未确认'
@@ -1917,6 +1947,13 @@ try {
     [void](Wait-Node $amp -Enabled)
     Assert-LivePluginDebug '检查设备'
 
+    Click-Node '测试耳放 的更多操作'
+    Click-Element (Wait-Node '检测状态' ([System.Windows.Automation.ControlType]::MenuItem) -Enabled)
+    [void](Wait-Node '检测结果')
+    [void](Wait-Node '0.5' $text)
+    Click-Node '关闭设备列表提示'
+    Wait-NodeGone '关闭设备列表提示'
+
     $slider = [System.Windows.Automation.ControlType]::Slider
     $music = @('烟测曲线', '烟测音乐二', '烟测音乐三', '烟测音乐四')
     $game = @('烟测脚步', '烟测枪声', '烟测语音', '烟测氛围')
@@ -1924,6 +1961,8 @@ try {
     Click-Node $amp
     Invoke-PromptButton '取消' 'settings-permission-confirm' @('允许操控设备？')
     [void](Wait-Node '常规设置')
+    [void](Wait-Node '· 固件' $text)
+    [void](Wait-Node '0.5' $text)
     [void](Wait-Node '尚未读取设备设置')
     [void](Wait-Node '允许操控设备' $button -Enabled)
     Assert-PresetGroup $music $game $false
@@ -1979,6 +2018,7 @@ try {
     Click-Node '输出增益：高'
     [void](Wait-Node '无法确认是否已写入')
     [void](Wait-Node '设备值尚不可用')
+    Wait-NodeGone '· 固件'
     if (@(Find-Node '功放模式：CLASS-H' $button | Where-Object { $_.Current.IsEnabled }).Count -ne 0) {
         throw 'A second device write remained available after an unconfirmed write'
     }
@@ -1989,6 +2029,9 @@ try {
     Click-Node '重新读取设备设置'
     [void](Wait-Node '高' $text)
     [void](Wait-Node '73%' $text)
+    if (@(Find-Node '· 固件' $text).Count -ne 0) {
+        throw 'Settings recovery displayed firmware without a new fixed inspection'
+    }
     Click-Node '输出增益：低'
     [void](Wait-Node '低' $text)
 

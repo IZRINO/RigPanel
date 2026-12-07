@@ -9,8 +9,11 @@ use std::sync::{
 use std::time::Instant;
 
 mod scoped;
+#[cfg(all(windows, feature = "test-fixtures"))]
+pub(crate) use scoped::worker_direct_fixture;
 pub use scoped::{
-    SettingsReadError, apply_custom_setting, controls_direct, controls_for_settings, inspect_direct,
+    SettingsReadError, apply_custom_setting, controls_direct, controls_for_settings,
+    inspect_direct, inspect_direct_for_model,
 };
 
 pub(super) use rigpanel_plugin_luau::DEVICE_BUDGET;
@@ -47,14 +50,7 @@ impl SessionBinding {
 
     /// Reconcile an open device page with current discovery and consent metadata.
     pub fn matches_model(&self, row: &ModelRow) -> bool {
-        self.check_active().is_ok()
-            && self.plugin_id == row.plugin_id
-            && self.content_sha256 == row.content_sha256
-            && row.connected_count == 1
-            && row
-                .connection_epoch
-                .as_ref()
-                .is_some_and(|epoch| epoch.0.matches_hid_target(self.target))
+        self.matches_physical_model(row)
             && self.grant_revision.is_none_or(|revision| {
                 row.control_permissions.read
                     && row.verified_authorization == Some(VerifiedAuthorizationEpoch(revision))
@@ -63,6 +59,41 @@ impl SessionBinding {
                 row.direct_permissions.settings.read
                     && row.direct_authorization == Some(DirectAuthorizationEpoch(direct.generation))
             })
+    }
+
+    fn matches_physical_model(&self, row: &ModelRow) -> bool {
+        self.check_active().is_ok()
+            && self.plugin_id == row.plugin_id
+            && self.content_sha256 == row.content_sha256
+            && row.connected
+            && row.connected_count == 1
+            && row
+                .connection_epoch
+                .as_ref()
+                .is_some_and(|epoch| epoch.0.matches_hid_target(self.target))
+    }
+
+    /// Prove a desktop observation against the requesting snapshot. Checking
+    /// only its route lets a mixed read retain the other independently authorized
+    /// results. This does not renew the binding or grant write authority.
+    pub fn matches_external_read(&self, row: &ModelRow, path: TrustPath) -> bool {
+        self.matches_physical_model(row)
+            && row.content_sha256.is_some()
+            && row
+                .hid_topology
+                .as_ref()
+                .is_some_and(|topology| topology.contains_target(self.target))
+            && match path {
+                TrustPath::Verified => self.grant_revision.is_some_and(|revision| {
+                    row.control_permissions.read
+                        && row.verified_authorization == Some(VerifiedAuthorizationEpoch(revision))
+                }),
+                TrustPath::DirectHid => self.direct.as_ref().is_some_and(|direct| {
+                    row.direct_permissions.settings.read
+                        && row.direct_authorization
+                            == Some(DirectAuthorizationEpoch(direct.generation))
+                }),
+            }
     }
 
     fn read_context(&self, capability: CapabilityId) -> Option<u64> {
@@ -528,6 +559,17 @@ pub(super) fn lock_plugin_sources(root: &Path) -> Result<File, CapabilityError> 
     lock_named(root, "plugin-sources", false)
 }
 
+fn model_lock_name(usb: rigpanel_devices::UsbId) -> Option<&'static str> {
+    // Keep the on-disk name shared with 0.1.0 after the PureAural slot retires.
+    if usb.vid == 0x3302 && usb.pid == 0x4322 {
+        return Some("nicehck.pureaural");
+    }
+    CATALOG
+        .iter()
+        .find(|(_, plugin)| plugin.manifest.matches.usb == usb)
+        .map(|(_, plugin)| plugin.manifest.plugin_id)
+}
+
 pub(super) fn lock(
     root: &Path,
     entry: Entry<'_>,
@@ -544,8 +586,8 @@ pub(super) fn lock(
     let device = match entry {
         Entry::Bundled(_) => lock_named(root, id, from_worker)?,
         Entry::External(_) => {
-            if let Some((_, plugin)) = CATALOG.iter().find(|(_, p)| p.manifest.matches.usb == usb) {
-                lock_named(root, plugin.manifest.plugin_id, from_worker)?
+            if let Some(name) = model_lock_name(usb) {
+                lock_named(root, name, from_worker)?
             } else {
                 lock_named(
                     root,

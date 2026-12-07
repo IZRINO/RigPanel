@@ -1,4 +1,4 @@
-use std::{collections::HashMap, time::Duration};
+use std::collections::HashMap;
 
 use gpui_kit::{
     component::{
@@ -16,8 +16,7 @@ use rigpanel_platform::{
 };
 
 use super::{
-    ApplyResult, CapabilityError, Command, LiveOperation, Notice, SettingsPanel,
-    TargetStateUnknown, TrustPath, apply_failure, refresh_device,
+    ApplyResult, CapabilityError, Command, LiveOperation, SettingsPanel, TrustPath, apply_failure,
 };
 use crate::theme::{BODY, CAPTION, Palette, RADIUS_MD, SECTION_TITLE, mono_font};
 
@@ -36,101 +35,24 @@ impl CustomInputs {
 }
 
 impl SettingsPanel {
-    pub(super) fn watch_custom_snapshot(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.device_busy()
-            || self.consent_open
-            || self.custom_snapshot_watch.is_some()
-            || !self.controls.as_ref().is_some_and(|controls| {
-                controls
-                    .custom_readings
-                    .iter()
-                    .any(|(_, state)| state.is_ok())
-            })
-        {
-            return;
-        }
-        let id = self.row.plugin_id.clone();
-        #[cfg(test)]
-        let synthetic = self.fixture.is_some();
-        let executor = cx.background_executor().clone();
-        let delay = executor.timer(Duration::from_secs(2));
-        self.custom_snapshot_watch = Some(cx.spawn_in(window, async move |view, cx| {
-            delay.await;
-            let current = executor
-                .spawn(async move {
-                    #[cfg(test)]
-                    if synthetic {
-                        return super::smoke::refresh_custom_model(&id);
-                    }
-                    refresh_device(&id)
-                })
-                .await;
-            let _ = view.update_in(cx, |view, window, cx| {
-                if let Some(task) = view.custom_snapshot_watch.take() {
-                    task.detach();
-                }
-                if let Ok(current) = &current
-                    && view.matches_custom_snapshot(current)
-                {
-                    view.watch_custom_snapshot(window, cx);
-                    return;
-                }
-                view.invalidate_readings();
-                view.inspected_firmware = None;
-                view.focus.focus(window, cx);
-                cx.emit(TargetStateUnknown {
-                    vendor_id: view.row.vendor_id,
-                    product_id: view.row.product_id,
-                });
-                match current {
-                    Ok(current) => view.adopt_custom_model(current),
-                    Err(CapabilityError::TargetInvalid) => {
-                        view.connected = false;
-                        view.single_target = false;
-                        view.row.control_permissions = Default::default();
-                        view.row.direct_permissions = Default::default();
-                    }
-                    Err(_) => view.connection_unverified = true,
-                }
-                view.device_status.notice = Some(Notice::error(
-                    "设备值已清除",
-                    if view.can_read() {
-                        "连接或授权信息已变化，请重新读取设备设置。"
-                    } else {
-                        "连接、插件或授权信息已变化，请返回设备列表确认。"
-                    }
-                    .into(),
-                ));
-                cx.notify();
-            });
-        }));
-    }
-
-    fn matches_custom_snapshot(&self, current: &ModelRow) -> bool {
-        #[cfg(test)]
-        if self.fixture.is_some() {
-            return self.row.content_sha256 == current.content_sha256
-                && self.row.direct_permissions == current.direct_permissions
-                && self.row.connection_epoch == current.connection_epoch
-                && current.connected_count == 1;
-        }
-        self.controls
-            .as_ref()
-            .is_some_and(|controls| controls.binding.matches_model(current))
-    }
-
-    pub(super) fn adopt_custom_model(&mut self, current: ModelRow) {
+    pub(super) fn adopt_current_model(&mut self, current: ModelRow) {
         self.connected = current.connected;
         self.single_target = current.connected_count == 1;
-        self.connection_unverified = current.connected;
-        if self.row.content_sha256 == current.content_sha256 {
+        self.connection_unverified = current.connected
+            && (!self.single_target
+                || current.connection_epoch.is_none()
+                || (current.content_sha256.is_some() && current.hid_topology.is_none()));
+        if self.row.plugin_id == current.plugin_id
+            && self.row.content_sha256 == current.content_sha256
+        {
             self.row = current;
         } else {
             // The displayed descriptors belong to the package that opened the page.
+            self.single_target = false;
+            self.connection_unverified = true;
             self.row.control_permissions = Default::default();
             self.row.direct_permissions = Default::default();
             self.row.direct_available = Default::default();
-            self.inspected_firmware = None;
         }
     }
 

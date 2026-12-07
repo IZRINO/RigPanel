@@ -278,6 +278,74 @@ mod tests {
     }
 
     #[test]
+    fn fixed_inspection_checks_the_whole_topology_before_probing_descriptors() {
+        use super::super::Attachment;
+
+        let attachment = |collection| Attachment {
+            owner: (10, 101),
+            interface: (11, 102),
+            collection,
+        };
+        let power = [1000, 2000];
+        let target = (12, 103);
+        let other = (13, 104);
+        let descriptor_probes = Cell::new(0);
+        let select = |present: &[(u32, u64)], expected: &[(u32, u64)], match_both| {
+            descriptor_probes.set(0);
+            let candidates = present
+                .iter()
+                .map(|&node| {
+                    Ok(CollectionPath {
+                        attachment: attachment(node),
+                        path: Vec::new(),
+                    })
+                })
+                .collect();
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|&node| attachment(node).binding(power))
+                .collect();
+            select_direct_path(
+                candidates,
+                power,
+                DirectHidTarget::Topology(&expected),
+                |candidate| {
+                    descriptor_probes.set(descriptor_probes.get() + 1);
+                    Ok(
+                        (match_both || candidate.attachment.collection.0 == target.0)
+                            .then_some(candidate),
+                    )
+                },
+            )
+        };
+
+        let binding = attachment(target).binding(power);
+        assert_eq!(select(&[target], &[target], false).unwrap().1, binding);
+        assert_eq!(descriptor_probes.get(), 1);
+        assert_eq!(
+            select(&[other, target], &[target, other], false).unwrap().1,
+            binding
+        );
+        assert_eq!(descriptor_probes.get(), 2);
+        assert!(matches!(
+            select(&[target, other], &[target, other], true),
+            Err(HidQueryError::AmbiguousCollection)
+        ));
+
+        for present in [
+            vec![target, other, (14, 105)],
+            vec![target],
+            vec![(12, 105), other],
+        ] {
+            assert!(matches!(
+                select(&present, &[target, other], false),
+                Err(HidQueryError::Disconnected)
+            ));
+            assert_eq!(descriptor_probes.get(), 0);
+        }
+    }
+
+    #[test]
     fn a_consumed_frame_counts_even_when_final_attachment_check_fails() {
         let mut remaining = 512;
         assert!(matches!(
@@ -456,12 +524,12 @@ use super::{
     matches_descriptor_with, output_report, power_generation, proven_parent, select_direct_owner,
     unique_collection, win_error,
 };
-use crate::{DirectHidError, DirectHidQuery, HidCollection, HidQueryError, UsbId};
+use crate::{DirectHidError, DirectHidQuery, DirectHidTarget, HidCollection, HidQueryError, UsbId};
 
 pub(crate) fn open_direct_hid(
     model: UsbId,
     collection: HidCollection,
-    target: Option<[u64; 8]>,
+    target: DirectHidTarget<'_>,
     deadline: Instant,
 ) -> Result<DirectHidSession, DirectHidError> {
     const MAX_REPORT_BYTES: u16 = 4096;
@@ -496,12 +564,19 @@ pub(crate) fn open_direct_hid(
 fn unique_path(
     model: UsbId,
     collection: HidCollection,
-    target: Option<[u64; 8]>,
+    target: DirectHidTarget<'_>,
     deadline: Instant,
 ) -> Result<(CollectionPath, [u64; 8]), HidQueryError> {
     check_deadline(deadline)?;
     let power = power_generation()?;
-    if target.is_some_and(|binding| binding[6..] != power) {
+    let reference = match target {
+        DirectHidTarget::Discover => None,
+        DirectHidTarget::Bound(binding) => Some(binding),
+        DirectHidTarget::Topology(bindings) => {
+            Some(*bindings.first().ok_or(HidQueryError::Disconnected)?)
+        }
+    };
+    if reference.is_some_and(|binding| binding[6..] != power) {
         return Err(HidQueryError::Disconnected);
     }
     let inventory = scan_usb_strict(model).map_err(discovery_error)?;
@@ -510,11 +585,11 @@ fn unique_path(
             .physical
             .iter()
             .filter_map(|(&node, device)| device.as_ref().map(|_| node)),
-        target,
+        reference,
     )?;
     check_deadline(deadline)?;
     let owner_stamp = arrival(owner)?;
-    if target.is_some_and(|binding| binding[1] != owner_stamp) {
+    if reference.is_some_and(|binding| binding[1] != owner_stamp) {
         return Err(HidQueryError::Disconnected);
     }
     let mut paths = collection_paths_with(
@@ -534,10 +609,52 @@ fn unique_path(
             )
         },
     )?;
-    let candidates = paths.remove(&owner).into_iter().flatten().map(|candidate| {
-        confirm_descriptor(candidate?, model, collection, deadline, matches_descriptor)
-    });
-    prove_path(candidates, power, target)
+    select_direct_path(
+        paths.remove(&owner).unwrap_or_default(),
+        power,
+        target,
+        |candidate| confirm_descriptor(candidate, model, collection, deadline, matches_descriptor),
+    )
+}
+
+fn select_direct_path(
+    candidates: Vec<Result<CollectionPath, HidQueryError>>,
+    power: [u64; 2],
+    target: DirectHidTarget<'_>,
+    confirm: impl Fn(CollectionPath) -> Result<Option<CollectionPath>, HidQueryError>,
+) -> Result<(CollectionPath, [u64; 8]), HidQueryError> {
+    let binding = match target {
+        DirectHidTarget::Discover => None,
+        DirectHidTarget::Bound(binding) => Some(binding),
+        DirectHidTarget::Topology(expected) => {
+            // A new collection on this interface can affect uniqueness. Prove
+            // the entire PnP set before opening any descriptor handles.
+            if expected.is_empty() || expected.len() != candidates.len() {
+                return Err(HidQueryError::Disconnected);
+            }
+            let mut actual = candidates
+                .iter()
+                .map(|candidate| {
+                    candidate
+                        .as_ref()
+                        .map(|path| path.attachment.binding(power))
+                        .map_err(|&error| error)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            actual.sort_unstable();
+            let mut expected = expected.to_vec();
+            expected.sort_unstable();
+            if actual != expected {
+                return Err(HidQueryError::Disconnected);
+            }
+            None
+        }
+    };
+    prove_path(
+        candidates.into_iter().map(|candidate| confirm(candidate?)),
+        power,
+        binding,
+    )
 }
 
 fn prove_path(
@@ -647,8 +764,8 @@ impl DirectHidSession {
 
     fn verify_unique_at(&self, deadline: Instant) -> Result<(), DirectHidError> {
         self.verify_at(deadline)?;
-        let target = self.binding();
-        let (path, _) = unique_path(self.model, self.inner.collection, Some(target), deadline)?;
+        let target = DirectHidTarget::Bound(self.binding());
+        let (path, _) = unique_path(self.model, self.inner.collection, target, deadline)?;
         if path.path != self.inner.target.path {
             return Err(HidQueryError::Disconnected.into());
         }
