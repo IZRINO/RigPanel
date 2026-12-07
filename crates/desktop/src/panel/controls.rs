@@ -87,10 +87,18 @@ enum RecoveryRequirement {
 }
 
 impl ReadRecovery {
-    fn required(&self, row: &ModelRow) -> bool {
+    pub(super) fn required(&self, row: &ModelRow) -> bool {
         self.0
             .borrow()
             .contains_key(&(row.vendor_id, row.product_id))
+    }
+
+    #[cfg(test)]
+    pub(super) fn require_for_test(&self, row: &ModelRow, capability: CapabilityId) {
+        self.0.borrow_mut().insert(
+            (row.vendor_id, row.product_id),
+            vec![RecoveryRequirement::Standard(capability)],
+        );
     }
 
     fn observe(&self, row: &ModelRow, update: &Update, manual: bool) {
@@ -334,7 +342,7 @@ impl Command {
                 Update::Applied {
                     setting: desired,
                     path,
-                    result,
+                    write: WriteReadback::observe(row, path, result),
                 }
             }
             Self::ApplyCustom {
@@ -343,7 +351,11 @@ impl Command {
                 expected,
                 desired,
             } => Update::CustomApplied {
-                result: platform::apply_custom_setting(&binding, &key, &expected, desired.clone()),
+                write: WriteReadback::observe(
+                    row,
+                    TrustPath::DirectHid,
+                    platform::apply_custom_setting(&binding, &key, &expected, desired.clone()),
+                ),
                 key,
                 value: desired,
             },
@@ -440,12 +452,12 @@ enum Update {
     Applied {
         setting: Setting,
         path: TrustPath,
-        result: Result<ApplyResult, CapabilityError>,
+        write: WriteReadback,
     },
     CustomApplied {
         key: CustomSettingKey,
         value: CustomValue,
-        result: Result<ApplyResult, CapabilityError>,
+        write: WriteReadback,
     },
     Presets {
         changed: PresetChange,
@@ -491,12 +503,12 @@ impl Update {
                 Ok(controls) => read_errors(controls).any(unclear),
                 Err(_) => false,
             },
-            Self::Applied { result, .. } => {
-                *result == Ok(ApplyResult::Unconfirmed) || result.is_err_and(unclear)
+            Self::Applied { write, .. } => {
+                write.result == Ok(ApplyResult::Unconfirmed) || write.result.is_err_and(unclear)
             }
-            Self::CustomApplied { result, .. } => {
-                *result == Ok(ApplyResult::Unconfirmed)
-                    || result.is_err_and(|error| {
+            Self::CustomApplied { write, .. } => {
+                write.result == Ok(ApplyResult::Unconfirmed)
+                    || write.result.is_err_and(|error| {
                         unclear(error) || error == CapabilityError::ReadbackMismatch
                     })
             }
@@ -533,15 +545,57 @@ impl Update {
                 }
                 .into(),
             ),
-            Self::Applied { result, .. } | Self::CustomApplied { result, .. } => {
-                Some(match result {
+            Self::Applied { write, .. } | Self::CustomApplied { write, .. } => {
+                Some(match write.visible_result() {
                     Ok(ApplyResult::Applied | ApplyResult::AlreadySet) => LiveOutcome::Succeeded,
                     Ok(ApplyResult::Unconfirmed) => LiveOutcome::Failed(LiveFailure::Unconfirmed),
-                    Err(error) => Err(*error).into(),
+                    Err(error) => Err(error).into(),
                 })
             }
             _ => None,
         }
+    }
+}
+
+struct WriteReadback {
+    result: Result<ApplyResult, CapabilityError>,
+    current: Option<Result<Box<ModelRow>, CapabilityError>>,
+    stale: Option<CapabilityError>,
+}
+
+impl WriteReadback {
+    fn without_snapshot(result: Result<ApplyResult, CapabilityError>) -> Self {
+        Self {
+            result,
+            current: None,
+            stale: None,
+        }
+    }
+
+    fn observe(
+        row: &ModelRow,
+        path: TrustPath,
+        result: Result<ApplyResult, CapabilityError>,
+    ) -> Self {
+        if row.content_sha256.is_none() {
+            return Self::without_snapshot(result);
+        }
+        let current = refresh_device(&row.plugin_id).map(Box::new);
+        let stale = match result {
+            Ok(ApplyResult::Applied | ApplyResult::AlreadySet) => {
+                readbacks::check_write_readback(row, current.as_deref().map_err(|&e| e), path).err()
+            }
+            Ok(ApplyResult::Unconfirmed) | Err(_) => None,
+        };
+        Self {
+            result,
+            current: Some(current),
+            stale,
+        }
+    }
+
+    fn visible_result(&self) -> Result<ApplyResult, CapabilityError> {
+        self.stale.map_or(self.result, Err)
     }
 }
 
@@ -776,6 +830,7 @@ impl SettingsPanel {
                 }
             });
         }
+        self.watch_readbacks(window, cx);
     }
 
     fn show_recovery_notice(&mut self) {
@@ -1052,13 +1107,19 @@ impl SettingsPanel {
             Update::Applied {
                 setting,
                 path,
-                result,
+                write,
             } => {
-                self.receive_write(setting, path, result, window, cx);
+                if let Some(result) = self.receive_write_readback(write, path, window, cx) {
+                    self.receive_write(setting, path, result, window, cx);
+                }
             }
-            Update::CustomApplied { key, value, result } => {
+            Update::CustomApplied { key, value, write } => {
                 self.pending_custom = None;
-                self.receive_custom_write(key, value, result, window, cx);
+                if let Some(result) =
+                    self.receive_write_readback(write, TrustPath::DirectHid, window, cx)
+                {
+                    self.receive_custom_write(key, value, result, window, cx);
+                }
             }
             Update::Presets { changed, result } => {
                 let first_load = matches!(changed, PresetChange::Load);
@@ -1095,6 +1156,36 @@ impl SettingsPanel {
                 }
             }
         }
+    }
+
+    fn receive_write_readback(
+        &mut self,
+        write: WriteReadback,
+        path: TrustPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Result<ApplyResult, CapabilityError>> {
+        let has_current_permissions = matches!(&write.current, Some(Ok(_)));
+        if let Some(current) = write.current {
+            self.reconcile_readbacks(current.map(|row| *row), window, cx);
+        }
+        if let Some(error) = write.stale {
+            self.discard_staged();
+            self.error("未能确认当前设备设置", error);
+            return None;
+        }
+        if has_current_permissions && write.result == Err(CapabilityError::PermissionDenied) {
+            // The current static snapshot is authoritative for the separate read grant.
+            self.discard_staged();
+            if let Some(controls) = &mut self.controls {
+                readbacks::discard_write_authority(controls, path);
+            }
+            self.scalars.reset_unapplied(window, cx);
+            self.rebuild_custom_inputs(window, cx);
+            self.error("未能写入设备", CapabilityError::PermissionDenied);
+            return None;
+        }
+        Some(write.result)
     }
 
     fn receive_write(
@@ -2076,7 +2167,7 @@ mod tests {
     use super::{
         ApplyResult, CapabilityError, CapabilityId, Command, Duration, Instant, LiveFailure,
         LiveOutcome, OperationStatus, ReadFailure, ReadRecovery, Setting, StagedEdits, TrustPath,
-        Update, apply_failure, setting_path,
+        Update, WriteReadback, apply_failure, setting_path,
     };
     use crate::panel::smoke::model;
     use rigpanel_platform::{
@@ -2089,7 +2180,7 @@ mod tests {
             Update::Applied {
                 setting: Setting::DeviceVolume(21),
                 path: TrustPath::Verified,
-                result,
+                write: WriteReadback::without_snapshot(result),
             }
             .live_result()
         };
@@ -2237,7 +2328,7 @@ mod tests {
                 &Update::Applied {
                     setting: Setting::DeviceVolume(21),
                     path: previous_path,
-                    result: Ok(ApplyResult::Unconfirmed),
+                    write: WriteReadback::without_snapshot(Ok(ApplyResult::Unconfirmed)),
                 },
                 false,
             );

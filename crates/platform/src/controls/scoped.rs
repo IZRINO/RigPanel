@@ -8,6 +8,7 @@ use rigpanel_plugin_luau::{
 
 const VERSION: u8 = 1;
 const FIRMWARE: CapabilityId = CapabilityId::DeviceFirmwareVersion;
+const MAX_INSPECTION_TARGETS: usize = 64;
 
 #[derive(Clone)]
 pub(super) struct DirectBinding {
@@ -221,6 +222,7 @@ enum Command {
     Inspect,
     InspectForModel {
         epoch: DiscoveryEvidence,
+        expected_targets: Vec<[u64; 8]>,
     },
     ReadAll {
         epoch: Option<DiscoveryEvidence>,
@@ -245,7 +247,9 @@ impl Command {
     fn discovery_evidence(&self) -> Option<&DiscoveryEvidence> {
         match self {
             Self::ReadAll { epoch, .. } => epoch.as_ref(),
-            Self::InspectForModel { epoch } | Self::ReadAfterVerified { epoch, .. } => Some(epoch),
+            Self::InspectForModel { epoch, .. } | Self::ReadAfterVerified { epoch, .. } => {
+                Some(epoch)
+            }
             _ => None,
         }
     }
@@ -683,6 +687,7 @@ fn inspect_foreground_direct(
     let topology = row
         .hid_topology
         .as_ref()
+        .filter(|topology| !topology.0.is_empty() && topology.0.len() <= MAX_INSPECTION_TARGETS)
         .ok_or(CapabilityError::TargetInvalid)?;
     let sha = row
         .content_sha256
@@ -710,6 +715,7 @@ fn inspect_foreground_direct(
         Stamp::DirectHid(authorization.generation),
         Command::InspectForModel {
             epoch: epoch.0.clone(),
+            expected_targets: topology.0.clone(),
         },
         |body| call(package, body),
     )?
@@ -1078,11 +1084,21 @@ fn authorize_command(
             if !inspect {
                 return Err(CapabilityError::PermissionDenied);
             }
-            if let Command::InspectForModel { epoch } = &body.outcome {
+            if let Command::InspectForModel {
+                epoch,
+                expected_targets,
+            } = &body.outcome
+            {
                 if body.trust != TrustPath::DirectHid {
                     return Err(CapabilityError::UnsupportedOperation);
                 }
-                if !epoch.valid_for(1) {
+                if !epoch.valid_for(1)
+                    || expected_targets.is_empty()
+                    || expected_targets.len() > MAX_INSPECTION_TARGETS
+                    || expected_targets
+                        .iter()
+                        .any(|&target| !epoch.matches_hid_target(target))
+                {
                     return Err(CapabilityError::TargetInvalid);
                 }
             }
@@ -1151,7 +1167,13 @@ fn request_target(command: &Command) -> Option<[u64; 8]> {
         Command::ReadAfterVerified { target, .. }
         | Command::Snapshot { target }
         | Command::Commit { target, .. } => Some(*target),
-        Command::Inspect | Command::InspectForModel { .. } => None,
+        Command::Inspect => None,
+        Command::InspectForModel {
+            expected_targets, ..
+        } => match expected_targets.as_slice() {
+            [target] => Some(*target),
+            _ => None,
+        },
     }
 }
 
@@ -1164,6 +1186,12 @@ fn prove_request_target(
         || command
             .discovery_evidence()
             .is_some_and(|epoch| !epoch.matches_hid_target(binding))
+        || matches!(
+            command,
+            Command::InspectForModel {
+                expected_targets, ..
+            } if !expected_targets.contains(&binding)
+        )
     {
         return Err(CapabilityError::TargetInvalid);
     }

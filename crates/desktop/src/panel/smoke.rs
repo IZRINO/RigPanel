@@ -135,8 +135,18 @@ impl Panel {
             CapabilityId::DeviceFirmwareVersion,
             CapabilityId::AudioDeviceVolume,
         ];
+        let mut amp = model("fixture.amp", "测试耳放", DacAmp, WiredOnly, 1, true);
+        amp.verified_settings = vec![
+            CapabilityId::AudioDeviceVolume,
+            CapabilityId::AudioOutputGain,
+            CapabilityId::AudioAmplifierMode,
+            CapabilityId::AudioDigitalFilter,
+            CapabilityId::AudioMicGain,
+            CapabilityId::AudioChannelBalance,
+            CapabilityId::AudioPeq,
+        ];
         let devices = vec![
-            model("fixture.amp", "测试耳放", DacAmp, WiredOnly, 1, true),
+            amp,
             model("fixture.mouse", "测试无线鼠标", Mouse, Battery, 1, true),
             keyboard,
             model(

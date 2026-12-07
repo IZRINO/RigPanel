@@ -1090,7 +1090,13 @@ function Test-CustomMixed([string]$PluginDirectory) {
     Click-Element (Wait-SmokeId 'direct-consent-onboard' -Enabled)
     Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
     [void](Wait-Node '社区直通权限已更新')
-    Assert-CustomValue 'standby' '设备值未确认'
+    # The read grant still proves these values; writes need a fresh binding.
+    Assert-CustomValue 'standby' '设备值 关闭'
+    if ((Wait-Node '待机开关' ([System.Windows.Automation.ControlType]::Button)).Current.IsEnabled -or
+        (Wait-SmokeId 'custom-choice:mode:studio').Current.IsEnabled -or
+        @(Find-SmokeId 'custom-edit:offset' | Where-Object { $_.Current.IsEnabled }).Count -ne 0) {
+        throw 'Expanded write scopes enabled custom edits before a fresh read'
+    }
     Assert-DirectIo $journal
     Click-Node '重新读取设备设置'
     $journal += 'custom-mixed-read'
@@ -1917,6 +1923,13 @@ try {
     [void](Wait-Node $amp -Enabled)
     Assert-LivePluginDebug '检查设备'
 
+    Click-Node '测试耳放 的更多操作'
+    Click-Element (Wait-Node '检测状态' ([System.Windows.Automation.ControlType]::MenuItem) -Enabled)
+    [void](Wait-Node '检测结果')
+    [void](Wait-Node '0.5' $text)
+    Click-Node '关闭设备列表提示'
+    Wait-NodeGone '关闭设备列表提示'
+
     $slider = [System.Windows.Automation.ControlType]::Slider
     $music = @('烟测曲线', '烟测音乐二', '烟测音乐三', '烟测音乐四')
     $game = @('烟测脚步', '烟测枪声', '烟测语音', '烟测氛围')
@@ -1924,6 +1937,8 @@ try {
     Click-Node $amp
     Invoke-PromptButton '取消' 'settings-permission-confirm' @('允许操控设备？')
     [void](Wait-Node '常规设置')
+    [void](Wait-Node '· 固件' $text)
+    [void](Wait-Node '0.5' $text)
     [void](Wait-Node '尚未读取设备设置')
     [void](Wait-Node '允许操控设备' $button -Enabled)
     Assert-PresetGroup $music $game $false
@@ -1979,6 +1994,7 @@ try {
     Click-Node '输出增益：高'
     [void](Wait-Node '无法确认是否已写入')
     [void](Wait-Node '设备值尚不可用')
+    Wait-NodeGone '· 固件'
     if (@(Find-Node '功放模式：CLASS-H' $button | Where-Object { $_.Current.IsEnabled }).Count -ne 0) {
         throw 'A second device write remained available after an unconfirmed write'
     }
@@ -1989,6 +2005,9 @@ try {
     Click-Node '重新读取设备设置'
     [void](Wait-Node '高' $text)
     [void](Wait-Node '73%' $text)
+    if (@(Find-Node '· 固件' $text).Count -ne 0) {
+        throw 'Settings recovery displayed firmware without a new fixed inspection'
+    }
     Click-Node '输出增益：低'
     [void](Wait-Node '低' $text)
 

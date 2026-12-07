@@ -5,7 +5,7 @@ use rigpanel_platform::{FirmwareVersion, Observation, ObservedState};
 
 use super::{
     CapabilityError, CapabilityId, Controls, ModelRow, Notice, ReadFailure, SettingsPanel,
-    TrustPath, Update, refresh_device,
+    TargetStateUnknown, TrustPath, Update, refresh_device,
 };
 use crate::panel::readbacks::{FirmwareReadback, ReadEvidence, Scope};
 
@@ -113,6 +113,60 @@ fn matches_read(before: &ModelRow, after: &ModelRow, path: TrustPath) -> bool {
     ReadEvidence::capture(before, Scope::Read(path)).is_some_and(|proof| proof.matches(after))
 }
 
+pub(super) fn check_write_readback(
+    requested: &ModelRow,
+    current: Result<&ModelRow, CapabilityError>,
+    path: TrustPath,
+) -> Result<(), CapabilityError> {
+    let current = current?;
+    if current.plugin_id != requested.plugin_id
+        || current.content_sha256 != requested.content_sha256
+    {
+        return Err(CapabilityError::PermissionDenied);
+    }
+    if current.connected_count > 1 {
+        return Err(CapabilityError::TargetAmbiguous);
+    }
+    if !same_physical_connection(requested, current)
+        || current.hid_topology.is_none()
+        || current.hid_topology != requested.hid_topology
+    {
+        return Err(CapabilityError::TargetInvalid);
+    }
+    if !matches_read(requested, current, path) {
+        return Err(CapabilityError::PermissionDenied);
+    }
+    Ok(())
+}
+
+fn same_physical_connection(requested: &ModelRow, current: &ModelRow) -> bool {
+    (current.vendor_id, current.product_id) == (requested.vendor_id, requested.product_id)
+        && current.connected
+        && current.connected_count == 1
+        && current.connection_epoch.is_some()
+        && current.connection_epoch == requested.connection_epoch
+}
+
+fn lost_shared_connection(
+    previous: &ModelRow,
+    current: Result<&ModelRow, CapabilityError>,
+) -> bool {
+    if previous.content_sha256.is_none()
+        || previous.connected_count != 1
+        || previous.connection_epoch.is_none()
+    {
+        return false;
+    }
+    match current {
+        Ok(row) => {
+            (row.vendor_id, row.product_id) == (previous.vendor_id, previous.product_id)
+                && !same_physical_connection(previous, row)
+        }
+        Err(CapabilityError::EnumerationFailed | CapabilityError::TargetAmbiguous) => true,
+        Err(_) => false,
+    }
+}
+
 pub(super) fn discard_route(controls: &mut Controls, path: TrustPath) {
     discard_write_authority(controls, path);
     let keep = |id| controls.binding.trust_path(id) != path;
@@ -133,7 +187,7 @@ pub(super) fn discard_route(controls: &mut Controls, path: TrustPath) {
     }
 }
 
-fn discard_write_authority(controls: &mut Controls, path: TrustPath) {
+pub(super) fn discard_write_authority(controls: &mut Controls, path: TrustPath) {
     controls
         .writable
         .retain(|id| controls.binding.trust_path(*id) != path);
@@ -225,6 +279,12 @@ impl SettingsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if lost_shared_connection(&self.row, current.as_ref().map_err(|&err| err)) {
+            cx.emit(TargetStateUnknown {
+                vendor_id: self.row.vendor_id,
+                product_id: self.row.product_id,
+            });
+        }
         let Ok(current) = current else {
             let had_readbacks = self.controls.is_some() || self.inspected_firmware.is_some();
             self.invalidate_readings();
@@ -268,5 +328,72 @@ impl SettingsPanel {
             cx.notify();
         }
         lost_firmware || lost_settings
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CapabilityError, TrustPath, check_write_readback, lost_shared_connection};
+    use crate::panel::smoke::model;
+    use rigpanel_platform::{
+        ConnectionEpoch, DeviceCategory, DirectAuthorizationEpoch, HidTopologyEpoch, PowerSource,
+    };
+
+    #[test]
+    fn late_write_readback_cannot_refresh_settings_on_another_connection_or_grant() {
+        let mut requested = model(
+            "fixture.write-evidence",
+            "Synthetic",
+            DeviceCategory::DacAmp,
+            PowerSource::WiredOnly,
+            1,
+            false,
+        );
+        requested.content_sha256 = Some("1".repeat(64));
+        requested.hid_topology = Some(HidTopologyEpoch::fixture([1, 1, 2, 1, 3, 1, 0, 0]));
+        requested.direct_permissions.settings.read = true;
+        requested.direct_read_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+        let check = |current| check_write_readback(&requested, current, TrustPath::DirectHid);
+        assert_eq!(check(Ok(&requested)), Ok(()));
+
+        let mut reconnected = requested.clone();
+        reconnected.connection_epoch = Some(ConnectionEpoch::fixture(2));
+        assert_eq!(check(Ok(&reconnected)), Err(CapabilityError::TargetInvalid));
+        assert!(lost_shared_connection(&requested, Ok(&reconnected)));
+
+        let mut ambiguous = requested.clone();
+        ambiguous.connected_count = 2;
+        assert_eq!(check(Ok(&ambiguous)), Err(CapabilityError::TargetAmbiguous));
+        assert!(lost_shared_connection(&requested, Ok(&ambiguous)));
+
+        let mut missing_collection = requested.clone();
+        missing_collection.hid_topology = None;
+        assert_eq!(
+            check(Ok(&missing_collection)),
+            Err(CapabilityError::TargetInvalid)
+        );
+        assert_eq!(
+            check(Err(CapabilityError::EnumerationFailed)),
+            Err(CapabilityError::EnumerationFailed)
+        );
+        assert!(lost_shared_connection(
+            &requested,
+            Err(CapabilityError::EnumerationFailed)
+        ));
+        assert!(!lost_shared_connection(&requested, Ok(&missing_collection)));
+
+        let mut replaced = requested.clone();
+        replaced.content_sha256 = Some("2".repeat(64));
+        assert_eq!(check(Ok(&replaced)), Err(CapabilityError::PermissionDenied));
+        assert!(!lost_shared_connection(&requested, Ok(&replaced)));
+
+        let mut renewed = requested.clone();
+        renewed.direct_read_authorization = Some(DirectAuthorizationEpoch::fixture(2));
+        assert_eq!(check(Ok(&renewed)), Err(CapabilityError::PermissionDenied));
+
+        let mut inspect_changed = requested.clone();
+        inspect_changed.direct_inspect_authorization = Some(DirectAuthorizationEpoch::fixture(2));
+        inspect_changed.direct_authorization = Some(DirectAuthorizationEpoch::fixture(2));
+        assert_eq!(check(Ok(&inspect_changed)), Ok(()));
     }
 }

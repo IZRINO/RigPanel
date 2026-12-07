@@ -1,6 +1,9 @@
 use super::*;
-use crate::panel::{CardTelemetry, discard_uncertain_model, retain_connected, smoke};
-use rigpanel_platform::{Dashboard, DeviceCategory, PowerSource, Setting};
+use crate::panel::{
+    CardTelemetry, ReadRecovery, discard_uncertain_model, home_snapshot_changed, retain_connected,
+    smoke,
+};
+use rigpanel_platform::{CapabilityId, Dashboard, DeviceCategory, PowerSource, Setting};
 use std::collections::HashMap;
 
 fn direct_model(id: &str) -> ModelRow {
@@ -54,6 +57,7 @@ fn after_refresh(before: &ModelRow, after: ModelRow) -> Option<CardTelemetry> {
         &mut cache,
         Some(&dashboard([before.clone()])),
         &dashboard([after]),
+        &ReadRecovery::default(),
     );
     cache.remove(&before.plugin_id)
 }
@@ -80,12 +84,55 @@ fn unconfirmed_write_discards_every_cache_for_its_model() {
     let inventory = dashboard([first, second, separate]);
 
     discard_uncertain_model(&mut cache, Some(&inventory), target);
-    retain_connected(&mut cache, Some(&inventory), &inventory);
+    retain_connected(
+        &mut cache,
+        Some(&inventory),
+        &inventory,
+        &ReadRecovery::default(),
+    );
 
     assert_eq!(
         cache.keys().map(String::as_str).collect::<Vec<_>>(),
         ["fixture.separate"]
     );
+}
+
+#[test]
+fn pending_recovery_discards_late_readbacks_across_matching_packages() {
+    let first = direct_model("fixture.first");
+    let second = direct_model("fixture.second");
+    let mut separate = direct_model("fixture.separate");
+    separate.product_id += 1;
+    let recovery = ReadRecovery::default();
+    recovery.require_for_test(&first, CapabilityId::AudioDeviceVolume);
+    let mut cache = HashMap::from([
+        (first.plugin_id.clone(), readings(&first)),
+        (second.plugin_id.clone(), readings(&second)),
+        (separate.plugin_id.clone(), readings(&separate)),
+    ]);
+    let inventory = dashboard([first, second, separate]);
+
+    retain_connected(&mut cache, Some(&inventory), &inventory, &recovery);
+
+    assert_eq!(
+        cache.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["fixture.separate"]
+    );
+}
+
+#[test]
+fn home_watch_detects_scope_renewal_and_changing_physical_count() {
+    let row = direct_model("fixture.direct");
+    let before = dashboard([row.clone()]);
+    assert!(!home_snapshot_changed(&before, &dashboard([row.clone()])));
+
+    let mut renewed = row.clone();
+    renewed.direct_read_authorization = Some(DirectAuthorizationEpoch::fixture(2));
+    assert!(home_snapshot_changed(&before, &dashboard([renewed])));
+
+    let mut multiple = row;
+    multiple.connected_count = 2;
+    assert!(home_snapshot_changed(&before, &dashboard([multiple])));
 }
 
 #[test]
@@ -148,7 +195,7 @@ fn replacing_one_matching_package_invalidates_only_its_readings() {
     replacement.content_sha256 = Some("3".repeat(64));
     let after = dashboard([replacement, second.clone()]);
 
-    retain_connected(&mut cache, Some(&before), &after);
+    retain_connected(&mut cache, Some(&before), &after, &ReadRecovery::default());
 
     assert!(!cache.contains_key(&first.plugin_id));
     assert_eq!(

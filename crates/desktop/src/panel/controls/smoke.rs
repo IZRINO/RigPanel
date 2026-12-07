@@ -166,7 +166,7 @@ impl Fixture {
                 expected, desired, ..
             } => Update::Applied {
                 path: TrustPath::Verified,
-                result: state.apply(&expected, &desired),
+                write: super::WriteReadback::without_snapshot(state.apply(&expected, &desired)),
                 setting: desired,
             },
             Command::LoadPresets => Update::Presets {
@@ -303,7 +303,7 @@ impl State {
                     Ok(ApplyResult::Applied)
                 })();
                 Update::CustomApplied {
-                    result,
+                    write: super::WriteReadback::without_snapshot(result),
                     key,
                     value: desired,
                 }
@@ -365,7 +365,7 @@ impl State {
                 Update::Applied {
                     setting: desired,
                     path: TrustPath::DirectHid,
-                    result,
+                    write: super::WriteReadback::without_snapshot(result),
                 }
             }
             // Consent and package preview use the production functions against

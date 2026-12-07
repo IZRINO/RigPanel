@@ -87,6 +87,7 @@ fn a_fixed_inspection_for_a_device_page_rejects_a_changed_physical_target() {
                 power: [0, 0],
                 arrivals: vec![(14, 19)],
             },
+            expected_targets: vec![[14, 19, 16, 40, 18, 60, 0, 0]],
         },
         Some(Stamp::DirectHid(generation)),
     ))
@@ -154,7 +155,9 @@ fn foreground_firmware_inspection_requires_the_observed_hid_collection() {
         },
     )
     .unwrap();
-    let row = demo_model_row(&root);
+    let mut row = demo_model_row(&root);
+    let other_collection = [14, 20, 16, 40, 19, 70, 0, 0];
+    row.hid_topology = Some(HidTopologyEpoch(vec![TARGET, other_collection]));
     let inspect = |binding| {
         inspect_foreground_direct(&root, &row, |package, body| {
             worker_using(
@@ -162,7 +165,17 @@ fn foreground_firmware_inspection_requires_the_observed_hid_collection() {
                 &plugins,
                 target_for(package).unwrap(),
                 body,
-                |package, _, deadline| demo_firmware_session(package, binding, deadline),
+                |package, _, deadline| {
+                    if binding == TARGET {
+                        demo_firmware_session(package, binding, deadline)
+                    } else {
+                        LuauControl::new_direct_simulated(
+                            package,
+                            MockHidTransport::new(binding, Vec::new()),
+                            deadline,
+                        )
+                    }
+                },
             )
         })
     };
@@ -175,7 +188,7 @@ fn foreground_firmware_inspection_requires_the_observed_hid_collection() {
     reattached_collection[5] += 1;
     assert_eq!(
         inspect(reattached_collection),
-        Err(CapabilityError::Unconfirmed)
+        Err(CapabilityError::TargetInvalid)
     );
 }
 
