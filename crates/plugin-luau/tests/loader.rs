@@ -77,6 +77,18 @@ access = "onboard"
 readback = "exact"
 "#;
 
+const HALF_DB_MIC_GAIN: &str = r#"
+[[capabilities]]
+id = "audio.mic.gain"
+type = "integer"
+unit = "half_decibel"
+min = -23
+max = 24
+step = 3
+access = "adjust"
+readback = "exact"
+"#;
+
 const CUSTOM_SWITCH: &str = r#"
 [[settings]]
 id = "crossfeed-enabled"
@@ -1259,6 +1271,84 @@ fn schema_rejects_wrong_units_wider_ranges_and_unverifiable_writes() {
             "{invalid}"
         );
     }
+}
+
+#[test]
+fn external_mic_gain_reads_half_decibel_ticks_and_writes_on_the_declared_grid() {
+    for header in [MANIFEST.to_owned(), custom_manifest(true)] {
+        let bytes = single_file(&format!("{header}{HALF_DB_MIC_GAIN}"), "return {}");
+        let package = parse(PackageFormat::SingleFile, bytes.as_bytes()).unwrap();
+        let capability = CapabilityId::AudioMicGain;
+        let view = package.manifest().view();
+        let spec = view.descriptor(capability).unwrap().value;
+        assert!(matches!(
+            spec,
+            ValueSpecView::Integer {
+                unit: Unit::HalfDecibel,
+                min: -23,
+                max: 24,
+                step: 3,
+            }
+        ));
+        assert_eq!(spec.validate_reading(&Value::HalfDecibel(24)), Ok(()));
+        let patch = |value| CanonicalPatch {
+            capability,
+            selector: None,
+            value,
+        };
+        assert_eq!(view.validate_patch(&patch(Value::HalfDecibel(-20))), Ok(()));
+        for invalid in [
+            Value::HalfDecibel(-24),
+            Value::HalfDecibel(-21),
+            Value::HalfDecibel(25),
+            Value::Integer(-20),
+        ] {
+            assert_eq!(
+                view.validate_patch(&patch(invalid)),
+                Err(CapabilityError::ConstraintViolation)
+            );
+        }
+    }
+}
+
+#[test]
+fn half_decibel_manifest_rules_reject_other_keys_and_malformed_ticks() {
+    let header = custom_manifest(true);
+    for invalid in [
+        HALF_DB_MIC_GAIN.replace("audio.mic.gain", "audio.channel.balance"),
+        HALF_DB_MIC_GAIN
+            .replace("audio.mic.gain", "audio.device.volume")
+            .replace("min = -23", "min = 0"),
+        HALF_DB_MIC_GAIN.replace("type = \"integer\"", "type = \"bool\""),
+        HALF_DB_MIC_GAIN.replace("min = -23", "min = -25"),
+        HALF_DB_MIC_GAIN.replace("max = 24", "max = 25"),
+        HALF_DB_MIC_GAIN.replace("min = -23", "min = -23.5"),
+        HALF_DB_MIC_GAIN.replace("max = 24", "max = \"24\""),
+        HALF_DB_MIC_GAIN.replace("step = 3", "step = 1.5"),
+        HALF_DB_MIC_GAIN.replace("step = 3", "step = 0"),
+    ] {
+        let bytes = single_file(&format!("{header}{invalid}"), "return {}");
+        assert_eq!(
+            parse(PackageFormat::SingleFile, bytes.as_bytes()).unwrap_err(),
+            LoadError::InvalidManifest,
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn v3_custom_integers_still_reject_half_decibel_next_to_standard_mic_gain() {
+    let header = custom_manifest(false);
+    let bytes = single_file(
+        &format!("{header}{HALF_DB_MIC_GAIN}{CUSTOM_LEVEL}"),
+        "return {}",
+    );
+    assert!(parse(PackageFormat::SingleFile, bytes.as_bytes()).is_ok());
+    let invalid = bytes.replace("[[settings]]\n", "[[settings]]\nunit = \"half_decibel\"\n");
+    assert_eq!(
+        parse(PackageFormat::SingleFile, invalid.as_bytes()).unwrap_err(),
+        LoadError::InvalidManifest
+    );
 }
 
 #[test]

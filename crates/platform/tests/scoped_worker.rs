@@ -30,6 +30,8 @@ mod suite {
     const ID: &str = "example.supervised-direct-hid";
     const BINDING: [u64; 8] = [253, 8732, 171, 7743, 456, 7780, 20, 30];
     const VOLUME: CapabilityId = CapabilityId::AudioDeviceVolume;
+    const GAIN: CapabilityId = CapabilityId::AudioMicGain;
+    const GAIN_ID: &str = "example.supervised-half-decibel";
 
     // Exact collection selector of the legacy Verified route, with synthetic reports.
     const SOURCE: &str = r#"--[[rigpanel
@@ -97,6 +99,52 @@ return {
 }
 "#;
 
+    const GAIN_SOURCE: &str = r#"--[[rigpanel
+schema_version = 3
+version = "1.0.0"
+grant_version = 1
+plugin_id = "example.supervised-half-decibel"
+device = "Synthetic microphone"
+short_name = "Synthetic"
+category = "dac_amp"
+power_source = "wired_only"
+
+capabilities = [
+    { id = "audio.mic.gain", type = "integer", unit = "half_decibel", min = -24, max = 24, step = 3, access = "adjust", readback = "exact" },
+]
+
+[match]
+vid = 0x1234
+pid = 0x5678
+connection = "usb_type_c"
+
+[hid]
+interface = 0
+usage_page = 0x000c
+usage = 0x0001
+input_bytes = 64
+output_bytes = 64
+input_report_id = 0x4b
+output_report_id = 0x4b
+]]
+local function frame(...) return buffer.fromstring(string.char(0x4b, ...)) end
+return {
+    read = function(hid, id)
+        assert(id == "audio.mic.gain")
+        local reply = hid.query(frame(0xa3), function(candidate)
+            return buffer.readu8(candidate, 1) == 0xa3
+        end)
+        return buffer.readi8(reply, 2)
+    end,
+    encode = function(id, value)
+        assert(id == "audio.mic.gain")
+        -- This synthetic protocol can report six ticks but cannot restore it.
+        if value == 6 then rigpanel.err("unsafe_write") end
+        return { frame(0xb3, value % 256) }
+    end,
+}
+"#;
+
     type Session = (u32, Vec<(ExchangeKind, String)>);
     type Step = (&'static str, Option<u8>);
     const FIRMWARE: Step = ("4ba0", Some(5));
@@ -106,6 +154,12 @@ return {
     const FINAL_VOLUME: Step = ("4ba1", Some(28));
     const MODE_OFF: Step = ("4ba2", Some(0));
     const MODE_ON: Step = ("4ba2", Some(1));
+    const GAIN_ZERO: Step = ("4ba3", Some(0));
+    const GAIN_NEGATIVE_THREE: Step = ("4ba3", Some(0xfd));
+    const GAIN_OFF_GRID: Step = ("4ba3", Some(0xff));
+    const GAIN_PROTOCOL_READ_ONLY: Step = ("4ba3", Some(6));
+    const SET_GAIN_ZERO: Step = ("4bb300", None);
+    const SET_GAIN_NEGATIVE_THREE: Step = ("4bb3fd", None);
     const READ: ControlPermissions = ControlPermissions {
         read: true,
         adjust: false,
@@ -408,12 +462,101 @@ return {
         uncertain_write_requires_new_read(data, sha);
     }
 
+    fn half_decibel_gain_survives_supervised_worker(data: &Path) {
+        let source = data.join("half-decibel.rgp.luau");
+        fs::write(&source, GAIN_SOURCE).unwrap();
+        let import = preview_import(&source).unwrap();
+        commit_import(&import).unwrap();
+        let sha = &import.summary().content_sha256;
+        let preview = preview_direct_grant(GAIN_ID, sha).unwrap();
+        set_direct_permissions(
+            &preview,
+            PluginPermissions {
+                inspect: false,
+                settings: ControlPermissions {
+                    adjust: true,
+                    ..READ
+                },
+            },
+        )
+        .unwrap();
+
+        let gain = Setting::MicGainHalfDb;
+        let read_writable = |ticks| {
+            let controls = controls_direct(GAIN_ID, sha).unwrap();
+            assert_eq!(controls.readings, [(GAIN, Ok(gain(ticks)))]);
+            assert_eq!(controls.writable, [GAIN]);
+            controls.binding
+        };
+        let binding = exercise(data, &[&[GAIN_ZERO]], || read_writable(0));
+        exercise(data, &[], || {
+            for invalid in [gain(-2), gain(25), Setting::MicGain(-3)] {
+                assert_eq!(
+                    apply_setting(&binding, gain(0), invalid),
+                    Err(CapabilityError::ConstraintViolation)
+                );
+            }
+        });
+        assert_eq!(
+            exercise(
+                data,
+                &[
+                    &[GAIN_ZERO],
+                    &[GAIN_ZERO, SET_GAIN_NEGATIVE_THREE, GAIN_NEGATIVE_THREE],
+                ],
+                || apply_setting(&binding, gain(0), gain(-3)),
+            ),
+            Ok(ApplyResult::Applied)
+        );
+        let binding = exercise(data, &[&[GAIN_NEGATIVE_THREE]], || read_writable(-3));
+        assert_eq!(
+            exercise(
+                data,
+                &[
+                    &[GAIN_NEGATIVE_THREE],
+                    &[GAIN_NEGATIVE_THREE, SET_GAIN_ZERO, GAIN_ZERO],
+                ],
+                || apply_setting(&binding, gain(-3), gain(0)),
+            ),
+            Ok(ApplyResult::Applied)
+        );
+        let binding = exercise(data, &[&[GAIN_ZERO]], || read_writable(0));
+        assert_eq!(
+            exercise(
+                data,
+                &[
+                    &[GAIN_ZERO],
+                    &[GAIN_ZERO, SET_GAIN_NEGATIVE_THREE, GAIN_OFF_GRID],
+                ],
+                || apply_setting(&binding, gain(0), gain(-3)),
+            ),
+            Ok(ApplyResult::Unconfirmed)
+        );
+        assert_eq!(
+            exercise(data, &[], || apply_setting(&binding, gain(0), gain(-3))),
+            Err(CapabilityError::TargetInvalid)
+        );
+
+        for (reply, ticks) in [(GAIN_OFF_GRID, -1), (GAIN_PROTOCOL_READ_ONLY, 6)] {
+            exercise(data, &[&[reply], &[reply]], || {
+                let controls = controls_direct(GAIN_ID, sha).unwrap();
+                assert_eq!(controls.readings, [(GAIN, Ok(gain(ticks)))]);
+                assert!(controls.writable.is_empty());
+                assert_eq!(
+                    apply_setting(&controls.binding, gain(ticks), gain(0)),
+                    Err(CapabilityError::UnsafeWrite)
+                );
+            });
+        }
+    }
+
     pub fn main() -> ExitCode {
         if let Some(code) = worker() {
             return code;
         }
         if std::env::args().nth(1).as_deref() == Some("client") {
             scopes_are_independent(&test_data());
+            half_decibel_gain_survives_supervised_worker(&test_data());
         } else {
             let data = tempfile::tempdir().unwrap();
             fs::write(data.path().join(SCRATCH), []).unwrap();
@@ -424,7 +567,7 @@ return {
                 .unwrap();
             assert!(status.success(), "supervised DirectHid test failed");
             println!(
-                "passed: independent DirectHid scopes and recovery through the Windows worker"
+                "passed: independent DirectHid scopes, recovery and half-decibel gain through the Windows worker"
             );
         }
         ExitCode::SUCCESS

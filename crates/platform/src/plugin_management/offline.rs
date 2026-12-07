@@ -838,7 +838,7 @@ fn run_case<T: HidTransport>(
     {
         return Err(Phase::Fixture.failure(ConstraintViolation));
     }
-    spec.validate(&case.before)
+    spec.validate_reading(&case.before)
         .map_err(|error| Phase::Fixture.failure(error))?;
 
     let steps = case.exchanges;
@@ -861,13 +861,12 @@ fn run_case<T: HidTransport>(
 
         phase(Phase::Boundary);
         for invalid in &case.reject {
-            let result = spec.validate(invalid).and_then(|()| {
-                if writable {
-                    control.check_setting_encoding(&case_value(key, invalid)?)
-                } else {
-                    Ok(())
-                }
-            });
+            let result = if writable {
+                spec.validate(invalid)
+                    .and_then(|()| control.check_setting_encoding(&case_value(key, invalid)?))
+            } else {
+                spec.validate_reading(invalid)
+            };
             match result {
                 Err(ConstraintViolation | UnsafeWrite) => (),
                 Err(error) => return Err(Phase::Boundary.failure(error)),
@@ -876,12 +875,11 @@ fn run_case<T: HidTransport>(
         }
 
         if let Some(desired) = &case.write {
-            let setting = |value| {
-                spec.validate(value)?;
-                case_value(key, value)
-            };
-            let before = setting(&before).map_err(|error| Phase::Fixture.failure(error))?;
-            let desired = setting(desired).map_err(|error| Phase::Fixture.failure(error))?;
+            let before = case_value(key, &before).map_err(|error| Phase::Fixture.failure(error))?;
+            let desired = spec
+                .validate(desired)
+                .and_then(|()| case_value(key, desired))
+                .map_err(|error| Phase::Fixture.failure(error))?;
             phase(Phase::Encode);
             if direct {
                 control

@@ -400,10 +400,8 @@ impl ExternalCapability {
             }
             (AudioDeviceMute, ValueSpecView::Bool) | (AudioPeq, ValueSpecView::Peq) => true,
             (id, ValueSpecView::Integer { unit, min, max, .. }) => id
-                .integer_setting_limits()
-                .is_some_and(|(expected_unit, lower, upper)| {
-                    unit == expected_unit && min >= lower && max <= upper
-                }),
+                .integer_setting_limits(unit)
+                .is_some_and(|(lower, upper)| min >= lower && max <= upper),
             (
                 AudioOutputGain | AudioAmplifierMode | AudioDigitalFilter,
                 ValueSpecView::Choice(values),

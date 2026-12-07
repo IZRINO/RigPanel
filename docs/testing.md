@@ -122,6 +122,16 @@ cargo test --locked -p rigpanel-desktop --bin rigpanel-desktop panel::
 
 合成 PnP 和桌面事件覆盖同机多包、同型号双机、复合接口、发现失败、被动刷新零 worker 和检查调用。缓存按包身份、对应操作的授权代次、唯一物理连接和 HID 集合证据核对。测试分别撤销固定检查和设置读取，也覆盖同指纹重授、替换、重插、唤醒及不明写回。固定检查通过有界 worker 核对目标。设置路径的兼容探测只参与写入判断。
 
+### 标准麦克风增益半分贝
+
+```powershell
+cargo test --locked -p rigpanel-cli --test plugin microphone_gain_
+cargo test --locked -p rigpanel-platform --features test-fixtures --test scoped_worker
+cargo test --locked -p rigpanel-presentation microphone_gain_
+```
+
+CLI 和受监督的 worker 使用合成 HID 与独立临时 `LOCALAPPDATA`，结束时清理测试数据。用例核对 `0 → -3 → 0` 刻度、精确读回、整分贝包原指纹、值域和写入步长。离格读数及协议无法复编码的原值都可读取，写入预检拒绝发送设置报告。桌面和 CLI 共用格式，呈现测试核对 `-1.5 dB`、`+1.5 dB` 和 `0 dB`。
+
 ### 正式切换门禁
 
 4B 尚待实现与验收。执行完整矩阵时固定 `0.2.0` 宿主构建、`nicehck.pureaural` 包原字节和完整内容指纹。分别记录自动化、实物与安装门禁的结果。[4B 验收矩阵](milestone4-plugin-registry-and-decoupling.md#验收矩阵) · [正式切换发布](plugin-source-publishing.md#4b-正式切换发布)

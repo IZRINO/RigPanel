@@ -187,25 +187,27 @@ impl Setting {
 
     pub fn from_value(capability: CapabilityId, value: &Value) -> Result<Self, CapabilityError> {
         use CapabilityId::*;
-        let in_range = |n| {
+        let in_range = |unit, number| {
             capability
-                .integer_setting_limits()
-                .is_some_and(|(_, min, max)| (min..=max).contains(n))
+                .integer_setting_limits(unit)
+                .is_some_and(|(min, max)| (min..=max).contains(&number))
         };
         match (capability, value) {
-            (AudioDeviceVolume, Value::Integer(percent)) if in_range(percent) => {
+            (AudioDeviceVolume, Value::Integer(percent)) if in_range(Unit::Percent, *percent) => {
                 Ok(Self::DeviceVolume(
                     u8::try_from(*percent).map_err(|_| CapabilityError::ConstraintViolation)?,
                 ))
             }
             (AudioDeviceMute, Value::Bool(mute)) => Ok(Self::DeviceMute(*mute)),
-            (AudioMicGain, Value::Integer(db)) if in_range(db) => Ok(Self::MicGain(
-                i8::try_from(*db).map_err(|_| CapabilityError::ConstraintViolation)?,
-            )),
-            (AudioMicGain, Value::HalfDecibel(ticks)) if (-24..=24).contains(ticks) => {
+            (AudioMicGain, Value::Integer(db)) if in_range(Unit::Decibel, *db) => Ok(
+                Self::MicGain(i8::try_from(*db).map_err(|_| CapabilityError::ConstraintViolation)?),
+            ),
+            (AudioMicGain, Value::HalfDecibel(ticks))
+                if in_range(Unit::HalfDecibel, i64::from(*ticks)) =>
+            {
                 Ok(Self::MicGainHalfDb(*ticks))
             }
-            (AudioChannelBalance, Value::Integer(balance)) if in_range(balance) => {
+            (AudioChannelBalance, Value::Integer(balance)) if in_range(Unit::Percent, *balance) => {
                 Ok(Self::ChannelBalance(
                     i8::try_from(*balance).map_err(|_| CapabilityError::ConstraintViolation)?,
                 ))
@@ -258,11 +260,12 @@ impl CapabilityId {
         )
     }
 
-    pub(crate) const fn integer_setting_limits(self) -> Option<(Unit, i64, i64)> {
-        match self {
-            Self::AudioDeviceVolume => Some((Unit::Percent, 0, 100)),
-            Self::AudioMicGain => Some((Unit::Decibel, -12, 12)),
-            Self::AudioChannelBalance => Some((Unit::Percent, -50, 50)),
+    pub(crate) const fn integer_setting_limits(self, unit: Unit) -> Option<(i64, i64)> {
+        match (self, unit) {
+            (Self::AudioDeviceVolume, Unit::Percent) => Some((0, 100)),
+            (Self::AudioMicGain, Unit::Decibel) => Some((-12, 12)),
+            (Self::AudioMicGain, Unit::HalfDecibel) => Some((-24, 24)),
+            (Self::AudioChannelBalance, Unit::Percent) => Some((-50, 50)),
             _ => None,
         }
     }

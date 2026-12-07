@@ -164,6 +164,62 @@ fn direct_custom_read_passes_only_the_local_key_and_checks_its_declared_type() {
 }
 
 #[test]
+fn direct_mic_gain_decodes_only_in_range_integer_ticks_without_requiring_the_write_grid() {
+    let manifest = v3_manifest(
+        r#"
+[[capabilities]]
+id = "audio.mic.gain"
+type = "integer"
+unit = "half_decibel"
+min = -24
+max = 24
+step = 3
+access = "read"
+readback = "exact"
+"#,
+    );
+    let key = SettingKey::Standard(CapabilityId::AudioMicGain);
+    let ticks = |value| Ok(SettingValue::Standard(Setting::MicGainHalfDb(value)));
+    let invalid = Err(CapabilityError::InvalidResponse);
+    for (expression, expected) in [
+        ("-24", ticks(-24)),
+        ("-2", ticks(-2)),
+        ("24", ticks(24)),
+        ("-25", invalid.clone()),
+        ("25", invalid.clone()),
+        ("256", invalid.clone()),
+        ("-1.5", invalid.clone()),
+        ("'0'", invalid.clone()),
+        ("true", invalid),
+    ] {
+        let script = Script::full(&format!(
+            "{manifest}
+            return {{ read = function(hid, key)
+                assert(key == 'audio.mic.gain')
+                hid.query(buffer.fromstring(string.char(75)), function(_) return true end)
+                return {expression}
+            end }}"
+        ));
+        let package = load(&script.0).unwrap();
+        let mut adapter = LuauControl::new_direct_simulated(
+            &package,
+            MockHidTransport::new(
+                [42; 8],
+                vec![MockExchange::Query {
+                    request: vec![75],
+                    replies: vec![reply(75, 0)],
+                }],
+            ),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(adapter.read_setting(&key), expected, "{expression}");
+        assert!(!adapter.setting_may_have_submitted());
+        assert!(adapter.into_transport().into_inner().is_complete());
+    }
+}
+
+#[test]
 fn a_custom_key_cannot_cross_a_package_or_enter_a_verified_transport() {
     let manifest = v3_manifest(CUSTOM_SWITCH);
     let script = Script::full(&format!(
