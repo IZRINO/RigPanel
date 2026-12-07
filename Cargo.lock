@@ -5367,8 +5367,10 @@ dependencies = [
 name = "rigpanel-nicehck-pureaural"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "rigpanel-devices",
  "rigpanel-plugin-api",
+ "serde_json",
 ]
 
 [[package]]

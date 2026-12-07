@@ -17,6 +17,8 @@ pub mod plugin_management;
 pub mod plugin_sources;
 mod presets;
 mod registry;
+#[cfg(all(windows, feature = "test-fixtures"))]
+pub use controls::PureAuralCandidateFixture;
 pub use controls::{
     ApplyResult, ControlPermissions, Controls, SessionBinding, SettingsReadError,
     apply_custom_setting, apply_setting, check_eq_band_encoding, controls, controls_direct,

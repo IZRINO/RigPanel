@@ -390,6 +390,10 @@ fn hid_error(error: HidQueryError) -> CapabilityError {
 }
 
 #[cfg(test)]
+#[path = "candidate_parity_tests.rs"]
+mod candidate_parity_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
