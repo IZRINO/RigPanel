@@ -1,14 +1,17 @@
 --!strict
--- TTGK scalar protocol: ../src/ttgk.rs and ../src/control.rs.
--- Model-level evidence: docs/research/nicehck-pureaural.md.
+-- TTGK protocol: ../src/ttgk.rs, ../src/control.rs, and the pureaural-peq-direct pilot.
 local REPORT_ID, READ, WRITE = 0x4b, 0x80, 0x01
 local VERSION, MIC_GAIN, DAC_DONE, BALANCE = 0x0c, 0x02, 0x04, 0x16
+local EQ, EQ_DONE, EQ_FLASH, DAC_GAIN = 0x09, 0x0a, 0x01, 0x03
+local BAND_COUNT, PEAK, SAMPLE_RATE = 10, 2, 96000
 local REPORT_BYTES = 64
 local INTER_REPORT_MS = 20
 local FIRMWARE_CAP = "device.firmware_version"
 local AMPLIFIER_CAP = "audio.amplifier.mode"
 local MIC_CAP = "audio.mic.gain"
 local BALANCE_CAP = "audio.channel_balance"
+local PEQ_CAP = "audio.eq.peq"
+local PEQ_INDEX = "setting.peq_preset_index"
 
 type ByteSetting = { opcode: number, replyLength: number, choices: { [number]: string }? }
 local BYTE_SETTINGS: { [string]: ByteSetting } = {
@@ -23,15 +26,17 @@ local BYTE_SETTINGS: { [string]: ByteSetting } = {
 
 type Recovery = { used: boolean }
 
-local function exchange(hid: HidHandle, opcode: number, channel: number?, recovery: Recovery?): buffer
-    local request = buffer.fromstring(if channel == nil then string.char(REPORT_ID, READ, opcode)
-        else string.char(REPORT_ID, READ, opcode, 4, channel))
+local function exchange(hid: HidHandle, opcode: number, selector: number?, recovery: Recovery?): buffer
+    local request = buffer.fromstring(if selector == nil then string.char(REPORT_ID, READ, opcode)
+        elseif opcode == EQ then string.char(REPORT_ID, READ, opcode, 0, 0, selector)
+        else string.char(REPORT_ID, READ, opcode, 4, selector))
+    local selectorByte = if opcode == EQ then 5 else 4
     local function matches(reply: buffer): boolean
         return buffer.len(reply) == REPORT_BYTES
             and buffer.readu8(reply, 0) == REPORT_ID
             and buffer.readu8(reply, 1) == READ
             and buffer.readu8(reply, 2) == opcode
-            and (channel == nil or buffer.readu8(reply, 4) == channel)
+            and (selector == nil or buffer.readu8(reply, selectorByte) == selector)
     end
     local tryQuery = hid.try_query
     if recovery ~= nil and not recovery.used and tryQuery ~= nil then
@@ -144,9 +149,106 @@ local function scalar(hid: HidHandle, key: RigPanelSettingKey, recovery: Recover
     return rigpanel.err("unsupported_capability")
 end
 
+local function dacGain(hid: HidHandle, recovery: Recovery?): number
+    local reply = exchange(hid, DAC_GAIN, nil, recovery)
+    requireLength(reply, 2)
+    local gain = buffer.readi16(reply, 4) / 256
+    if gain % 1 ~= 0 or gain < -12 or gain > 8 then
+        rigpanel.err("invalid_response")
+    end
+    return gain
+end
+
+local function bandReply(hid: HidHandle, index: number, recovery: Recovery?): buffer
+    local reply = exchange(hid, EQ, index, recovery)
+    requireLength(reply, 0)
+    return reply
+end
+
+local function presetIndex(hid: HidHandle): number
+    local preset = buffer.readu8(bandReply(hid, 0, nil), 36)
+    for index = 1, BAND_COUNT - 1 do
+        if buffer.readu8(bandReply(hid, index, nil), 36) ~= preset then
+            rigpanel.err("invalid_response")
+        end
+    end
+    return preset
+end
+
+local function q8ToCenti(raw: number): number
+    return math.sign(raw) * math.floor((math.abs(raw) * 100 + 128) / 256)
+end
+
+local function centiToQ8(value: number): number
+    return math.floor((value * 256 + 50) / 100)
+end
+
+local function bandReport(band: RigPanelEqBand, index: number, preamp: number, preset: number): buffer
+    local report = buffer.create(37)
+    buffer.writestring(report, 0, string.char(REPORT_ID, WRITE, EQ, 33, 0, index))
+    for i, word in ipairs(rigpanel.dsp.peaking_biquad_q2_30(band, SAMPLE_RATE)) do
+        buffer.writei32(report, 8 + (i - 1) * 4, word)
+    end
+    buffer.writeu16(report, 28, band.frequency_hz)
+    buffer.writei16(report, 30, centiToQ8(band.q_centi))
+    buffer.writei16(report, 32, centiToQ8(band.gain_cdb))
+    buffer.writeu8(report, 34, PEAK)
+    buffer.writei8(report, 35, preamp)
+    buffer.writeu8(report, 36, preset)
+    return report
+end
+
+local function peqSnapshot(hid: HidHandle, recovery: Recovery?): (RigPanelEqCurve, number, string)
+    local preset: number? = nil
+    local offset: number? = nil
+    local bands, raw = {}, {}
+    for index = 0, BAND_COUNT - 1 do
+        local reply = bandReply(hid, index, recovery)
+        local currentPreset, currentOffset = buffer.readu8(reply, 36), buffer.readi8(reply, 35)
+        if (preset ~= nil and preset ~= currentPreset) or (offset ~= nil and offset ~= currentOffset) then
+            rigpanel.err("invalid_response")
+        end
+        local band = {
+            frequency_hz = buffer.readu16(reply, 28),
+            gain_cdb = q8ToCenti(buffer.readi16(reply, 32)),
+            q_centi = q8ToCenti(buffer.readi16(reply, 30)),
+        }
+        -- A restorable snapshot must reproduce every filter word, its parameters and type.
+        local filter = buffer.readstring(reply, 8, 29)
+        local reconstructed = bandReport(band, index, currentOffset, currentPreset)
+        if buffer.readstring(reconstructed, 8, 29) ~= filter then
+            rigpanel.err("invalid_response")
+        end
+        bands[index + 1], raw[index + 1] = band, filter
+        preset, offset = currentPreset, currentOffset
+    end
+    local preamp = dacGain(hid, recovery)
+    if preamp ~= offset or preset == nil then
+        rigpanel.err("invalid_response")
+    end
+    return { bands = bands, preamp_db = preamp }, preset, table.concat(raw)
+end
+
+local function readPeq(hid: HidHandle): (RigPanelEqCurve, number)
+    local recovery = { used = false }
+    local curve, preset, raw = peqSnapshot(hid, recovery)
+    if recovery.used then
+        -- The device echoes the band index but has no transaction ID.
+        local repeated, repeatedPreset, repeatedRaw = peqSnapshot(hid, nil)
+        if repeated.preamp_db ~= curve.preamp_db or repeatedPreset ~= preset or repeatedRaw ~= raw then
+            rigpanel.err("invalid_response")
+        end
+    end
+    return curve, preset
+end
+
 local function read(hid: HidHandle, key: RigPanelSettingKey): (RigPanelValue, RigPanelReadContext?)
     if key == FIRMWARE_CAP then
         return firmware(hid), nil
+    elseif key == PEQ_CAP then
+        return readPeq(hid)
+    elseif key == PEQ_INDEX then
+        return presetIndex(hid), nil
     end
     local canRecover = hid.read_phase == "batch"
         or (hid.read_phase == "readback" and (key == MIC_CAP or key == AMPLIFIER_CAP))
@@ -190,7 +292,25 @@ local function channelOutput(channel: number, attenuation: number): buffer
     return report
 end
 
-local function encode(key: RigPanelSettingKey, value: RigPanelSettingValue, _context: RigPanelReadContext?): { RigPanelPlannedReport }
+local function peqPlan(value: RigPanelSettingValue, context: RigPanelReadContext?): { RigPanelPlannedReport }
+    if type(value) ~= "table" or #value.bands ~= BAND_COUNT or type(context) ~= "number"
+        or context < 0 or context > 255 or context % 1 ~= 0 then
+        return rigpanel.err("unsafe_write")
+    end
+    local frames: { RigPanelPlannedReport } = {}
+    for i, band in ipairs(value.bands) do
+        frames[i] = { report = bandReport(band, i - 1, value.preamp_db, context), after_ms = INTER_REPORT_MS }
+    end
+    frames[11] = { report = output(EQ_DONE, 4, 0, 0, 0xff, 0xff), after_ms = INTER_REPORT_MS }
+    frames[12] = { report = output(EQ_FLASH), after_ms = INTER_REPORT_MS }
+    local gain = output(DAC_GAIN, 2, 0, 0)
+    buffer.writei16(gain, 4, value.preamp_db * 256)
+    frames[13] = { report = gain, after_ms = INTER_REPORT_MS }
+    frames[14] = output(DAC_DONE)
+    return frames
+end
+
+local function encode(key: RigPanelSettingKey, value: RigPanelSettingValue, context: RigPanelReadContext?): { RigPanelPlannedReport }
     local spec = BYTE_SETTINGS[key]
     if spec ~= nil then
         return { output(spec.opcode, 1, byteValue(spec, value)) }
@@ -204,9 +324,29 @@ local function encode(key: RigPanelSettingKey, value: RigPanelSettingValue, _con
             { report = channelOutput(0, -math.max(amount, 0)), after_ms = INTER_REPORT_MS },
             channelOutput(1, math.min(amount, 0)),
         }
+    elseif key == PEQ_CAP then
+        return peqPlan(value, context)
     end
     return rigpanel.err("unsupported_capability")
 end
 
-local plugin: RigPanelPlugin = { inspect = firmware, check_write_support = checkWriteSupport, read = read, encode = encode }
+local function write(hid: HidHandle, key: RigPanelSettingKey, _value: RigPanelSettingValue, frames: { buffer })
+    if key == PEQ_CAP and #frames ~= 14 then
+        rigpanel.err("unsafe_write")
+    end
+    for i, frame in ipairs(frames) do
+        hid.send(frame)
+        if key == PEQ_CAP and i == 12 then
+            -- Flash has been sent. Wait for a valid DAC response before committing the gain.
+            local recovery = { used = false }
+            local ready = dacGain(hid, recovery)
+            if recovery.used and dacGain(hid, nil) ~= ready then
+                rigpanel.err("invalid_response")
+            end
+        end
+    end
+end
+
+local plugin: RigPanelPlugin = { inspect = firmware, check_write_support = checkWriteSupport,
+    read = read, encode = encode, write = write }
 return plugin

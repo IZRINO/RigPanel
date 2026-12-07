@@ -1,0 +1,47 @@
+{
+  "version": 2,
+  "sample_rate_hz": 96000,
+  "groups": [{ "id": "music" }, { "id": "game" }],
+  "presets": [
+    {
+      "group": "music",
+      "name": "合成示例 · 960 Hz 微升",
+      "description": "合成示例：仅在 960 Hz 提升 0.75 dB，独立全局增益设为 −1 dB。",
+      "curve": {
+        "preamp_db": -1,
+        "bands": [
+          { "frequency_hz": 60,    "gain_cdb": 0,  "q_centi": 100 },
+          { "frequency_hz": 120,   "gain_cdb": 0,  "q_centi": 100 },
+          { "frequency_hz": 240,   "gain_cdb": 0,  "q_centi": 100 },
+          { "frequency_hz": 480,   "gain_cdb": 0,  "q_centi": 100 },
+          { "frequency_hz": 960,   "gain_cdb": 75, "q_centi": 100 },
+          { "frequency_hz": 1920,  "gain_cdb": 0,  "q_centi": 100 },
+          { "frequency_hz": 3200,  "gain_cdb": 0,  "q_centi": 100 },
+          { "frequency_hz": 4800,  "gain_cdb": 0,  "q_centi": 100 },
+          { "frequency_hz": 7200,  "gain_cdb": 0,  "q_centi": 100 },
+          { "frequency_hz": 14400, "gain_cdb": 0,  "q_centi": 100 }
+        ]
+      }
+    },
+    {
+      "group": "game",
+      "name": "合成示例 · 双频衰减",
+      "description": "合成示例：在 240 Hz 衰减 1 dB、4800 Hz 衰减 1.5 dB，独立全局增益设为 0 dB。",
+      "curve": {
+        "preamp_db": 0,
+        "bands": [
+          { "frequency_hz": 60,    "gain_cdb": 0,    "q_centi": 125 },
+          { "frequency_hz": 120,   "gain_cdb": 0,    "q_centi": 125 },
+          { "frequency_hz": 240,   "gain_cdb": -100, "q_centi": 125 },
+          { "frequency_hz": 480,   "gain_cdb": 0,    "q_centi": 125 },
+          { "frequency_hz": 960,   "gain_cdb": 0,    "q_centi": 125 },
+          { "frequency_hz": 1920,  "gain_cdb": 0,    "q_centi": 125 },
+          { "frequency_hz": 3200,  "gain_cdb": 0,    "q_centi": 125 },
+          { "frequency_hz": 4800,  "gain_cdb": -150, "q_centi": 125 },
+          { "frequency_hz": 7200,  "gain_cdb": 0,    "q_centi": 125 },
+          { "frequency_hz": 14400, "gain_cdb": 0,    "q_centi": 125 }
+        ]
+      }
+    }
+  ]
+}

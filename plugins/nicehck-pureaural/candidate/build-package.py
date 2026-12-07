@@ -4,7 +4,31 @@ import argparse
 import hashlib
 import io
 from pathlib import Path
+import stat
 from zipfile import ZIP_STORED, ZipFile, ZipInfo
+
+
+def package_files(root):
+    """Use the publisher's paths, POSIX name order and regular-file policy."""
+    files = ["manifest.toml", "plugin.luau"]
+
+    def add_resources(path):
+        mode = path.lstat()
+        if getattr(mode, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError(f"Expected a regular resource: {path}")
+        if stat.S_ISDIR(mode.st_mode):
+            for child in path.iterdir():
+                add_resources(child)
+        elif stat.S_ISREG(mode.st_mode):
+            files.append(path.relative_to(root).as_posix())
+        else:
+            raise ValueError(f"Expected a regular resource: {path}")
+
+    for directory in ("assets", "presets"):
+        path = root / directory
+        if path.is_dir():
+            add_resources(path)
+    return sorted(files)
 
 
 def main():
@@ -15,7 +39,7 @@ def main():
     package = root / "nicehck.pureaural.rgp"
     output = io.BytesIO()
     with ZipFile(output, "w", compression=ZIP_STORED, allowZip64=False) as archive:
-        for name in ("manifest.toml", "plugin.luau"):
+        for name in package_files(root):
             entry = ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
             entry.create_system = 3
             entry.external_attr = 0o100644 << 16
