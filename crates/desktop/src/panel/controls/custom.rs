@@ -2,11 +2,9 @@ use std::collections::HashMap;
 
 use gpui_kit::{
     component::{
-        Disableable, Selectable, Sizable,
-        button::Button,
-        input::{Input, InputEvent, InputState},
+        Disableable, Sizable,
+        input::{InputEvent, InputState},
         label::Label,
-        switch::Switch,
     },
     prelude::*,
     *,
@@ -18,6 +16,8 @@ use rigpanel_platform::{
 use super::{
     ApplyResult, CapabilityError, Command, LiveOperation, SettingsPanel, TrustPath, apply_failure,
 };
+use crate::panel::selection::{Arrows, Choice, ChoiceGroup};
+use crate::theme::controls::{Button, Field, Switch};
 use crate::theme::{BODY, CAPTION, Palette, RADIUS_MD, SECTION_TITLE, mono_font};
 
 #[derive(Default)]
@@ -408,14 +408,16 @@ impl SettingsPanel {
                 let hint = format!("范围 {min} 至 {max} · 步长 {step}");
                 let key = key.clone();
                 let field = if active {
-                    Input::new(input)
+                    Field::text(input)
                         .id(field_id.clone())
                         .accessibility_id(field_id)
                         .aria_label(label.clone())
                         .small()
                         .w(px(154.))
                         .font(mono_font(cx))
-                        .when(valid.is_none(), |input| input.border_color(palette.danger))
+                        .when(valid.is_none(), |input| {
+                            input.border_color(palette.danger_ink)
+                        })
                         .into_any_element()
                 } else {
                     // Render the pending draft as text. Kit's disabled Input
@@ -428,8 +430,9 @@ impl SettingsPanel {
                         .items_center()
                         .rounded(crate::theme::RADIUS_SM)
                         .border_1()
-                        .border_color(palette.border)
-                        .bg(palette.raised)
+                        .border_dashed()
+                        .border_color(palette.control_border)
+                        .bg(palette.canvas)
                         .child(
                             Label::new(input.read(cx).value())
                                 .text_size(BODY)
@@ -476,38 +479,30 @@ impl SettingsPanel {
                         .into_any_element(),
                 )
             }
-            CustomValue::Choice(selected) if descriptor.write_grant().is_some() => Some(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .children(descriptor.options().iter().map(|option| {
-                        let button_id = format!("custom-choice:{}:{}", descriptor.id, option.id);
-                        let key = key.clone();
-                        let option_id = option.id.clone();
-                        let selection = option.id == *selected;
-                        Button::new(button_id.clone())
-                            .accessibility_id(button_id)
-                            .accessibility_label(format!("{label}：{}", option.label))
-                            .tooltip(option.label.clone())
-                            .label(option.label.clone())
-                            .max_w_full()
-                            .small()
-                            .selected(selection)
-                            .toggled(selection)
-                            .disabled(!active)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.apply_custom(
-                                    &key,
-                                    CustomValue::Choice(option_id.clone()),
-                                    window,
-                                    cx,
-                                );
-                            }))
-                    }))
-                    .into_any_element(),
-            ),
+            CustomValue::Choice(selected) if descriptor.write_grant().is_some() => {
+                let key = key.clone();
+                ChoiceGroup::new(
+                    format!("custom-choices:{}", descriptor.id),
+                    label.clone(),
+                    descriptor.options().iter().map(|option| {
+                        Choice::new(
+                            format!("custom-choice:{}:{}", descriptor.id, option.id),
+                            option.label.clone(),
+                            option.id.clone(),
+                        )
+                        .named(format!("{label}：{}", option.label))
+                    }),
+                    selected.clone(),
+                )
+                .disabled(!active)
+                .radio(
+                    Arrows::Focus,
+                    cx.listener(move |view, value: &String, window, cx| {
+                        view.apply_custom(&key, CustomValue::Choice(value.clone()), window, cx);
+                    }),
+                )
+                .map(IntoElement::into_any_element)
+            }
             _ => None,
         }
     }

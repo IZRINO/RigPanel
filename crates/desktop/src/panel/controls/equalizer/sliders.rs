@@ -3,15 +3,16 @@ use std::{cell::Cell, rc::Rc};
 use gpui_kit::{
     component::{
         Selectable, Sizable,
-        button::*,
         input::InputState,
         label::Label,
-        slider::{Slider, SliderEvent, SliderScale, SliderState, SliderValue},
+        slider::{SliderEvent, SliderScale, SliderState, SliderValue},
     },
     prelude::*,
     *,
 };
 
+use crate::panel::slider::Slider;
+use crate::theme::controls::Button;
 use crate::theme::{BODY, CAPTION, Palette, mono_font};
 use rigpanel_platform::CapabilityId;
 
@@ -117,12 +118,11 @@ impl SliderField {
                     .text_size(BODY)
                     .flex_shrink_0(),
             )
-            .child(
-                Slider::new(&self.slider)
-                    .accessibility_label(format!("{}滑块", field.label(band)))
-                    .disabled(disabled)
-                    .flex_1(),
-            )
+            .child(Slider::new(
+                &self.slider,
+                format!("{}滑块", field.label(band)),
+                disabled,
+            ))
             .child(div().w(px(80.)).flex_shrink_0().child(field.render(
                 band,
                 &self.input,
@@ -196,8 +196,8 @@ impl BandSliders {
         let Palette {
             accent,
             accent_subtle,
-            border,
-            danger,
+            control_border,
+            danger_ink,
             raised,
             ..
         } = Palette::new(cx);
@@ -238,11 +238,11 @@ impl BandSliders {
                         .px(px(4.))
                         .bg(if active { accent_subtle } else { raised })
                         .border_color(if unsafe_band {
-                            danger
+                            danger_ink
                         } else if active {
                             accent
                         } else {
-                            border
+                            control_border
                         })
                         .accessibility_label(format!(
                             "编辑频段 {}，{spoken_frequency}，{spoken_gain}{}",

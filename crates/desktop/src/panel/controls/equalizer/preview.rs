@@ -1,17 +1,13 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::{
-    component::{
-        Selectable, Sizable,
-        button::ButtonVariants,
-        input::{InputState, NumberInput},
-        label::Label,
-    },
+    component::{Selectable, Sizable, input::InputState, label::Label},
     prelude::*,
     *,
 };
 use rigpanel_platform::EqCurve;
 
+use crate::theme::controls::Field as ControlField;
 use crate::theme::{BODY, CAPTION, Palette, RADIUS_CARD, RADIUS_MD, SECTION_TITLE, mono_font};
 
 use super::{Field, SettingsPanel, decimal_units, eq_button};
@@ -76,9 +72,8 @@ impl Preview {
                             .child(Label::new("参考频率 (Hz)").text_size(BODY))
                             .child(
                                 div().w(px(80.)).child(
-                                    NumberInput::new(&self.frequency)
+                                    ControlField::number(&self.frequency)
                                         .small()
-                                        .stepper(false)
                                         .font(mono_font(cx))
                                         .accessibility_label("标准化参考频率，赫兹"),
                                 ),
@@ -92,9 +87,8 @@ impl Preview {
                             .child(Label::new("参考频响 (dB)").text_size(BODY))
                             .child(
                                 div().w(px(80.)).child(
-                                    NumberInput::new(&self.response)
+                                    ControlField::number(&self.response)
                                         .small()
-                                        .stepper(false)
                                         .font(mono_font(cx))
                                         .accessibility_label("标准化参考频响，分贝"),
                                 ),
@@ -377,14 +371,15 @@ fn graph(
     let plot = Plot::sample(draft, current, rate, anchor);
     let axis_y = plot.axis_labels();
     let anchor_x = anchor.map(|(frequency, _)| log_position(frequency));
+    let palette = Palette::new(cx);
     let Palette {
         border,
         muted: neutral,
         accent,
         canvas: chart_bg,
         ..
-    } = Palette::new(cx);
-    let guide = neutral.opacity(0.7);
+    } = palette;
+    let guide = palette.chart_guide();
     let draft_nodes = plot
         .draft
         .as_ref()

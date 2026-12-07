@@ -1,9 +1,7 @@
 use gpui_kit::{
     component::{
-        Disableable, Selectable, Sizable,
-        button::*,
         label::Label,
-        slider::{Slider, SliderEvent, SliderState, SliderValue},
+        slider::{SliderEvent, SliderState, SliderValue},
     },
     prelude::*,
     *,
@@ -17,6 +15,8 @@ use rigpanel_presentation as text;
 use crate::theme::{BODY, CAPTION, Palette, RADIUS_CARD, SECTION_TITLE, mono_font};
 
 use super::{SettingsPanel, StagedEdits};
+use crate::panel::selection::{Arrows, Choice, ChoiceGroup};
+use crate::panel::slider::Slider;
 
 struct ScalarSlider {
     id: CapabilityId,
@@ -326,38 +326,40 @@ impl SettingsPanel {
         if let Some(Ok(confirmed)) = current {
             let input = div().flex().flex_wrap().gap_2().items_center().flex_1();
             if let Some(slider) = self.scalars.slider(id) {
-                row = row.child(
-                    input.min_w(px(164.)).child(
-                        Slider::new(&slider.state)
-                            .accessibility_label(name)
-                            .disabled(!can_edit)
-                            .flex_1(),
-                    ),
-                );
+                row = row.child(input.min_w(px(164.)).child(Slider::new(
+                    &slider.state,
+                    name,
+                    !can_edit,
+                )));
             } else if !choices(id).is_empty() {
+                let group = format!("scalar-choice:{}", id.as_str());
                 row = row.child(
                     input.children(
-                        choices(id)
-                            .iter()
-                            .filter(|option| descriptor.value.validate(&option.to_value()).is_ok())
-                            .cloned()
-                            .enumerate()
-                            .map(|(n, option)| {
-                                let active = &option == confirmed;
-                                Button::new(("setting-choice", index * 8 + n))
-                                    .small()
-                                    .label(setting_value(&option))
-                                    .accessibility_label(format!(
-                                        "{name}：{}",
-                                        setting_value(&option)
-                                    ))
-                                    .selected(active)
-                                    .toggled(active)
-                                    .disabled(!can_edit)
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.apply(option.clone(), window, cx);
-                                    }))
+                        ChoiceGroup::new(
+                            group.clone(),
+                            name,
+                            choices(id)
+                                .iter()
+                                .filter(|option| {
+                                    descriptor.value.validate(&option.to_value()).is_ok()
+                                })
+                                .cloned()
+                                .enumerate()
+                                .map(|(n, option)| {
+                                    let value = setting_value(&option);
+                                    let accessible = format!("{name}：{value}");
+                                    Choice::new(format!("{group}:{n}"), value, option)
+                                        .named(accessible)
+                                }),
+                            confirmed.clone(),
+                        )
+                        .disabled(!can_edit)
+                        .radio(
+                            Arrows::Focus,
+                            cx.listener(|view, option: &Setting, window, cx| {
+                                view.apply(option.clone(), window, cx);
                             }),
+                        ),
                     ),
                 );
             }

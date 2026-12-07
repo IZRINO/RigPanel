@@ -1,14 +1,10 @@
 use std::sync::{Arc, LazyLock};
 
 use gpui_kit::{
-    base::Link,
     component::{
         Disableable, IconName, Sizable,
-        button::*,
         input::{Textarea, TextareaState},
         label::Label,
-        radio::{Radio, RadioGroup},
-        switch::Switch,
     },
     prelude::*,
     *,
@@ -19,10 +15,17 @@ use crate::{
         AppSettings, AppSettingsStore, Change, CloseAction, LoadedSettings, StartupStatus,
         ThemePreference,
     },
-    theme::{self, BODY, CAPTION, PAGE_TITLE, Palette, RADIUS_MD, RADIUS_SM, SECTION_TITLE},
+    theme::{
+        self, BODY, CAPTION, PAGE_TITLE, Palette, RADIUS_MD, SECTION_TITLE,
+        controls::{Button, Switch, native_link},
+    },
 };
 
-use super::{Notice, Panel, battery, content_width};
+use super::selection::{Arrows, Choice, ChoiceGroup};
+use super::{
+    Notice, Panel, battery,
+    shell::{PageShell, back_button},
+};
 
 const REPOSITORY: &str = "https://github.com/IZRINO/RigPanel";
 const SUMMARY: &str = include_str!("../../../../THIRD_PARTY_SUMMARY.tsv");
@@ -140,7 +143,11 @@ impl Panel {
         cx.notify();
     }
 
-    pub(super) fn render_app_preferences(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_app_preferences(
+        &self,
+        shell: PageShell,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let p = Palette::new(cx);
         let preferences = self.preferences.as_ref().expect("preferences installed");
         div()
@@ -159,7 +166,8 @@ impl Panel {
             .font(theme::ui_font(cx))
             .text_size(BODY)
             .child(
-                settings_width()
+                shell
+                    .band()
                     .pt_5()
                     .pb_3()
                     .flex()
@@ -167,14 +175,11 @@ impl Panel {
                     .items_center()
                     .gap_3()
                     .child(
-                        Button::new("back-from-app-settings")
-                            .accessibility_id("back-from-app-settings")
-                            .icon(IconName::ArrowLeft)
-                            .label("返回")
-                            .tooltip("返回我的设备 (Esc)")
-                            .on_click(cx.listener(|view, _, window, cx| {
+                        back_button("back-from-app-settings", "返回我的设备").on_click(
+                            cx.listener(|view, _, window, cx| {
                                 view.back_from_app_preferences(window, cx);
-                            })),
+                            }),
+                        ),
                     )
                     .child(heading("应用设置", PAGE_TITLE))
                     .when(preferences.saving, |row| {
@@ -187,7 +192,7 @@ impl Panel {
             )
             .when_some(preferences.notice.as_ref(), |root, notice| {
                 root.child(
-                    settings_width().pb_2().flex_shrink_0().child(
+                    shell.band().pb_2().flex_shrink_0().child(
                         notice.render(
                             "app-settings-notice",
                             Button::new("dismiss-app-settings-notice")
@@ -204,22 +209,20 @@ impl Panel {
                 )
             })
             .child(
-                div()
-                    .id("app-settings-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(
-                        settings_width()
-                            .pt_2()
-                            .pb_6()
-                            .flex()
-                            .flex_col()
-                            .gap_6()
-                            .child(self.appearance(p, cx))
-                            .child(self.system_settings(p, cx))
-                            .child(self.about(p, cx)),
-                    ),
+                shell.scroll(
+                    "app-settings-scroll",
+                    div()
+                        .w_full()
+                        .max_w(px(780.))
+                        .pt_2()
+                        .pb_6()
+                        .flex()
+                        .flex_col()
+                        .gap_6()
+                        .child(self.appearance(p, cx))
+                        .child(self.system_settings(p, cx))
+                        .child(self.about(p, cx)),
+                ),
             )
     }
 
@@ -233,30 +236,24 @@ impl Panel {
             .child(
                 section_surface(p)
                     .id("app-appearance")
-                    .role(Role::Group)
-                    .aria_label("主题")
                     .px_4()
                     .py_3()
                     .gap_3()
                     .child(Label::new("主题").font_weight(FontWeight::SEMIBOLD))
-                    .child(
-                        RadioGroup::horizontal("app-theme")
-                            .selected_index(
-                                THEME_CHOICES
-                                    .iter()
-                                    .position(|(theme, ..)| *theme == preference),
-                            )
-                            .disabled(self.app_settings_saving())
-                            .children(THEME_CHOICES.map(|(_, id, label)| {
-                                Radio::new(id).accessibility_id(id).label(label)
-                            }))
-                            .on_change(cx.listener(|view, &index: &usize, window, cx| {
-                                view.change_app_setting(
-                                    Change::Theme(THEME_CHOICES[index].0),
-                                    window,
-                                    cx,
-                                );
-                            })),
+                    .children(
+                        ChoiceGroup::new(
+                            "app-theme",
+                            "主题",
+                            THEME_CHOICES.map(|(value, id, label)| Choice::new(id, label, value)),
+                            preference,
+                        )
+                        .disabled(self.app_settings_saving())
+                        .radio(
+                            Arrows::Select,
+                            cx.listener(|view, &value, window, cx| {
+                                view.change_app_setting(Change::Theme(value), window, cx);
+                            }),
+                        ),
                     ),
             )
     }
@@ -386,26 +383,32 @@ impl Panel {
                             .flex_col()
                             .gap_3()
                             .child(Label::new("关闭窗口后").font_weight(FontWeight::SEMIBOLD))
-                            .child(
-                                RadioGroup::vertical("close-action")
-                                    .selected_index(Some(usize::from(
-                                        settings.close_action == CloseAction::Exit,
-                                    )))
-                                    .disabled(preferences.saving)
-                                    .child(Radio::new("close-to-tray").label("隐藏到任务栏托盘"))
-                                    .child(Radio::new("close-exit").label("退出程序"))
-                                    .on_change(cx.listener(|view, &index, window, cx| {
-                                        let action = if index == 0 {
-                                            CloseAction::MinimizeToTray
-                                        } else {
-                                            CloseAction::Exit
-                                        };
+                            .children(
+                                ChoiceGroup::new(
+                                    "close-action",
+                                    "关闭窗口后",
+                                    [
+                                        Choice::new(
+                                            "close-to-tray",
+                                            "隐藏到任务栏托盘",
+                                            CloseAction::MinimizeToTray,
+                                        ),
+                                        Choice::new("close-exit", "退出程序", CloseAction::Exit),
+                                    ],
+                                    settings.close_action,
+                                )
+                                .vertical()
+                                .disabled(preferences.saving)
+                                .radio(
+                                    Arrows::Select,
+                                    cx.listener(|view, &action, window, cx| {
                                         view.change_app_setting(
                                             Change::CloseAction(action),
                                             window,
                                             cx,
                                         );
-                                    })),
+                                    }),
+                                ),
                             ),
                     ),
             )
@@ -457,19 +460,14 @@ impl Panel {
                     ))
                     .child(
                         div().flex().items_center().gap_2().flex_wrap().child(
-                            Link::new("project-repository")
-                                .href(REPOSITORY)
-                                .open_with(|url, _, _, cx| cx.open_url(url))
-                                .accessibility_label("项目仓库")
-                                .aria_description(REPOSITORY)
-                                .cursor_pointer()
-                                .rounded(RADIUS_SM)
-                                .border_2()
-                                .border_color(transparent_black())
-                                .focus(|style| style.border_color(p.accent))
-                                .hover(|style| style.bg(p.accent_subtle))
-                                .text_color(p.state_ink(p.accent))
-                                .child("项目仓库 · IZRINO/RigPanel"),
+                            native_link(
+                                "project-repository",
+                                "项目仓库 · IZRINO/RigPanel",
+                                REPOSITORY,
+                                p,
+                            )
+                            .accessibility_label("项目仓库")
+                            .aria_description(REPOSITORY),
                         ),
                     )
                     .child(
@@ -528,10 +526,6 @@ fn heading(title: &'static str, size: Pixels) -> impl IntoElement {
         .line_height(size + px(6.))
         .font_weight(FontWeight::SEMIBOLD)
         .child(title)
-}
-
-fn settings_width() -> Div {
-    content_width().max_w(px(780.))
 }
 
 fn section_surface(p: Palette) -> Div {

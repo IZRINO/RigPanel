@@ -198,6 +198,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.ps1 -Theme light
 ```
 
+完整流程包含共享控件专项。单独运行 `-SharedUiOnly` 可检查七个页面的截图、Tab 与单选的角色／选中状态、方向键与 Enter／Space、重复选主题时的保存次数，以及最小窗口内模板按钮的可到达性。脚本测量 Win32 客户区，核对 520、639/640/641、960、1039/1040/1041、1119/1120/1121、1200、1280 逻辑像素下的页边距，并在宽屏切换详情分面时比较正文两侧边线。
+
+在单一缩放的显示器上，可用 `-SharedUiOnly -RenderDpi 120` 或 `-RenderDpi 144` 给合成窗口发送 DPI 变化，分别核对 125% 和 150% 的原生渲染。报告中区分此夹具与实际显示器缩放。脚本退出时清除本次隔离数据的只读属性并删除数据和测试注册表键，截图留在 `-OutputDir` 供检查。
+
 脚本用 Windows UI Automation 查找原生窗口中的可见节点，检查一、二、三列卡片网格及合成设备的电池、未启用和离线状态。详情流程核对一次授权、自动读取、八套预设、改值与读回、未确认时停写及重新读取、离线曲线另存和撤销授权。也核对卡片菜单检测、返回后的工况摘要及频响图点击选段。
 
 应用设置流程检查键盘导航、开关和单选项的即时保存、关于信息及完整声明翻页。脚本用隔离的 `HKCU\Software\RigPanel\NativeSmoke\<id>` 核对自启动命令的启用、参数更新和撤销，再检查关闭到托盘、重复与静默启动、托盘打开和退出。合成设备操作只存在于测试进程内，测试进程使用独立的 `LOCALAPPDATA`。真实登录自启和电量实物读取需要独立验收。

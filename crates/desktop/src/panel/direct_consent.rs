@@ -1,11 +1,7 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::{
-    component::{
-        Disableable, Icon, IconName, WindowExt,
-        button::{Button, ButtonVariants},
-        checkbox::Checkbox,
-    },
+    component::{Disableable, Icon, IconName, WindowExt},
     prelude::*,
     *,
 };
@@ -15,6 +11,7 @@ use rigpanel_platform::{
 };
 use rigpanel_presentation as text;
 
+use crate::theme::controls::Button;
 use crate::theme::{BODY, CAPTION, Palette, RADIUS_MD, SECTION_TITLE, mono_font, ui_font};
 
 pub(super) fn open(
@@ -42,12 +39,7 @@ pub(super) fn open(
         };
         let option = |id, title, checked, disabled, update: fn(&mut PluginPermissions, bool)| {
             let selected = Rc::clone(&selected);
-            Checkbox::new(id)
-                .accessibility_id(id)
-                .label(title)
-                .checked(checked)
-                .disabled(disabled)
-                .on_change(move |checked, window, _| {
+            super::checkbox::checkbox(id, title, checked, disabled, p, move |checked, window, _| {
                     let mut state = selected.get();
                     update(&mut state, *checked);
                     selected.set(state);

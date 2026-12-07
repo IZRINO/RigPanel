@@ -1,8 +1,7 @@
 use gpui_kit::{
     component::{
         Disableable, IconName, Selectable, Sizable,
-        button::*,
-        input::{Input, InputEvent, InputState, NumberInput},
+        input::{InputEvent, InputState},
         label::Label,
         menu::{DropdownMenu, PopupMenuItem},
     },
@@ -21,6 +20,8 @@ use crate::{
 };
 
 use super::{Command, SettingsPanel, Tab};
+use crate::panel::selection::{Choice, ChoiceGroup};
+use crate::theme::controls::{Button, Field as ControlField};
 
 mod preview;
 mod sliders;
@@ -425,11 +426,10 @@ impl Field {
         input: &Entity<InputState>,
         disabled: bool,
         cx: &App,
-    ) -> NumberInput {
-        let color = Palette::new(cx).danger;
-        NumberInput::new(input)
+    ) -> ControlField {
+        let color = Palette::new(cx).danger_ink;
+        ControlField::number(input)
             .small()
-            .stepper(false)
             .font(mono_font(cx))
             .disabled(disabled)
             .accessibility_label(self.label(band))
@@ -640,7 +640,7 @@ fn encoding_warning(unstable: &[bool; 10]) -> Option<String> {
     }
 }
 
-fn group_tab(group: &PresetGroup) -> (ElementId, SharedString) {
+fn group_tab(group: &PresetGroup) -> (SharedString, SharedString) {
     let id = match group {
         PresetGroup::Music => "music-presets".into(),
         PresetGroup::Game => "game-presets".into(),
@@ -1147,23 +1147,24 @@ impl SettingsPanel {
                     }),
             )
             .child(
-                div().flex().flex_wrap().gap_2().children(
+                ChoiceGroup::new(
+                    "preset-groups",
+                    "均衡器预设分组",
                     editor
                         .preset_groups(self.row.package_presets_declared)
                         .into_iter()
                         .map(|group| {
                             let (id, label) = group_tab(&group);
-                            let selected = group == editor.group;
-                            eq_button(id)
-                                .ghost()
-                                .label(label)
-                                .selected(selected)
-                                .toggled(selected)
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.equalizer.select_group(&group);
-                                    cx.notify();
-                                }))
+                            Choice::new(id, label, group)
                         }),
+                    editor.group.clone(),
+                )
+                .tabs(
+                    Palette::new(cx),
+                    cx.listener(|view, group, _, cx| {
+                        view.equalizer.select_group(group);
+                        cx.notify();
+                    }),
                 ),
             )
             .child(
@@ -1252,7 +1253,7 @@ impl SettingsPanel {
             muted,
             accent,
             accent_subtle,
-            border,
+            control_border,
             raised,
             ..
         } = Palette::new(cx);
@@ -1285,7 +1286,7 @@ impl SettingsPanel {
             .border_color(if active || (preview_only && unconfirmed) {
                 accent
             } else {
-                border
+                control_border
             })
             .accessibility_label(name.clone())
             .selected(active)
@@ -1425,12 +1426,12 @@ impl SettingsPanel {
                 .text_size(SECTION_TITLE),
             )
             .child(
-                Input::new(&form.name)
+                ControlField::text(&form.name)
                     .aria_label("预设名称")
                     .disabled(disabled),
             )
             .child(
-                Input::new(&form.description)
+                ControlField::text(&form.description)
                     .aria_label("预设描述")
                     .disabled(disabled),
             )

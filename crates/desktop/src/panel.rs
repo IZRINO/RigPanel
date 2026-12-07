@@ -6,9 +6,7 @@ use std::{
     time::Duration,
 };
 
-use gpui_kit::component::{
-    Disableable, Icon, IconName, Sizable, Theme, ThemeMode, button::*, label::Label,
-};
+use gpui_kit::component::{Disableable, Icon, IconName, Sizable, Theme, ThemeMode, label::Label};
 use gpui_kit::{prelude::*, *};
 use rigpanel_platform::{
     CapabilityError, CapabilityId, Dashboard, Inspection, ModelRow, Observation, PlatformError,
@@ -25,6 +23,7 @@ use crate::{
 pub(crate) mod app_preferences;
 pub(crate) mod battery;
 mod cards;
+mod checkbox;
 mod controls;
 mod debug_output;
 mod direct_consent;
@@ -32,6 +31,9 @@ mod illustrations;
 mod plugin_management;
 mod plugin_sources;
 mod readbacks;
+mod selection;
+mod shell;
+mod slider;
 #[cfg(test)]
 mod smoke;
 
@@ -44,6 +46,8 @@ use debug_output::{DebugOutput, DebugTicket, LiveOperation, LiveOutcome};
 use plugin_management::{FixturePaths, PluginManagement, PluginManagementEvent, PluginTab};
 use plugin_sources::SourceService;
 use readbacks::{ReadEvidence, Scope};
+use shell::PageShell;
+use theme::controls::Button;
 
 actions!(rigpanel, [RefreshDevices]);
 
@@ -353,10 +357,6 @@ fn grid_columns(width: Pixels) -> usize {
     } else {
         1
     }
-}
-
-fn content_width() -> Div {
-    div().w_full().max_w(px(1200.)).mx_auto().px_6()
 }
 
 fn model<'a>(dashboard: &'a Dashboard, id: &str) -> Option<&'a ModelRow> {
@@ -1138,7 +1138,7 @@ impl Panel {
     }
 
     fn device_grid(&self, columns: usize, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut grid = content_width().py_2().pb_6().flex().flex_col().gap_4();
+        let mut grid = div().w_full().py_2().pb_6().flex().flex_col().gap_4();
         match &self.dashboard {
             Some(dashboard) if dashboard.devices.is_empty() => {
                 grid = grid.child(
@@ -1188,11 +1188,13 @@ impl Panel {
 impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_home_readback_watch(window, cx);
+        let width = window.viewport_size().width;
+        let shell = PageShell::for_width(width);
         if let Some(settings) = &self.settings {
             return settings.clone().into_any_element();
         }
         if self.app_settings_open {
-            return self.render_app_preferences(cx).into_any_element();
+            return self.render_app_preferences(shell, cx).into_any_element();
         }
         if let Some(page) = &self.plugin_management {
             return page.clone().into_any_element();
@@ -1203,7 +1205,7 @@ impl Render for Panel {
             .as_ref()
             .filter(|_| !self.home_scan_failed)
             .map(Dashboard::connected_device_count);
-        let columns = grid_columns(window.viewport_size().width);
+        let columns = grid_columns(width);
         let connected = self.connected_models();
         let has_recommendations = !connected.is_empty()
             && self
@@ -1231,11 +1233,13 @@ impl Render for Panel {
             .font(theme::ui_font(cx))
             .text_size(BODY)
             .child(
-                content_width()
+                shell
+                    .band()
                     .pt_5()
                     .pb_3()
                     .flex()
                     .flex_shrink_0()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_3()
@@ -1248,6 +1252,7 @@ impl Render for Panel {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_3()
                             .when_some(self.busy, |line, pending| {
@@ -1314,7 +1319,7 @@ impl Render for Panel {
             )
             .when(has_recommendations, |root| {
                 root.child(
-                    content_width().pb_2().flex().flex_shrink_0().child(
+                    shell.band().pb_2().flex().flex_shrink_0().child(
                         Button::new("open-plugin-recommendations")
                             .accessibility_id("open-plugin-recommendations")
                             .label("查看与已连接设备匹配的插件")
@@ -1326,7 +1331,7 @@ impl Render for Panel {
             })
             .when_some(self.notice.as_ref(), |root, notice| {
                 root.child(
-                    content_width().pb_2().flex_shrink_0().child(
+                    shell.band().pb_2().flex_shrink_0().child(
                         notice.render(
                             "panel-notice",
                             Button::new("dismiss-panel-notice")
@@ -1341,14 +1346,7 @@ impl Render for Panel {
                     ),
                 )
             })
-            .child(
-                div()
-                    .id("device-grid-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(self.device_grid(columns, p, cx)),
-            )
+            .child(shell.scroll("device-grid-scroll", self.device_grid(columns, p, cx)))
             .into_any_element()
     }
 }

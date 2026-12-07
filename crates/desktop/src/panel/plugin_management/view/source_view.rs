@@ -1,6 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gpui_kit::component::{Selectable, checkbox::Checkbox};
+use crate::panel::checkbox::checkbox;
+use crate::panel::selection::{Choice, ChoiceGroup};
 use rigpanel_platform::plugin_sources::{
     Candidate, CandidateProblem, Catalog, SourceAction, SourceKind, SourceStatus,
     protocol::{Incompatibility, VerificationStatus},
@@ -11,8 +12,14 @@ use super::{super::sources::Section, *};
 const PAGE_SIZE: usize = 16;
 
 impl PluginManagement {
-    pub(super) fn plugin_tabs(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        page_width()
+    pub(super) fn plugin_tabs(
+        &self,
+        shell: PageShell,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        shell
+            .band()
             .flex()
             .flex_shrink_0()
             .gap_2()
@@ -20,21 +27,19 @@ impl PluginManagement {
             .mb_2()
             .border_b_1()
             .border_color(p.border)
-            .children(
-                [
-                    ("plugin-local-tab", "本机插件", PluginTab::Local),
-                    ("plugin-sources-tab", "插件源", PluginTab::Sources),
-                ]
-                .map(|(id, title, tab)| {
-                    button(id, title)
-                        .ghost()
-                        .toggled(tab == self.tab)
-                        .selected(tab == self.tab)
-                        .disabled(self.busy.is_some())
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.switch_tab(tab, window, cx);
-                        }))
-                }),
+            .child(
+                ChoiceGroup::new(
+                    "plugin-tabs",
+                    "插件管理页面",
+                    [
+                        ("plugin-local-tab", "本机插件", PluginTab::Local),
+                        ("plugin-sources-tab", "插件源", PluginTab::Sources),
+                    ]
+                    .map(|(id, label, value)| Choice::new(id, label, value)),
+                    self.tab,
+                )
+                .disabled(self.busy.is_some())
+                .tabs(p, cx.listener(|view, &tab, _, cx| view.switch_tab(tab, cx))),
             )
     }
 
@@ -47,20 +52,21 @@ impl PluginManagement {
             .flex_col()
             .gap_4()
             .child(
-                div().flex().gap_2().children(
+                ChoiceGroup::new(
+                    "source-tabs",
+                    "插件源页面",
                     [
                         ("plugin-source-catalog-tab", "候选插件", Section::Candidates),
                         ("plugin-source-settings-tab", "管理来源", Section::Settings),
                     ]
-                    .map(|(id, title, target)| {
-                        button(id, title)
-                            .small()
-                            .selected(section == target)
-                            .toggled(section == target)
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.source_page.section = target;
-                                cx.notify();
-                            }))
+                    .map(|(id, label, value)| Choice::new(id, label, value)),
+                    section,
+                )
+                .tabs(
+                    p,
+                    cx.listener(|view, &target, _, cx| {
+                        view.source_page.section = target;
+                        cx.notify();
                     }),
                 ),
             )
@@ -227,7 +233,7 @@ impl PluginManagement {
                                         .child(
                                             button(format!("plugin-source-remove:{id}"), "移除")
                                                 .small()
-                                                .ghost()
+                                                .danger_outline()
                                                 .accessibility_label(format!(
                                                     "移除{}",
                                                     source_kind(source)
@@ -338,17 +344,18 @@ impl PluginManagement {
                             .flex_wrap()
                             .items_center()
                             .gap_2()
-                            .child(
-                                Checkbox::new("plugin-local-device-filter")
-                                    .accessibility_id("plugin-local-device-filter")
-                                    .label("只看匹配的设备")
-                                    .checked(self.source_page.only_matches)
-                                    .on_change(cx.listener(|view, checked: &bool, _, cx| {
-                                        view.source_page.only_matches = *checked;
-                                        view.source_page.page = 0;
-                                        cx.notify();
-                                    })),
-                            )
+                            .child(checkbox(
+                                "plugin-local-device-filter",
+                                "只看匹配的设备",
+                                self.source_page.only_matches,
+                                false,
+                                p,
+                                cx.listener(|view, checked: &bool, _, cx| {
+                                    view.source_page.only_matches = *checked;
+                                    view.source_page.page = 0;
+                                    cx.notify();
+                                }),
+                            ))
                             .child(
                                 button("plugin-refresh-devices", "刷新设备")
                                     .small()
@@ -573,24 +580,24 @@ impl PluginManagement {
                 "HTTPS 索引或 GitHub 仓库地址",
             ))
             .child(
-                Input::new(&form.url)
+                Field::text(&form.url)
                     .accessibility_id("plugin-source-url")
                     .aria_label("HTTPS 索引或 GitHub 仓库地址")
                     .disabled(disabled),
             )
-            .child(
-                Checkbox::new("plugin-source-official-mirror")
-                    .accessibility_id("plugin-source-official-mirror")
-                    .label("作为官方镜像（必须通过官方签名验证）")
-                    .checked(form.official_mirror)
-                    .disabled(disabled)
-                    .on_change(cx.listener(|view, checked: &bool, _, cx| {
-                        if let Some(Screen::SourceForm(form)) = &mut view.screen {
-                            form.official_mirror = *checked;
-                            cx.notify();
-                        }
-                    })),
-            )
+            .child(checkbox(
+                "plugin-source-official-mirror",
+                "作为官方镜像（必须通过官方签名验证）",
+                form.official_mirror,
+                disabled,
+                p,
+                cx.listener(|view, checked: &bool, _, cx| {
+                    if let Some(Screen::SourceForm(form)) = &mut view.screen {
+                        form.official_mirror = *checked;
+                        cx.notify();
+                    }
+                }),
+            ))
             .child(
                 decision_actions()
                     .child(self.cancel("plugin-source-form-cancel", "取消", cx))
@@ -645,6 +652,7 @@ impl PluginManagement {
 
     pub(super) fn source_download_status(
         &self,
+        shell: PageShell,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -653,7 +661,8 @@ impl PluginManagement {
             .download
             .as_ref()
             .is_some_and(|download| !download.cancelled);
-        page_width()
+        shell
+            .band()
             .pb_2()
             .flex()
             .flex_shrink_0()

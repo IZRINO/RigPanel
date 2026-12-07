@@ -88,6 +88,48 @@ pub(super) fn mark_external_connected(row: &mut ModelRow) {
     row.hid_topology = Some(HidTopologyEpoch::fixture([1, 2, 2, 2, 3, 2, 0, 0]));
 }
 
+/// Exercise the native renderer's DPI-change path on a single-DPI test display.
+/// Only the synthetic window receives the message. Windows preferences stay intact.
+fn simulate_monitor_dpi(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::{
+        Foundation::{HWND, RECT},
+        UI::WindowsAndMessaging::{GetWindowRect, SendMessageW, WM_DPICHANGED},
+    };
+
+    let Some(dpi) = std::env::var("RIGPANEL_SMOKE_RENDER_DPI")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|dpi| matches!(dpi, 96 | 120 | 144))
+    else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).unwrap().as_raw()
+    else {
+        return;
+    };
+    let handle = handle.hwnd;
+    // Send from a different thread so that the window finishes initialization
+    // before its ordinary DPI handler processes the synchronous message.
+    std::thread::spawn(move || {
+        let hwnd = handle.get() as HWND;
+        let mut rect = RECT::default();
+        // SAFETY: this is the test window in the same process. SendMessageW
+        // keeps `rect` alive for the entire synchronous call.
+        unsafe {
+            if GetWindowRect(hwnd, &mut rect) != 0 {
+                rect.right += 1; // cause the new scale to be reflected in WM_SIZE
+                SendMessageW(
+                    hwnd,
+                    WM_DPICHANGED,
+                    dpi | (dpi << 16),
+                    &raw const rect as isize,
+                );
+            }
+        }
+    });
+}
+
 fn inspection(row: &ModelRow) -> (String, Inspection) {
     let value = match row.inspect_capability {
         CapabilityId::DeviceFirmwareVersion => FirmwareVersion::parse("0.5").unwrap().into(),
@@ -157,7 +199,7 @@ impl Panel {
             keyboard,
             model(
                 "fixture.offline",
-                "离线测试音频盒",
+                "离线测试音频盒 · 带有很长中文名称的合成桌面设备（只读）",
                 AudioBox,
                 WiredOnly,
                 0,
@@ -343,6 +385,7 @@ fn native_desktop_smoke() {
     assert_eq!(
         run(
             move |window, cx| {
+                simulate_monitor_dpi(window);
                 let mut panel = Panel::smoke(window, cx);
                 panel.preferences = Some(Preferences::new(store, loaded));
                 panel

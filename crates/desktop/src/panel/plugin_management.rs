@@ -321,20 +321,20 @@ impl PluginManagement {
         {
             self.cancel_source_download(cx);
         } else if self.tab == PluginTab::Sources {
-            self.switch_tab(PluginTab::Local, window, cx);
+            self.switch_tab(PluginTab::Local, cx);
+            self.focus.focus(window, cx);
         } else {
             cx.emit(PluginManagementEvent::Close);
         }
     }
 
-    fn switch_tab(&mut self, tab: PluginTab, window: &mut Window, cx: &mut Context<Self>) {
+    fn switch_tab(&mut self, tab: PluginTab, cx: &mut Context<Self>) {
         if self.busy.is_some() || self.screen.is_some() || self.tab == tab {
             return;
         }
         self.cancel_source_download(cx);
         self.feedback = None;
         self.tab = tab;
-        self.focus.focus(window, cx);
         if self.tab == PluginTab::Sources {
             self.sources.update(cx, |service, cx| service.entered(cx));
         }

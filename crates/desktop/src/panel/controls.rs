@@ -1,5 +1,5 @@
 use gpui_kit::{
-    component::{Disableable, Icon, IconName, Selectable, Sizable, button::*, label::Label},
+    component::{Disableable, Icon, IconName, Sizable, label::Label},
     prelude::*,
     *,
 };
@@ -25,8 +25,11 @@ use super::{
     debug_output::{DebugOutput, LiveFailure, LiveOperation, LiveOutcome},
     direct_consent, finish_live_debug, plugin_confirmation,
     readbacks::{FirmwareReadback, ReadEvidence, Scope},
+    selection::{Choice, ChoiceGroup},
+    shell::{PageShell, back_button},
     start_live_debug,
 };
+use crate::theme::controls::Button;
 
 mod custom;
 mod equalizer;
@@ -1905,25 +1908,21 @@ impl SettingsPanel {
 impl Render for SettingsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::new(cx);
-        let gutter = if window.viewport_size().width < px(640.) {
-            px(16.)
-        } else {
-            px(24.)
-        };
+        let shell = PageShell::for_width(window.viewport_size().width);
         let active = self.tab;
         let mut body = div()
+            .id("detail-body")
+            .accessibility_id("detail-body")
+            .role(Role::TabPanel)
+            .aria_label(match active {
+                Tab::Adjust => "常规设置",
+                Tab::Equalizer => "均衡器",
+            })
             .flex()
             .flex_col()
             .gap_4()
             .py_4()
-            .px(gutter)
-            .w_full()
-            .max_w(px(if active == Tab::Equalizer {
-                1320.
-            } else {
-                1040.
-            }))
-            .mx_auto();
+            .w_full();
         if self.row.direct_available.settings.read || self.row.direct_available.inspect {
             body = body.child(self.direct_permission_hint(cx));
         }
@@ -1989,19 +1988,16 @@ impl Render for SettingsPanel {
             .text_color(palette.ink)
             .font(ui_font(cx))
             .child(
-                div()
+                shell
+                    .band()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .flex_shrink_0()
                     .gap_3()
-                    .px(gutter)
                     .py_4()
                     .child(
-                        Button::new("settings-back")
-                            .icon(IconName::ArrowLeft)
-                            .accessibility_label("返回我的设备")
-                            .tooltip("返回我的设备（Esc）")
-                            .ghost()
+                        back_button("settings-back", "返回我的设备")
                             .disabled(
                                 self.finishing_settings() || self.preset_status.saving_presets,
                             )
@@ -2021,7 +2017,7 @@ impl Render for SettingsPanel {
                                     .text_size(PAGE_TITLE)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .max_w_full()
-                                    .truncate(),
+                                    .whitespace_normal(),
                             )
                             .child(self.connection_summary(cx)),
                     )
@@ -2050,36 +2046,39 @@ impl Render for SettingsPanel {
                     }),
             )
             .child(
-                div()
+                shell
+                    .band()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .flex_shrink_0()
                     .gap_2()
-                    .px(gutter)
                     .pb_3()
                     .border_b_1()
                     .border_color(palette.border)
-                    .children(
-                        [
-                            ("tab-adjust", Tab::Adjust, "常规设置"),
-                            ("tab-equalizer", Tab::Equalizer, "均衡器"),
-                        ]
-                        .into_iter()
-                        .filter(|(_, tab, _)| match tab {
-                            Tab::Adjust => self.has_adjust_tab(),
-                            Tab::Equalizer => self.has_equalizer(),
-                        })
-                        .map(|(id, tab, label)| {
-                            Button::new(id)
-                                .label(label)
-                                .selected(tab == active)
-                                .toggled(tab == active)
-                                .ghost()
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.tab = tab;
-                                    cx.notify();
-                                }))
-                        }),
+                    .child(
+                        ChoiceGroup::new(
+                            "device-tabs",
+                            "设备设置页面",
+                            [
+                                ("tab-adjust", Tab::Adjust, "常规设置"),
+                                ("tab-equalizer", Tab::Equalizer, "均衡器"),
+                            ]
+                            .into_iter()
+                            .filter(|(_, tab, _)| match tab {
+                                Tab::Adjust => self.has_adjust_tab(),
+                                Tab::Equalizer => self.has_equalizer(),
+                            })
+                            .map(|(id, tab, label)| Choice::new(id, label, tab)),
+                            active,
+                        )
+                        .tabs(
+                            palette,
+                            cx.listener(|view, &tab, _, cx| {
+                                view.tab = tab;
+                                cx.notify();
+                            }),
+                        ),
                     )
                     .when(
                         self.row.control_permissions != ControlPermissions::default(),
@@ -2107,13 +2106,13 @@ impl Render for SettingsPanel {
             )
             .when(self.device_busy() || self.preset_busy(), |root| {
                 root.child(
-                    div()
+                    shell
+                        .band()
                         .flex()
                         .items_center()
                         .flex_wrap()
                         .gap_3()
                         .flex_shrink_0()
-                        .px(gutter)
                         .py_2()
                         .border_b_1()
                         .border_color(palette.border)
@@ -2149,32 +2148,31 @@ impl Render for SettingsPanel {
                 ]
                 .into_iter()
                 .filter_map(|(channel, id, label, status)| {
+                    let notice = status.notice.as_ref()?;
                     Some(
-                        status.notice.as_ref()?.render(
-                            id,
-                            Button::new(format!("settings-dismiss-{id}"))
-                                .accessibility_label(label)
-                                .tooltip("关闭提示")
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.status_mut(channel).notice = None;
-                                    cx.notify();
-                                })),
-                            cx,
+                        shell.band().pb_2().flex_shrink_0().child(
+                            notice.render(
+                                id,
+                                Button::new(format!("settings-dismiss-{id}"))
+                                    .accessibility_label(label)
+                                    .tooltip("关闭提示")
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.status_mut(channel).notice = None;
+                                        cx.notify();
+                                    })),
+                                cx,
+                            ),
                         ),
                     )
                 }),
             )
-            .child(
-                div()
-                    .id(match active {
-                        Tab::Adjust => "device-adjust-scroll",
-                        Tab::Equalizer => "device-eq-scroll",
-                    })
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(body),
-            )
+            .child(shell.scroll(
+                match active {
+                    Tab::Adjust => "device-adjust-scroll",
+                    Tab::Equalizer => "device-eq-scroll",
+                },
+                body,
+            ))
     }
 }
 

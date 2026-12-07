@@ -1,12 +1,12 @@
 use gpui_kit::{
     App, ClickEvent, ClipboardItem, Div, FontWeight, Role, SharedString, Stateful, Window,
-    component::{Disableable, IconName, Selectable, Sizable, WindowExt, button::*},
+    component::{Disableable, IconName, Selectable, Sizable, WindowExt},
     div,
     prelude::*,
     px,
 };
 
-use crate::theme::{self, CAPTION, Palette, RADIUS_MD, SECTION_TITLE};
+use crate::theme::{self, CAPTION, Palette, RADIUS_MD, SECTION_TITLE, controls::Button};
 
 use super::*;
 

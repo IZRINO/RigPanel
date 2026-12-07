@@ -1,19 +1,15 @@
 use gpui_kit::{
-    component::{
-        Disableable, Icon, IconName, Sizable,
-        button::*,
-        input::{Input, InputState},
-        label::Label,
-        radio::{Radio, RadioGroup},
-    },
+    component::{Disableable, Icon, IconName, Sizable, input::InputState, label::Label},
     prelude::*,
 };
 use rigpanel_platform::plugin_management::{PluginInfo, RejectedPlugin};
 
 use crate::{
-    panel::content_width,
+    panel::selection::{Arrows, Choice, ChoiceGroup},
+    panel::shell::{PageShell, back_button},
     theme::{
-        self, BODY, CAPTION, CARD_TITLE, PAGE_TITLE, Palette, RADIUS_MD, RADIUS_XS, SECTION_TITLE,
+        self, BODY, CAPTION, CARD_TITLE, PAGE_TITLE, Palette, RADIUS_MD, SECTION_TITLE,
+        controls::{Button, Field, status_pill},
     },
 };
 
@@ -22,8 +18,9 @@ use super::*;
 mod source_view;
 
 impl Render for PluginManagement {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::new(cx);
+        let shell = PageShell::for_width(window.viewport_size().width);
         let disabled = self.busy.is_some();
         let listing = self.screen.is_none();
         div()
@@ -41,7 +38,8 @@ impl Render for PluginManagement {
             .font(theme::ui_font(cx))
             .text_size(BODY)
             .child(
-                page_width()
+                shell
+                    .band()
                     .pt_5()
                     .pb_3()
                     .flex()
@@ -56,17 +54,16 @@ impl Render for PluginManagement {
                             .items_center()
                             .gap_3()
                             .child(
-                                button("back-from-plugin-management", "返回")
-                                    .icon(IconName::ArrowLeft)
-                                    .tooltip(if listing {
-                                        "返回我的设备 (Esc)"
+                                back_button(
+                                    "back-from-plugin-management",
+                                    if listing {
+                                        "返回我的设备"
                                     } else {
-                                        "返回插件列表 (Esc)"
-                                    })
-                                    .disabled(disabled)
-                                    .on_click(
-                                        cx.listener(|view, _, window, cx| view.back(window, cx)),
-                                    ),
+                                        "返回插件列表"
+                                    },
+                                )
+                                .disabled(disabled)
+                                .on_click(cx.listener(|view, _, window, cx| view.back(window, cx))),
                             )
                             .child(heading("plugin-management-title", "插件管理", PAGE_TITLE)),
                     )
@@ -105,10 +102,10 @@ impl Render for PluginManagement {
                         )
                     }),
             )
-            .when(listing, |root| root.child(self.plugin_tabs(p, cx)))
+            .when(listing, |root| root.child(self.plugin_tabs(shell, p, cx)))
             .when_some(self.busy, |root, pending| {
                 root.child(
-                    page_width().pb_2().flex_shrink_0().child(
+                    shell.band().pb_2().flex_shrink_0().child(
                         label("plugin-status", pending)
                             .text_color(p.muted)
                             .text_size(CAPTION),
@@ -117,7 +114,8 @@ impl Render for PluginManagement {
             })
             .when_some(self.feedback.as_ref(), |root, feedback| {
                 root.child(
-                    page_width()
+                    shell
+                        .band()
                         .pb_2()
                         .flex_shrink_0()
                         .child(feedback.render(p, cx)),
@@ -125,11 +123,11 @@ impl Render for PluginManagement {
             })
             .when(
                 listing && self.tab == PluginTab::Sources && self.sources.read(cx).is_downloading(),
-                |root| root.child(self.source_download_status(p, cx)),
+                |root| root.child(self.source_download_status(shell, p, cx)),
             )
             .child(
-                div()
-                    .id(if listing {
+                shell.scroll(
+                    if listing {
                         if self.tab == PluginTab::Local {
                             "plugin-list-scroll"
                         } else if self.source_page.section == sources::Section::Candidates {
@@ -139,36 +137,32 @@ impl Render for PluginManagement {
                         }
                     } else {
                         "plugin-decision-scroll"
-                    })
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(
-                        page_width().pt_2().pb_6().child(match &self.screen {
-                            Some(Screen::Import(preview)) => {
-                                self.import_preview(preview, p, cx).into_any_element()
-                            }
-                            Some(Screen::Permissions(plugin, change)) => self
-                                .permission_preview(plugin, *change, p, cx)
-                                .into_any_element(),
-                            Some(Screen::Delete(file, id)) => self
-                                .delete_preview(file, id.clone(), p, cx)
-                                .into_any_element(),
-                            Some(Screen::Template(form)) => {
-                                self.template_form(form, p, cx).into_any_element()
-                            }
-                            Some(Screen::SourceForm(form)) => {
-                                self.source_form(form, p, cx).into_any_element()
-                            }
-                            Some(Screen::RemoveSource(source)) => {
-                                self.source_remove(source, p, cx).into_any_element()
-                            }
-                            None if self.tab == PluginTab::Sources => {
-                                self.source_contents(p, cx).into_any_element()
-                            }
-                            None => self.list(p, cx).into_any_element(),
-                        }),
-                    ),
+                    },
+                    div().w_full().pt_2().pb_6().child(match &self.screen {
+                        Some(Screen::Import(preview)) => {
+                            self.import_preview(preview, p, cx).into_any_element()
+                        }
+                        Some(Screen::Permissions(plugin, change)) => self
+                            .permission_preview(plugin, *change, p, cx)
+                            .into_any_element(),
+                        Some(Screen::Delete(file, id)) => self
+                            .delete_preview(file, id.clone(), p, cx)
+                            .into_any_element(),
+                        Some(Screen::Template(form)) => {
+                            self.template_form(form, p, cx).into_any_element()
+                        }
+                        Some(Screen::SourceForm(form)) => {
+                            self.source_form(form, p, cx).into_any_element()
+                        }
+                        Some(Screen::RemoveSource(source)) => {
+                            self.source_remove(source, p, cx).into_any_element()
+                        }
+                        None if self.tab == PluginTab::Sources => {
+                            self.source_contents(p, cx).into_any_element()
+                        }
+                        None => self.list(p, cx).into_any_element(),
+                    }),
+                ),
             )
     }
 }
@@ -359,17 +353,13 @@ impl PluginManagement {
                         CARD_TITLE,
                     ))
                     .child(
-                        label(
+                        status_pill(
                             format!("plugin-permissions:{id}"),
                             format!("已加载 · {status}"),
+                            p.muted,
+                            p,
                         )
-                        .text_size(CAPTION)
-                        .flex_shrink_0()
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(RADIUS_XS)
-                        .bg(p.raised)
-                        .text_color(p.muted),
+                        .flex_shrink_0(),
                     ),
             )
             .child(metadata(info, p))
@@ -429,7 +419,8 @@ impl PluginManagement {
                                     view.source_page.only_matches = false;
                                     view.source_page.section = sources::Section::Candidates;
                                     view.source_page.page = 0;
-                                    view.switch_tab(PluginTab::Sources, window, cx);
+                                    view.switch_tab(PluginTab::Sources, cx);
+                                    view.focus.focus(window, cx);
                                 })),
                         ),
                 )
@@ -516,7 +507,7 @@ impl PluginManagement {
                     .child(
                         button(format!("plugin-delete:{id}"), "删除")
                             .small()
-                            .ghost()
+                            .danger_outline()
                             .disabled(disabled)
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.show(
@@ -588,7 +579,7 @@ impl PluginManagement {
                     div().flex().child(
                         button(format!("plugin-delete-rejected:{name}"), "删除")
                             .small()
-                            .ghost()
+                            .danger_outline()
                             .disabled(self.busy.is_some())
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.show(
@@ -773,14 +764,15 @@ impl PluginManagement {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let disabled = self.busy.is_some();
-        let field = |id, label, state: &Entity<InputState>| {
+        let field = |id: &'static str, label, state: &Entity<InputState>| {
             div()
+                .id(id)
                 .flex()
                 .flex_col()
                 .gap_1()
                 .child(Label::new(label))
                 .child(
-                    Input::new(state)
+                    Field::text(state)
                         .accessibility_id(id)
                         .aria_label(label)
                         .disabled(disabled),
@@ -819,21 +811,26 @@ impl PluginManagement {
                     .flex_col()
                     .gap_1()
                     .child(Label::new("设备品类"))
-                    .child(
-                        RadioGroup::horizontal("plugin-template-category")
-                            .selected_index(Some(form.category))
-                            .disabled(disabled)
-                            .children(
-                                CATEGORIES
-                                    .iter()
-                                    .map(|(_, name)| Radio::new(*name).label(*name)),
-                            )
-                            .on_change(cx.listener(|view, &value, _, cx| {
+                    .children(
+                        ChoiceGroup::new(
+                            "plugin-template-category",
+                            "设备品类",
+                            CATEGORIES
+                                .iter()
+                                .enumerate()
+                                .map(|(i, (_, name))| Choice::new(*name, *name, i)),
+                            form.category,
+                        )
+                        .disabled(disabled)
+                        .radio(
+                            Arrows::Select,
+                            cx.listener(|view, &value, _, cx| {
                                 if let Some(Screen::Template(form)) = &mut view.screen {
                                     form.category = value;
                                     cx.notify();
                                 }
-                            })),
+                            }),
+                        ),
                     ),
             )
             .child(
@@ -842,21 +839,26 @@ impl PluginManagement {
                     .flex_col()
                     .gap_1()
                     .child(Label::new("供电方式"))
-                    .child(
-                        RadioGroup::horizontal("plugin-template-power")
-                            .selected_index(Some(form.power))
-                            .disabled(disabled)
-                            .children(
-                                POWER_SOURCES
-                                    .iter()
-                                    .map(|(_, name)| Radio::new(*name).label(*name)),
-                            )
-                            .on_change(cx.listener(|view, &value, _, cx| {
+                    .children(
+                        ChoiceGroup::new(
+                            "plugin-template-power",
+                            "供电方式",
+                            POWER_SOURCES
+                                .iter()
+                                .enumerate()
+                                .map(|(i, (_, name))| Choice::new(*name, *name, i)),
+                            form.power,
+                        )
+                        .disabled(disabled)
+                        .radio(
+                            Arrows::Select,
+                            cx.listener(|view, &value, _, cx| {
                                 if let Some(Screen::Template(form)) = &mut view.screen {
                                     form.power = value;
                                     cx.notify();
                                 }
-                            })),
+                            }),
+                        ),
                     ),
             )
             .child(
@@ -1052,10 +1054,6 @@ impl Feedback {
                     })),
             )
     }
-}
-
-fn page_width() -> Div {
-    content_width().max_w(px(1056.))
 }
 
 fn button(id: impl Into<SharedString>, title: &'static str) -> Button {

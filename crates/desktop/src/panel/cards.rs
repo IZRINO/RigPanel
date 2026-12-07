@@ -1,6 +1,5 @@
 use gpui_kit::component::{
     Disableable, Icon, IconName,
-    button::{Button, ButtonVariants},
     label::Label,
     menu::{DropdownMenu, PopupMenuItem},
 };
@@ -11,7 +10,8 @@ use std::sync::Arc;
 
 use super::{Command, Panel, illustrations, readbacks::can_inspect_now};
 use crate::theme::{
-    BODY, CAPTION, CARD_TITLE, Palette, RADIUS_CARD, RADIUS_PILL, RADIUS_XS, mono_font, ui_font,
+    BODY, CAPTION, CARD_TITLE, Palette, RADIUS_CARD, RADIUS_PILL, RADIUS_XS, controls::Button,
+    focus_outline, mono_font, ui_font,
 };
 
 mod telemetry;
@@ -96,7 +96,7 @@ pub(super) fn card(
                 .tab_index(0)
                 .cursor_pointer()
                 .hover(move |style| style.bg(p.hover).border_color(p.border_strong))
-                .focus_visible(move |style| style.border_2().border_color(p.accent).p(px(15.)))
+                .focus_visible(move |style| focus_outline(style, p))
                 .on_click(cx.listener(move |panel, _, window, cx| {
                     action.run(&body_id, body_hash.clone(), panel, window, cx);
                 }))

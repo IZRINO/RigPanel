@@ -3,7 +3,9 @@
     [ValidateSet('system', 'dark', 'light')][string]$Theme = 'system',
     [switch]$PluginSourcesOnly,
     [switch]$MicrophoneGainOnly,
-    [switch]$PresetGroupsOnly
+    [switch]$PresetGroupsOnly,
+    [switch]$SharedUiOnly,
+    [ValidateSet(96, 120, 144)][int]$RenderDpi
 )
 
 $ErrorActionPreference = 'Stop'
@@ -129,6 +131,33 @@ public static class RigPanelWindow {
         } finally { SetThreadDpiAwarenessContext(old); }
     }
 
+    public static double Scale(IntPtr w) { return GetDpiForWindow(w) / 96.0; }
+
+    public static Rectangle ClientBounds(IntPtr w) {
+        var old = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try {
+            Rect r;
+            var origin = new Point();
+            if (!GetClientRect(w, out r) || !ClientToScreen(w, ref origin))
+                throw new InvalidOperationException("Could not measure the client area");
+            return new Rectangle(origin.X, origin.Y, r.Right, r.Bottom);
+        } finally { SetThreadDpiAwarenessContext(old); }
+    }
+
+    public static void ResizeClient(IntPtr w, int width, int height, double scale) {
+        var old = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try {
+            Rect frame;
+            if (!GetWindowRect(w, out frame)) throw new InvalidOperationException("GetWindowRect failed");
+            var client = ClientBounds(w);
+            // Widths at a breakpoint must round up to the first physical pixel on that side.
+            int outerWidth = (int)Math.Ceiling(width * scale) + frame.Right - frame.Left - client.Width;
+            int outerHeight = (int)Math.Ceiling(height * scale) + frame.Bottom - frame.Top - client.Height;
+            if (!SetWindowPos(w, IntPtr.Zero, 16, 16, outerWidth, outerHeight, 0x14))
+                throw new InvalidOperationException("SetWindowPos failed");
+        } finally { SetThreadDpiAwarenessContext(old); }
+    }
+
     public static void Click(IntPtr w, int x, int y) {
         var old = SetThreadDpiAwarenessContext(new IntPtr(-4));
         try {
@@ -173,6 +202,24 @@ public static class RigPanelWindow {
             Rect frame;
             if (!GetWindowRect(w, out frame)) throw new InvalidOperationException("GetWindowRect failed");
             using (var bitmap = new Bitmap(file)) return CanvasPixel(w, frame, bitmap);
+        } finally { SetThreadDpiAwarenessContext(old); }
+    }
+
+    public static int FocusPixelsAbove(IntPtr w, string file, double center, double top, double scale) {
+        var old = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try {
+            Rect frame;
+            if (!GetWindowRect(w, out frame)) throw new InvalidOperationException("GetWindowRect failed");
+            using (var bitmap = new Bitmap(file)) {
+                int count = 0;
+                for (var dy = 1; dy <= (int)Math.Ceiling(5 * scale); dy++) {
+                    var c = bitmap.GetPixel((int)Math.Round(center) - frame.Left,
+                        (int)Math.Round(top) - frame.Top - dy);
+                    // The two opaque focus pixels are #2f7cf6 in both palettes.
+                    if (Math.Abs(c.R - 47) <= 3 && Math.Abs(c.G - 124) <= 3 && Math.Abs(c.B - 246) <= 3) count++;
+                }
+                return count;
+            }
         } finally { SetThreadDpiAwarenessContext(old); }
     }
 
@@ -308,6 +355,150 @@ function Click-Element([System.Windows.Automation.AutomationElement]$Item) {
 
 function Click-Node([string]$Name) {
     Click-Element (Wait-Node $Name -Enabled)
+}
+
+function Set-SharedViewport([int]$Width, [int]$Height) {
+    [RigPanelWindow]::ResizeClient($handle, $Width, $Height, $uiScale)
+    Start-Sleep -Milliseconds 150
+    $client = [RigPanelWindow]::ClientBounds($handle)
+    if ($client.Width -ne [Math]::Ceiling($Width * $uiScale) -or $client.Height -ne [Math]::Ceiling($Height * $uiScale)) {
+        throw "Windows did not grant the requested ${Width}x${Height} client at scale $uiScale ($client)"
+    }
+    return $client
+}
+
+function Assert-SharedLeft($Node, $Client) {
+    $width = $Client.Width / $uiScale
+    $gutter = if ($width -lt 640) { 16 } else { 24 }
+    $inset = $gutter + [Math]::Max(0, ($width - 1200) / 2)
+    $actual = ($Node.Current.BoundingRectangle.Left - $Client.Left) / $uiScale
+    if ([Math]::Abs($actual - $inset) -gt 1) {
+        throw "At $width DIP '$($Node.Current.Name)' starts at $actual DIP (expected $inset)"
+    }
+}
+
+function Test-SharedHome {
+    $initial = [RigPanelWindow]::ClientBounds($handle)
+    if (!$RenderDpi -and ($initial.Width -ne [Math]::Round(960 * $uiScale) -or
+                          $initial.Height -ne [Math]::Round(700 * $uiScale))) {
+        throw "Default client is $($initial.Width)x$($initial.Height) at scale $uiScale (expected 960x700 DIP)"
+    }
+    [RigPanelWindow]::ResizeClient($handle, 300, 250, $uiScale)
+    $minimum = [RigPanelWindow]::ClientBounds($handle)
+    if ([Math]::Abs($minimum.Width / $uiScale - 520) -gt 1 -or
+        [Math]::Abs($minimum.Height / $uiScale - 400) -gt 1) {
+        throw "Windows did not clamp the window to the 520x400 minimum ($minimum)"
+    }
+    foreach ($width in @(520, 639, 640, 641, 960, 1039, 1040, 1041, 1119, 1120, 1121, 1200, 1280)) {
+        $height = if ($width -eq 520) { 400 } else { 700 }
+        $client = Set-SharedViewport $width $height
+        Assert-SharedLeft (Wait-Node '我的设备') $client
+        Assert-SharedLeft (Wait-SmokeId 'device-card-fixture.amp') $client
+        if ($width -in @(520, 960, 1280)) { Save-Shot "shared-home-${width}x${height}" }
+        if ($width -eq 520) {
+            $label = '离线测试音频盒 · 带有很长中文名称的合成桌面设备（只读）'
+            [void](Scroll-ToPluginNode $label)
+            Save-Shot 'shared-long-model-name'
+            [RigPanelWindow]::Scroll($handle, 40)
+            [void](Wait-SmokeId 'device-card-fixture.amp')
+        }
+    }
+    Write-Output "Home title and first card align at 13 client widths, renderer $uiScale / native $([RigPanelWindow]::Scale($handle))."
+}
+
+function Assert-SelectedItem([string]$Id, $Type, [bool]$Selected) {
+    $item = Wait-SmokeId $Id
+    $pattern = $item.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+    if ($item.Current.ControlType -ne $Type -or $pattern.Current.IsSelected -ne $Selected) {
+        throw "'$Id' has the wrong UIA role or selection (expected $($Type.ProgrammaticName), selected=$Selected)"
+    }
+}
+
+function Test-SharedDetail {
+    $tab = [System.Windows.Automation.ControlType]::TabItem
+    $group = Wait-SmokeId 'device-tabs'
+    if ($group.Current.Name -cne '设备设置页面' -or $group.Current.ControlType -ne [System.Windows.Automation.ControlType]::Tab) {
+        throw 'Device tabs did not expose a named Tab group'
+    }
+    $client = Set-SharedViewport 1280 700
+    Assert-SharedLeft (Wait-SmokeId 'settings-back') $client
+    Assert-SharedLeft (Wait-SmokeId 'tab-adjust') $client
+    $adjust = (Wait-SmokeId 'detail-body').Current.BoundingRectangle
+    Assert-SharedLeft (Wait-SmokeId 'detail-body') $client
+    Focus-SmokeNode (Wait-SmokeId 'tab-adjust')
+    [RigPanelWindow]::Key($handle, 0x27) # Right: move without activating
+    Assert-SelectedItem 'tab-adjust' $tab $true
+    Assert-SelectedItem 'tab-equalizer' $tab $false
+    Save-Shot 'shared-tab-focus'
+    if ($uiScale -eq 1) {
+        $bounds = (Wait-SmokeId 'tab-equalizer').Current.BoundingRectangle
+        $pixels = [RigPanelWindow]::FocusPixelsAbove(
+            $handle, (Join-Path $OutputDir 'shared-tab-focus.png'), $bounds.X + $bounds.Width / 2, $bounds.Y, $uiScale)
+        if ($pixels -ne 2) { throw "Keyboard focus is $pixels opaque pixels above the tab (expected 2)" }
+    }
+    [RigPanelWindow]::Key($handle, 0x0d)
+    Wait-Condition { try { Assert-SelectedItem 'tab-equalizer' $tab $true; $true } catch { $false } } 'Enter did not activate the focused equalizer tab'
+    $eq = (Wait-SmokeId 'detail-body').Current.BoundingRectangle
+    if ($eq.Left -ne $adjust.Left -or $eq.Width -ne $adjust.Width) {
+        throw "Changing tabs moved detail edges: $adjust -> $eq"
+    }
+    Save-Shot 'shared-detail-equalizer'
+    [void](Set-SharedViewport 520 400)
+    [RigPanelWindow]::Scroll($handle, -4)
+    Assert-SharedLeft (Wait-SmokeId 'tab-adjust') ([RigPanelWindow]::ClientBounds($handle))
+    Save-Shot 'shared-detail-equalizer-520-scrolled'
+    [void](Set-SharedViewport 1280 700)
+    Invoke-NodeKey (Wait-SmokeId 'tab-equalizer') 0x25
+    Assert-SelectedItem 'tab-equalizer' $tab $true
+    [RigPanelWindow]::Key($handle, 0x20)
+    Wait-Condition { try { Assert-SelectedItem 'tab-adjust' $tab $true; $true } catch { $false } } 'Space did not activate the focused settings tab'
+    [RigPanelWindow]::Scroll($handle, 30)
+    Save-Shot 'shared-detail-general'
+    Write-Output "Detail TabItem selection, Right/Left + Enter/Space, scroll and fixed content edges verified ($($eq.Width / $uiScale) DIP wide)."
+}
+
+function Test-SharedTheme {
+    $group = Wait-SmokeId 'app-theme'
+    if ($group.Current.Name -cne '主题') { throw 'Theme choices did not expose their named group' }
+    $radio = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::RadioButton)
+    $choices = $group.FindAll([System.Windows.Automation.TreeScope]::Descendants, $radio)
+    if ($choices.Count -ne 3) { throw "The named theme group contains $($choices.Count) radio buttons" }
+    # Enter via the ordinary tab chain, without focusing a radio through UIA.
+    Focus-SmokeNode (Wait-SmokeId 'back-from-app-settings' -Enabled)
+    [RigPanelWindow]::Key($handle, 0x09)
+    [RigPanelWindow]::Key($handle, 0x27)
+    Assert-SavedSettings $false $false $false 'exit' 'light'
+    $before = [IO.File]::GetLastWriteTimeUtc($settingsFile)
+    [RigPanelWindow]::Key($handle, 0x20)
+    Click-Element (Wait-SmokeId 'app-theme-light' -Enabled)
+    Start-Sleep -Milliseconds 400
+    Assert-ThemeChoices 'light'
+    if ([IO.File]::GetLastWriteTimeUtc($settingsFile) -ne $before) { throw 'Reselecting the theme rewrote the preference' }
+    Invoke-NodeKey (Wait-SmokeId 'app-theme-light') 0x25
+    Assert-SavedSettings $false $false $false 'exit' 'system'
+    Save-Shot 'shared-app-theme'
+}
+
+function Test-SharedPluginPages {
+    $group = Wait-SmokeId 'plugin-tabs'
+    if ($group.Current.Name -cne '插件管理页面') { throw 'Plugin tabs did not expose their group name' }
+    Save-Shot 'shared-local-plugins'
+    Click-Element (Wait-SmokeId 'plugin-template' -Enabled)
+    [void](Wait-SmokeId 'plugin-template-name' -Enabled)
+    [void](Set-SharedViewport 520 400)
+    Save-Shot 'shared-plugin-template'
+    [RigPanelWindow]::Scroll($handle, -6)
+    Start-Sleep -Milliseconds 160
+    [void](Scroll-ToPluginNode 'plugin-template-confirm' -AutomationId)
+    Save-Shot 'shared-plugin-template-actions'
+    [RigPanelWindow]::Key($handle, 0x1b)
+    [void](Set-SharedViewport 960 700)
+    Click-Element (Wait-SmokeId 'plugin-sources-tab' -Enabled)
+    Assert-SelectedItem 'plugin-sources-tab' ([System.Windows.Automation.ControlType]::TabItem) $true
+    Save-Shot 'shared-plugin-source'
+    Click-Element (Wait-SmokeId 'plugin-local-tab' -Enabled)
 }
 
 function Assert-PresetGroup([string[]]$Names, [string[]]$OtherNames, [bool]$Enabled) {
@@ -526,6 +717,8 @@ function Start-Smoke([switch]$Minimized) {
     $launch.Arguments = "--ignored --nocapture --exact $testName"
     $launch.EnvironmentVariables['RIGPANEL_NATIVE_SMOKE'] = '1'
     $launch.EnvironmentVariables['RIGPANEL_SMOKE_THEME'] = $Theme
+    $launch.EnvironmentVariables.Remove('RIGPANEL_SMOKE_RENDER_DPI')
+    if ($RenderDpi) { $launch.EnvironmentVariables['RIGPANEL_SMOKE_RENDER_DPI'] = [string]$RenderDpi }
     $launch.EnvironmentVariables['RIGPANEL_SMOKE_RUN_ID'] = $runId
     $launch.EnvironmentVariables['RIGPANEL_SMOKE_WORKER'] = $worker
     $launch.EnvironmentVariables['RIGPANEL_SMOKE_IMPORT_PATH_FILE'] = $importPathFile
@@ -1247,9 +1440,17 @@ function Test-CustomMixed([string]$PluginDirectory) {
     $journal += 'custom-apply:offset:-2147483648'
     Assert-DirectIo $journal
 
-    Select-CustomChoice 'studio' '录音模式'
+    Invoke-NodeKey (Wait-SmokeId 'custom-choice:mode:normal' -Enabled) 0x27
+    Start-Sleep -Milliseconds 250
+    Assert-CustomValue 'mode' '设备值 标准模式'
+    Assert-SelectedItem 'custom-choice:mode:normal' ([System.Windows.Automation.ControlType]::RadioButton) $true
+    Assert-DirectIo $journal
+    [RigPanelWindow]::Key($handle, 0x20)
     Assert-CustomValue 'mode' '设备值 录音模式'
     $journal += 'custom-apply:mode:studio'
+    Select-CustomChoice 'studio' '录音模式'
+    Start-Sleep -Milliseconds 250
+    Assert-DirectIo $journal
     Set-CustomInteger '2147483647'
     [void](Wait-SmokeId 'custom-apply:offset' -Enabled)
     Select-CustomChoice 'night' '夜间模式'
@@ -1656,6 +1857,8 @@ for i = 1, 40 do rigpanel.log("debug", "budget-" .. i) end
     Click-Element (Wait-SmokeId 'open-plugin-management' -Enabled)
     [void](Wait-Node '插件管理')
     [void](Wait-SmokeId 'plugin-external')
+    Test-SharedPluginPages
+    [RigPanelWindow]::Resize($handle, 1100, 830)
     Test-DirectConsentCancellation
     [RigPanelWindow]::Scroll($handle, 30)
     Click-Element (Wait-SmokeId 'plugin-import' -Enabled)
@@ -1832,6 +2035,12 @@ for i = 1, 40 do rigpanel.log("debug", "budget-" .. i) end
     Assert-PluginDebugText 'plugin-result-detail' '缺少插件清单'
     Click-Element (Wait-SmokeId 'plugin-list-refresh' -Enabled)
     Invoke-NodeKey (Scroll-ToPluginNode "plugin-delete-rejected:$($installed.Name)" -AutomationId) 0x20
+    [void](Wait-SmokeId 'plugin-delete-cancel' -Enabled)
+    Save-Shot 'shared-delete-cancel-focus'
+    [RigPanelWindow]::Key($handle, 0x0d)
+    Wait-Condition { @(Find-SmokeId 'plugin-delete-preview').Count -eq 0 } 'Enter did not cancel the delete confirmation'
+    if (![IO.File]::Exists($installed.FullName)) { throw 'The default focused action deleted the plugin' }
+    Invoke-NodeKey (Scroll-ToPluginNode "plugin-delete-rejected:$($installed.Name)" -AutomationId) 0x20
     Click-Element (Wait-SmokeId 'plugin-delete-confirm' -Enabled)
     Wait-PluginResult '插件已删除'
     Click-Element (Wait-SmokeId 'plugin-import' -Enabled)
@@ -1922,14 +2131,11 @@ $fixturePathFile = Join-Path $data 'plugin-fixture-path.txt'
 $debugClipboardFile = Join-Path $data 'plugin-debug-clipboard.txt'
 $directIoFile = Join-Path $data 'direct-io.txt'
 $runKey = "Software\RigPanel\NativeSmoke\$runId"
-$cleanupData = $MicrophoneGainOnly -or $PresetGroupsOnly
 $isolationMarker = '.rigpanel-native-smoke'
 $children = [Collections.Generic.List[object]]::new()
 [void][IO.Directory]::CreateDirectory($data)
 try {
-    if ($cleanupData) {
-        [IO.File]::WriteAllText((Join-Path $data $isolationMarker), $runId)
-    }
+    [IO.File]::WriteAllText((Join-Path $data $isolationMarker), $runId)
     $registry = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($runKey)
     try {
         $registry.SetValue('KeepForSmoke', 'unchanged')
@@ -1938,6 +2144,9 @@ try {
     }
     $process = Start-Smoke
     $handle = Wait-VisibleSmokeWindow $process
+    $uiScale = if ($RenderDpi) { $RenderDpi / 96.0 } else { [RigPanelWindow]::Scale($handle) }
+    $os = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+    Write-Output "Windows $($os.DisplayVersion) $($os.CurrentBuild).$($os.UBR), native scale $([RigPanelWindow]::Scale($handle)), render scale $uiScale, theme $Theme."
     $quotedExe = '"{0}"' -f $process.MainModule.FileName
     [void](Wait-Node '我的设备')
     if ($MicrophoneGainOnly) {
@@ -1947,7 +2156,7 @@ try {
     }
     if ($PresetGroupsOnly) {
         Open-SmokePresetPackage 'smoke.legacy-presets' '合成旧版耳放'
-        [void](Wait-Node '插件附带' ([System.Windows.Automation.ControlType]::Button) -Enabled)
+        [void](Wait-Node '插件附带' ([System.Windows.Automation.ControlType]::TabItem) -Enabled)
         [void](Wait-Node '来源：插件附带 · 选择预设开始预览')
         Assert-OfflinePresetPreview '合成插件曲线'
         [RigPanelWindow]::Key($handle, 0x1b)
@@ -1965,6 +2174,20 @@ try {
         $handle = Wait-VisibleSmokeWindow $process
         Test-PluginSourceRestart
         Write-Output "Plugin Sources native smoke passed: $OutputDir"
+        return
+    }
+    Test-SharedHome
+    if ($SharedUiOnly) {
+        Click-Node '打开应用设置'
+        Test-SharedTheme
+        Click-Element (Wait-SmokeId 'back-from-app-settings')
+        Click-Node '打开 测试耳放 的设置'
+        Invoke-PromptButton '取消'
+        Test-SharedDetail
+        Click-Element (Wait-SmokeId 'settings-back')
+        Click-Element (Wait-SmokeId 'open-plugin-management' -Enabled)
+        Test-SharedPluginPages
+        Write-Output "Shared UI native smoke passed: $OutputDir"
         return
     }
     $amp = '打开 测试耳放 的设置'
@@ -2019,7 +2242,8 @@ try {
     if ($Theme -eq 'system') {
         $startupCanvas = [RigPanelWindow]::ReadCanvasPixel($handle, (Join-Path $OutputDir 'app-settings-defaults.png'))
     }
-    Click-Element (Wait-Node '返回' $button -Enabled)
+    Test-SharedTheme
+    Click-Element (Wait-SmokeId 'back-from-app-settings' -Enabled)
     [void](Wait-Node '我的设备')
     Click-Element (Wait-Node '打开应用设置' $button -Enabled)
     Invoke-NodeKey (Wait-Node '开机自启动' $button -Enabled) 0x20 # Space
@@ -2149,6 +2373,7 @@ try {
 
     Click-Node $amp
     Invoke-PromptButton '取消' 'settings-permission-confirm' @('允许操控设备？')
+    Test-SharedDetail
     [void](Wait-Node '常规设置')
     [void](Wait-Node '· 固件' $text)
     [void](Wait-Node '0.5' $text)
@@ -2208,7 +2433,7 @@ try {
     [void](Wait-Node '无法确认是否已写入')
     [void](Wait-Node '设备值尚不可用')
     Wait-NodeGone '· 固件'
-    if (@(Find-Node '功放模式：CLASS-H' $button | Where-Object { $_.Current.IsEnabled }).Count -ne 0) {
+    if (@(Find-Node '功放模式：CLASS-H' $radio | Where-Object { $_.Current.IsEnabled }).Count -ne 0) {
         throw 'A second device write remained available after an unconfirmed write'
     }
     $blocked = Wait-Node '烟测音乐二' $button
@@ -2234,7 +2459,7 @@ try {
     Click-Node '烟测音乐二'
     [void](Wait-Node '设备当前预设：烟测音乐二' $text)
     Click-Node '打开均衡器'
-    $r = (Wait-Node '均衡器频响曲线').Current.BoundingRectangle
+    $r = (Scroll-ToPluginNode '均衡器频响曲线').Current.BoundingRectangle
     $inset = $r.Height / 22
     $x = $r.X + $inset + [Math]::Log10(16000 / 20) / 3 * ($r.Width - 2*$inset)
     [RigPanelWindow]::Click($handle, [int]$x, [int]($r.Y + $r.Height/2))
@@ -2344,7 +2569,7 @@ try {
         }
     } finally {
         [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKey($runKey, $false)
-        if ($cleanupData) {
+        if ([IO.Directory]::Exists($data)) {
             $isolated = Get-Item -LiteralPath $data
             $output = Get-Item -LiteralPath $OutputDir
             if ($isolated.Parent.FullName -ine $output.FullName -or
