@@ -543,6 +543,19 @@ function Test-SharedPluginPages {
     }
     if (!$cancel -or !$generate) { throw "Template Tab traversal did not reach both visible actions: cancel=$cancel, generate=$generate" }
     Save-Shot 'shared-plugin-template-actions'
+    $nameVisible = $false
+    for ($step = 0; $step -lt 12; $step++) {
+        Key-Ctrl '+{TAB}'
+        Start-Sleep -Milliseconds 100
+        $item = [System.Windows.Automation.AutomationElement]::FocusedElement
+        if ($item.Current.AutomationId -eq 'plugin-template-name') {
+            Assert-KeyboardVisible $item
+            $nameVisible = $true
+            break
+        }
+    }
+    if (!$nameVisible) { throw 'Template Shift+Tab traversal did not return to the visible device name' }
+    Save-Shot 'shared-plugin-template-return-focus'
     [RigPanelWindow]::Key($handle, 0x1b)
     [void](Set-SharedViewport 960 700)
     Click-Element (Wait-SmokeId 'plugin-sources-tab' -Enabled)
@@ -1552,6 +1565,15 @@ function Test-CustomMixed([string]$PluginDirectory) {
     Write-Output 'Mixed custom settings verified group order, keyboard switch, exact i32 input, stable choice IDs, scopes, serialization and explicit recovery.'
 }
 
+function Read-SourceRequests([string]$Path) {
+    # The synthetic HTTP transport appends on a background thread. A default
+    # ReadAllText/ReadAllLines handle can deny that append on Windows.
+    $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+    $reader = [IO.StreamReader]::new($stream)
+    try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+}
+
 function Test-PluginSources {
     $sources = Join-Path $data 'plugin-source-smoke'
     $requests = Join-Path $sources 'requests.log'
@@ -1581,7 +1603,7 @@ function Test-PluginSources {
     }
     Click-Element (Wait-SmokeId 'plugin-source-catalog-tab' -Enabled)
     $snapshot = 'snapshot:smoke.sources:1.0.0'
-    $before = [IO.File]::ReadAllText($requests)
+    $before = Read-SourceRequests $requests
     [IO.File]::WriteAllText($device, '')
     Click-Element (Wait-SmokeId 'plugin-refresh-devices' -Enabled)
     [void](Wait-SmokeId "plugin-candidate-match:$snapshot")
@@ -1590,7 +1612,7 @@ function Test-PluginSources {
     Wait-Condition {
         @(Find-SmokeId "plugin-candidate-match:$snapshot").Count -eq 0
     } 'Removing a synthetic connection did not update the local recommendation'
-    if ([IO.File]::ReadAllText($requests) -cne $before) {
+    if ((Read-SourceRequests $requests) -cne $before) {
         throw 'Local device matching sent a plugin source request'
     }
     $hash = (Wait-SmokeId "plugin-candidate-sha256:$snapshot").Current.Name
@@ -1610,7 +1632,7 @@ function Test-PluginSources {
     Click-Element (Wait-SmokeId 'plugin-import-confirm' -Enabled)
     Wait-PluginResult '插件已导入'
     $original = (Get-FileHash -LiteralPath $package).Hash
-    if ([IO.File]::ReadAllText($requests) -cne $before) { throw 'Offline install consulted a network source' }
+    if ((Read-SourceRequests $requests) -cne $before) { throw 'Offline install consulted a network source' }
     Click-Element (Wait-SmokeId 'plugin-local-tab' -Enabled)
     [void](Wait-SmokeId 'plugin-external')
     Assert-SmokeInstalledSource '安装包离线快照'
@@ -1632,11 +1654,13 @@ function Test-PluginSources {
         $status = @(Find-SmokeId 'plugin-source-status:3')
         $status.Count -eq 1 -and $status[0].Current.Name.Contains('已验签')
     } 'Official mirror was not refreshed and verified'
-    $lastRequestCount = [IO.File]::ReadAllLines($requests).Length
-    Click-Element (Wait-SmokeId 'plugin-source-refresh:3' -Enabled)
+    $beforeRefresh = Read-SourceRequests $requests
+    $refresh = Scroll-ToPluginNode 'plugin-source-refresh:3' -AutomationId
+    $bounds = $refresh.Current.BoundingRectangle
+    Invoke-NodeKey (Wait-SmokeId 'plugin-source-refresh:3' -Enabled) 0x20
     Wait-Condition {
-        [IO.File]::ReadAllLines($requests).Length -gt $lastRequestCount
-    } 'Manual source refresh did not send a request'
+        (Read-SourceRequests $requests).Length -gt $beforeRefresh.Length
+    } "Manual source refresh did not send a request (button $bounds, previous journal length $($beforeRefresh.Length))"
     if ((Wait-SmokeId 'plugin-source-address:2').Current.Name.Contains('scope=public')) {
         throw 'Source presentation exposed static query parameters'
     }
@@ -1656,11 +1680,11 @@ function Test-PluginSources {
     }
     [RigPanelWindow]::Scroll($handle, 20)
     Start-Sleep -Milliseconds 180
-    $lastRequestCount = [IO.File]::ReadAllLines($requests).Length
+    $beforeDownload = Read-SourceRequests $requests
     [IO.File]::WriteAllText($slow, '')
     Click-Element (Scroll-ToPluginNode "plugin-candidate-preview:$official" -AutomationId)
     Wait-Condition {
-        [IO.File]::ReadAllLines($requests).Length -gt $lastRequestCount
+        (Read-SourceRequests $requests).Length -gt $beforeDownload.Length
     } 'Cancellation test did not start a download'
     Click-Element (Wait-SmokeId 'plugin-source-download-cancel' -Enabled)
     Wait-Condition {
