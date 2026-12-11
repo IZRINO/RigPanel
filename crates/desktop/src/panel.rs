@@ -723,20 +723,15 @@ impl Panel {
     }
 
     fn retry_plugin_sources(&mut self, cx: &mut Context<Self>) {
-        if self.plugin_sources.read(cx).backend().is_some() {
+        #[cfg(test)]
+        if self.synthetic {
             self.plugin_sources
-                .update(cx, |service, cx| service.retry_failed(cx));
-        } else {
-            #[cfg(test)]
-            if self.synthetic {
-                self.plugin_sources
-                    .update(cx, |service, cx| service.start(smoke::open_sources, cx));
-                return;
-            }
-            self.plugin_sources.update(cx, |service, cx| {
-                service.start(rigpanel_platform::plugin_sources::PluginSources::open, cx)
-            });
+                .update(cx, |service, cx| service.retry(smoke::open_sources, cx));
+            return;
         }
+        self.plugin_sources.update(cx, |service, cx| {
+            service.retry(rigpanel_platform::plugin_sources::PluginSources::open, cx)
+        });
     }
 
     fn connected_models(&self) -> &[(u16, u16)] {
@@ -1270,6 +1265,7 @@ impl Render for Panel {
         let catalog = CatalogSummary::analyze(
             source_service.catalog().as_deref(),
             source_service.error().is_some(),
+            source_service.is_loading(),
             connected,
             self.dashboard.as_ref(),
         );

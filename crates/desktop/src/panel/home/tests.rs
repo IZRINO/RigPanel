@@ -31,14 +31,14 @@ use gpui_kit::px;
 
 static LOCALAPPDATA_LOCK: Mutex<()> = Mutex::new(());
 
-struct IsolatedLocalAppData {
+pub(in crate::panel) struct IsolatedLocalAppData {
     root: PathBuf,
     previous: Option<OsString>,
     _guard: std::sync::MutexGuard<'static, ()>,
 }
 
 impl IsolatedLocalAppData {
-    fn new() -> Self {
+    pub(in crate::panel) fn new() -> Self {
         let guard = LOCALAPPDATA_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -56,7 +56,7 @@ impl IsolatedLocalAppData {
         }
     }
 
-    fn path(&self) -> &Path {
+    pub(in crate::panel) fn path(&self) -> &Path {
         &self.root
     }
 }
@@ -553,7 +553,7 @@ fn offline_snapshot_zero_plugin_flow_previews_imports_and_authorizes_separately(
 
         // Incompatible candidates must not trigger "查看匹配插件".
         let incompatible_only =
-            CatalogSummary::analyze(Some(&catalog), false, &[(0xfa63, 0x0073)], None);
+            CatalogSummary::analyze(Some(&catalog), false, false, &[(0xfa63, 0x0073)], None);
         assert_eq!(incompatible_only.available_candidates, 2);
         assert_eq!(incompatible_only.matching_count, 0);
 
@@ -563,8 +563,13 @@ fn offline_snapshot_zero_plugin_flow_previews_imports_and_authorizes_separately(
             devices: Vec::new(),
             connected_models: connected.clone(),
         };
-        let summary =
-            CatalogSummary::analyze(Some(&catalog), false, &connected, Some(&empty_dashboard));
+        let summary = CatalogSummary::analyze(
+            Some(&catalog),
+            false,
+            false,
+            &connected,
+            Some(&empty_dashboard),
+        );
         assert_eq!(summary.available_candidates, 2);
         assert_eq!(summary.matching_count, 1);
         assert!(summary.offline_snapshot_only_matches());
@@ -683,6 +688,7 @@ fn offline_snapshot_zero_plugin_flow_previews_imports_and_authorizes_separately(
             catalog: CatalogSummary::analyze(
                 Some(&catalog_after_import),
                 false,
+                false,
                 &post_dashboard_single.connected_models,
                 Some(&post_dashboard_single),
             ),
@@ -710,6 +716,7 @@ fn offline_snapshot_zero_plugin_flow_previews_imports_and_authorizes_separately(
             catalog: CatalogSummary::analyze(
                 Some(&catalog_after_import),
                 false,
+                false,
                 &post_dashboard_with_uninstalled.connected_models,
                 Some(&post_dashboard_with_uninstalled),
             ),
@@ -730,5 +737,89 @@ fn offline_snapshot_zero_plugin_flow_previews_imports_and_authorizes_separately(
     assert!(
         !isolated_path.exists(),
         "isolated LOCALAPPDATA directory must be cleaned up after test"
+    );
+}
+
+#[test]
+fn cold_start_never_refreshed_and_in_flight_retry_stay_in_loading_state() {
+    use rigpanel_platform::plugin_sources::{Catalog, SourceError, SourceId, SourceRow};
+
+    let empty_dashboard = Dashboard {
+        devices: Vec::new(),
+        connected_models: Vec::new(),
+    };
+    let resolve_state = |catalog: Option<&Catalog>, load_error: bool, in_flight: bool| {
+        let summary =
+            CatalogSummary::analyze(catalog, load_error, in_flight, &[], Some(&empty_dashboard));
+        let view = HomeView::resolve(HomeInputs {
+            dashboard: Some(&empty_dashboard),
+            busy: None,
+            scan_error: None,
+            home_scan_failed: false,
+            rejected_plugins: 0,
+            catalog: summary,
+        });
+        let HomeBody::ZeroPlugins(guide) = view.body else {
+            panic!("expected zero-plugin guide, got {:?}", view.body);
+        };
+        guide.catalog_state
+    };
+
+    let official_id: SourceId = serde_json::from_str("1").unwrap();
+    let catalog_with_status = |enabled, status| Catalog {
+        sources: vec![SourceRow {
+            id: official_id,
+            kind: SourceKind::Official,
+            url: Some("https://official.example/index.json".into()),
+            enabled,
+            status,
+            last_verified: None,
+        }],
+        candidates: Vec::new(),
+    };
+
+    // Cold start: read() finished before refresh_due() claimed its slot, so catalog
+    // reports NeverRefreshed with 0 candidates while checking_due is in flight.
+    let cold_start = catalog_with_status(true, SourceStatus::NeverRefreshed);
+    assert_eq!(
+        resolve_state(Some(&cold_start), false, true),
+        CatalogEmptyState::Loading
+    );
+    // Even if in-flight settles while an enabled source is still NeverRefreshed,
+    // it must be retryable rather than falsely labeled an empty directory.
+    assert_eq!(
+        resolve_state(Some(&cold_start), false, false),
+        CatalogEmptyState::Unavailable { retryable: true }
+    );
+
+    // Failed source: retryable at rest, immediately switches to Loading while
+    // manual retry is in flight (even before HTTP replaces the cached Failed status).
+    let failed = catalog_with_status(true, SourceStatus::Failed(SourceError::Storage));
+    assert_eq!(
+        resolve_state(Some(&failed), false, false),
+        CatalogEmptyState::Unavailable { retryable: true }
+    );
+    assert_eq!(
+        resolve_state(Some(&failed), false, true),
+        CatalogEmptyState::Loading
+    );
+
+    // Load error without catalog: retryable at rest, Loading while start/read retries.
+    assert_eq!(
+        resolve_state(None, true, false),
+        CatalogEmptyState::Unavailable { retryable: true }
+    );
+    assert_eq!(resolve_state(None, true, true), CatalogEmptyState::Loading);
+
+    // True empty directory: enabled source Current with 0 candidates or disabled source.
+    let current_empty = catalog_with_status(true, SourceStatus::Current);
+    assert_eq!(
+        resolve_state(Some(&current_empty), false, false),
+        CatalogEmptyState::EmptyDirectory
+    );
+    let disabled_empty = catalog_with_status(false, SourceStatus::Disabled);
+    assert_eq!(
+        resolve_state(Some(&disabled_empty), false, false),
+        CatalogEmptyState::EmptyDirectory
     );
 }

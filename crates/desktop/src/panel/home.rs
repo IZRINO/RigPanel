@@ -34,6 +34,7 @@ pub(super) struct CatalogSummary {
     pub(super) matching_from_snapshot: usize,
     pub(super) matching_from_network: usize,
     pub(super) network_source_failed: bool,
+    pub(super) never_refreshed_source: bool,
     pub(super) refreshing_sources: bool,
 }
 
@@ -41,23 +42,29 @@ impl CatalogSummary {
     pub(super) fn analyze(
         catalog: Option<&Catalog>,
         load_error: bool,
+        in_flight: bool,
         connected: &[(u16, u16)],
         dashboard: Option<&Dashboard>,
     ) -> Self {
         let Some(catalog) = catalog else {
             return Self {
-                loading: !load_error,
-                load_error,
+                loading: in_flight || !load_error,
+                load_error: !in_flight && load_error,
                 ..Self::default()
             };
         };
-        let mut summary = Self::default();
+        let mut summary = Self {
+            loading: in_flight,
+            refreshing_sources: in_flight,
+            ..Self::default()
+        };
         for source in &catalog.sources {
             if source.kind == SourceKind::Snapshot || !source.enabled {
                 continue;
             }
             match source.status {
                 SourceStatus::Failed(_) => summary.network_source_failed = true,
+                SourceStatus::NeverRefreshed => summary.never_refreshed_source = true,
                 SourceStatus::Refreshing => summary.refreshing_sources = true,
                 _ => {}
             }
@@ -229,15 +236,15 @@ impl HomeView {
                 };
                 let catalog_state = if inputs.catalog.matching_count > 0 {
                     CatalogEmptyState::Ready
-                } else if inputs.catalog.load_error {
-                    CatalogEmptyState::Unavailable { retryable: true }
-                } else if inputs.catalog.loading
-                    || (inputs.catalog.available_candidates == 0
-                        && inputs.catalog.refreshing_sources)
+                } else if inputs.catalog.available_candidates == 0
+                    && (inputs.catalog.loading || inputs.catalog.refreshing_sources)
                 {
                     CatalogEmptyState::Loading
+                } else if inputs.catalog.load_error {
+                    CatalogEmptyState::Unavailable { retryable: true }
                 } else if inputs.catalog.available_candidates == 0 {
-                    if inputs.catalog.network_source_failed {
+                    if inputs.catalog.network_source_failed || inputs.catalog.never_refreshed_source
+                    {
                         CatalogEmptyState::Unavailable { retryable: true }
                     } else {
                         CatalogEmptyState::EmptyDirectory
@@ -833,4 +840,4 @@ pub(super) fn render_all_offline_strip(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
