@@ -25,6 +25,10 @@ pub(super) fn device_connected() -> bool {
     root().join("connected").is_file()
 }
 
+pub(super) fn refresh_failed() -> bool {
+    root().join("refresh-failed").is_file()
+}
+
 fn package(version: &str, marker: &str) -> Vec<u8> {
     format!(
         r#"--[[rigpanel

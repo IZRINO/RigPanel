@@ -5,7 +5,9 @@ use std::{
 };
 
 use gpui_kit::*;
-use rigpanel_platform::plugin_sources::{Catalog, PluginSources, SourceError, SourceId};
+use rigpanel_platform::plugin_sources::{
+    Catalog, PluginSources, SourceError, SourceId, SourceKind, SourceStatus,
+};
 
 #[cfg(not(test))]
 const TICK: Duration = Duration::from_secs(30);
@@ -75,6 +77,32 @@ impl SourceService {
 
     pub(super) fn error(&self) -> Option<&SourceError> {
         self.error.as_ref()
+    }
+
+    pub(super) fn retry_failed(&mut self, cx: &mut Context<Self>) {
+        let retry_ids = self
+            .catalog
+            .as_ref()
+            .map(|catalog| {
+                catalog
+                    .sources
+                    .iter()
+                    .filter(|source| {
+                        source.kind != SourceKind::Snapshot
+                            && source.enabled
+                            && matches!(
+                                source.status,
+                                SourceStatus::Failed(_) | SourceStatus::NeverRefreshed
+                            )
+                    })
+                    .map(|source| source.id)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        self.entered(cx);
+        for id in retry_ids {
+            self.refresh(id, cx);
+        }
     }
 
     pub(super) fn is_refreshing(&self, id: SourceId) -> bool {
