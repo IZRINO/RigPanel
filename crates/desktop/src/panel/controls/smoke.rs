@@ -450,9 +450,12 @@ impl State {
                     write: super::WriteReadback::without_snapshot(result),
                 }
             }
-            // Consent and package preview use the production functions against
+            // Consent and package/local presets use the production functions against
             // the isolated LOCALAPPDATA. These command variants do not run HID.
-            Command::PreviewDirect | Command::LoadPresets => command.execute(row),
+            Command::PreviewDirect
+            | Command::LoadPresets
+            | Command::SavePreset { .. }
+            | Command::DeletePreset { .. } => command.execute(row),
             Command::SetDirectPermission { preview, selected } => {
                 set_direct(row, &preview, selected)
             }

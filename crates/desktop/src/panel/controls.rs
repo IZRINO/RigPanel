@@ -58,7 +58,7 @@ pub(super) fn bind_keys(cx: &mut App) {
     ]);
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
     Adjust,
     Equalizer,
@@ -383,11 +383,7 @@ impl Command {
             },
             Self::LoadPresets => Update::Presets {
                 changed: PresetChange::Load,
-                result: if let Some(hash) = expected_sha256 {
-                    platform::load_plugin_presets(id, hash)
-                } else {
-                    platform::load_presets(id)
-                },
+                result: load_presets_for_row(row),
             },
             Self::RefreshPresets => Update::Presets {
                 changed: PresetChange::Refresh,
@@ -400,22 +396,71 @@ impl Command {
                 description,
                 curve,
             } => Update::Presets {
-                result: platform::save_user_preset(
-                    id,
-                    replacing.as_deref(),
-                    &name,
-                    &description,
-                    curve,
-                )
-                .and_then(|_| platform::load_presets(id)),
+                result: if let Some(hash) = expected_sha256 {
+                    platform::save_plugin_user_preset(
+                        id,
+                        hash,
+                        replacing.as_deref(),
+                        &name,
+                        &description,
+                        curve,
+                    )
+                } else {
+                    platform::save_user_preset(id, replacing.as_deref(), &name, &description, curve)
+                }
+                .and_then(|_| load_presets_for_row(row)),
                 changed: PresetChange::Save(name),
             },
             Self::DeletePreset { name } => Update::Presets {
-                result: platform::delete_user_preset(id, &name)
-                    .and_then(|_| platform::load_presets(id)),
+                result: if let Some(hash) = expected_sha256 {
+                    platform::delete_plugin_user_preset(id, hash, &name)
+                } else {
+                    platform::delete_user_preset(id, &name)
+                }
+                .and_then(|_| load_presets_for_row(row)),
                 changed: PresetChange::Delete(name),
             },
         }
+    }
+}
+
+fn load_presets_for_row(row: &ModelRow) -> Result<Vec<EqPreset>, CapabilityError> {
+    if let Some(hash) = row.content_sha256.as_deref() {
+        rigpanel_platform::load_plugin_presets(&row.plugin_id, hash)
+    } else {
+        rigpanel_platform::load_presets(&row.plugin_id)
+    }
+}
+
+fn row_has_standard_scalars(row: &ModelRow) -> bool {
+    row.controls_available
+        || row
+            .direct_settings
+            .iter()
+            .any(|setting| setting.capability != CapabilityId::AudioPeq)
+}
+
+fn row_has_adjust_tab(row: &ModelRow) -> bool {
+    row_has_standard_scalars(row) || !row.custom_settings.is_empty()
+}
+
+fn row_has_equalizer(row: &ModelRow) -> bool {
+    if row.content_sha256.is_none() {
+        row.eq_sample_rate_hz.is_some()
+    } else {
+        row.package_presets_declared || row.declared_capabilities.contains(&CapabilityId::AudioPeq)
+    }
+}
+
+fn row_shows_quick_eq(row: &ModelRow) -> bool {
+    row_has_adjust_tab(row) && row_has_equalizer(row)
+}
+
+fn initial_tab(row: &ModelRow) -> Tab {
+    if !row_has_adjust_tab(row) && row_has_equalizer(row) {
+        Tab::Equalizer
+    } else {
+        Tab::Adjust
     }
 }
 
@@ -809,14 +854,15 @@ impl SettingsPanel {
             custom_inputs: CustomInputs::default(),
             pending_custom: None,
             readback_watch: None,
-            equalizer: EqualizerEditor::new(device.package_presets_declared),
+            equalizer: EqualizerEditor::new(
+                device.content_sha256.is_some(),
+                device.package_presets_declared,
+            ),
             debug_output,
             #[cfg(test)]
             fixture: None,
         };
-        if !view.has_adjust_tab() && view.has_equalizer() {
-            view.tab = Tab::Equalizer;
-        }
+        view.tab = initial_tab(&view.row);
         view
     }
 
@@ -877,26 +923,19 @@ impl SettingsPanel {
     }
 
     fn has_standard_scalars(&self) -> bool {
-        self.row.controls_available
-            || self
-                .row
-                .direct_settings
-                .iter()
-                .any(|setting| setting.capability != CapabilityId::AudioPeq)
+        row_has_standard_scalars(&self.row)
     }
 
     fn has_adjust_tab(&self) -> bool {
-        self.has_standard_scalars() || !self.row.custom_settings.is_empty()
+        row_has_adjust_tab(&self.row)
     }
 
     fn has_equalizer(&self) -> bool {
-        self.row.eq_sample_rate_hz.is_some()
-            && (self.row.content_sha256.is_none()
-                || self.row.package_presets_declared
-                || self
-                    .row
-                    .declared_capabilities
-                    .contains(&CapabilityId::AudioPeq))
+        row_has_equalizer(&self.row)
+    }
+
+    fn shows_quick_eq(&self) -> bool {
+        row_shows_quick_eq(&self.row)
     }
 
     fn has_control_permission(&self) -> bool {
@@ -1152,7 +1191,9 @@ impl SettingsPanel {
                                 Some(Notice::info("自定义预设已保存到本机", String::new()))
                             }
                             PresetChange::Delete(name) => {
-                                self.equalizer.deleted(&name);
+                                if self.equalizer.deleted(&name) {
+                                    self.restore_device_eq(window, cx);
+                                }
                                 Some(Notice::info("自定义预设已删除", String::new()))
                             }
                         };
@@ -1934,10 +1975,9 @@ impl Render for SettingsPanel {
                 body.when(self.has_standard_scalars(), |body| {
                     body.child(self.render_scalars(cx))
                 })
-                .when(
-                    self.has_standard_scalars() && self.has_equalizer(),
-                    |body| body.child(self.render_quick_eq(window.viewport_size().width, cx)),
-                )
+                .when(self.shows_quick_eq(), |body| {
+                    body.child(self.render_quick_eq(window.viewport_size().width, cx))
+                })
                 .when(!self.row.custom_settings.is_empty(), |body| {
                     body.child(self.render_custom_settings(cx))
                 })
@@ -2528,5 +2568,105 @@ mod tests {
         device.pending = None;
         assert!(Command::Read.can_start(&device, &presets));
         assert!(!Command::RefreshPresets.can_start(&device, &presets));
+    }
+
+    #[test]
+    fn external_peq_entry_routes_peq_only_to_equalizer_and_mixed_packages_to_quick_eq() {
+        use super::{
+            Tab, initial_tab, row_has_adjust_tab, row_has_equalizer, row_has_standard_scalars,
+            row_shows_quick_eq,
+        };
+        use rigpanel_platform::{ExternalSetting, GrantClass};
+
+        let make_external = |id: &str| {
+            let mut row = model(
+                id,
+                "Synthetic",
+                DeviceCategory::DacAmp,
+                PowerSource::WiredOnly,
+                0,
+                false,
+            );
+            row.content_sha256 = Some("a".repeat(64));
+            row.controls_available = false;
+            row.eq_sample_rate_hz = None;
+            row.declared_capabilities.clear();
+            row.direct_settings.clear();
+            row.custom_settings.clear();
+            row
+        };
+
+        // 1. PEQ-only package (even disconnected and without bundled eq_presets) opens directly on Equalizer.
+        let mut peq_only = make_external("fixture.peq-only");
+        peq_only.declared_capabilities = vec![CapabilityId::AudioPeq];
+        peq_only.direct_settings = vec![DirectSetting {
+            capability: CapabilityId::AudioPeq,
+            write: Some(GrantClass::Onboard),
+        }];
+        peq_only.direct_available.settings.read = true;
+        peq_only.direct_available.settings.onboard = true;
+        assert!(peq_only.settings_available());
+        assert!(!row_has_adjust_tab(&peq_only));
+        assert!(row_has_equalizer(&peq_only));
+        assert!(!row_shows_quick_eq(&peq_only));
+        assert_eq!(initial_tab(&peq_only), Tab::Equalizer);
+
+        // Even without direct_available (e.g. policy guard or offline metadata-only row), PEQ still opens settings.
+        let mut peq_offline_no_direct = make_external("fixture.peq-metadata");
+        peq_offline_no_direct.declared_capabilities = vec![CapabilityId::AudioPeq];
+        assert!(peq_offline_no_direct.settings_available());
+        assert_eq!(initial_tab(&peq_offline_no_direct), Tab::Equalizer);
+
+        // 2. Standard scalar + PEQ opens on Adjust with Quick EQ.
+        let mut scalar_and_peq = make_external("fixture.scalar-peq");
+        scalar_and_peq.declared_capabilities =
+            vec![CapabilityId::AudioDeviceVolume, CapabilityId::AudioPeq];
+        scalar_and_peq.direct_settings = vec![
+            DirectSetting {
+                capability: CapabilityId::AudioDeviceVolume,
+                write: Some(GrantClass::Adjust),
+            },
+            DirectSetting {
+                capability: CapabilityId::AudioPeq,
+                write: Some(GrantClass::Onboard),
+            },
+        ];
+        assert!(scalar_and_peq.settings_available());
+        assert!(row_has_standard_scalars(&scalar_and_peq));
+        assert!(row_has_adjust_tab(&scalar_and_peq));
+        assert!(row_has_equalizer(&scalar_and_peq));
+        assert!(row_shows_quick_eq(&scalar_and_peq));
+        assert_eq!(initial_tab(&scalar_and_peq), Tab::Adjust);
+
+        // 3. Plugin-specific settings ONLY + PEQ opens on Adjust AND exposes Quick EQ.
+        let mut custom_and_peq = make_external("fixture.custom-peq");
+        custom_and_peq.declared_capabilities = vec![CapabilityId::AudioPeq];
+        custom_and_peq.direct_settings = vec![DirectSetting {
+            capability: CapabilityId::AudioPeq,
+            write: Some(GrantClass::Onboard),
+        }];
+        custom_and_peq.custom_settings = vec![
+            serde_json::from_str::<ExternalSetting>(
+                r#"{"id":"mode","label":"模式","group":"常规","type":"bool","access":"read","readback":"exact"}"#,
+            )
+            .unwrap(),
+        ];
+        assert!(custom_and_peq.settings_available());
+        assert!(!row_has_standard_scalars(&custom_and_peq));
+        assert!(row_has_adjust_tab(&custom_and_peq));
+        assert!(row_has_equalizer(&custom_and_peq));
+        assert!(row_shows_quick_eq(&custom_and_peq));
+        assert_eq!(initial_tab(&custom_and_peq), Tab::Adjust);
+
+        // 4. Non-PEQ external package disables equalizer and Quick EQ.
+        let mut no_peq = make_external("fixture.no-peq");
+        no_peq.declared_capabilities = vec![CapabilityId::AudioDeviceVolume];
+        no_peq.direct_settings = vec![DirectSetting {
+            capability: CapabilityId::AudioDeviceVolume,
+            write: Some(GrantClass::Adjust),
+        }];
+        assert!(!row_has_equalizer(&no_peq));
+        assert!(!row_shows_quick_eq(&no_peq));
+        assert_eq!(initial_tab(&no_peq), Tab::Adjust);
     }
 }

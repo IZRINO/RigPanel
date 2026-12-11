@@ -252,6 +252,46 @@ fn actions(row: &ModelRow, busy: bool, cx: &Context<Panel>) -> impl IntoElement 
         })
 }
 
+fn offline_equalizer_available(row: &ModelRow) -> bool {
+    row.package_presets_declared
+        || row
+            .declared_capabilities
+            .contains(&rigpanel_platform::CapabilityId::AudioPeq)
+}
+
+fn passive_external_footer_hint(row: &ModelRow) -> &'static str {
+    if row.package_presets_declared {
+        "可预览插件附带的均衡器预设"
+    } else if offline_equalizer_available(row) {
+        "可离线管理均衡器曲线"
+    } else {
+        "仅支持离线验证"
+    }
+}
+
+fn uninstalled_footer_state(row: &ModelRow, busy: bool) -> (&'static str, &'static str, bool) {
+    let row_has_controls = row.settings_available();
+    let offline_settings = offline_equalizer_available(row);
+    let hint = if offline_settings && !row.connected {
+        if row.package_presets_declared {
+            "可离线预览预设"
+        } else {
+            "可离线管理曲线"
+        }
+    } else if row.connected {
+        "已连接，可启用"
+    } else {
+        "连接设备后即可启用"
+    };
+    let action = if row_has_controls {
+        "打开设置"
+    } else {
+        "启用设备"
+    };
+    let disabled = busy || (!row.connected && !offline_settings);
+    (hint, action, disabled)
+}
+
 fn footer(
     row: &ModelRow,
     data: Option<CardSummary>,
@@ -276,50 +316,26 @@ fn footer(
         && !row.controls_available
         && !row.installed
     {
-        return bottom.child(caption(
-            if row.package_presets_declared {
-                "可预览插件附带的均衡器预设"
-            } else {
-                "仅支持离线验证"
-            },
-            p.muted,
-        ));
+        return bottom.child(caption(passive_external_footer_hint(row), p.muted));
     }
     if !row.installed && data.is_none() && !row.direct_permissions.inspect {
         let id = row.plugin_id.clone();
         let expected_sha256 = row.content_sha256.clone();
         let row_has_controls = row.settings_available();
-        let offline_settings = row.package_presets_declared;
+        let (hint, action, disabled) = uninstalled_footer_state(row, busy);
         return bottom.child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(
-                    caption(
-                        if offline_settings && !row.connected {
-                            "可离线预览预设"
-                        } else if row.connected {
-                            "已连接，可启用"
-                        } else {
-                            "连接设备后即可启用"
-                        },
-                        p.muted,
-                    )
-                    .min_w_0()
-                    .truncate(),
-                )
+                .child(caption(hint, p.muted).min_w_0().truncate())
                 .child(
                     Button::new("enable")
                         .accessibility_id(format!("enable-device-{id}"))
                         .primary()
-                        .label(if row_has_controls {
-                            "打开设置"
-                        } else {
-                            "启用设备"
-                        })
-                        .disabled(busy || (!row.connected && !offline_settings))
+                        .label(action)
+                        .disabled(disabled)
                         .h(px(32.))
                         .text_size(BODY)
                         .flex_shrink_0()
@@ -459,4 +475,76 @@ fn caption(value: impl Into<SharedString>, color: Hsla) -> Label {
         .text_size(CAPTION)
         .text_color(color)
         .line_height(px(16.))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        offline_equalizer_available, passive_external_footer_hint, uninstalled_footer_state,
+    };
+    use crate::panel::smoke::model;
+    use rigpanel_platform::{CapabilityId, DeviceCategory, PowerSource};
+
+    #[test]
+    fn peq_only_external_card_without_bundled_presets_allows_offline_settings() {
+        let make_external = |id: &str| {
+            let mut row = model(
+                id,
+                "Synthetic",
+                DeviceCategory::DacAmp,
+                PowerSource::WiredOnly,
+                0,
+                false,
+            );
+            row.content_sha256 = Some("b".repeat(64));
+            row.controls_available = false;
+            row.inspect_available = false;
+            row.declared_capabilities.clear();
+            row.direct_settings.clear();
+            row.package_presets_declared = false;
+            row
+        };
+
+        // PEQ-only package without bundled eq_presets: offline settings button stays enabled.
+        let mut peq_only = make_external("fixture.peq-only-no-bundled");
+        peq_only.declared_capabilities = vec![CapabilityId::AudioPeq];
+        assert!(offline_equalizer_available(&peq_only));
+        assert!(peq_only.settings_available());
+        assert_eq!(
+            passive_external_footer_hint(&peq_only),
+            "可离线管理均衡器曲线"
+        );
+        assert_eq!(
+            uninstalled_footer_state(&peq_only, false),
+            ("可离线管理曲线", "打开设置", false)
+        );
+        assert_eq!(
+            uninstalled_footer_state(&peq_only, true),
+            ("可离线管理曲线", "打开设置", true)
+        );
+
+        // Package with bundled eq_presets keeps its existing offline preview wording and enabled state.
+        let mut with_bundled = make_external("fixture.peq-with-bundled");
+        with_bundled.package_presets_declared = true;
+        with_bundled.declared_capabilities = vec![CapabilityId::AudioPeq];
+        assert_eq!(
+            passive_external_footer_hint(&with_bundled),
+            "可预览插件附带的均衡器预设"
+        );
+        assert_eq!(
+            uninstalled_footer_state(&with_bundled, false),
+            ("可离线预览预设", "打开设置", false)
+        );
+
+        // Non-PEQ external package stays disabled while disconnected.
+        let mut volume_only = make_external("fixture.volume-only");
+        volume_only.declared_capabilities = vec![CapabilityId::AudioDeviceVolume];
+        volume_only.direct_available.settings.read = true;
+        assert!(!offline_equalizer_available(&volume_only));
+        assert_eq!(passive_external_footer_hint(&volume_only), "仅支持离线验证");
+        assert_eq!(
+            uninstalled_footer_state(&volume_only, false),
+            ("连接设备后即可启用", "打开设置", true)
+        );
+    }
 }

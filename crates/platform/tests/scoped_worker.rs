@@ -1,5 +1,8 @@
 //! Exercise host controls through a short-lived Windows worker and a fake HID session.
 #[cfg(windows)]
+#[path = "scoped_worker/presets.rs"]
+mod presets;
+#[cfg(windows)]
 #[path = "scoped_worker/pureaural.rs"]
 mod pureaural;
 
@@ -603,6 +606,7 @@ return {
             scopes_are_independent(&test_data());
             half_decibel_gain_survives_supervised_worker(&test_data());
             super::pureaural::exercise_candidate(&test_data());
+            super::presets::exercise(&test_data());
         } else {
             let data = tempfile::tempdir().unwrap();
             fs::write(data.path().join(SCRATCH), []).unwrap();

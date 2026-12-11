@@ -70,6 +70,9 @@ pub fn load_presets(plugin_id: &str) -> Result<Vec<EqPreset>, CapabilityError> {
 }
 
 pub fn refresh_official_presets(plugin_id: &str) -> Result<(), CapabilityError> {
+    if plugin_id != PLUGIN_ID {
+        return Err(CapabilityError::UnsupportedCapability);
+    }
     PresetStore::for_plugin(plugin_id)?.refresh_with(fetch_official)
 }
 
@@ -85,6 +88,32 @@ pub fn save_user_preset(
 
 pub fn delete_user_preset(plugin_id: &str, name: &str) -> Result<(), CapabilityError> {
     PresetStore::for_plugin(plugin_id)?.delete(name)
+}
+
+pub(super) fn load_custom_presets(
+    root: &Path,
+    plugin_id: &str,
+) -> Result<Vec<EqPreset>, CapabilityError> {
+    PresetStore::for_root(root, plugin_id)?.load_custom()
+}
+
+pub(super) fn save_custom_preset(
+    root: &Path,
+    plugin_id: &str,
+    replacing: Option<&str>,
+    name: &str,
+    description: &str,
+    curve: EqCurve,
+) -> Result<(), CapabilityError> {
+    PresetStore::for_root(root, plugin_id)?.save(replacing, name, description, curve)
+}
+
+pub(super) fn delete_custom_preset(
+    root: &Path,
+    plugin_id: &str,
+    name: &str,
+) -> Result<(), CapabilityError> {
+    PresetStore::for_root(root, plugin_id)?.delete(name)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -369,6 +398,7 @@ fn fetch_official() -> Result<Vec<u8>, CapabilityError> {
 }
 
 struct PresetStore {
+    plugin_id: String,
     dir: PathBuf,
 }
 
@@ -423,25 +453,37 @@ impl StoreKind {
 
 impl PresetStore {
     fn for_plugin(plugin_id: &str) -> Result<Self, CapabilityError> {
-        if plugin_id != PLUGIN_ID {
-            return Err(CapabilityError::UnsupportedCapability);
-        }
         let grants = super::grant_root().map_err(|_| CapabilityError::SettingsStorage)?;
         let root = grants.parent().ok_or(CapabilityError::SettingsStorage)?;
-        Ok(Self::new(root))
+        Self::for_root(root, plugin_id)
     }
 
-    fn new(root: &Path) -> Self {
-        Self {
-            dir: root.join("presets").join(PLUGIN_ID),
+    fn for_root(root: &Path, plugin_id: &str) -> Result<Self, CapabilityError> {
+        if !rigpanel_plugin_api::valid_plugin_id(plugin_id) {
+            return Err(CapabilityError::UnsupportedCapability);
         }
+        Ok(Self {
+            plugin_id: plugin_id.to_owned(),
+            dir: root.join("presets").join(plugin_id),
+        })
+    }
+
+    #[cfg(test)]
+    fn new(root: &Path) -> Self {
+        Self::for_root(root, PLUGIN_ID).expect("bundled plugin ID is valid")
     }
 
     fn load(&self) -> Result<Vec<EqPreset>, CapabilityError> {
+        if !self.dir.exists() {
+            return Ok(Vec::new());
+        }
         let _lock = self.read_lock()?;
-        let official = self
-            .read(StoreKind::Official)?
-            .map_or_else(Vec::new, |file| file.presets);
+        let official = if self.plugin_id == PLUGIN_ID {
+            self.read(StoreKind::Official)?
+                .map_or_else(Vec::new, |file| file.presets)
+        } else {
+            Vec::new()
+        };
         let custom = self.custom()?;
         Ok(official
             .into_iter()
@@ -452,6 +494,19 @@ impl PresetStore {
                     .into_iter()
                     .map(|preset| preset.with_source(PresetSource::LocalCustom)),
             )
+            .collect())
+    }
+
+    fn load_custom(&self) -> Result<Vec<EqPreset>, CapabilityError> {
+        if !self.dir.exists() {
+            return Ok(Vec::new());
+        }
+        let _lock = self.read_lock()?;
+        Ok(self
+            .custom()?
+            .presets
+            .into_iter()
+            .map(|preset| preset.with_source(PresetSource::LocalCustom))
             .collect())
     }
 
@@ -832,6 +887,104 @@ mod tests {
 
         second.save(None, "随后新增", "", curve).unwrap();
         assert_eq!(first.load().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn custom_presets_are_generalized_and_isolated_per_valid_plugin_id() {
+        let root = tempfile::tempdir().unwrap();
+        let curve_a = official_presets(configuration().as_bytes())
+            .unwrap()
+            .presets[0]
+            .curve
+            .clone();
+        let mut curve_b = curve_a.clone();
+        curve_b.preamp_db = 2;
+
+        for invalid in ["", "../escape", "CON", "Upper.Case", "bad/id"] {
+            assert_eq!(
+                PresetStore::for_root(root.path(), invalid).err(),
+                Some(CapabilityError::UnsupportedCapability)
+            );
+        }
+
+        let alpha = PresetStore::for_root(root.path(), "example.alpha-eq").unwrap();
+        let beta = PresetStore::for_root(root.path(), "example.beta-eq").unwrap();
+        assert_eq!(alpha.load_custom(), Ok(Vec::new()));
+        assert!(
+            !root
+                .path()
+                .join("presets")
+                .join("example.alpha-eq")
+                .exists()
+        );
+
+        alpha
+            .save(None, "甲曲线", "第一台", curve_a.clone())
+            .unwrap();
+        beta.save(None, "乙曲线", "第二台", curve_b.clone())
+            .unwrap();
+        assert_eq!(
+            alpha.load_custom().unwrap(),
+            vec![EqPreset {
+                name: "甲曲线".into(),
+                description: "第一台".into(),
+                group: PresetGroup::Custom,
+                curve: curve_a.clone(),
+                source: PresetSource::LocalCustom,
+            }]
+        );
+        assert_eq!(
+            beta.load_custom().unwrap(),
+            vec![EqPreset {
+                name: "乙曲线".into(),
+                description: "第二台".into(),
+                group: PresetGroup::Custom,
+                curve: curve_b.clone(),
+                source: PresetSource::LocalCustom,
+            }]
+        );
+
+        alpha
+            .save(Some("甲曲线"), "甲已改名", "更新说明", curve_a.clone())
+            .unwrap();
+        assert_eq!(alpha.load_custom().unwrap()[0].name, "甲已改名");
+        alpha.delete("甲已改名").unwrap();
+        assert_eq!(alpha.load_custom(), Ok(Vec::new()));
+        assert_eq!(beta.load_custom().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn custom_only_loading_ignores_and_preserves_legacy_official_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let store = PresetStore::new(root.path());
+        store
+            .refresh_with(|| Ok(configuration().into_bytes()))
+            .unwrap();
+        let official_path = root
+            .path()
+            .join("presets")
+            .join(PLUGIN_ID)
+            .join("official.json");
+        let original_official = fs::read(&official_path).unwrap();
+        let curve = store.load().unwrap()[0].curve.clone();
+        store.save(None, "自建曲线", "", curve.clone()).unwrap();
+
+        let custom = load_custom_presets(root.path(), PLUGIN_ID).unwrap();
+        assert_eq!(
+            custom,
+            vec![EqPreset {
+                name: "自建曲线".into(),
+                description: String::new(),
+                group: PresetGroup::Custom,
+                curve,
+                source: PresetSource::LocalCustom,
+            }]
+        );
+        assert_eq!(fs::read(&official_path).unwrap(), original_official);
+        assert_eq!(
+            refresh_official_presets("example.other-plugin"),
+            Err(CapabilityError::UnsupportedCapability)
+        );
     }
 
     #[test]

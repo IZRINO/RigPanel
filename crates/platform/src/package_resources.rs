@@ -1,8 +1,12 @@
 //! Static package resources selected by the same fingerprint as the device row.
 
+use std::path::Path;
+
 use super::{
-    CapabilityError, EqPreset, PresetGroup, PresetSource, Registry, grant_root, host, plugin_dir,
+    CapabilityError, CapabilityId, EqCurve, EqPreset, PresetGroup, PresetSource, Registry,
+    ValueSpecView, grant_root, host, plugin_dir, presets,
 };
+use rigpanel_plugin_api::{ExternalManifest, Value};
 use rigpanel_plugin_luau::loader::{BundledPresetGroupKind, ImageFormat as PackageImageFormat};
 
 #[derive(Clone, Copy)]
@@ -48,39 +52,550 @@ pub fn load_plugin_device_images(requests: &[(String, String)]) -> Vec<PluginDev
         .collect()
 }
 
-/// Load static curves for this exact package without initializing a plugin or
-/// contacting a device. Groups are contiguous and in library display order.
+fn manifest_supports_peq(manifest: &ExternalManifest) -> bool {
+    manifest
+        .view()
+        .descriptor(CapabilityId::AudioPeq)
+        .is_ok_and(|descriptor| matches!(descriptor.value, ValueSpecView::Peq))
+}
+
+fn manifest_accepts_curve(manifest: &ExternalManifest, curve: &EqCurve) -> bool {
+    let Ok(descriptor) = manifest.view().descriptor(CapabilityId::AudioPeq) else {
+        return false;
+    };
+    if !matches!(descriptor.value, ValueSpecView::Peq) {
+        return false;
+    }
+    if descriptor
+        .value
+        .validate(&Value::Peq(curve.clone()))
+        .is_err()
+    {
+        return false;
+    }
+    manifest.eq_sample_rate_hz.is_none_or(|sample_rate_hz| {
+        curve
+            .bands
+            .iter()
+            .all(|band| 2 * u32::from(band.frequency_hz) < sample_rate_hz)
+    })
+}
+
+/// Load static package curves merged with compatible local custom curves for
+/// this exact package without initializing a plugin or contacting a device.
+/// Package groups are contiguous and in library display order. Local custom
+/// curves are re-validated against the installed package's PEQ declaration
+/// without modifying the on-disk `custom.json`.
 pub fn load_plugin_presets(
     plugin_id: &str,
     expected_sha256: &str,
 ) -> Result<Vec<EqPreset>, CapabilityError> {
-    let root = grant_root().map_err(|_| CapabilityError::SettingsStorage)?;
+    let grants = grant_root().map_err(|_| CapabilityError::SettingsStorage)?;
+    load_plugin_presets_in(&grants, plugin_id, expected_sha256)
+}
+
+/// Save a local custom curve for this exact package after verifying it against
+/// the installed package's PEQ declaration and sample-rate limits.
+pub fn save_plugin_user_preset(
+    plugin_id: &str,
+    expected_sha256: &str,
+    replacing: Option<&str>,
+    name: &str,
+    description: &str,
+    curve: EqCurve,
+) -> Result<(), CapabilityError> {
+    let grants = grant_root().map_err(|_| CapabilityError::SettingsStorage)?;
+    save_plugin_user_preset_in(
+        &grants,
+        plugin_id,
+        expected_sha256,
+        replacing,
+        name,
+        description,
+        curve,
+    )
+}
+
+/// Delete a local custom curve for this exact package only after verifying
+/// the installed package fingerprint and its PEQ declaration.
+pub fn delete_plugin_user_preset(
+    plugin_id: &str,
+    expected_sha256: &str,
+    name: &str,
+) -> Result<(), CapabilityError> {
+    let grants = grant_root().map_err(|_| CapabilityError::SettingsStorage)?;
+    delete_plugin_user_preset_in(&grants, plugin_id, expected_sha256, name)
+}
+
+fn load_plugin_presets_in(
+    grants: &Path,
+    plugin_id: &str,
+    expected_sha256: &str,
+) -> Result<Vec<EqPreset>, CapabilityError> {
+    let data_root = grants.parent().ok_or(CapabilityError::SettingsStorage)?;
     let target = host::ExternalTarget::new(plugin_id, expected_sha256)
         .map_err(|_| CapabilityError::PermissionDenied)?;
-    Registry::scan(&plugin_dir(&root))
-        .verify(target)?
+    let registry = Registry::scan(&plugin_dir(grants));
+    let package = registry.verify(target)?;
+    if !manifest_supports_peq(package.manifest()) {
+        return Ok(Vec::new());
+    }
+    let mut presets: Vec<EqPreset> = package
         .eq_presets()
-        .map_err(|_| CapabilityError::InvalidPreset)
-        .map(|groups| {
-            groups
-                .into_iter()
-                .flat_map(|group| {
-                    let kind = match group.kind {
-                        BundledPresetGroupKind::Ungrouped => PresetGroup::Plugin,
-                        BundledPresetGroupKind::Music => PresetGroup::Music,
-                        BundledPresetGroupKind::Game => PresetGroup::Game,
-                        BundledPresetGroupKind::Named { id, label } => {
-                            PresetGroup::Named { id, label }
-                        }
-                    };
-                    group.presets.into_iter().map(move |preset| EqPreset {
-                        name: preset.name,
-                        description: preset.description,
-                        group: kind.clone(),
-                        curve: preset.curve,
-                        source: PresetSource::Plugin,
-                    })
-                })
-                .collect()
+        .map_err(|_| CapabilityError::InvalidPreset)?
+        .into_iter()
+        .flat_map(|group| {
+            let kind = match group.kind {
+                BundledPresetGroupKind::Ungrouped => PresetGroup::Plugin,
+                BundledPresetGroupKind::Music => PresetGroup::Music,
+                BundledPresetGroupKind::Game => PresetGroup::Game,
+                BundledPresetGroupKind::Named { id, label } => PresetGroup::Named { id, label },
+            };
+            group.presets.into_iter().map(move |preset| EqPreset {
+                name: preset.name,
+                description: preset.description,
+                group: kind.clone(),
+                curve: preset.curve,
+                source: PresetSource::Plugin,
+            })
         })
+        .collect();
+    let custom = presets::load_custom_presets(data_root, plugin_id)?;
+    presets.extend(
+        custom
+            .into_iter()
+            .filter(|preset| manifest_accepts_curve(package.manifest(), &preset.curve)),
+    );
+    Ok(presets)
+}
+
+fn save_plugin_user_preset_in(
+    grants: &Path,
+    plugin_id: &str,
+    expected_sha256: &str,
+    replacing: Option<&str>,
+    name: &str,
+    description: &str,
+    curve: EqCurve,
+) -> Result<(), CapabilityError> {
+    let data_root = grants.parent().ok_or(CapabilityError::SettingsStorage)?;
+    let target = host::ExternalTarget::new(plugin_id, expected_sha256)
+        .map_err(|_| CapabilityError::PermissionDenied)?;
+    let registry = Registry::scan(&plugin_dir(grants));
+    let package = registry.verify(target)?;
+    if !manifest_accepts_curve(package.manifest(), &curve) {
+        return Err(CapabilityError::InvalidPreset);
+    }
+    presets::save_custom_preset(data_root, plugin_id, replacing, name, description, curve)
+}
+
+fn delete_plugin_user_preset_in(
+    grants: &Path,
+    plugin_id: &str,
+    expected_sha256: &str,
+    name: &str,
+) -> Result<(), CapabilityError> {
+    let data_root = grants.parent().ok_or(CapabilityError::SettingsStorage)?;
+    let target = host::ExternalTarget::new(plugin_id, expected_sha256)
+        .map_err(|_| CapabilityError::PermissionDenied)?;
+    let registry = Registry::scan(&plugin_dir(grants));
+    let package = registry.verify(target)?;
+    if !manifest_supports_peq(package.manifest()) {
+        return Err(CapabilityError::UnsupportedCapability);
+    }
+    presets::delete_custom_preset(data_root, plugin_id, name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::EqBand;
+    use rigpanel_plugin_luau::loader::{self, PackageFormat};
+    use std::fs;
+
+    fn write_words(bytes: &mut Vec<u8>, words: &[u16]) {
+        for &word in words {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+
+    fn write_dwords(bytes: &mut Vec<u8>, dwords: &[u32]) {
+        for &word in dwords {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+
+    fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut files = Vec::new();
+        let mut central = Vec::new();
+        for &(name, data) in entries {
+            let crc = !data.iter().fold(u32::MAX, |mut crc, &byte| {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ if crc & 1 != 0 { 0xEDB8_8320 } else { 0 };
+                }
+                crc
+            });
+            let size = data.len() as u32;
+            let name_size = name.len() as u16;
+            let offset = files.len() as u32;
+            write_words(&mut files, &[0x4b50, 0x0403, 20, 0, 0, 0, 0]);
+            write_dwords(&mut files, &[crc, size, size]);
+            write_words(&mut files, &[name_size, 0]);
+            files.extend_from_slice(name.as_bytes());
+            files.extend_from_slice(data);
+
+            write_words(&mut central, &[0x4b50, 0x0201, 20, 20, 0, 0, 0, 0]);
+            write_dwords(&mut central, &[crc, size, size]);
+            write_words(&mut central, &[name_size, 0, 0, 0, 0]);
+            write_dwords(&mut central, &[0, offset]);
+            central.extend_from_slice(name.as_bytes());
+        }
+        let offset = files.len() as u32;
+        let count = entries.len() as u16;
+        files.extend_from_slice(&central);
+        write_words(&mut files, &[0x4b50, 0x0605, 0, 0, count, count]);
+        write_dwords(&mut files, &[central.len() as u32, offset]);
+        write_words(&mut files, &[0]);
+        files
+    }
+
+    fn curve_with_top_frequency(top_hz: u16, preamp_db: i8) -> EqCurve {
+        let freqs = [31, 62, 125, 250, 500, 1_000, 2_000, 4_000, 8_000, top_hz];
+        EqCurve {
+            bands: freqs.map(|frequency_hz| EqBand {
+                frequency_hz,
+                gain_cdb: 0,
+                q_centi: 100,
+            }),
+            preamp_db,
+        }
+    }
+
+    fn presets_json_v2(sample_rate_hz: u32, name: &str) -> String {
+        format!(
+            r#"{{
+  "version": 2,
+  "sample_rate_hz": {sample_rate_hz},
+  "groups": [
+    {{ "id": "game" }},
+    {{ "id": "music" }}
+  ],
+  "presets": [
+    {{
+      "name": "{name} 游戏",
+      "group": "game",
+      "curve": {{
+        "preamp_db": 0,
+        "bands": [
+          {{ "frequency_hz": 31, "gain_cdb": 0, "q_centi": 100 }},
+          {{ "frequency_hz": 62, "gain_cdb": 0, "q_centi": 100 }},
+          {{ "frequency_hz": 125, "gain_cdb": 0, "q_centi": 100 }},
+          {{ "frequency_hz": 250, "gain_cdb": 0, "q_centi": 100 }},
+          {{ "frequency_hz": 500, "gain_cdb": 0, "q_centi": 100 }},
+          {{ "frequency_hz": 1000, "gain_cdb": 0, "q_centi": 100 }},
+          {{ "frequency_hz": 2000, "gain_cdb": 0, "q_centi": 100 }},
+          {{ "frequency_hz": 4000, "gain_cdb": 0, "q_centi": 100 }},
+          {{ "frequency_hz": 8000, "gain_cdb": 0, "q_centi": 100 }},
+          {{ "frequency_hz": 9000, "gain_cdb": 150, "q_centi": 100 }}
+        ]
+      }}
+    }},
+    {{
+      "name": "{name} 音乐",
+      "group": "music",
+      "curve": {{
+        "preamp_db": -1,
+        "bands": [
+          {{ "frequency_hz": 31, "gain_cdb": 0, "q_centi": 100 }},
+          {{ "frequency_hz": 62, "gain_cdb": 0, "q_centi": 100 }},
+          {{ "frequency_hz": 125, "gain_cdb": 0, "q_centi": 100 }},
+          {{ "frequency_hz": 250, "gain_cdb": 0, "q_centi": 100 }},
+          {{ "frequency_hz": 500, "gain_cdb": 0, "q_centi": 100 }},
+          {{ "frequency_hz": 1000, "gain_cdb": 0, "q_centi": 100 }},
+          {{ "frequency_hz": 2000, "gain_cdb": 0, "q_centi": 100 }},
+          {{ "frequency_hz": 4000, "gain_cdb": 0, "q_centi": 100 }},
+          {{ "frequency_hz": 8000, "gain_cdb": 0, "q_centi": 100 }},
+          {{ "frequency_hz": 9000, "gain_cdb": 0, "q_centi": 100 }}
+        ]
+      }}
+    }}
+  ]
+}}"#
+        )
+    }
+
+    fn build_package_bytes(
+        plugin_id: &str,
+        version: &str,
+        peq_rate: Option<u32>,
+        bundled_presets: Option<&str>,
+    ) -> (Vec<u8>, String) {
+        let mut manifest = format!(
+            "schema_version = 3\nversion = \"{version}\"\ngrant_version = 1\nplugin_id = \"{plugin_id}\"\ndevice = \"Synthetic {plugin_id}\"\nshort_name = \"Synthetic\"\ncategory = \"dac_amp\"\npower_source = \"wired_only\"\n"
+        );
+        if let Some(rate) = peq_rate {
+            manifest.push_str(&format!("eq_sample_rate_hz = {rate}\n"));
+        }
+        if bundled_presets.is_some() {
+            manifest.push_str("eq_presets = \"presets/curves.json\"\n");
+        }
+        if peq_rate.is_some() {
+            manifest.push_str(
+                "capabilities = [\n  { id = \"audio.eq.peq\", type = \"peq\", access = \"onboard\", readback = \"exact\" },\n]\n",
+            );
+        } else {
+            manifest.push_str(
+                "capabilities = [\n  { id = \"audio.device.volume\", type = \"integer\", unit = \"percent\", min = 0, max = 100, step = 1, access = \"adjust\", readback = \"exact\" },\n]\n",
+            );
+        }
+        manifest.push_str(
+            "[match]\nvid = 0x1234\npid = 0x5678\nconnection = \"usb_type_c\"\n\n[hid]\ninterface = 0\nusage_page = 0x000c\nusage = 0x0001\ninput_bytes = 64\noutput_bytes = 64\ninput_report_id = 0x4b\noutput_report_id = 0x4b\n",
+        );
+        let source = "return { read = function() rigpanel.err(\"unsupported_capability\") end, encode = function() rigpanel.err(\"unsupported_capability\") end }\n";
+        let mut entries: Vec<(&str, &[u8])> = vec![
+            ("manifest.toml", manifest.as_bytes()),
+            ("plugin.luau", source.as_bytes()),
+        ];
+        if let Some(json) = bundled_presets {
+            entries.push(("presets/curves.json", json.as_bytes()));
+        }
+        let zip = stored_zip(&entries);
+        let parsed = loader::parse(PackageFormat::Zip, &zip).unwrap();
+        let hash = parsed.content_sha256().to_owned();
+        (zip, hash)
+    }
+
+    #[test]
+    fn merges_bundled_and_local_presets_and_revalidates_across_replacements_and_ids() {
+        let scratch = tempfile::tempdir().unwrap();
+        let grants = scratch.path().join("grants");
+        let plugins = plugin_dir(&grants);
+        fs::create_dir_all(&plugins).unwrap();
+
+        let id_a = "example.alpha-peq";
+        let id_b = "example.beta-peq";
+        let presets_96k = presets_json_v2(96_000, "96k示例");
+        let (pkg_a_v1, hash_a_v1) =
+            build_package_bytes(id_a, "1.0.0", Some(96_000), Some(&presets_96k));
+        let (pkg_b, hash_b) = build_package_bytes(id_b, "1.0.0", Some(96_000), None);
+        fs::write(plugins.join("alpha.rgp"), &pkg_a_v1).unwrap();
+        fs::write(plugins.join("beta.rgp"), &pkg_b).unwrap();
+
+        let high_curve = curve_with_top_frequency(16_000, -2);
+        let low_curve = curve_with_top_frequency(9_000, 1);
+        let beta_curve = curve_with_top_frequency(8_000, 3);
+
+        save_plugin_user_preset_in(
+            &grants,
+            id_a,
+            &hash_a_v1,
+            None,
+            "高频自建",
+            "需要 96k",
+            high_curve.clone(),
+        )
+        .unwrap();
+        save_plugin_user_preset_in(
+            &grants,
+            id_a,
+            &hash_a_v1,
+            None,
+            "通用自建",
+            "24k 也兼容",
+            low_curve.clone(),
+        )
+        .unwrap();
+        save_plugin_user_preset_in(
+            &grants,
+            id_b,
+            &hash_b,
+            None,
+            "乙专属曲线",
+            "",
+            beta_curve.clone(),
+        )
+        .unwrap();
+
+        // Both bundled and local presets merge in order; different IDs stay isolated.
+        let loaded_a = load_plugin_presets_in(&grants, id_a, &hash_a_v1).unwrap();
+        assert_eq!(
+            loaded_a
+                .iter()
+                .map(|p| (p.name.as_str(), p.source))
+                .collect::<Vec<_>>(),
+            [
+                ("96k示例 游戏", PresetSource::Plugin),
+                ("96k示例 音乐", PresetSource::Plugin),
+                ("高频自建", PresetSource::LocalCustom),
+                ("通用自建", PresetSource::LocalCustom),
+            ]
+        );
+        let loaded_b = load_plugin_presets_in(&grants, id_b, &hash_b).unwrap();
+        assert_eq!(
+            loaded_b
+                .iter()
+                .map(|p| (p.name.as_str(), p.source))
+                .collect::<Vec<_>>(),
+            [("乙专属曲线", PresetSource::LocalCustom)]
+        );
+
+        let custom_file_a = scratch
+            .path()
+            .join("presets")
+            .join(id_a)
+            .join("custom.json");
+        let original_custom_bytes = fs::read(&custom_file_a).unwrap();
+
+        // Replace with a stricter 24 kHz package (Nyquist 12 kHz): high_curve is excluded,
+        // low_curve stays, and custom.json bytes on disk are untouched.
+        let presets_24k = presets_json_v2(24_000, "24k示例");
+        let (pkg_a_24k, hash_a_24k) =
+            build_package_bytes(id_a, "1.1.0", Some(24_000), Some(&presets_24k));
+        fs::write(plugins.join("alpha.rgp"), &pkg_a_24k).unwrap();
+        let loaded_24k = load_plugin_presets_in(&grants, id_a, &hash_a_24k).unwrap();
+        assert_eq!(
+            loaded_24k
+                .iter()
+                .map(|p| (p.name.as_str(), p.source))
+                .collect::<Vec<_>>(),
+            [
+                ("24k示例 游戏", PresetSource::Plugin),
+                ("24k示例 音乐", PresetSource::Plugin),
+                ("通用自建", PresetSource::LocalCustom),
+            ]
+        );
+        assert_eq!(fs::read(&custom_file_a).unwrap(), original_custom_bytes);
+        assert_eq!(
+            save_plugin_user_preset_in(
+                &grants,
+                id_a,
+                &hash_a_24k,
+                None,
+                "越界新曲线",
+                "",
+                high_curve.clone(),
+            ),
+            Err(CapabilityError::InvalidPreset)
+        );
+        assert_eq!(fs::read(&custom_file_a).unwrap(), original_custom_bytes);
+
+        // Replace with a non-PEQ package of the same ID: no presets loaded, disk bytes untouched.
+        let (pkg_a_no_peq, hash_a_no_peq) = build_package_bytes(id_a, "2.0.0", None, None);
+        fs::write(plugins.join("alpha.rgp"), &pkg_a_no_peq).unwrap();
+        assert_eq!(
+            load_plugin_presets_in(&grants, id_a, &hash_a_no_peq),
+            Ok(Vec::new())
+        );
+        assert_eq!(fs::read(&custom_file_a).unwrap(), original_custom_bytes);
+        assert_eq!(
+            save_plugin_user_preset_in(
+                &grants,
+                id_a,
+                &hash_a_no_peq,
+                None,
+                "无PEQ保存",
+                "",
+                low_curve.clone(),
+            ),
+            Err(CapabilityError::InvalidPreset)
+        );
+        assert_eq!(fs::read(&custom_file_a).unwrap(), original_custom_bytes);
+
+        // Remove and re-import / roll back to compatible 96 kHz package: original curves return.
+        fs::remove_file(plugins.join("alpha.rgp")).unwrap();
+        assert_eq!(
+            load_plugin_presets_in(&grants, id_a, &hash_a_v1),
+            Err(CapabilityError::PermissionDenied)
+        );
+        fs::write(plugins.join("alpha.rgp"), &pkg_a_v1).unwrap();
+        let recovered = load_plugin_presets_in(&grants, id_a, &hash_a_v1).unwrap();
+        assert_eq!(recovered, loaded_a);
+        assert_eq!(fs::read(&custom_file_a).unwrap(), original_custom_bytes);
+
+        // V1 ungrouped presets also merge cleanly with same-ID local custom presets.
+        let presets_v1 = r#"{
+  "version": 1,
+  "sample_rate_hz": 96000,
+  "presets": [{
+    "name": "旧版示例",
+    "description": "v1",
+    "curve": {
+      "preamp_db": 0,
+      "bands": [
+        { "frequency_hz": 31, "gain_cdb": 0, "q_centi": 100 },
+        { "frequency_hz": 62, "gain_cdb": 0, "q_centi": 100 },
+        { "frequency_hz": 125, "gain_cdb": 0, "q_centi": 100 },
+        { "frequency_hz": 250, "gain_cdb": 0, "q_centi": 100 },
+        { "frequency_hz": 500, "gain_cdb": 0, "q_centi": 100 },
+        { "frequency_hz": 1000, "gain_cdb": 0, "q_centi": 100 },
+        { "frequency_hz": 2000, "gain_cdb": 0, "q_centi": 100 },
+        { "frequency_hz": 4000, "gain_cdb": 0, "q_centi": 100 },
+        { "frequency_hz": 8000, "gain_cdb": 0, "q_centi": 100 },
+        { "frequency_hz": 16000, "gain_cdb": 100, "q_centi": 100 }
+      ]
+    }
+  }]
+}"#;
+        let (pkg_a_legacy, hash_a_legacy) =
+            build_package_bytes(id_a, "0.9.0", Some(96_000), Some(presets_v1));
+        fs::write(plugins.join("alpha.rgp"), &pkg_a_legacy).unwrap();
+        let loaded_v1 = load_plugin_presets_in(&grants, id_a, &hash_a_legacy).unwrap();
+        assert_eq!(
+            loaded_v1
+                .iter()
+                .map(|p| (&p.group, p.name.as_str(), p.source))
+                .collect::<Vec<_>>(),
+            [
+                (&PresetGroup::Plugin, "旧版示例", PresetSource::Plugin),
+                (&PresetGroup::Custom, "高频自建", PresetSource::LocalCustom),
+                (&PresetGroup::Custom, "通用自建", PresetSource::LocalCustom),
+            ]
+        );
+    }
+
+    #[test]
+    fn deleting_plugin_preset_verifies_fingerprint_and_peq_before_touching_custom_json() {
+        let scratch = tempfile::tempdir().unwrap();
+        let grants = scratch.path().join("grants");
+        let plugins = plugin_dir(&grants);
+        fs::create_dir_all(&plugins).unwrap();
+
+        let id = "example.delete-guard";
+        let (pkg_peq, hash_peq) = build_package_bytes(id, "1.0.0", Some(96_000), None);
+        fs::write(plugins.join("guard.rgp"), &pkg_peq).unwrap();
+
+        let curve = curve_with_top_frequency(8_000, -1);
+        save_plugin_user_preset_in(&grants, id, &hash_peq, None, "待删曲线", "", curve).unwrap();
+        let custom_file = scratch.path().join("presets").join(id).join("custom.json");
+        let original_bytes = fs::read(&custom_file).unwrap();
+
+        // Replace on disk with a different PEQ package: stale fingerprint must fail before modifying disk.
+        let (pkg_peq_v2, hash_peq_v2) = build_package_bytes(id, "1.1.0", Some(96_000), None);
+        assert_ne!(hash_peq, hash_peq_v2);
+        fs::write(plugins.join("guard.rgp"), &pkg_peq_v2).unwrap();
+        assert_eq!(
+            delete_plugin_user_preset_in(&grants, id, &hash_peq, "待删曲线"),
+            Err(CapabilityError::PermissionDenied)
+        );
+        assert_eq!(fs::read(&custom_file).unwrap(), original_bytes);
+
+        // Replace on disk with a non-PEQ package: even with matching fingerprint, deletion is refused
+        // and custom.json stays byte-for-byte intact.
+        let (pkg_no_peq, hash_no_peq) = build_package_bytes(id, "2.0.0", None, None);
+        fs::write(plugins.join("guard.rgp"), &pkg_no_peq).unwrap();
+        assert_eq!(
+            delete_plugin_user_preset_in(&grants, id, &hash_no_peq, "待删曲线"),
+            Err(CapabilityError::UnsupportedCapability)
+        );
+        assert_eq!(fs::read(&custom_file).unwrap(), original_bytes);
+
+        // Restoring a compatible PEQ package with the matching fingerprint allows deletion.
+        fs::write(plugins.join("guard.rgp"), &pkg_peq).unwrap();
+        delete_plugin_user_preset_in(&grants, id, &hash_peq, "待删曲线").unwrap();
+        assert_eq!(
+            load_plugin_presets_in(&grants, id, &hash_peq),
+            Ok(Vec::new())
+        );
+    }
 }
