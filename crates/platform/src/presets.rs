@@ -108,6 +108,14 @@ pub(super) fn save_custom_preset(
     PresetStore::for_root(root, plugin_id)?.save(replacing, name, description, curve)
 }
 
+pub(super) fn delete_custom_preset(
+    root: &Path,
+    plugin_id: &str,
+    name: &str,
+) -> Result<(), CapabilityError> {
+    PresetStore::for_root(root, plugin_id)?.delete(name)
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PresetFile {

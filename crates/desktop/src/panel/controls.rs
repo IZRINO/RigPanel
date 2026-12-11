@@ -412,8 +412,12 @@ impl Command {
                 changed: PresetChange::Save(name),
             },
             Self::DeletePreset { name } => Update::Presets {
-                result: platform::delete_user_preset(id, &name)
-                    .and_then(|_| load_presets_for_row(row)),
+                result: if let Some(hash) = expected_sha256 {
+                    platform::delete_plugin_user_preset(id, hash, &name)
+                } else {
+                    platform::delete_user_preset(id, &name)
+                }
+                .and_then(|_| load_presets_for_row(row)),
                 changed: PresetChange::Delete(name),
             },
         }
@@ -1188,7 +1192,7 @@ impl SettingsPanel {
                             }
                             PresetChange::Delete(name) => {
                                 if self.equalizer.deleted(&name) {
-                                    self.finish_local_eq(window, cx);
+                                    self.restore_device_eq(window, cx);
                                 }
                                 Some(Notice::info("自定义预设已删除", String::new()))
                             }

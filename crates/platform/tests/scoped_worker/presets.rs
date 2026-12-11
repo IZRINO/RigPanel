@@ -1,8 +1,8 @@
 use super::suite::{Session, Target, exercise_hid};
 use rigpanel_platform::{
     ApplyResult, CapabilityError, CapabilityId, ControlPermissions, EqBand, EqCurve, PresetGroup,
-    PresetSource, Setting, apply_setting, controls_direct, delete_user_preset, load_plugin_presets,
-    offline_fixture_dashboard,
+    PresetSource, Setting, apply_setting, controls_direct, delete_plugin_user_preset,
+    load_plugin_presets, offline_fixture_dashboard,
     plugin_management::{
         PluginPermissions, commit_import, delete as delete_plugin, list as list_plugins,
         preview_direct_grant, preview_import, set_direct_permissions,
@@ -328,7 +328,7 @@ pub(super) fn exercise(data: &Path) {
         .unwrap();
         save_plugin_user_preset(ID_ALPHA, &sha_96k, None, "临时曲线", "", low_curve.clone())
             .unwrap();
-        delete_user_preset(ID_ALPHA, "临时曲线").unwrap();
+        delete_plugin_user_preset(ID_ALPHA, &sha_96k, "临时曲线").unwrap();
         save_plugin_user_preset(
             ID_ALPHA,
             &sha_96k,
@@ -390,6 +390,14 @@ pub(super) fn exercise(data: &Path) {
         // Replacement with a non-PEQ version disables presets while keeping custom.json intact.
         let sha_no_peq = import_package(data, "alpha-nopeq.rgp", ID_ALPHA, "2.0.0", None, None);
         assert_eq!(load_plugin_presets(ID_ALPHA, &sha_no_peq), Ok(Vec::new()));
+        assert_eq!(
+            delete_plugin_user_preset(ID_ALPHA, &sha_96k, "通用自建"),
+            Err(CapabilityError::PermissionDenied)
+        );
+        assert_eq!(
+            delete_plugin_user_preset(ID_ALPHA, &sha_no_peq, "通用自建"),
+            Err(CapabilityError::UnsupportedCapability)
+        );
         assert_eq!(fs::read(&custom_file_alpha).unwrap(), preserved_bytes);
 
         // Removal and re-import of compatible 96 kHz package recovers all original local curves.
@@ -457,7 +465,7 @@ pub(super) fn exercise(data: &Path) {
         )
         .unwrap();
         assert_eq!(load_plugin_presets(ID_ALPHA, &sha_96k).unwrap().len(), 5);
-        delete_user_preset(ID_ALPHA, "读授权下另存").unwrap();
+        delete_plugin_user_preset(ID_ALPHA, &sha_96k, "读授权下另存").unwrap();
         assert_eq!(
             apply_setting(
                 &read_only.binding,

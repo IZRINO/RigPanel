@@ -116,6 +116,17 @@ pub fn save_plugin_user_preset(
     )
 }
 
+/// Delete a local custom curve for this exact package only after verifying
+/// the installed package fingerprint and its PEQ declaration.
+pub fn delete_plugin_user_preset(
+    plugin_id: &str,
+    expected_sha256: &str,
+    name: &str,
+) -> Result<(), CapabilityError> {
+    let grants = grant_root().map_err(|_| CapabilityError::SettingsStorage)?;
+    delete_plugin_user_preset_in(&grants, plugin_id, expected_sha256, name)
+}
+
 fn load_plugin_presets_in(
     grants: &Path,
     plugin_id: &str,
@@ -176,6 +187,23 @@ fn save_plugin_user_preset_in(
         return Err(CapabilityError::InvalidPreset);
     }
     presets::save_custom_preset(data_root, plugin_id, replacing, name, description, curve)
+}
+
+fn delete_plugin_user_preset_in(
+    grants: &Path,
+    plugin_id: &str,
+    expected_sha256: &str,
+    name: &str,
+) -> Result<(), CapabilityError> {
+    let data_root = grants.parent().ok_or(CapabilityError::SettingsStorage)?;
+    let target = host::ExternalTarget::new(plugin_id, expected_sha256)
+        .map_err(|_| CapabilityError::PermissionDenied)?;
+    let registry = Registry::scan(&plugin_dir(grants));
+    let package = registry.verify(target)?;
+    if !manifest_supports_peq(package.manifest()) {
+        return Err(CapabilityError::UnsupportedCapability);
+    }
+    presets::delete_custom_preset(data_root, plugin_id, name)
 }
 
 #[cfg(test)]
@@ -523,6 +551,51 @@ mod tests {
                 (&PresetGroup::Custom, "高频自建", PresetSource::LocalCustom),
                 (&PresetGroup::Custom, "通用自建", PresetSource::LocalCustom),
             ]
+        );
+    }
+
+    #[test]
+    fn deleting_plugin_preset_verifies_fingerprint_and_peq_before_touching_custom_json() {
+        let scratch = tempfile::tempdir().unwrap();
+        let grants = scratch.path().join("grants");
+        let plugins = plugin_dir(&grants);
+        fs::create_dir_all(&plugins).unwrap();
+
+        let id = "example.delete-guard";
+        let (pkg_peq, hash_peq) = build_package_bytes(id, "1.0.0", Some(96_000), None);
+        fs::write(plugins.join("guard.rgp"), &pkg_peq).unwrap();
+
+        let curve = curve_with_top_frequency(8_000, -1);
+        save_plugin_user_preset_in(&grants, id, &hash_peq, None, "待删曲线", "", curve).unwrap();
+        let custom_file = scratch.path().join("presets").join(id).join("custom.json");
+        let original_bytes = fs::read(&custom_file).unwrap();
+
+        // Replace on disk with a different PEQ package: stale fingerprint must fail before modifying disk.
+        let (pkg_peq_v2, hash_peq_v2) = build_package_bytes(id, "1.1.0", Some(96_000), None);
+        assert_ne!(hash_peq, hash_peq_v2);
+        fs::write(plugins.join("guard.rgp"), &pkg_peq_v2).unwrap();
+        assert_eq!(
+            delete_plugin_user_preset_in(&grants, id, &hash_peq, "待删曲线"),
+            Err(CapabilityError::PermissionDenied)
+        );
+        assert_eq!(fs::read(&custom_file).unwrap(), original_bytes);
+
+        // Replace on disk with a non-PEQ package: even with matching fingerprint, deletion is refused
+        // and custom.json stays byte-for-byte intact.
+        let (pkg_no_peq, hash_no_peq) = build_package_bytes(id, "2.0.0", None, None);
+        fs::write(plugins.join("guard.rgp"), &pkg_no_peq).unwrap();
+        assert_eq!(
+            delete_plugin_user_preset_in(&grants, id, &hash_no_peq, "待删曲线"),
+            Err(CapabilityError::UnsupportedCapability)
+        );
+        assert_eq!(fs::read(&custom_file).unwrap(), original_bytes);
+
+        // Restoring a compatible PEQ package with the matching fingerprint allows deletion.
+        fs::write(plugins.join("guard.rgp"), &pkg_peq).unwrap();
+        delete_plugin_user_preset_in(&grants, id, &hash_peq, "待删曲线").unwrap();
+        assert_eq!(
+            load_plugin_presets_in(&grants, id, &hash_peq),
+            Ok(Vec::new())
         );
     }
 }

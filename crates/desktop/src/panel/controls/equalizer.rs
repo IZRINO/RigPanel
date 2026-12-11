@@ -244,9 +244,12 @@ impl EqualizerEditor {
     }
 
     fn matching(&self, current: &EqCurve) -> Option<&EqPreset> {
-        self.selected_preset()
-            .filter(|preset| &preset.curve == current)
-            .or_else(|| self.presets.iter().find(|preset| &preset.curve == current))
+        let mut matches = self
+            .presets
+            .iter()
+            .filter(|preset| &preset.curve == current);
+        let preset = matches.next()?;
+        matches.next().is_none().then_some(preset)
     }
 
     fn select_band(&mut self, band: usize, window: &mut Window, cx: &mut Context<SettingsPanel>) {
@@ -314,7 +317,12 @@ impl EqualizerEditor {
         {
             self.selected = None;
             self.form = None;
-            return self.target == EditTarget::PluginPreview;
+            if self.target == EditTarget::PluginPreview {
+                self.target = EditTarget::Device;
+                self.draft = None;
+                self.sliders = None;
+                return true;
+            }
         }
         false
     }
@@ -752,16 +760,20 @@ impl SettingsPanel {
             }))
     }
 
-    pub(super) fn finish_local_eq(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn finish_local_eq(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.equalizer.follows_device() && !self.finishing_settings() {
             self.equalizer.target = EditTarget::Device;
-            if let Some(curve) = self.device_curve().cloned() {
-                self.equalizer.use_device(curve, window, cx);
-            } else {
-                self.equalizer.clear_device();
-            }
-            cx.notify();
+            self.restore_device_eq(window, cx);
         }
+    }
+
+    pub(super) fn restore_device_eq(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(curve) = self.device_curve().cloned() {
+            self.equalizer.use_device(curve, window, cx);
+        } else {
+            self.equalizer.clear_device();
+        }
+        cx.notify();
     }
 
     fn device_curve(&self) -> Option<&EqCurve> {
@@ -1232,17 +1244,9 @@ impl SettingsPanel {
             )
             .when_some(self.device_curve(), |d, _| {
                 d.child(
-                    Label::new(current.map_or_else(
-                        || {
-                            if self.path_for(CapabilityId::AudioPeq)
-                                == rigpanel_platform::TrustPath::DirectHid
-                            {
-                                "设备曲线已读取".into()
-                            } else {
-                                "设备当前：未匹配预设".into()
-                            }
-                        },
-                        |preset| format!("设备当前预设：{}", preset.name),
+                    Label::new(device_curve_label(
+                        current,
+                        self.path_for(CapabilityId::AudioPeq),
                     ))
                     .text_size(CAPTION)
                     .text_color(muted),
@@ -1564,6 +1568,19 @@ impl SettingsPanel {
     }
 }
 
+fn device_curve_label(matching: Option<&EqPreset>, path: rigpanel_platform::TrustPath) -> String {
+    matching.map_or_else(
+        || {
+            if path == rigpanel_platform::TrustPath::DirectHid {
+                "设备当前：已确认曲线".into()
+            } else {
+                "设备当前：未匹配预设".into()
+            }
+        },
+        |preset| format!("设备当前预设：{}", preset.name),
+    )
+}
+
 fn eq_button(id: impl Into<ElementId>) -> Button {
     Button::new(id)
         .small()
@@ -1881,5 +1898,79 @@ mod tests {
         let mut expected = [false; 10];
         expected[2] = true;
         assert_eq!(unstable_bands("nicehck.pureaural", bands), expected);
+    }
+
+    #[test]
+    fn matching_requires_a_unique_curve_and_direct_label_falls_back_to_confirmed_curve() {
+        use super::device_curve_label;
+        use rigpanel_platform::TrustPath;
+
+        let curve = flat_curve();
+        let mut other = curve.clone();
+        other.preamp_db = -2;
+
+        // 0 matches -> None, DirectHid shows "设备当前：已确认曲线".
+        let mut editor = EqualizerEditor::new(true, true);
+        editor.load_presets(vec![EqPreset {
+            name: "其他预设".into(),
+            description: String::new(),
+            group: PresetGroup::Music,
+            source: PresetSource::Plugin,
+            curve: other,
+        }]);
+        assert_eq!(editor.matching(&curve), None);
+        assert_eq!(
+            device_curve_label(editor.matching(&curve), TrustPath::DirectHid),
+            "设备当前：已确认曲线"
+        );
+        assert_eq!(
+            device_curve_label(editor.matching(&curve), TrustPath::Verified),
+            "设备当前：未匹配预设"
+        );
+
+        // 1 match -> Some(preset).
+        let bundled = preset("包内示例", PresetGroup::Music, PresetSource::Plugin);
+        editor.load_presets(vec![bundled.clone()]);
+        assert_eq!(editor.matching(&curve), Some(&bundled));
+        assert_eq!(
+            device_curve_label(editor.matching(&curve), TrustPath::DirectHid),
+            "设备当前预设：包内示例"
+        );
+
+        // 2 identical curves (e.g. bundled preset + saved local copy), even when one is selected -> None.
+        let copy = preset(
+            "包内示例 副本",
+            PresetGroup::Custom,
+            PresetSource::LocalCustom,
+        );
+        editor.load_presets(vec![bundled, copy.clone()]);
+        editor.start_plugin_preview(PresetKey::from(&copy));
+        assert_eq!(editor.matching(&curve), None);
+        assert_eq!(
+            device_curve_label(editor.matching(&curve), TrustPath::DirectHid),
+            "设备当前：已确认曲线"
+        );
+    }
+
+    #[test]
+    fn deleting_previewed_custom_preset_unconditionally_exits_plugin_preview() {
+        let mut editor = EqualizerEditor::new(true, true);
+        let custom = preset("自建预览", PresetGroup::Custom, PresetSource::LocalCustom);
+        editor.load_presets(vec![
+            preset("包内一", PresetGroup::Plugin, PresetSource::Plugin),
+            custom.clone(),
+        ]);
+        editor.start_plugin_preview(PresetKey::from(&custom));
+        assert_eq!(editor.target, EditTarget::PluginPreview);
+        assert!(editor.selected_preset().is_some());
+
+        // Deleting the currently previewed custom preset exits PluginPreview immediately
+        // without waiting on device channel availability.
+        assert!(editor.deleted("自建预览"));
+        assert_eq!(editor.target, EditTarget::Device);
+        assert!(editor.follows_device());
+        assert!(editor.selected_preset().is_none());
+        assert!(editor.draft.is_none());
+        assert!(editor.sliders.is_none());
     }
 }
