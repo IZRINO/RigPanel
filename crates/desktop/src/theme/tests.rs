@@ -221,3 +221,115 @@ fn selection_focus_and_chart_and_slider_marks_contrast_with_their_neighbors() {
         println!("{mode:?} focus ≥{lowest_focus:.2}:1, reference line {guide:.2}:1");
     }
 }
+
+#[test]
+fn home_empty_guide_and_banners_meet_composited_text_and_non_text_contrast() {
+    use crate::panel::home::HomeBannerPaint;
+
+    for mode in MODES {
+        let p = Palette::for_mode(mode);
+        let mut lowest_text = f32::INFINITY;
+        let mut lowest_clue = f32::INFINITY;
+        for (name, paint, requires_border_contrast) in [
+            ("home match banner", HomeBannerPaint::match_strip(p), true),
+            (
+                "home warning banner",
+                HomeBannerPaint::warning_strip(p),
+                true,
+            ),
+            (
+                "home offline banner",
+                HomeBannerPaint::offline_strip(p),
+                false,
+            ),
+            ("home guide card", HomeBannerPaint::guide_card(p), false),
+        ] {
+            let fill = p.canvas.blend(paint.fill);
+            lowest_text = lowest_text
+                .min(check(
+                    mode,
+                    &format!("{name} title"),
+                    paint.title,
+                    fill,
+                    TEXT,
+                ))
+                .min(check(
+                    mode,
+                    &format!("{name} detail"),
+                    paint.detail,
+                    fill,
+                    TEXT,
+                ));
+            lowest_clue = lowest_clue.min(check(
+                mode,
+                &format!("{name} icon"),
+                paint.icon,
+                fill,
+                OUTLINE,
+            ));
+            if requires_border_contrast {
+                let edge = fill.blend(paint.border);
+                lowest_clue = lowest_clue
+                    .min(check(
+                        mode,
+                        &format!("{name} outer border"),
+                        edge,
+                        p.canvas,
+                        OUTLINE,
+                    ))
+                    .min(check(
+                        mode,
+                        &format!("{name} inner border"),
+                        edge,
+                        fill,
+                        OUTLINE,
+                    ));
+            }
+            for kind in [
+                ButtonKind::Primary,
+                ButtonKind::Secondary,
+                ButtonKind::Quiet,
+            ] {
+                for disabled in [false, true] {
+                    let button = kind.paint(p, false, disabled);
+                    let background = fill.blend(button.fill);
+                    lowest_text = lowest_text.min(check(
+                        mode,
+                        &format!("{name} button ink"),
+                        button.ink,
+                        background,
+                        TEXT,
+                    ));
+                    if button.border.a > 0. {
+                        lowest_clue = lowest_clue.min(check(
+                            mode,
+                            &format!("{name} button border"),
+                            background.blend(button.border),
+                            fill,
+                            OUTLINE,
+                        ));
+                    }
+                }
+            }
+        }
+        // Refresh-failed, match-found, and rejected-package cues on the guide card.
+        let card_fill = p.canvas.blend(HomeBannerPaint::guide_card(p).fill);
+        lowest_text = lowest_text
+            .min(check(
+                mode,
+                "home scan error icon/text",
+                p.danger_ink,
+                card_fill,
+                TEXT,
+            ))
+            .min(check(mode, "home match hint", p.link, card_fill, TEXT))
+            .min(check(
+                mode,
+                "home rejected package hint",
+                p.state_ink(p.warning),
+                card_fill,
+                TEXT,
+            ));
+        println!("{mode:?} home surfaces: text ≥{lowest_text:.2}:1, non-text ≥{lowest_clue:.2}:1");
+    }
+}

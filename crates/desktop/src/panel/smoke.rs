@@ -20,6 +20,17 @@ use super::{
 
 mod sources;
 
+pub(super) fn open_sources() -> Result<
+    rigpanel_platform::plugin_sources::PluginSources,
+    rigpanel_platform::plugin_sources::SourceError,
+> {
+    sources::open()
+}
+
+fn zero_plugins_smoke() -> bool {
+    std::env::var_os("RIGPANEL_SMOKE_ZERO_PLUGINS").as_deref() == Some(OsStr::new("1"))
+}
+
 pub(super) fn model(
     id: &str,
     name: &str,
@@ -162,6 +173,19 @@ impl Panel {
                 .plugin_sources
                 .update(cx, |service, cx| service.start(sources::open, cx));
         }
+        if zero_plugins_smoke() {
+            panel.rejected_plugins = rigpanel_platform::plugin_management::list()
+                .map(|list| list.rejected.len())
+                .unwrap_or(0);
+            panel.dashboard = Some(Dashboard {
+                devices: Vec::new(),
+                connected_models: sources::device_connected()
+                    .then_some(sources::DEVICE)
+                    .into_iter()
+                    .collect(),
+            });
+            return panel;
+        }
         use DeviceCategory::{AudioBox, DacAmp, Keyboard, Mouse};
         use PowerSource::{Battery, WiredOnly};
         let mut keyboard = model(
@@ -256,46 +280,90 @@ impl Panel {
     ) {
         match command {
             Command::Refresh => {
-                let work = cx.background_executor().spawn(async {
-                    (
-                        rigpanel_platform::offline_fixture_dashboard(),
-                        sources::device_connected(),
-                    )
+                let zero_plugins = zero_plugins_smoke();
+                let work = cx.background_executor().spawn(async move {
+                    if zero_plugins && sources::refresh_failed() {
+                        return (
+                            Err(rigpanel_platform::PlatformError::PluginInventory),
+                            0,
+                            false,
+                        );
+                    }
+                    let dashboard = rigpanel_platform::offline_fixture_dashboard();
+                    let rejected_plugins = if dashboard.is_ok() {
+                        rigpanel_platform::plugin_management::list()
+                            .map(|list| list.rejected.len())
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    (dashboard, rejected_plugins, sources::device_connected())
                 });
                 cx.spawn(async move |view, cx| {
-                    let (dashboard, source_connected) = work.await;
-                    if let Ok(mut dashboard) = dashboard {
-                        // A real temporary package and grant store, an entirely
-                        // synthetic connected device and settings transport.
-                        for row in dashboard.devices.iter_mut().filter(|row| {
-                            matches!(
-                                row.plugin_id.as_str(),
-                                "smoke.webp"
-                                    | "smoke.custom-read"
-                                    | "smoke.custom-mixed"
-                                    | "smoke.microphone-gain"
-                            )
-                        }) {
-                            mark_external_connected(row);
-                        }
-                        let _ = view.update(cx, |view, cx| {
-                            if let Some(current) = &mut view.dashboard {
-                                current
-                                    .devices
-                                    .retain(|row| row.plugin_id.starts_with("fixture."));
-                                current.devices.extend(dashboard.devices);
-                                current.connected_models = current
-                                    .devices
-                                    .iter()
-                                    .filter(|row| row.connected)
-                                    .map(|row| (row.vendor_id, row.product_id))
-                                    .chain(source_connected.then_some(sources::DEVICE))
-                                    .collect();
+                    let (dashboard, rejected_plugins, source_connected) = work.await;
+                    match dashboard {
+                        Ok(mut dashboard) => {
+                            // A real temporary package and grant store, an entirely
+                            // synthetic connected device and settings transport.
+                            for row in dashboard.devices.iter_mut().filter(|row| {
+                                matches!(
+                                    row.plugin_id.as_str(),
+                                    "smoke.webp"
+                                        | "smoke.custom-read"
+                                        | "smoke.custom-mixed"
+                                        | "smoke.microphone-gain"
+                                        | "smoke.sources"
+                                )
+                            }) {
+                                if row.plugin_id != "smoke.sources" || source_connected {
+                                    mark_external_connected(row);
+                                }
                             }
-                            view.update_plugin_source_matches(cx);
-                            view.load_device_images(cx);
-                            cx.notify();
-                        });
+                            let _ = view.update(cx, |view, cx| {
+                                if zero_plugins {
+                                    dashboard.connected_models = dashboard
+                                        .devices
+                                        .iter()
+                                        .filter(|row| row.connected)
+                                        .map(|row| (row.vendor_id, row.product_id))
+                                        .chain(source_connected.then_some(sources::DEVICE))
+                                        .collect();
+                                    dashboard.connected_models.sort_unstable();
+                                    dashboard.connected_models.dedup();
+                                    view.receive(
+                                        super::Update::Snapshot(
+                                            Ok(dashboard),
+                                            rejected_plugins,
+                                            None,
+                                        ),
+                                        cx,
+                                    );
+                                } else if let Some(current) = &mut view.dashboard {
+                                    view.rejected_plugins = rejected_plugins;
+                                    current
+                                        .devices
+                                        .retain(|row| row.plugin_id.starts_with("fixture."));
+                                    current.devices.extend(dashboard.devices);
+                                    current.connected_models = current
+                                        .devices
+                                        .iter()
+                                        .filter(|row| row.connected)
+                                        .map(|row| (row.vendor_id, row.product_id))
+                                        .chain(source_connected.then_some(sources::DEVICE))
+                                        .collect();
+                                    view.update_plugin_source_matches(cx);
+                                    view.load_device_images(cx);
+                                }
+                                cx.notify();
+                            });
+                        }
+                        Err(err) if zero_plugins => {
+                            let _ = view.update(cx, |view, cx| {
+                                view.receive(super::Update::Snapshot(Err(err), 0, None), cx);
+                                cx.notify();
+                            });
+                        }
+                        Err(_) => {}
                     }
                 })
                 .detach();

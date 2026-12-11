@@ -20,7 +20,11 @@ mod native;
 mod sources;
 mod view;
 
-use sources::{SourceForm, SourcesPage};
+use sources::SourceForm;
+#[cfg(test)]
+pub(super) use sources::SourcesPage;
+#[cfg(not(test))]
+use sources::SourcesPage;
 
 actions!(rigpanel, [BackFromPlugins, RefreshPlugins]);
 
@@ -37,10 +41,43 @@ pub(super) enum PluginManagementEvent {
     RefreshDevices,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PluginTab {
     Local,
     Sources,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PluginLaunch {
+    pub(super) tab: PluginTab,
+    pub(super) only_matches: bool,
+    pub(super) start_import: bool,
+}
+
+impl PluginLaunch {
+    pub(super) const fn local() -> Self {
+        Self {
+            tab: PluginTab::Local,
+            only_matches: false,
+            start_import: false,
+        }
+    }
+
+    pub(super) const fn import_local() -> Self {
+        Self {
+            tab: PluginTab::Local,
+            only_matches: false,
+            start_import: true,
+        }
+    }
+
+    pub(super) const fn sources(only_matches: bool) -> Self {
+        Self {
+            tab: PluginTab::Sources,
+            only_matches,
+            start_import: false,
+        }
+    }
 }
 
 pub(super) struct PluginManagement {
@@ -51,6 +88,7 @@ pub(super) struct PluginManagement {
     screen: Option<Screen>,
     busy: Option<&'static str>,
     feedback: Option<Feedback>,
+    pending_import: bool,
     debug_output: Entity<DebugOutput>,
     fixture_paths: Entity<FixturePaths>,
     sources: Entity<SourceService>,
@@ -271,7 +309,7 @@ impl PluginManagement {
         fixture_paths: Entity<FixturePaths>,
         sources: Entity<SourceService>,
         connected: Vec<(u16, u16)>,
-        tab: PluginTab,
+        launch: PluginLaunch,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -290,11 +328,12 @@ impl PluginManagement {
             screen: None,
             busy: None,
             feedback: None,
+            pending_import: launch.tab == PluginTab::Local && launch.start_import,
             debug_output,
             fixture_paths,
             sources,
-            source_page: SourcesPage::new(connected, tab == PluginTab::Sources),
-            tab,
+            source_page: SourcesPage::for_launch(connected, launch),
+            tab: launch.tab,
         };
         page.reload_local(window, cx);
         page
@@ -413,7 +452,12 @@ impl PluginManagement {
             let _ = page.update_in(cx, |view, window, cx| {
                 view.busy = None;
                 match result {
-                    Ok(Outcome::Listed(list)) => view.results = Some(list),
+                    Ok(Outcome::Listed(list)) => {
+                        view.results = Some(list);
+                        if std::mem::take(&mut view.pending_import) {
+                            view.choose_import(window, cx);
+                        }
+                    }
                     Ok(Outcome::Preview(preview)) => {
                         view.show(
                             Screen::Import(ImportReview::Local(Arc::new(preview))),
@@ -458,7 +502,10 @@ impl PluginManagement {
                         view.focus.focus(window, cx);
                     }
                     Ok(Outcome::Cancelled) => {}
-                    Err(error) => view.feedback = Some(Feedback::error(failure, error)),
+                    Err(error) => {
+                        view.pending_import = false;
+                        view.feedback = Some(Feedback::error(failure, error));
+                    }
                 }
                 cx.notify();
             });

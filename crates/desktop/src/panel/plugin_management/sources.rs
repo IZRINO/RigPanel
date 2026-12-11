@@ -11,10 +11,10 @@ pub(super) enum Section {
     Settings,
 }
 
-pub(super) struct SourcesPage {
+pub(in super::super) struct SourcesPage {
     pub(super) section: Section,
     pub(super) connected: Vec<(u16, u16)>,
-    pub(super) only_matches: bool,
+    pub(in super::super) only_matches: bool,
     pub(super) page: usize,
     pub(super) download: Option<Download>,
 }
@@ -28,6 +28,30 @@ impl SourcesPage {
             page: 0,
             download: None,
         }
+    }
+
+    pub(in super::super) fn for_launch(connected: Vec<(u16, u16)>, launch: PluginLaunch) -> Self {
+        Self::new(
+            connected,
+            launch.tab == PluginTab::Sources && launch.only_matches,
+        )
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn visible_candidates<'a>(
+        &self,
+        catalog: &'a Catalog,
+    ) -> Vec<(bool, &'a rigpanel_platform::plugin_sources::Candidate)> {
+        let mut visible = catalog
+            .candidates
+            .iter()
+            .map(|candidate| (candidate.matches(&self.connected), candidate))
+            .filter(|(matches, _)| *matches || !self.only_matches)
+            .collect::<Vec<_>>();
+        visible.sort_by_key(|(matches, candidate)| {
+            (!*matches, !candidate.update, &candidate.entry().plugin_id)
+        });
+        visible
     }
 }
 

@@ -17,7 +17,7 @@ use rigpanel_presentation as text;
 use crate::{
     app_settings::{AppSettings, AppSettingsStore, ThemePreference},
     lifecycle::{Lifecycle, PrimaryInstance},
-    theme::{self, BODY, CAPTION, PAGE_TITLE, Palette, RADIUS_MD, SECTION_TITLE},
+    theme::{self, BODY, CAPTION, PAGE_TITLE, Palette, RADIUS_MD},
 };
 
 pub(crate) mod app_preferences;
@@ -27,6 +27,7 @@ mod checkbox;
 mod controls;
 mod debug_output;
 mod direct_consent;
+pub(crate) mod home;
 mod illustrations;
 mod plugin_management;
 mod plugin_sources;
@@ -44,7 +45,8 @@ use controls::{
     BackToDevices, ControlReadPermissionChanged, ReadRecovery, SettingsPanel, TargetStateUnknown,
 };
 use debug_output::{DebugOutput, DebugTicket, LiveOperation, LiveOutcome};
-use plugin_management::{FixturePaths, PluginManagement, PluginManagementEvent, PluginTab};
+use home::{CatalogSummary, HeaderInventory, HomeBody, HomeInputs, HomeView};
+use plugin_management::{FixturePaths, PluginLaunch, PluginManagement, PluginManagementEvent};
 use plugin_sources::SourceService;
 use readbacks::{ReadEvidence, Scope};
 use shell::PageShell;
@@ -175,6 +177,18 @@ enum Command {
     Inspect(Box<ModelRow>),
 }
 
+fn refresh_home_snapshot() -> (Result<Dashboard, PlatformError>, usize) {
+    let dashboard = rigpanel_platform::refresh();
+    let rejected_plugins = if dashboard.is_ok() {
+        rigpanel_platform::plugin_management::list()
+            .map(|list| list.rejected.len())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    (dashboard, rejected_plugins)
+}
+
 impl Command {
     fn pending(&self) -> &'static str {
         match self {
@@ -191,7 +205,10 @@ impl Command {
 
     fn execute(self) -> Update {
         match self {
-            Self::Refresh => Update::Snapshot(rigpanel_platform::refresh(), None),
+            Self::Refresh => {
+                let (dashboard, rejected_plugins) = refresh_home_snapshot();
+                Update::Snapshot(dashboard, rejected_plugins, None)
+            }
             Self::SetInstalled {
                 id,
                 installed,
@@ -202,14 +219,18 @@ impl Command {
                     installed,
                     expected_sha256.as_deref(),
                 ) {
-                    Ok(()) => Update::Snapshot(
-                        rigpanel_platform::refresh(),
-                        Some(if installed {
-                            "设备已启用"
-                        } else {
-                            "设备已停用"
-                        }),
-                    ),
+                    Ok(()) => {
+                        let (dashboard, rejected_plugins) = refresh_home_snapshot();
+                        Update::Snapshot(
+                            dashboard,
+                            rejected_plugins,
+                            Some(if installed {
+                                "设备已启用"
+                            } else {
+                                "设备已停用"
+                            }),
+                        )
+                    }
                     Err(err) => Update::Notice(Notice::error(
                         if installed {
                             "未能启用设备"
@@ -230,9 +251,11 @@ impl Command {
                     )
                 }
                 .and_then(|report| Ok((text::inspection(&report)?, report)));
+                let (dashboard, rejected_plugins) = refresh_home_snapshot();
                 Update::Inspection {
                     row,
-                    dashboard: rigpanel_platform::refresh(),
+                    dashboard,
+                    rejected_plugins,
                     result,
                 }
             }
@@ -241,10 +264,15 @@ impl Command {
 }
 
 enum Update {
-    Snapshot(Result<Dashboard, PlatformError>, Option<&'static str>),
+    Snapshot(
+        Result<Dashboard, PlatformError>,
+        usize,
+        Option<&'static str>,
+    ),
     Inspection {
         row: Box<ModelRow>,
         dashboard: Result<Dashboard, PlatformError>,
+        rejected_plugins: usize,
         result: Result<(String, Inspection), rigpanel_platform::CapabilityError>,
     },
     Notice(Notice),
@@ -435,6 +463,8 @@ struct Panel {
     dashboard: Option<Dashboard>,
     busy: Option<&'static str>,
     notice: Option<Notice>,
+    scan_error: Option<String>,
+    rejected_plugins: usize,
     telemetry: HashMap<String, CardTelemetry>,
     home_readback_watch: Option<Task<()>>,
     home_scan_failed: bool,
@@ -611,6 +641,8 @@ impl Panel {
             dashboard: None,
             busy: None,
             notice: None,
+            scan_error: None,
+            rejected_plugins: 0,
             telemetry: HashMap::new(),
             home_readback_watch: None,
             home_scan_failed: false,
@@ -650,7 +682,7 @@ impl Panel {
 
     fn open_plugin_management(
         &mut self,
-        tab: PluginTab,
+        launch: PluginLaunch,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -661,7 +693,7 @@ impl Panel {
                 self.fixture_paths.clone(),
                 self.plugin_sources.clone(),
                 connected,
-                tab,
+                launch,
                 window,
                 cx,
             )
@@ -688,6 +720,18 @@ impl Panel {
         ));
         self.plugin_management = Some(page);
         cx.notify();
+    }
+
+    fn retry_plugin_sources(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if self.synthetic {
+            self.plugin_sources
+                .update(cx, |service, cx| service.retry(smoke::open_sources, cx));
+            return;
+        }
+        self.plugin_sources.update(cx, |service, cx| {
+            service.retry(rigpanel_platform::plugin_sources::PluginSources::open, cx)
+        });
     }
 
     fn connected_models(&self) -> &[(u16, u16)] {
@@ -842,6 +886,7 @@ impl Panel {
         );
         self.battery_dashboard_changed(Some(&dashboard), cx);
         self.dashboard = Some(dashboard);
+        self.scan_error = None;
         self.home_scan_failed = false;
         self.update_plugin_source_matches(cx);
         self.load_device_images(cx);
@@ -864,14 +909,16 @@ impl Panel {
         cx: &mut Context<Self>,
     ) {
         match update {
-            Update::Snapshot(Ok(dashboard), done) => {
+            Update::Snapshot(Ok(dashboard), rejected_plugins, done) => {
+                self.rejected_plugins = rejected_plugins;
                 self.accept_dashboard(dashboard, cx);
                 if let Some(title) = done {
                     self.notice = Some(Notice::info(title, String::new()));
                 }
             }
-            Update::Snapshot(Err(err), done) => {
+            Update::Snapshot(Err(err), _, done) => {
                 self.dashboard = None;
+                self.rejected_plugins = 0;
                 self.home_scan_failed = false;
                 self.update_plugin_source_matches(cx);
                 self.load_device_images(cx);
@@ -882,11 +929,13 @@ impl Panel {
                     Some(done) => format!("{done}，但未能刷新设备列表：{err}"),
                     None => err.into(),
                 };
+                self.scan_error = Some(detail.clone());
                 self.notice = Some(Notice::error("设备列表不可用", detail));
             }
             Update::Inspection {
                 row,
                 dashboard,
+                rejected_plugins,
                 result,
             } => {
                 let recovering = self.read_recovery.required(&row);
@@ -921,7 +970,7 @@ impl Panel {
                         cx,
                     );
                 }
-                self.receive(Update::Snapshot(dashboard, None), cx);
+                self.receive(Update::Snapshot(dashboard, rejected_plugins, None), cx);
                 self.record_inspection(row.plugin_id, result, evidence, still_available);
             }
             Update::Notice(notice) => self.notice = Some(notice),
@@ -1007,13 +1056,13 @@ impl Panel {
         let id = id.to_owned();
         let work = cx
             .background_executor()
-            .spawn(async { rigpanel_platform::refresh() });
+            .spawn(async { refresh_home_snapshot() });
         cx.spawn_in(window, async move |view, cx| {
-            let snapshot = work.await;
+            let (snapshot, rejected_plugins) = work.await;
             let _ = view.update_in(cx, |view, window, cx| {
                 view.busy = None;
                 let available = snapshot.is_ok();
-                view.receive(Update::Snapshot(snapshot, None), cx);
+                view.receive(Update::Snapshot(snapshot, rejected_plugins, None), cx);
                 if available && !view.app_settings_open && view.plugin_management.is_none() {
                     view.show_settings(&id, expected_sha256.as_deref(), window, cx);
                 }
@@ -1138,49 +1187,58 @@ impl Panel {
         cx.notify();
     }
 
-    fn device_grid(&self, columns: usize, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn device_grid(
+        &self,
+        body: &HomeBody,
+        columns: usize,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let mut grid = div().w_full().py_2().pb_6().flex().flex_col().gap_4();
-        match &self.dashboard {
-            Some(dashboard) if dashboard.devices.is_empty() => {
-                grid = grid.child(
-                    div()
-                        .py_6()
-                        .flex()
-                        .flex_col()
-                        .items_start()
-                        .gap_2()
-                        .child(Icon::new(IconName::Inbox).size_6().text_color(p.muted))
-                        .child(
-                            Label::new("未检测到支持的设备")
-                                .text_size(SECTION_TITLE)
-                                .font_weight(FontWeight::SEMIBOLD),
-                        )
-                        .child(
-                            Label::new("插入 USB 设备或接收器后点击刷新")
-                                .text_size(BODY)
-                                .text_color(p.muted),
-                        ),
-                );
+        let busy = self.busy.is_some();
+        match body {
+            HomeBody::InitialScan => {
+                grid = grid.child(home::render_initial_scan(p));
             }
-            Some(dashboard) => {
-                for rows in dashboard.devices.chunks(columns) {
-                    let mut line = div().flex().gap(px(16.)).w_full();
-                    for row in rows {
-                        line = line.child(div().flex_1().min_w_0().child(cards::card(
-                            row,
-                            self.device_images.get(row),
-                            self.card_readbacks(row).filter(|_| self.busy.is_none()),
-                            self.busy.is_some(),
-                            cx,
-                        )));
+            HomeBody::RefreshFailed { detail } => {
+                grid = grid.child(home::render_refresh_failed(detail, busy, p, cx));
+            }
+            HomeBody::ZeroPlugins(guide) => {
+                grid = grid.child(home::render_zero_plugin_guide(guide, busy, p, cx));
+            }
+            HomeBody::Devices {
+                match_banner,
+                background_scan_failed,
+                all_offline,
+            } => {
+                if *background_scan_failed {
+                    grid = grid.child(home::render_background_scan_error(busy, p, cx));
+                }
+                if let Some(banner) = match_banner {
+                    grid = grid.child(home::render_match_banner(*banner, busy, p, cx));
+                }
+                if *all_offline {
+                    grid = grid.child(home::render_all_offline_strip(busy, p, cx));
+                }
+                if let Some(dashboard) = &self.dashboard {
+                    for rows in dashboard.devices.chunks(columns) {
+                        let mut line = div().flex().gap(px(16.)).w_full();
+                        for row in rows {
+                            line = line.child(div().flex_1().min_w_0().child(cards::card(
+                                row,
+                                self.device_images.get(row),
+                                self.card_readbacks(row).filter(|_| self.busy.is_none()),
+                                busy,
+                                cx,
+                            )));
+                        }
+                        for _ in rows.len()..columns {
+                            line = line.child(div().flex_1().min_w_0());
+                        }
+                        grid = grid.child(line);
                     }
-                    for _ in rows.len()..columns {
-                        line = line.child(div().flex_1().min_w_0());
-                    }
-                    grid = grid.child(line);
                 }
             }
-            None => {}
         }
         grid
     }
@@ -1201,23 +1259,24 @@ impl Render for Panel {
             return page.clone().into_any_element();
         }
         let p = Palette::new(cx);
-        let inventory = self
-            .dashboard
-            .as_ref()
-            .filter(|_| !self.home_scan_failed)
-            .map(Dashboard::connected_device_count);
         let columns = grid_columns(width);
         let connected = self.connected_models();
-        let has_recommendations = !connected.is_empty()
-            && self
-                .plugin_sources
-                .read(cx)
-                .catalog()
-                .is_some_and(|catalog| {
-                    catalog.candidates.iter().any(|candidate| {
-                        candidate.problem.is_none() && candidate.matches(connected)
-                    })
-                });
+        let source_service = self.plugin_sources.read(cx);
+        let catalog = CatalogSummary::analyze(
+            source_service.catalog().as_deref(),
+            source_service.error().is_some(),
+            source_service.is_loading(),
+            connected,
+            self.dashboard.as_ref(),
+        );
+        let home_view = HomeView::resolve(HomeInputs {
+            dashboard: self.dashboard.as_ref(),
+            busy: self.busy,
+            scan_error: self.scan_error.as_deref(),
+            home_scan_failed: self.home_scan_failed,
+            rejected_plugins: self.rejected_plugins,
+            catalog,
+        });
         div()
             .id("devices")
             .key_context("RigPanelDevices")
@@ -1256,34 +1315,41 @@ impl Render for Panel {
                             .flex_wrap()
                             .items_center()
                             .gap_3()
-                            .when_some(self.busy, |line, pending| {
-                                line.child(
-                                    Label::new(pending).text_size(CAPTION).text_color(p.muted),
-                                )
-                            })
-                            .when(self.busy.is_none() && self.home_scan_failed, |line| {
-                                line.child(
-                                    Label::new("设备数量待确认")
-                                        .text_size(CAPTION)
-                                        .text_color(p.muted),
-                                )
-                            })
-                            .when(self.busy.is_none(), |line| {
-                                line.when_some(inventory, |line, count| {
-                                    line.child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .text_size(CAPTION)
-                                            .child(Label::new("已连接").text_color(p.muted))
-                                            .child(
-                                                Label::new(count.to_string())
-                                                    .font(theme::mono_font(cx)),
-                                            )
-                                            .child(Label::new("台").text_color(p.muted)),
+                            .child(match home_view.header {
+                                HeaderInventory::Busy(pending) => div()
+                                    .id("home-inventory-status")
+                                    .accessibility_id("home-inventory-status")
+                                    .role(Role::Label)
+                                    .aria_label(pending)
+                                    .child(
+                                        Label::new(pending).text_size(CAPTION).text_color(p.muted),
                                     )
-                                })
+                                    .into_any_element(),
+                                HeaderInventory::Unconfirmed => div()
+                                    .id("home-inventory-status")
+                                    .accessibility_id("home-inventory-status")
+                                    .role(Role::Label)
+                                    .aria_label("设备数量待确认")
+                                    .child(
+                                        Label::new("设备数量待确认")
+                                            .text_size(CAPTION)
+                                            .text_color(p.muted),
+                                    )
+                                    .into_any_element(),
+                                HeaderInventory::Omitted => div().into_any_element(),
+                                HeaderInventory::Connected(count) => div()
+                                    .id("home-connected-count")
+                                    .accessibility_id("home-connected-count")
+                                    .role(Role::Label)
+                                    .aria_label(format!("已连接 {count} 台"))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_size(CAPTION)
+                                    .child(Label::new("已连接").text_color(p.muted))
+                                    .child(Label::new(count.to_string()).font(theme::mono_font(cx)))
+                                    .child(Label::new("台").text_color(p.muted))
+                                    .into_any_element(),
                             })
                             .child(
                                 Button::new("refresh")
@@ -1313,23 +1379,15 @@ impl Render for Panel {
                                     .label("插件")
                                     .disabled(self.busy.is_some())
                                     .on_click(cx.listener(|view, _, window, cx| {
-                                        view.open_plugin_management(PluginTab::Local, window, cx);
+                                        view.open_plugin_management(
+                                            PluginLaunch::local(),
+                                            window,
+                                            cx,
+                                        );
                                     })),
                             ),
                     ),
             )
-            .when(has_recommendations, |root| {
-                root.child(
-                    shell.band().pb_2().flex().flex_shrink_0().child(
-                        Button::new("open-plugin-recommendations")
-                            .accessibility_id("open-plugin-recommendations")
-                            .label("查看与已连接设备匹配的插件")
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.open_plugin_management(PluginTab::Sources, window, cx);
-                            })),
-                    ),
-                )
-            })
             .when_some(self.notice.as_ref(), |root, notice| {
                 root.child(
                     shell.band().pb_2().flex_shrink_0().child(
@@ -1347,7 +1405,10 @@ impl Render for Panel {
                     ),
                 )
             })
-            .child(shell.scroll("device-grid-scroll", self.device_grid(columns, p, cx)))
+            .child(shell.scroll(
+                "device-grid-scroll",
+                self.device_grid(&home_view.body, columns, p, cx),
+            ))
             .into_any_element()
     }
 }
