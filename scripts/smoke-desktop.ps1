@@ -1125,7 +1125,7 @@ function Test-DirectForeground {
 
     $card = '打开 合成 WebP 耳放 的设置'
     Click-Element (Scroll-ToPluginNode $card)
-    [void](Wait-Node '设备曲线已读取')
+    [void](Wait-Node '设备当前：已确认曲线')
     Assert-DirectIo @('read')
     Click-Node '合成插件曲线'
     [void](Wait-Node '预设预览')
@@ -1140,7 +1140,7 @@ function Test-DirectForeground {
     [void](Wait-Node '社区直通权限已更新')
     Assert-DirectIo @('read')
     Click-Node '重新读取设备设置'
-    [void](Wait-Node '设备曲线已读取')
+    [void](Wait-Node '设备当前：已确认曲线')
     Click-Node '合成插件曲线'
     Click-Element (Wait-SmokeId 'apply-plugin-preset' -Enabled)
     [void](Wait-Node '无法确认是否已写入')
@@ -1157,7 +1157,7 @@ function Test-DirectForeground {
     }
     Assert-DirectIo @('read', 'read', 'apply')
     Click-Node '重新读取设备设置'
-    [void](Wait-Node '设备曲线已读取')
+    [void](Wait-Node '设备当前：已确认曲线')
     Assert-DirectIo @('read', 'read', 'apply', 'read')
 
     Click-Element (Wait-SmokeId 'settings-direct' -Enabled)
