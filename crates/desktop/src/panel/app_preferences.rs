@@ -290,6 +290,10 @@ impl Panel {
                 battery::Status::DiscoveryUnavailable => {
                     "暂时无法检测设备连接，稍后自动重试。".into()
                 }
+                battery::Status::NeedsAuthorization => {
+                    "支持电量读取的设备已连接，请先在对应插件的直通权限中允许读取及后台电量。"
+                        .into()
+                }
                 battery::Status::AwaitingReading => {
                     "支持电量读取的设备已连接，暂未读取到电量。".into()
                 }

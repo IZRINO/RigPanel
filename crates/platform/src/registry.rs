@@ -154,6 +154,21 @@ impl Registry {
     }
 }
 
+pub(super) fn declares_canonical_battery(manifest: ManifestView<'_>) -> bool {
+    let Ok(descriptor) = manifest.descriptor(CapabilityId::PowerBattery) else {
+        return false;
+    };
+    manifest.power_source() == PowerSource::Battery
+        && descriptor.scope == TargetRole::PhysicalDevice
+        && descriptor.atomic_unit == AtomicUnit::PhysicalDevice
+        && descriptor.access == [(Operation::Read, GrantClass::Inspect)]
+        && descriptor.readback == ReadbackRule::Exact
+        && matches!(
+            (descriptor.value, BATTERY_STATUS),
+            (ValueSpecView::Record(actual), ValueSpec::Record(expected)) if actual == expected
+        )
+}
+
 impl<'a> Entry<'a> {
     pub(super) fn manifest(self) -> ManifestView<'a> {
         match self {
@@ -170,19 +185,7 @@ impl<'a> Entry<'a> {
     }
 
     pub(super) fn battery_available(self) -> bool {
-        let manifest = self.manifest();
-        let Ok(descriptor) = manifest.descriptor(CapabilityId::PowerBattery) else {
-            return false;
-        };
-        manifest.power_source() == PowerSource::Battery
-            && descriptor.scope == TargetRole::PhysicalDevice
-            && descriptor.atomic_unit == AtomicUnit::PhysicalDevice
-            && descriptor.access == [(Operation::Read, GrantClass::Inspect)]
-            && descriptor.readback == ReadbackRule::Exact
-            && matches!(
-                (descriptor.value, BATTERY_STATUS),
-                (ValueSpecView::Record(actual), ValueSpec::Record(expected)) if actual == expected
-            )
+        declares_canonical_battery(self.manifest())
             && match self {
                 Self::Bundled((_, plugin)) => plugin.controls.is_some(),
                 Self::External(package) => external_hid_policy(package).is_some_and(|policy| {

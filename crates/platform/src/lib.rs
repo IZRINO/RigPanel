@@ -161,6 +161,27 @@ impl ModelRow {
             TrustPath::Verified
         }
     }
+
+    /// Declares canonical `power.battery` on a battery-powered external package.
+    pub fn direct_battery_available(&self) -> bool {
+        self.power_source == PowerSource::Battery
+            && self.content_sha256.is_some()
+            && self.direct_available.background_battery
+    }
+
+    /// Current package holds both `DirectHid/read` and per-package background battery consent.
+    pub fn direct_battery_authorized(&self) -> bool {
+        self.direct_battery_available()
+            && self.direct_permissions.settings.read
+            && self.direct_permissions.background_battery
+            && self.direct_authorization.is_some()
+    }
+
+    /// Battery reading is supported on either the Verified/Bundled or DirectHid route.
+    pub fn supports_battery(&self) -> bool {
+        self.power_source == PowerSource::Battery
+            && (self.battery_available || self.direct_battery_available())
+    }
 }
 
 /// Equality-only evidence for one complete set of present physical USB nodes.
@@ -236,6 +257,14 @@ impl ConnectionEpoch {
         Self(DiscoveryEvidence {
             power: [0, 0],
             arrivals: vec![(1, stamp)],
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn fixture_for_target(target: [u64; 8]) -> Self {
+        Self(DiscoveryEvidence {
+            power: [target[6], target[7]],
+            arrivals: vec![(u32::try_from(target[0]).unwrap_or(1), target[1])],
         })
     }
 }

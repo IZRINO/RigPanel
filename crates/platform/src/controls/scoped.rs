@@ -9,6 +9,7 @@ use rigpanel_plugin_luau::{
 
 const VERSION: u8 = 1;
 const FIRMWARE: CapabilityId = CapabilityId::DeviceFirmwareVersion;
+const BATTERY: CapabilityId = CapabilityId::PowerBattery;
 const MAX_INSPECTION_TARGETS: usize = 64;
 
 #[derive(Clone)]
@@ -233,6 +234,9 @@ enum Command {
         epoch: DiscoveryEvidence,
         target: [u64; 8],
     },
+    ReadBattery {
+        epoch: DiscoveryEvidence,
+    },
     Snapshot {
         target: [u64; 8],
     },
@@ -248,9 +252,9 @@ impl Command {
     fn discovery_evidence(&self) -> Option<&DiscoveryEvidence> {
         match self {
             Self::ReadAll { epoch, .. } => epoch.as_ref(),
-            Self::InspectForModel { epoch, .. } | Self::ReadAfterVerified { epoch, .. } => {
-                Some(epoch)
-            }
+            Self::InspectForModel { epoch, .. }
+            | Self::ReadAfterVerified { epoch, .. }
+            | Self::ReadBattery { epoch } => Some(epoch),
             _ => None,
         }
     }
@@ -265,6 +269,7 @@ enum Outcome {
         target: [u64; 8],
     },
     Settings(ScopedBatch),
+    Battery(BatteryReadback),
     Snapshot(ScopedReadback),
     Committed(ApplyResult),
 }
@@ -649,6 +654,101 @@ fn read_direct_batch_with(
         custom_writable,
         eq_sample_rate_hz: entry.eq_sample_rate(),
     })
+}
+
+pub(super) fn read_battery_direct(row: &ModelRow) -> Result<BatteryReading, CapabilityError> {
+    let root = root()?;
+    read_battery_direct_with(&root, row, |package, body| {
+        call_worker(&root, Entry::External(package), body, direct_host_error)
+    })
+}
+
+fn read_battery_direct_with(
+    root: &Path,
+    row: &ModelRow,
+    call: impl FnOnce(&Package, &str) -> Result<String, CapabilityError>,
+) -> Result<BatteryReading, CapabilityError> {
+    if !row.direct_battery_available() {
+        return Err(CapabilityError::UnsupportedCapability);
+    }
+    if !row.direct_battery_authorized() {
+        return Err(CapabilityError::PermissionDenied);
+    }
+    let expected_authorization = row
+        .direct_authorization
+        .ok_or(CapabilityError::PermissionDenied)?;
+    if !row.connected || row.connected_count == 0 {
+        return Err(CapabilityError::TargetInvalid);
+    }
+    if row.connected_count > 1 {
+        return Err(CapabilityError::TargetAmbiguous);
+    }
+    let epoch = row
+        .connection_epoch
+        .as_ref()
+        .filter(|epoch| epoch.0.valid_for(1))
+        .ok_or(CapabilityError::TargetInvalid)?;
+    if row
+        .hid_topology
+        .as_ref()
+        .is_some_and(|topology| topology.0.is_empty())
+    {
+        return Err(CapabilityError::TargetInvalid);
+    }
+    let sha = row
+        .content_sha256
+        .as_deref()
+        .ok_or(CapabilityError::PermissionDenied)?;
+    let registry = Registry::for_id(&plugin_dir(root), &row.plugin_id);
+    let package = direct_package(root, &registry, &row.plugin_id, sha)?;
+    let usb = package.manifest().matches.usb();
+    if (usb.vid, usb.pid) != (row.vendor_id, row.product_id) {
+        return Err(CapabilityError::TargetInvalid);
+    }
+    if !direct_grants::support(package)
+        .operations
+        .background_battery
+    {
+        return Err(CapabilityError::UnsupportedCapability);
+    }
+    let _lock = lock(root, Entry::External(package), false)?;
+    external::recheck(root, package)?;
+    let (generation, grants) = direct_details(root, package)?;
+    if !grants.settings.read
+        || !grants.background_battery
+        || expected_authorization != DirectAuthorizationEpoch(generation)
+    {
+        return Err(CapabilityError::PermissionDenied);
+    }
+    let Outcome::Battery(sample) = exchange_scoped_with(
+        TrustPath::DirectHid,
+        vec![Key::Standard(BATTERY)],
+        Stamp::DirectHid(generation),
+        Command::ReadBattery {
+            epoch: epoch.0.clone(),
+        },
+        |body| call(package, body),
+    )?
+    else {
+        return Err(CapabilityError::Unconfirmed);
+    };
+    if !epoch.0.matches_hid_target(sample.target)
+        || row
+            .hid_topology
+            .as_ref()
+            .is_some_and(|topology| !topology.contains_target(sample.target))
+    {
+        return Err(CapabilityError::Unconfirmed);
+    }
+    external::recheck(root, package)?;
+    let (after_generation, after_grants) = direct_details(root, package)?;
+    if after_generation != generation
+        || !after_grants.settings.read
+        || !after_grants.background_battery
+    {
+        return Err(CapabilityError::PermissionDenied);
+    }
+    Ok(sample.reading)
 }
 
 pub fn inspect_direct(id: &str, sha256: &str) -> Result<Inspection, CapabilityError> {
@@ -1110,22 +1210,21 @@ fn authorize_command(
     body: &Scoped<Command>,
 ) -> Result<(), CapabilityError> {
     let entry = Entry::External(package);
-    let (stamp, inspect, settings) = match body.trust {
+    let (stamp, grants) = match body.trust {
         TrustPath::DirectHid => {
             let (generation, grants) = direct_details(root, package)?;
-            (
-                Stamp::DirectHid(generation),
-                grants.inspect,
-                grants.settings,
-            )
+            (Stamp::DirectHid(generation), grants)
         }
         TrustPath::Verified => {
             let revision = grant_revision(root, entry)?.ok_or(CapabilityError::PermissionDenied)?;
             let installed = external::installed(root, package);
             (
                 Stamp::Verified(revision.session),
-                installed,
-                permissions(root, entry, installed)?.1,
+                plugin_management::PluginPermissions {
+                    inspect: installed,
+                    settings: permissions(root, entry, installed)?.1,
+                    background_battery: false,
+                },
             )
         }
     };
@@ -1134,7 +1233,7 @@ fn authorize_command(
     }
     match &body.outcome {
         Command::Inspect | Command::InspectForModel { .. } => {
-            if !inspect {
+            if !grants.inspect {
                 return Err(CapabilityError::PermissionDenied);
             }
             if let Command::InspectForModel {
@@ -1164,7 +1263,7 @@ fn authorize_command(
             }
         }
         command @ (Command::ReadAll { .. } | Command::ReadAfterVerified { .. }) => {
-            if !settings.read {
+            if !grants.settings.read {
                 return Err(CapabilityError::PermissionDenied);
             }
             let expected = match body.trust {
@@ -1187,6 +1286,24 @@ fn authorize_command(
                 return Err(CapabilityError::TargetInvalid);
             }
         }
+        Command::ReadBattery { epoch } => {
+            if body.trust != TrustPath::DirectHid {
+                return Err(CapabilityError::UnsupportedOperation);
+            }
+            if !grants.settings.read || !grants.background_battery {
+                return Err(CapabilityError::PermissionDenied);
+            }
+            if !direct_grants::support(package)
+                .operations
+                .background_battery
+                || body.keys.as_slice() != [Key::Standard(BATTERY)]
+            {
+                return Err(CapabilityError::UnsupportedCapability);
+            }
+            if !epoch.valid_for(1) {
+                return Err(CapabilityError::TargetInvalid);
+            }
+        }
         Command::Snapshot { .. } | Command::Commit { .. } => {
             let [key] = body.keys.as_slice() else {
                 return Err(CapabilityError::UnsupportedCapability);
@@ -1199,7 +1316,7 @@ fn authorize_command(
                     Err(CapabilityError::UnsupportedCapability)
                 }
             }?;
-            if !settings.permits(class) {
+            if !grants.settings.permits(class) {
                 return Err(CapabilityError::PermissionDenied);
             }
             if let Command::Commit {
@@ -1220,7 +1337,7 @@ fn request_target(command: &Command) -> Option<[u64; 8]> {
         Command::ReadAfterVerified { target, .. }
         | Command::Snapshot { target }
         | Command::Commit { target, .. } => Some(*target),
-        Command::Inspect | Command::InspectForModel { .. } => None,
+        Command::Inspect | Command::InspectForModel { .. } | Command::ReadBattery { .. } => None,
     }
 }
 
@@ -1265,9 +1382,9 @@ fn run_verified(
         Command::ReadAll { .. } => read_all(entry, &mut device)
             .map(Into::into)
             .map(Outcome::Settings),
-        Command::InspectForModel { .. } | Command::ReadAfterVerified { .. } => {
-            Err(CapabilityError::UnsupportedOperation)
-        }
+        Command::InspectForModel { .. }
+        | Command::ReadAfterVerified { .. }
+        | Command::ReadBattery { .. } => Err(CapabilityError::UnsupportedOperation),
         Command::Snapshot { .. } => {
             let Key::Standard(cap) = body.keys[0] else {
                 return Err(CapabilityError::UnsupportedCapability);
@@ -1317,6 +1434,12 @@ fn run_direct<T: HidTransport>(
         Command::ReadAll { .. } | Command::ReadAfterVerified { .. } => {
             direct_batch(package, device, &body.keys, permissions)
         }
+        Command::ReadBattery { .. } => device.read_battery().map(|reading| {
+            Outcome::Battery(BatteryReadback {
+                target: device.binding(),
+                reading,
+            })
+        }),
         Command::Snapshot { .. } => {
             let key = body.keys[0].attach(package);
             direct_snapshot(package, device, &key).map(Outcome::Snapshot)

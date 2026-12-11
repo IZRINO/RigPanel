@@ -489,6 +489,7 @@ fn direct_grants_are_independent_atomic_and_advance_even_for_same_fingerprint() 
             adjust: true,
             ..ControlPermissions::default()
         },
+        background_battery: false,
     };
     assert!(manager.set_direct_permissions(&preview, partial).is_err());
     let first = manager.preview_direct_grant(id, sha).unwrap();

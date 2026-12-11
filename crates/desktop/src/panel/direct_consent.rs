@@ -6,7 +6,7 @@ use gpui_kit::{
     *,
 };
 use rigpanel_platform::{
-    GrantClass,
+    CapabilityId, GrantClass,
     plugin_management::{DirectGrantPreview, PluginPermissions},
 };
 use rigpanel_presentation as text;
@@ -98,7 +98,13 @@ pub(super) fn open(
                                     .child(value(
                                         "direct-consent-auto-read",
                                         "插件负责解释设备命令和回应。允许读取后，进入设备设置页会自动读取直通设置。",
-                                    )),
+                                    ))
+                                    .when(preview.available.background_battery, |notes| {
+                                        notes.child(value(
+                                            "direct-consent-background-battery-risk",
+                                            "允许后台读取电量并开启任务栏电量显示后，应用会在后台定时向该设备发送电量查询报告。",
+                                        ))
+                                    }),
                             ),
                     )
                     .child(
@@ -202,8 +208,18 @@ pub(super) fn open(
                                         if !checked {
                                             selected.settings.adjust = false;
                                             selected.settings.onboard = false;
+                                            selected.background_battery = false;
                                         }
                                     },
+                                ))
+                            })
+                            .when(preview.available.background_battery, |options| {
+                                options.child(option(
+                                    "direct-consent-background-battery",
+                                    "允许在后台读取设备电量",
+                                    state.background_battery,
+                                    !state.settings.read,
+                                    |selected, checked| selected.background_battery = checked,
                                 ))
                             })
                             .when(preview.available.settings.adjust, |options| {
@@ -226,10 +242,24 @@ pub(super) fn open(
                             })
                             .when(
                                 preview.available.settings.adjust
-                                    || preview.available.settings.onboard,
+                                    || preview.available.settings.onboard
+                                    || preview.available.background_battery,
                                 |options| {
+                                    let note = match (
+                                        preview.available.background_battery,
+                                        preview.available.settings.adjust
+                                            || preview.available.settings.onboard,
+                                    ) {
+                                        (true, true) => {
+                                            "调节、板载保存与后台电量读取都需要读取权限。"
+                                        }
+                                        (true, false) => {
+                                            "后台读取设备电量需要读取权限，并须在应用设置中开启任务栏电量显示。"
+                                        }
+                                        (false, _) => "调节与板载保存都需要读取权限。",
+                                    };
                                     options.child(
-                                        value("direct-consent-dependency", "调节与板载保存都需要读取权限。")
+                                        value("direct-consent-dependency", note)
                                             .text_size(CAPTION)
                                             .text_color(p.muted),
                                     )
@@ -289,6 +319,13 @@ fn settings(preview: &DirectGrantPreview) -> impl IntoElement {
                 setting.label,
                 setting.key.id,
                 access(setting.write)
+            )
+        }))
+        .chain(preview.available.background_battery.then(|| {
+            format!(
+                "{} ({}) · 后台只读（需单独勾选）",
+                text::capability(CapabilityId::PowerBattery),
+                CapabilityId::PowerBattery.as_str(),
             )
         }))
         .collect::<Vec<_>>()
