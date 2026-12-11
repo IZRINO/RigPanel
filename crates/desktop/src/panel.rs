@@ -712,7 +712,7 @@ impl Panel {
                 }
                 PluginManagementEvent::CatalogChanged => {
                     view.prompted_controls.clear();
-                    view.battery_catalog_changed();
+                    view.battery_catalog_changed(cx);
                     view.request_plugin_catalog_refresh(cx);
                 }
                 PluginManagementEvent::RefreshDevices => {
@@ -1141,12 +1141,24 @@ impl Panel {
             &settings,
             move |view, _, event: &ControlReadPermissionChanged, cx| {
                 if battery_available {
-                    view.battery_permission_changed(
-                        &permission_id,
-                        fingerprint.as_deref(),
-                        event.read_confirmed,
-                        cx,
-                    );
+                    match event {
+                        ControlReadPermissionChanged::Verified { read_confirmed } => {
+                            view.battery_permission_changed(
+                                &permission_id,
+                                fingerprint.as_deref(),
+                                *read_confirmed,
+                                cx,
+                            );
+                        }
+                        ControlReadPermissionChanged::Direct { current } => {
+                            view.battery_direct_permission_changed(
+                                &permission_id,
+                                fingerprint.as_deref(),
+                                current.as_deref(),
+                                cx,
+                            );
+                        }
+                    }
                 }
             },
         );

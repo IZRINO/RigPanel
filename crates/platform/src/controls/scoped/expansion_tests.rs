@@ -718,6 +718,7 @@ fn direct_battery_enforces_consent_generation_binding_and_worker_validation() {
                 power: [0, 0],
                 arrivals: vec![(14, 20)],
             },
+            expected_targets: vec![TARGET],
         },
         Some(Stamp::DirectHid(read_gen)),
     ))
@@ -754,7 +755,7 @@ fn direct_battery_enforces_consent_generation_binding_and_worker_validation() {
             target_for(pkg).unwrap(),
             body,
             |pkg, binding, deadline| {
-                assert!(matches!(binding, DirectHidTarget::Discover));
+                assert!(matches!(binding, DirectHidTarget::Topology([t]) if *t == TARGET));
                 LuauControl::new_direct_simulated(
                     pkg,
                     MockHidTransport::new(TARGET, vec![battery_reply(73, true)]),
@@ -796,27 +797,85 @@ fn direct_battery_enforces_consent_generation_binding_and_worker_validation() {
         Err(CapabilityError::TargetAmbiguous)
     );
 
-    // Replugged/changed target binding is rejected before Luau sends any report.
-    let mut changed_target = TARGET;
-    changed_target[1] += 1;
+    // Missing or empty hid_topology is rejected at the host before dispatching any worker.
+    let mut missing_topology = authorized_row.clone();
+    missing_topology.hid_topology = None;
     assert_eq!(
-        read_battery_direct_with(&root, &authorized_row, |pkg, body| {
-            worker_using(
-                &root,
-                &plugins,
-                target_for(pkg).unwrap(),
-                body,
-                |pkg, _, deadline| {
-                    LuauControl::new_direct_simulated(
-                        pkg,
-                        MockHidTransport::new(changed_target, Vec::new()),
-                        deadline,
-                    )
-                },
-            )
+        read_battery_direct_with(&root, &missing_topology, |_, _| {
+            panic!("missing hid_topology must not dispatch")
         }),
         Err(CapabilityError::TargetInvalid)
     );
+    let mut empty_topology = authorized_row.clone();
+    empty_topology.hid_topology = Some(HidTopologyEpoch(Vec::new()));
+    assert_eq!(
+        read_battery_direct_with(&root, &empty_topology, |_, _| {
+            panic!("empty hid_topology must not dispatch")
+        }),
+        Err(CapabilityError::TargetInvalid)
+    );
+
+    // Worker rejects empty expected_targets before opening HID.
+    let (auth_gen, _) = direct_details(&root, package).unwrap();
+    let empty_targets_wire = encode(&Body::new(
+        TrustPath::DirectHid,
+        vec![Key::Standard(BATTERY)],
+        Command::ReadBattery {
+            epoch: DiscoveryEvidence {
+                power: [0, 0],
+                arrivals: vec![(14, 20)],
+            },
+            expected_targets: Vec::new(),
+        },
+        Some(Stamp::DirectHid(auth_gen)),
+    ))
+    .unwrap();
+    let reply = worker_using::<ScopedDirectHidTransport<MockHidTransport>>(
+        &root,
+        &plugins,
+        target_for(package).unwrap(),
+        &empty_targets_wire,
+        |_, _, _| panic!("worker must reject empty expected_targets before opening HID"),
+    )
+    .unwrap();
+    assert!(matches!(
+        decode::<Body<Result<Outcome, CapabilityError>>>(&reply)
+            .unwrap()
+            .body()
+            .outcome,
+        Err(CapabilityError::TargetInvalid)
+    ));
+
+    // Replugged/changed target binding or foreign HID collection is rejected before Luau runs.
+    let mut foreign_collection = TARGET;
+    foreign_collection[5] += 1;
+    for unexpected in [
+        {
+            let mut changed = TARGET;
+            changed[1] += 1;
+            changed
+        },
+        foreign_collection,
+    ] {
+        assert_eq!(
+            read_battery_direct_with(&root, &authorized_row, |pkg, body| {
+                worker_using(
+                    &root,
+                    &plugins,
+                    target_for(pkg).unwrap(),
+                    body,
+                    |pkg, _, deadline| {
+                        LuauControl::new_direct_simulated(
+                            pkg,
+                            MockHidTransport::new(unexpected, Vec::new()),
+                            deadline,
+                        )
+                    },
+                )
+            }),
+            Err(CapabilityError::TargetInvalid)
+        );
+    }
 
     // Revoking and re-granting invalidates the older ModelRow's grant_generation.
     let (before_revoke, _) = direct_details(&root, package).unwrap();

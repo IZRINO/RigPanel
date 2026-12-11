@@ -194,6 +194,10 @@ pub struct ConnectionEpoch(DiscoveryEvidence);
 pub struct HidTopologyEpoch(Vec<[u64; 8]>);
 
 impl HidTopologyEpoch {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub(crate) fn contains_target(&self, target: [u64; 8]) -> bool {
         self.0.binary_search(&target).is_ok()
     }

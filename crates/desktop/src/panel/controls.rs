@@ -66,8 +66,9 @@ enum Tab {
 
 pub(super) struct BackToDevices;
 
-pub(super) struct ControlReadPermissionChanged {
-    pub(super) read_confirmed: bool,
+pub(super) enum ControlReadPermissionChanged {
+    Verified { read_confirmed: bool },
+    Direct { current: Option<Box<ModelRow>> },
 }
 
 pub(super) struct TargetStateUnknown {
@@ -726,6 +727,23 @@ fn apply_failure(result: Result<ApplyResult, CapabilityError>) -> Option<ApplyFa
     })
 }
 
+fn has_readable_direct_settings(row: &ModelRow) -> bool {
+    !row.direct_settings.is_empty() || !row.custom_settings.is_empty()
+}
+
+fn can_read_direct_settings(row: &ModelRow) -> bool {
+    row.direct_permissions.settings.read && has_readable_direct_settings(row)
+}
+
+fn can_read_settings(row: &ModelRow) -> bool {
+    row.control_permissions.read || can_read_direct_settings(row)
+}
+
+fn has_live_settings(row: &ModelRow) -> bool {
+    row.controls_available
+        || (row.direct_available.settings.read && has_readable_direct_settings(row))
+}
+
 fn setting_path(
     row: &ModelRow,
     controls: Option<&Controls>,
@@ -879,10 +897,7 @@ impl SettingsPanel {
                 Command::ReadForeground {
                     refresh_target: false,
                 },
-                self.row
-                    .direct_permissions
-                    .settings
-                    .read
+                self.can_read_direct_settings()
                     .then_some(LiveOperation::Read),
                 window,
                 cx,
@@ -908,8 +923,12 @@ impl SettingsPanel {
         ));
     }
 
+    fn can_read_direct_settings(&self) -> bool {
+        can_read_direct_settings(&self.row)
+    }
+
     fn can_read(&self) -> bool {
-        self.row.control_permissions.read || self.row.direct_permissions.settings.read
+        can_read_settings(&self.row)
     }
 
     fn can_inspect(&self) -> bool {
@@ -919,7 +938,7 @@ impl SettingsPanel {
     }
 
     fn has_live_settings(&self) -> bool {
-        self.row.controls_available || self.row.direct_available.settings.read
+        has_live_settings(&self.row)
     }
 
     fn has_standard_scalars(&self) -> bool {
@@ -1097,12 +1116,12 @@ impl SettingsPanel {
                         adjust: self.row.adjust_available,
                         onboard: self.row.onboard_available,
                     };
-                    cx.emit(ControlReadPermissionChanged {
+                    cx.emit(ControlReadPermissionChanged::Verified {
                         read_confirmed: true,
                     });
                     if self.recovery.required(&self.row) {
                         self.show_recovery_notice();
-                    } else if self.row.direct_permissions.settings.read {
+                    } else if self.can_read_direct_settings() {
                         self.invalidate_path(TrustPath::Verified, window, cx);
                         self.device_status.notice = Some(Notice::info(
                             "已允许访问已核验设置",
@@ -1117,7 +1136,7 @@ impl SettingsPanel {
                     self.invalidate_path(TrustPath::Verified, window, cx);
                     self.device_status.notice =
                         Some(Notice::info("已撤销设备控制权限", String::new()));
-                    cx.emit(ControlReadPermissionChanged {
+                    cx.emit(ControlReadPermissionChanged::Verified {
                         read_confirmed: false,
                     });
                 }
@@ -1128,7 +1147,7 @@ impl SettingsPanel {
                     self.row.control_permissions = ControlPermissions::default();
                     self.invalidate_path(TrustPath::Verified, window, cx);
                     self.error("未能确认已撤销控制权限", err);
-                    cx.emit(ControlReadPermissionChanged {
+                    cx.emit(ControlReadPermissionChanged::Verified {
                         read_confirmed: false,
                     });
                 }
@@ -1141,12 +1160,14 @@ impl SettingsPanel {
                 }
             },
             Update::DirectPermission { result, current } => {
+                let refreshed = current.as_ref().ok().cloned();
                 self.reconcile_readbacks(current.map(|row| *row), window, cx);
+                cx.emit(ControlReadPermissionChanged::Direct { current: refreshed });
                 match result {
                     Ok(()) => {
                         self.device_status.notice = Some(Notice::info(
                             "社区直通权限已更新",
-                            if self.row.direct_permissions.settings.read {
+                            if self.can_read_direct_settings() {
                                 "重新读取可更新直通设置的设备值。".into()
                             } else {
                                 String::new()
@@ -2668,5 +2689,42 @@ mod tests {
         assert!(!row_has_equalizer(&no_peq));
         assert!(!row_shows_quick_eq(&no_peq));
         assert_eq!(initial_tab(&no_peq), Tab::Adjust);
+    }
+
+    #[test]
+    fn battery_only_direct_package_disables_foreground_settings_reads() {
+        let mut row = model(
+            "example.battery-only",
+            "Battery Only Mouse",
+            DeviceCategory::Mouse,
+            PowerSource::Battery,
+            1,
+            false,
+        );
+        row.installed = false;
+        row.controls_available = false;
+        row.battery_available = false;
+        row.control_permissions = ControlPermissions::default();
+        row.content_sha256 = Some("a".repeat(64));
+        row.direct_available.settings.read = true;
+        row.direct_available.background_battery = true;
+
+        // Before and after granting read + background_battery, no foreground settings read applies.
+        assert!(!super::has_live_settings(&row));
+        assert!(!super::can_read_settings(&row));
+        assert!(row.settings_available());
+
+        row.direct_permissions.settings.read = true;
+        row.direct_permissions.background_battery = true;
+        assert!(!super::has_live_settings(&row));
+        assert!(!super::can_read_settings(&row));
+
+        // Adding a readable direct setting enables foreground reading and the reread button.
+        row.direct_settings.push(DirectSetting {
+            capability: CapabilityId::AudioDeviceVolume,
+            write: None,
+        });
+        assert!(super::has_live_settings(&row));
+        assert!(super::can_read_settings(&row));
     }
 }

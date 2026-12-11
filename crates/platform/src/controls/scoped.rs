@@ -236,6 +236,7 @@ enum Command {
     },
     ReadBattery {
         epoch: DiscoveryEvidence,
+        expected_targets: Vec<[u64; 8]>,
     },
     Snapshot {
         target: [u64; 8],
@@ -254,7 +255,7 @@ impl Command {
             Self::ReadAll { epoch, .. } => epoch.as_ref(),
             Self::InspectForModel { epoch, .. }
             | Self::ReadAfterVerified { epoch, .. }
-            | Self::ReadBattery { epoch } => Some(epoch),
+            | Self::ReadBattery { epoch, .. } => Some(epoch),
             _ => None,
         }
     }
@@ -688,10 +689,15 @@ fn read_battery_direct_with(
         .as_ref()
         .filter(|epoch| epoch.0.valid_for(1))
         .ok_or(CapabilityError::TargetInvalid)?;
-    if row
+    let topology = row
         .hid_topology
         .as_ref()
-        .is_some_and(|topology| topology.0.is_empty())
+        .filter(|topology| !topology.0.is_empty() && topology.0.len() <= MAX_INSPECTION_TARGETS)
+        .ok_or(CapabilityError::TargetInvalid)?;
+    if topology
+        .0
+        .iter()
+        .any(|&target| !epoch.0.matches_hid_target(target))
     {
         return Err(CapabilityError::TargetInvalid);
     }
@@ -726,18 +732,14 @@ fn read_battery_direct_with(
         Stamp::DirectHid(generation),
         Command::ReadBattery {
             epoch: epoch.0.clone(),
+            expected_targets: topology.0.clone(),
         },
         |body| call(package, body),
     )?
     else {
         return Err(CapabilityError::Unconfirmed);
     };
-    if !epoch.0.matches_hid_target(sample.target)
-        || row
-            .hid_topology
-            .as_ref()
-            .is_some_and(|topology| !topology.contains_target(sample.target))
-    {
+    if !epoch.0.matches_hid_target(sample.target) || !topology.contains_target(sample.target) {
         return Err(CapabilityError::Unconfirmed);
     }
     external::recheck(root, package)?;
@@ -1184,6 +1186,9 @@ fn worker_using_store<T: HidTransport, Store>(
         let target = match &body.outcome {
             Command::InspectForModel {
                 expected_targets, ..
+            }
+            | Command::ReadBattery {
+                expected_targets, ..
             } => DirectHidTarget::Topology(expected_targets),
             command => {
                 request_target(command).map_or(DirectHidTarget::Discover, DirectHidTarget::Bound)
@@ -1286,7 +1291,10 @@ fn authorize_command(
                 return Err(CapabilityError::TargetInvalid);
             }
         }
-        Command::ReadBattery { epoch } => {
+        Command::ReadBattery {
+            epoch,
+            expected_targets,
+        } => {
             if body.trust != TrustPath::DirectHid {
                 return Err(CapabilityError::UnsupportedOperation);
             }
@@ -1300,7 +1308,13 @@ fn authorize_command(
             {
                 return Err(CapabilityError::UnsupportedCapability);
             }
-            if !epoch.valid_for(1) {
+            if !epoch.valid_for(1)
+                || expected_targets.is_empty()
+                || expected_targets.len() > MAX_INSPECTION_TARGETS
+                || expected_targets
+                    .iter()
+                    .any(|&target| !epoch.matches_hid_target(target))
+            {
                 return Err(CapabilityError::TargetInvalid);
             }
         }
@@ -1353,6 +1367,8 @@ fn prove_request_target(
         || matches!(
             command,
             Command::InspectForModel {
+                expected_targets, ..
+            } | Command::ReadBattery {
                 expected_targets, ..
             } if !expected_targets.contains(&binding)
         )

@@ -199,6 +199,7 @@ return {
         Either,
         Discover,
         Bound,
+        Expected([u64; 8]),
     }
 
     #[derive(Serialize, Deserialize)]
@@ -328,6 +329,7 @@ return {
                 Target::Either => assert!(binding.is_none() || binding == Some(BINDING)),
                 Target::Discover => assert_eq!(binding, None),
                 Target::Bound => assert_eq!(binding, Some(BINDING)),
+                Target::Expected(expected) => assert_eq!(binding, Some(expected)),
             }
             Ok(
                 MockHidTransport::new(BINDING, session.exchanges).observe_session(
@@ -657,7 +659,7 @@ return {
         let mut reply = vec![0; 64];
         reply[..4].copy_from_slice(&[0x4b, 0xa4, percent, u8::from(charging)]);
         Session {
-            target: Target::Discover,
+            target: Target::Bound,
             exchanges: vec![MockExchange::Query {
                 request: vec![0x4b, 0xa4],
                 replies: vec![reply],
@@ -783,14 +785,30 @@ return {
             Err(CapabilityError::UnsupportedCapability)
         );
 
+        // Missing hid_topology is rejected at the host with zero HID output.
+        let mut missing_topology = authorized.clone();
+        missing_topology.hid_topology = None;
+        assert_eq!(
+            exercise_hid(data, &[], || read_device_battery(&missing_topology)),
+            Err(CapabilityError::TargetInvalid)
+        );
+
         // Changed ConnectionEpoch (replug / wake) is rejected before any HID query is sent.
+        let mut mismatched_epoch = authorized.clone();
+        mismatched_epoch.connection_epoch = Some(ConnectionEpoch::fixture(1));
+        assert_eq!(
+            exercise_hid(data, &[], || read_device_battery(&mismatched_epoch)),
+            Err(CapabilityError::TargetInvalid)
+        );
+        let stale_target = [1, 1, 2, 1, 3, 1, 0, 0];
         let mut stale_epoch = authorized.clone();
-        stale_epoch.connection_epoch = Some(ConnectionEpoch::fixture(1));
+        stale_epoch.connection_epoch = Some(ConnectionEpoch::fixture_for_target(stale_target));
+        stale_epoch.hid_topology = Some(HidTopologyEpoch::fixture(stale_target));
         assert_eq!(
             exercise_hid(
                 data,
                 &[Session {
-                    target: Target::Discover,
+                    target: Target::Expected(stale_target),
                     exchanges: Vec::new(),
                 }],
                 || read_device_battery(&stale_epoch),
