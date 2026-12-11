@@ -229,6 +229,8 @@ impl PluginFile {
 pub struct PluginPermissions {
     pub inspect: bool,
     pub settings: super::ControlPermissions,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background_battery: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -523,6 +525,7 @@ impl Manager {
                     Ok(PluginPermissions {
                         inspect: inspect && can_inspect,
                         settings: controls::permissions(&self.grants, entry, inspect)?.1,
+                        background_battery: false,
                     })
                 });
             let support = super::direct_grants::support(package);
@@ -543,6 +546,7 @@ impl Manager {
                         adjust: controls::supports_scope(entry, GrantClass::Adjust),
                         onboard: controls::supports_scope(entry, GrantClass::Onboard),
                     },
+                    background_battery: false,
                 },
                 direct_permissions,
                 direct_available: support.operations,

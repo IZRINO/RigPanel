@@ -278,7 +278,11 @@ fn session(target: Target, exchanges: Vec<MockExchange>) -> Session {
 
 fn authorize(candidate: &PureAuralCandidateFixture, inspect: bool, settings: ControlPermissions) {
     candidate
-        .grant(PluginPermissions { inspect, settings })
+        .grant(PluginPermissions {
+            inspect,
+            settings,
+            background_battery: false,
+        })
         .unwrap();
 }
 

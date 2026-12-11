@@ -436,6 +436,7 @@ pub(super) fn exercise(data: &Path) {
                 adjust: false,
                 onboard: false,
             },
+            background_battery: false,
         },
     )
     .unwrap();
@@ -487,6 +488,7 @@ pub(super) fn exercise(data: &Path) {
                 adjust: false,
                 onboard: true,
             },
+            background_battery: false,
         },
     )
     .unwrap();

@@ -13,8 +13,9 @@ mod suite {
         set_direct_permissions,
     };
     use rigpanel_platform::{
-        ApplyResult, ControlPermissions, apply_custom_setting, apply_setting, controls_direct,
-        inspect_direct, worker_entry_with_direct_fixture,
+        ApplyResult, BatteryReading, ConnectionEpoch, ControlPermissions, HidTopologyEpoch,
+        ModelRow, apply_custom_setting, apply_setting, controls_direct, inspect_direct,
+        offline_fixture_dashboard, read_device_battery, worker_entry_with_direct_fixture,
     };
     use rigpanel_plugin_api::{
         CapabilityError, CapabilityId, CustomSettingKey, CustomValue, Observation, Setting, Value,
@@ -36,6 +37,7 @@ mod suite {
     const VOLUME: CapabilityId = CapabilityId::AudioDeviceVolume;
     const GAIN: CapabilityId = CapabilityId::AudioMicGain;
     const GAIN_ID: &str = "example.supervised-half-decibel";
+    const BATTERY_ID: &str = "example.supervised-battery-only";
 
     // Exact collection selector of the legacy Verified route, with synthetic reports.
     const SOURCE: &str = r#"--[[rigpanel
@@ -149,11 +151,55 @@ return {
 }
 "#;
 
+    const BATTERY_SOURCE: &str = r#"--[[rigpanel
+schema_version = 3
+version = "1.0.0"
+grant_version = 1
+plugin_id = "example.supervised-battery-only"
+device = "Synthetic battery mouse"
+short_name = "Battery Mouse"
+category = "mouse"
+power_source = "battery"
+
+capabilities = [
+    { id = "power.battery", type = "battery_status", access = "read", readback = "exact" },
+]
+
+[match]
+vid = 0x1234
+pid = 0x5679
+connection = "usb"
+
+[hid]
+interface = 0
+usage_page = 0xff00
+usage = 0x0001
+input_bytes = 64
+output_bytes = 64
+input_report_id = 0x4b
+output_report_id = 0x4b
+]]
+local function frame(...) return buffer.fromstring(string.char(0x4b, ...)) end
+return {
+    read = function(hid, id)
+        assert(id == "power.battery")
+        local reply = hid.query(frame(0xa4), function(candidate)
+            return buffer.readu8(candidate, 1) == 0xa4
+        end)
+        return {
+            percent = buffer.readu8(reply, 2),
+            charging = buffer.readu8(reply, 3) ~= 0,
+        }
+    end,
+}
+"#;
+
     #[derive(Serialize, Deserialize)]
     pub(super) enum Target {
         Either,
         Discover,
         Bound,
+        Expected([u64; 8]),
     }
 
     #[derive(Serialize, Deserialize)]
@@ -283,6 +329,7 @@ return {
                 Target::Either => assert!(binding.is_none() || binding == Some(BINDING)),
                 Target::Discover => assert_eq!(binding, None),
                 Target::Bound => assert_eq!(binding, Some(BINDING)),
+                Target::Expected(expected) => assert_eq!(binding, Some(expected)),
             }
             Ok(
                 MockHidTransport::new(BINDING, session.exchanges).observe_session(
@@ -322,9 +369,18 @@ return {
                     adjust: true,
                     onboard: true,
                 },
+                background_battery: false,
             }
         );
-        set_direct_permissions(&preview, PluginPermissions { inspect, settings }).unwrap();
+        set_direct_permissions(
+            &preview,
+            PluginPermissions {
+                inspect,
+                settings,
+                background_battery: false,
+            },
+        )
+        .unwrap();
     }
 
     fn volume(value: u8) -> Setting {
@@ -525,6 +581,7 @@ return {
                     adjust: true,
                     ..READ
                 },
+                background_battery: false,
             },
         )
         .unwrap();
@@ -598,6 +655,216 @@ return {
         }
     }
 
+    fn battery_session(percent: u8, charging: bool) -> Session {
+        let mut reply = vec![0; 64];
+        reply[..4].copy_from_slice(&[0x4b, 0xa4, percent, u8::from(charging)]);
+        Session {
+            target: Target::Bound,
+            exchanges: vec![MockExchange::Query {
+                request: vec![0x4b, 0xa4],
+                replies: vec![reply],
+            }],
+        }
+    }
+
+    fn connected_model_row(id: &str) -> ModelRow {
+        let mut row = offline_fixture_dashboard()
+            .unwrap()
+            .devices
+            .into_iter()
+            .find(|row| row.plugin_id == id)
+            .unwrap();
+        row.connected = true;
+        row.connected_count = 1;
+        row.connection_epoch = Some(ConnectionEpoch::fixture_for_target(BINDING));
+        row.hid_topology = Some(HidTopologyEpoch::fixture(BINDING));
+        row
+    }
+
+    fn background_battery_requires_per_package_consent(data: &Path) {
+        let source = data.join("battery-only.rgp.luau");
+        fs::write(&source, BATTERY_SOURCE).unwrap();
+        let import = preview_import(&source).unwrap();
+        commit_import(&import).unwrap();
+        let sha = import.summary().content_sha256.clone();
+
+        // Battery-only package exposes read + background_battery in the same consent flow.
+        let preview = preview_direct_grant(BATTERY_ID, &sha).unwrap();
+        assert_eq!(
+            preview.available,
+            PluginPermissions {
+                inspect: false,
+                settings: READ,
+                background_battery: true,
+            }
+        );
+
+        // No consent yet -> zero HID output reports.
+        let unconsented = connected_model_row(BATTERY_ID);
+        assert!(unconsented.direct_battery_available());
+        assert!(!unconsented.direct_battery_authorized());
+        assert_eq!(
+            exercise_hid(data, &[], || read_device_battery(&unconsented)),
+            Err(CapabilityError::PermissionDenied)
+        );
+
+        // background_battery without DirectHid/read is rejected at consent time.
+        assert!(
+            set_direct_permissions(
+                &preview,
+                PluginPermissions {
+                    background_battery: true,
+                    ..PluginPermissions::default()
+                }
+            )
+            .is_err()
+        );
+
+        // DirectHid/read alone (without per-package background battery) -> zero HID output reports.
+        set_direct_permissions(
+            &preview,
+            PluginPermissions {
+                inspect: false,
+                settings: READ,
+                background_battery: false,
+            },
+        )
+        .unwrap();
+        let read_only = connected_model_row(BATTERY_ID);
+        assert!(!read_only.direct_battery_authorized());
+        assert_eq!(
+            exercise_hid(data, &[], || read_device_battery(&read_only)),
+            Err(CapabilityError::PermissionDenied)
+        );
+
+        // Grant DirectHid/read + per-package background_battery -> reads confirmed percent + charging.
+        let preview = preview_direct_grant(BATTERY_ID, &sha).unwrap();
+        set_direct_permissions(
+            &preview,
+            PluginPermissions {
+                inspect: false,
+                settings: READ,
+                background_battery: true,
+            },
+        )
+        .unwrap();
+        let authorized = connected_model_row(BATTERY_ID);
+        assert!(authorized.direct_battery_authorized());
+        assert_eq!(
+            exercise_hid(data, &[battery_session(74, false)], || {
+                read_device_battery(&authorized)
+            }),
+            Ok(BatteryReading::new(74, false).unwrap())
+        );
+        assert_eq!(
+            exercise_hid(data, &[battery_session(88, true)], || {
+                read_device_battery(&authorized)
+            }),
+            Ok(BatteryReading::new(88, true).unwrap())
+        );
+
+        // Subsequent invalid reading (> 100) fails cleanly without returning a bogus sample.
+        assert_eq!(
+            exercise_hid(data, &[battery_session(101, false)], || {
+                read_device_battery(&authorized)
+            }),
+            Err(CapabilityError::Unconfirmed)
+        );
+
+        // Ambiguous identical-model targets and wired targets are rejected with zero HID output.
+        let mut ambiguous = authorized.clone();
+        ambiguous.connected_count = 2;
+        assert_eq!(
+            exercise_hid(data, &[], || read_device_battery(&ambiguous)),
+            Err(CapabilityError::TargetAmbiguous)
+        );
+        let wired = connected_model_row(GAIN_ID);
+        assert!(!wired.supports_battery());
+        assert_eq!(
+            exercise_hid(data, &[], || read_device_battery(&wired)),
+            Err(CapabilityError::UnsupportedCapability)
+        );
+
+        // Missing hid_topology is rejected at the host with zero HID output.
+        let mut missing_topology = authorized.clone();
+        missing_topology.hid_topology = None;
+        assert_eq!(
+            exercise_hid(data, &[], || read_device_battery(&missing_topology)),
+            Err(CapabilityError::TargetInvalid)
+        );
+
+        // Changed ConnectionEpoch (replug / wake) is rejected before any HID query is sent.
+        let mut mismatched_epoch = authorized.clone();
+        mismatched_epoch.connection_epoch = Some(ConnectionEpoch::fixture(1));
+        assert_eq!(
+            exercise_hid(data, &[], || read_device_battery(&mismatched_epoch)),
+            Err(CapabilityError::TargetInvalid)
+        );
+        let stale_target = [1, 1, 2, 1, 3, 1, 0, 0];
+        let mut stale_epoch = authorized.clone();
+        stale_epoch.connection_epoch = Some(ConnectionEpoch::fixture_for_target(stale_target));
+        stale_epoch.hid_topology = Some(HidTopologyEpoch::fixture(stale_target));
+        assert_eq!(
+            exercise_hid(
+                data,
+                &[Session {
+                    target: Target::Expected(stale_target),
+                    exchanges: Vec::new(),
+                }],
+                || read_device_battery(&stale_epoch),
+            ),
+            Err(CapabilityError::TargetInvalid)
+        );
+
+        // Revoking background_battery (and even re-granting) invalidates the earlier generation.
+        let preview = preview_direct_grant(BATTERY_ID, &sha).unwrap();
+        set_direct_permissions(
+            &preview,
+            PluginPermissions {
+                inspect: false,
+                settings: READ,
+                background_battery: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            exercise_hid(data, &[], || read_device_battery(&authorized)),
+            Err(CapabilityError::PermissionDenied)
+        );
+        let preview = preview_direct_grant(BATTERY_ID, &sha).unwrap();
+        set_direct_permissions(
+            &preview,
+            PluginPermissions {
+                inspect: false,
+                settings: READ,
+                background_battery: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            exercise_hid(data, &[], || read_device_battery(&authorized)),
+            Err(CapabilityError::PermissionDenied)
+        );
+
+        // Replacing the package resets consent and rejects the previous package's ModelRow.
+        let fresh = connected_model_row(BATTERY_ID);
+        let replacement = BATTERY_SOURCE.replace("version = \"1.0.0\"", "version = \"1.0.1\"");
+        let replacement_path = data.join("battery-only-v2.rgp.luau");
+        fs::write(&replacement_path, replacement).unwrap();
+        let replace_preview = preview_import(&replacement_path).unwrap();
+        commit_import(&replace_preview).unwrap();
+        assert_eq!(
+            exercise_hid(data, &[], || read_device_battery(&fresh)),
+            Err(CapabilityError::PermissionDenied)
+        );
+        let replaced = connected_model_row(BATTERY_ID);
+        assert!(!replaced.direct_battery_authorized());
+        assert_eq!(
+            exercise_hid(data, &[], || read_device_battery(&replaced)),
+            Err(CapabilityError::PermissionDenied)
+        );
+    }
+
     pub fn main() -> ExitCode {
         if let Some(code) = worker() {
             return code;
@@ -605,6 +872,7 @@ return {
         if std::env::args().nth(1).as_deref() == Some("client") {
             scopes_are_independent(&test_data());
             half_decibel_gain_survives_supervised_worker(&test_data());
+            background_battery_requires_per_package_consent(&test_data());
             super::pureaural::exercise_candidate(&test_data());
             super::presets::exercise(&test_data());
         } else {

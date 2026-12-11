@@ -440,6 +440,7 @@ fn home_snapshot_changed(before: &Dashboard, after: &Dashboard) -> bool {
                     || before.verified_authorization != after.verified_authorization
                     || before.verified_inspect_authorization != after.verified_inspect_authorization
                     || before.direct_permissions != after.direct_permissions
+                    || before.direct_authorization != after.direct_authorization
                     || before.direct_read_authorization != after.direct_read_authorization
                     || before.direct_inspect_authorization != after.direct_inspect_authorization
             })
@@ -711,6 +712,7 @@ impl Panel {
                 }
                 PluginManagementEvent::CatalogChanged => {
                     view.prompted_controls.clear();
+                    view.battery_catalog_changed(cx);
                     view.request_plugin_catalog_refresh(cx);
                 }
                 PluginManagementEvent::RefreshDevices => {
@@ -811,7 +813,8 @@ impl Panel {
             && self.settings.is_none()
             && !self.app_settings_open
             && self.plugin_management.is_none()
-            && self.telemetry.values().any(|cache| !cache.is_empty())
+            && (self.telemetry.values().any(|cache| !cache.is_empty())
+                || self.battery_visible_on_home())
     }
 
     fn sync_home_readback_watch(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -1133,22 +1136,35 @@ impl Panel {
         let id = id.to_owned();
         let permission_id = id.clone();
         let fingerprint = device.content_sha256.clone();
-        let battery_available = device.battery_available;
+        let battery_available = device.supports_battery();
         let permission = cx.subscribe(
             &settings,
             move |view, _, event: &ControlReadPermissionChanged, cx| {
                 if battery_available {
-                    view.battery_permission_changed(
-                        &permission_id,
-                        fingerprint.as_deref(),
-                        event.read_confirmed,
-                        cx,
-                    );
+                    match event {
+                        ControlReadPermissionChanged::Verified { read_confirmed } => {
+                            view.battery_permission_changed(
+                                &permission_id,
+                                fingerprint.as_deref(),
+                                *read_confirmed,
+                                cx,
+                            );
+                        }
+                        ControlReadPermissionChanged::Direct { current } => {
+                            view.battery_direct_permission_changed(
+                                &permission_id,
+                                fingerprint.as_deref(),
+                                current.as_deref(),
+                                cx,
+                            );
+                        }
+                    }
                 }
             },
         );
         let unknown = cx.subscribe(&settings, |view, _, target: &TargetStateUnknown, cx| {
             discard_uncertain_model(&mut view.telemetry, view.dashboard.as_ref(), target);
+            view.battery_target_unknown(target, cx);
             cx.notify();
         });
         let back = cx.subscribe_in(
@@ -1227,7 +1243,8 @@ impl Panel {
                             line = line.child(div().flex_1().min_w_0().child(cards::card(
                                 row,
                                 self.device_images.get(row),
-                                self.card_readbacks(row).filter(|_| self.busy.is_none()),
+                                self.card_readbacks(row).filter(|_| !busy),
+                                self.battery_readout_for(row).filter(|_| !busy),
                                 busy,
                                 cx,
                             )));

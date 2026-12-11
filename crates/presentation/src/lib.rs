@@ -70,6 +70,7 @@ pub fn plugin_permissions(
     [
         (permissions.inspect, "检查设备状态"),
         (permissions.settings.read, "读取设备设置"),
+        (permissions.background_battery, "后台读取电量"),
         (permissions.settings.adjust, "修改设备设置"),
         (permissions.settings.onboard, "保存设置到设备"),
     ]
@@ -299,6 +300,7 @@ mod tests {
         let revoked_settings = PluginPermissions {
             inspect: true,
             settings: ControlPermissions::default(),
+            background_battery: false,
         };
         let nothing = PluginPermissions::default();
         assert_eq!(plugin_permissions(revoked_settings), ["检查设备状态"]);

@@ -587,3 +587,305 @@ fn newly_exposed_adjustment_cannot_skip_same_handle_firmware_compatibility() {
         Err(CapabilityError::UnsupportedFirmware)
     );
 }
+
+const BATTERY_ONLY_SOURCE: &str = r#"--[[rigpanel
+schema_version = 3
+version = "1.0.0"
+grant_version = 1
+plugin_id = "example.direct-battery-only"
+device = "Synthetic Battery Mouse"
+short_name = "Battery Mouse"
+category = "mouse"
+power_source = "battery"
+
+capabilities = [
+    { id = "power.battery", type = "battery_status", access = "read", readback = "exact" },
+]
+
+[match]
+vid = 0x1234
+pid = 0x5680
+connection = "usb"
+
+[hid]
+interface = 0
+usage_page = 0xff00
+usage = 0x0001
+input_bytes = 64
+output_bytes = 64
+input_report_id = 0x01
+output_report_id = 0x01
+]]
+return {
+    read = function(hid, id)
+        assert(id == "power.battery")
+        local reply = hid.query(buffer.fromstring("\x01\xa0"), function(candidate)
+            return buffer.readu8(candidate, 1) == 0xa0
+        end)
+        return { percent = buffer.readu8(reply, 2), charging = buffer.readu8(reply, 3) ~= 0 }
+    end,
+}
+"#;
+
+fn battery_model_row(root: &Path, id: &str) -> ModelRow {
+    let mut row = Platform::new(root.to_path_buf(), Windows)
+        .dashboard(Discovery {
+            version: DISCOVERY_VERSION,
+            models: CATALOG
+                .iter()
+                .map(|_| ConnectedModel {
+                    count: 0,
+                    epoch: None,
+                })
+                .collect(),
+            external: vec![(
+                0x1234,
+                0x5680,
+                ConnectedModel {
+                    count: 1,
+                    epoch: Some(DiscoveryEvidence {
+                        power: [0, 0],
+                        arrivals: vec![(14, 20)],
+                    }),
+                },
+            )],
+            connected_models: Vec::new(),
+        })
+        .unwrap()
+        .devices
+        .into_iter()
+        .find(|row| row.plugin_id == id)
+        .unwrap();
+    row.hid_topology = Some(HidTopologyEpoch(vec![TARGET]));
+    row
+}
+
+fn battery_reply(percent: u8, charging: bool) -> MockExchange {
+    let mut reply = vec![0; 64];
+    reply[..4].copy_from_slice(&[0x01, 0xa0, percent, u8::from(charging)]);
+    MockExchange::Query {
+        request: vec![0x01, 0xa0],
+        replies: vec![reply],
+    }
+}
+
+#[test]
+fn direct_battery_enforces_consent_generation_binding_and_worker_validation() {
+    let (_local_app_data, root, plugins, registry) =
+        installed_fixture("battery-only.rgp.luau", BATTERY_ONLY_SOURCE.as_bytes());
+    let id = "example.direct-battery-only";
+    let Some(Entry::External(package)) = registry.find(id) else {
+        panic!("expected battery-only package");
+    };
+
+    // Without grants, host refuses before dispatching any worker.
+    let no_grant_row = battery_model_row(&root, id);
+    assert!(no_grant_row.direct_battery_available());
+    assert!(!no_grant_row.direct_battery_authorized());
+    assert_eq!(
+        read_battery_direct_with(&root, &no_grant_row, |_, _| {
+            panic!("must not dispatch without consent")
+        }),
+        Err(CapabilityError::PermissionDenied)
+    );
+
+    // DirectHid/read alone does not authorize background battery.
+    let (initial, _) = direct_details(&root, package).unwrap();
+    let read_only = PluginPermissions {
+        settings: ControlPermissions {
+            read: true,
+            ..ControlPermissions::default()
+        },
+        ..PluginPermissions::default()
+    };
+    direct_grants::save(&root, package, initial, read_only).unwrap();
+    let read_only_row = battery_model_row(&root, id);
+    assert!(!read_only_row.direct_battery_authorized());
+    assert_eq!(
+        read_battery_direct_with(&root, &read_only_row, |_, _| {
+            panic!("must not dispatch with read-only grant")
+        }),
+        Err(CapabilityError::PermissionDenied)
+    );
+
+    // Worker also independently rejects a forged ReadBattery request without background_battery.
+    let (read_gen, _) = direct_details(&root, package).unwrap();
+    let forged = encode(&Body::new(
+        TrustPath::DirectHid,
+        vec![Key::Standard(BATTERY)],
+        Command::ReadBattery {
+            epoch: DiscoveryEvidence {
+                power: [0, 0],
+                arrivals: vec![(14, 20)],
+            },
+            expected_targets: vec![TARGET],
+        },
+        Some(Stamp::DirectHid(read_gen)),
+    ))
+    .unwrap();
+    let reply = worker_using::<ScopedDirectHidTransport<MockHidTransport>>(
+        &root,
+        &plugins,
+        target_for(package).unwrap(),
+        &forged,
+        |_, _, _| panic!("worker must reject before opening HID without background_battery"),
+    )
+    .unwrap();
+    assert!(matches!(
+        decode::<Body<Result<Outcome, CapabilityError>>>(&reply)
+            .unwrap()
+            .body()
+            .outcome,
+        Err(CapabilityError::PermissionDenied)
+    ));
+
+    // Grant both DirectHid/read and background_battery.
+    let with_battery = PluginPermissions {
+        background_battery: true,
+        ..read_only
+    };
+    direct_grants::save(&root, package, read_gen, with_battery).unwrap();
+    let authorized_row = battery_model_row(&root, id);
+    assert!(authorized_row.direct_battery_authorized());
+
+    let reading = read_battery_direct_with(&root, &authorized_row, |pkg, body| {
+        worker_using(
+            &root,
+            &plugins,
+            target_for(pkg).unwrap(),
+            body,
+            |pkg, binding, deadline| {
+                assert!(matches!(binding, DirectHidTarget::Topology([t]) if *t == TARGET));
+                LuauControl::new_direct_simulated(
+                    pkg,
+                    MockHidTransport::new(TARGET, vec![battery_reply(73, true)]),
+                    deadline,
+                )
+            },
+        )
+    })
+    .unwrap();
+    assert_eq!(reading, BatteryReading::new(73, true).unwrap());
+
+    // Invalid percent (> 100) from device is rejected and never yields a reading.
+    assert_eq!(
+        read_battery_direct_with(&root, &authorized_row, |pkg, body| {
+            worker_using(
+                &root,
+                &plugins,
+                target_for(pkg).unwrap(),
+                body,
+                |pkg, _, deadline| {
+                    LuauControl::new_direct_simulated(
+                        pkg,
+                        MockHidTransport::new(TARGET, vec![battery_reply(101, false)]),
+                        deadline,
+                    )
+                },
+            )
+        }),
+        Err(CapabilityError::Unconfirmed)
+    );
+
+    // Ambiguous target count is rejected before spawning a worker.
+    let mut ambiguous = authorized_row.clone();
+    ambiguous.connected_count = 2;
+    assert_eq!(
+        read_battery_direct_with(&root, &ambiguous, |_, _| {
+            panic!("ambiguous target must not dispatch")
+        }),
+        Err(CapabilityError::TargetAmbiguous)
+    );
+
+    // Missing or empty hid_topology is rejected at the host before dispatching any worker.
+    let mut missing_topology = authorized_row.clone();
+    missing_topology.hid_topology = None;
+    assert_eq!(
+        read_battery_direct_with(&root, &missing_topology, |_, _| {
+            panic!("missing hid_topology must not dispatch")
+        }),
+        Err(CapabilityError::TargetInvalid)
+    );
+    let mut empty_topology = authorized_row.clone();
+    empty_topology.hid_topology = Some(HidTopologyEpoch(Vec::new()));
+    assert_eq!(
+        read_battery_direct_with(&root, &empty_topology, |_, _| {
+            panic!("empty hid_topology must not dispatch")
+        }),
+        Err(CapabilityError::TargetInvalid)
+    );
+
+    // Worker rejects empty expected_targets before opening HID.
+    let (auth_gen, _) = direct_details(&root, package).unwrap();
+    let empty_targets_wire = encode(&Body::new(
+        TrustPath::DirectHid,
+        vec![Key::Standard(BATTERY)],
+        Command::ReadBattery {
+            epoch: DiscoveryEvidence {
+                power: [0, 0],
+                arrivals: vec![(14, 20)],
+            },
+            expected_targets: Vec::new(),
+        },
+        Some(Stamp::DirectHid(auth_gen)),
+    ))
+    .unwrap();
+    let reply = worker_using::<ScopedDirectHidTransport<MockHidTransport>>(
+        &root,
+        &plugins,
+        target_for(package).unwrap(),
+        &empty_targets_wire,
+        |_, _, _| panic!("worker must reject empty expected_targets before opening HID"),
+    )
+    .unwrap();
+    assert!(matches!(
+        decode::<Body<Result<Outcome, CapabilityError>>>(&reply)
+            .unwrap()
+            .body()
+            .outcome,
+        Err(CapabilityError::TargetInvalid)
+    ));
+
+    // Replugged/changed target binding or foreign HID collection is rejected before Luau runs.
+    let mut foreign_collection = TARGET;
+    foreign_collection[5] += 1;
+    for unexpected in [
+        {
+            let mut changed = TARGET;
+            changed[1] += 1;
+            changed
+        },
+        foreign_collection,
+    ] {
+        assert_eq!(
+            read_battery_direct_with(&root, &authorized_row, |pkg, body| {
+                worker_using(
+                    &root,
+                    &plugins,
+                    target_for(pkg).unwrap(),
+                    body,
+                    |pkg, _, deadline| {
+                        LuauControl::new_direct_simulated(
+                            pkg,
+                            MockHidTransport::new(unexpected, Vec::new()),
+                            deadline,
+                        )
+                    },
+                )
+            }),
+            Err(CapabilityError::TargetInvalid)
+        );
+    }
+
+    // Revoking and re-granting invalidates the older ModelRow's grant_generation.
+    let (before_revoke, _) = direct_details(&root, package).unwrap();
+    direct_grants::save(&root, package, before_revoke, read_only).unwrap();
+    let (after_revoke, _) = direct_details(&root, package).unwrap();
+    direct_grants::save(&root, package, after_revoke, with_battery).unwrap();
+    assert_eq!(
+        read_battery_direct_with(&root, &authorized_row, |_, _| {
+            panic!("stale grant generation must not dispatch")
+        }),
+        Err(CapabilityError::PermissionDenied)
+    );
+}

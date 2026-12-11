@@ -71,6 +71,7 @@ fn revoking_inspection_preserves_the_settings_read_epoch() {
             read: true,
             ..ControlPermissions::default()
         },
+        background_battery: false,
     };
     save(root, &package, initial.generation, both).unwrap();
     let before = authorization(root, &package).unwrap();
@@ -107,6 +108,7 @@ fn observation_epochs_follow_revocation_and_regrant_after_a_scoped_record_upgrad
             read: true,
             ..ControlPermissions::default()
         },
+        background_battery: false,
     };
     let history = grant_without_observation_epochs(root, &package, both, Format::Scoped);
     let original = fs::read(&history).unwrap();
@@ -311,4 +313,197 @@ fn failed_scoped_publication_preserves_active_permissions_and_epoch() {
     drop(held);
     save(root, &package, before.generation, inspect).unwrap();
     assert_eq!(current(root, &package).unwrap().1, inspect);
+}
+
+const BATTERY_ONLY_SOURCE: &str = r#"--[[rigpanel
+schema_version = 3
+version = "1.0.0"
+grant_version = 1
+plugin_id = "example.battery-only"
+device = "Synthetic Battery Mouse"
+short_name = "Battery Mouse"
+category = "mouse"
+power_source = "battery"
+
+capabilities = [
+    { id = "power.battery", type = "battery_status", access = "read", readback = "exact" },
+]
+
+[match]
+vid = 0x1234
+pid = 0x5679
+connection = "usb"
+
+[hid]
+interface = 0
+usage_page = 0xff00
+usage = 0x0001
+input_bytes = 64
+output_bytes = 64
+input_report_id = 0x01
+output_report_id = 0x01
+]]
+return {
+    read = function(hid, id)
+        assert(id == "power.battery")
+        local reply = hid.query(buffer.fromstring("\x01\xa0"), function(candidate)
+            return buffer.readu8(candidate, 1) == 0xa0
+        end)
+        return { percent = buffer.readu8(reply, 2), charging = buffer.readu8(reply, 3) ~= 0 }
+    end,
+}
+"#;
+
+#[test]
+fn battery_only_package_exposes_direct_read_and_background_battery_consent() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path();
+    let package = loader::parse(PackageFormat::SingleFile, BATTERY_ONLY_SOURCE.as_bytes()).unwrap();
+    let caps = support(&package);
+    assert!(caps.settings.is_empty());
+    assert!(caps.custom_settings.is_empty());
+    assert_eq!(
+        caps.operations,
+        PluginPermissions {
+            inspect: false,
+            settings: ControlPermissions {
+                read: true,
+                adjust: false,
+                onboard: false,
+            },
+            background_battery: true,
+        }
+    );
+
+    let (initial, current_perms) = current(root, &package).unwrap();
+    assert_eq!(current_perms, PluginPermissions::default());
+
+    // Background battery requires DirectHid/read.
+    let without_read = PluginPermissions {
+        background_battery: true,
+        ..PluginPermissions::default()
+    };
+    assert!(matches!(
+        save(root, &package, initial, without_read),
+        Err(PlatformError::Worker(CapabilityError::UnsupportedOperation))
+    ));
+
+    // Read-only is valid and does not grant background battery.
+    let read_only = PluginPermissions {
+        settings: ControlPermissions {
+            read: true,
+            ..ControlPermissions::default()
+        },
+        ..PluginPermissions::default()
+    };
+    save(root, &package, initial, read_only).unwrap();
+    let (after_read, granted) = current(root, &package).unwrap();
+    assert_eq!(granted, read_only);
+    assert!(!granted.background_battery);
+
+    // Explicit per-package background battery consent binds to a new generation.
+    let with_battery = PluginPermissions {
+        background_battery: true,
+        ..read_only
+    };
+    save(root, &package, after_read, with_battery).unwrap();
+    let (after_battery, granted) = current(root, &package).unwrap();
+    assert_ne!(after_battery, after_read);
+    assert_eq!(granted, with_battery);
+
+    // Revoking and re-granting advances grant_generation.
+    save(root, &package, after_battery, read_only).unwrap();
+    let (after_revoke, granted) = current(root, &package).unwrap();
+    assert_eq!(granted, read_only);
+    save(root, &package, after_revoke, with_battery).unwrap();
+    let (after_regrant, granted) = current(root, &package).unwrap();
+    assert_ne!(after_regrant, after_battery);
+    assert_eq!(granted, with_battery);
+}
+
+#[test]
+fn existing_v2_and_legacy_records_never_auto_grant_background_battery() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path();
+    let mixed = BATTERY_ONLY_SOURCE.replace(
+        "capabilities = [",
+        "capabilities = [\n    { id = \"audio.device.volume\", type = \"integer\", unit = \"percent\", min = 0, max = 100, step = 1, access = \"read\", readback = \"exact\" },",
+    );
+    let package = loader::parse(PackageFormat::SingleFile, mixed.as_bytes()).unwrap();
+    let manifest = package.manifest();
+    let id = &manifest.plugin_id;
+    let grant = external::reserve_direct_grant(root, id).unwrap();
+    let package_revision = external::revision(root, id).unwrap().package;
+
+    // Pre-issue-15 v2 record omitting `background_battery` defaults to false.
+    let old_v2 = json!({
+        "version": 2,
+        "plugin_id": id,
+        "grant_version": manifest.grant_version,
+        "content_sha256": package.content_sha256(),
+        "trust": "direct_hid",
+        "generation": {
+            "package": package_revision,
+            "grant": grant,
+            "observations": { "inspect": null, "read": grant }
+        },
+        "permissions": {
+            "inspect": false,
+            "settings": { "read": true, "adjust": false, "onboard": false }
+        }
+    });
+    fs::write(
+        path(root, id, Format::Scoped).unwrap(),
+        serde_json::to_vec_pretty(&old_v2).unwrap(),
+    )
+    .unwrap();
+    let (_, perms) = current(root, &package).unwrap();
+    assert!(perms.settings.read);
+    assert!(!perms.background_battery);
+
+    // Tampered legacy v1 record with background_battery=true is rejected.
+    fs::remove_file(path(root, id, Format::Scoped).unwrap()).unwrap();
+    let bad_v1 = json!({
+        "version": 1,
+        "plugin_id": id,
+        "grant_version": manifest.grant_version,
+        "content_sha256": package.content_sha256(),
+        "trust": "direct_hid",
+        "generation": { "package": package_revision, "grant": grant },
+        "permissions": {
+            "inspect": false,
+            "settings": { "read": true, "adjust": false, "onboard": false },
+            "background_battery": true
+        }
+    });
+    fs::write(
+        path(root, id, Format::Legacy).unwrap(),
+        serde_json::to_vec_pretty(&bad_v1).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        current(root, &package).unwrap().1,
+        PluginPermissions::default()
+    );
+
+    // Wired package cannot enable background_battery.
+    let wired = loader::parse(PackageFormat::Zip, PILOT).unwrap();
+    assert!(!support(&wired).operations.background_battery);
+    let (wired_gen, _) = current(root, &wired).unwrap();
+    assert!(matches!(
+        save(
+            root,
+            &wired,
+            wired_gen,
+            PluginPermissions {
+                settings: ControlPermissions {
+                    read: true,
+                    ..ControlPermissions::default()
+                },
+                background_battery: true,
+                ..PluginPermissions::default()
+            }
+        ),
+        Err(PlatformError::Worker(CapabilityError::UnsupportedOperation))
+    ));
 }

@@ -183,6 +183,7 @@ pub(super) fn support(package: &Package) -> Support {
         })
         .collect();
     let inspect_capability = CapabilityId::DeviceFirmwareVersion;
+    let background_battery = registry::declares_canonical_battery(manifest);
     let supports_write = |class| {
         settings.iter().any(|s| s.write == Some(class))
             || custom_settings.iter().any(|s| s.write == Some(class))
@@ -192,10 +193,11 @@ pub(super) fn support(package: &Package) -> Support {
             inspect: manifest.required_grant(inspect_capability, Operation::Read)
                 == Ok(GrantClass::Inspect),
             settings: ControlPermissions {
-                read: !settings.is_empty() || !custom_settings.is_empty(),
+                read: !settings.is_empty() || !custom_settings.is_empty() || background_battery,
                 adjust: supports_write(GrantClass::Adjust),
                 onboard: supports_write(GrantClass::Onboard),
             },
+            background_battery,
         },
         settings,
         custom_settings,
@@ -221,7 +223,8 @@ fn load(root: &Path, id: &str, format: Format) -> Result<Option<Record>, Platfor
     if record.version != format as u8
         || record.plugin_id != id
         || record.trust != TrustPath::DirectHid
-        || (matches!(format, Format::Legacy) && record.generation.observations.is_some())
+        || (matches!(format, Format::Legacy)
+            && (record.generation.observations.is_some() || record.permissions.background_battery))
     {
         return Err(PlatformError::InvalidGrant);
     }
@@ -249,10 +252,12 @@ pub(super) fn remove_after_package_revoked(root: &Path, id: &str) -> Result<(), 
 fn valid_selection(selected: PluginPermissions, available: PluginPermissions) -> bool {
     let write = selected.settings.adjust || selected.settings.onboard;
     (!write || selected.settings.read)
+        && (!selected.background_battery || selected.settings.read)
         && (!selected.settings.read || available.settings.read)
         && (!selected.settings.adjust || available.settings.adjust)
         && (!selected.settings.onboard || available.settings.onboard)
         && (!selected.inspect || available.inspect)
+        && (!selected.background_battery || available.background_battery)
 }
 
 fn legacy_scope_unchanged(
@@ -260,6 +265,13 @@ fn legacy_scope_unchanged(
     selected: PluginPermissions,
     current: &Support,
 ) -> bool {
+    if selected.background_battery
+        || (selected.settings.read
+            && current.settings.is_empty()
+            && current.custom_settings.is_empty())
+    {
+        return false;
+    }
     // Frozen 0.1.0 policy evidence, independent of the live catalog and routing.
     const USB: UsbId = UsbId {
         vid: 0x3302,

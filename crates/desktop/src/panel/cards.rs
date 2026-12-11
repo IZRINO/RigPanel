@@ -60,6 +60,7 @@ pub(super) fn card(
     row: &ModelRow,
     image: Option<Arc<RenderImage>>,
     telemetry: Option<&CardTelemetry>,
+    battery: Option<&super::battery::Readout>,
     busy: bool,
     cx: &mut Context<Panel>,
 ) -> impl IntoElement + use<> {
@@ -112,7 +113,7 @@ pub(super) fn card(
         })
         .child(header(row, p, cx))
         .child(illustrations::stage(row, image, p.muted))
-        .child(footer(row, summary(row, telemetry), busy, p, cx));
+        .child(footer(row, summary(row, telemetry, battery), busy, p, cx));
 
     div()
         .id(format!("device-{}", row.plugin_id))

@@ -966,7 +966,15 @@ pub fn controls_version(
 /// Reads one connected, uniquely identified battery device in the control worker.
 /// The discovery generation must still identify the returned HID target.
 pub fn read_device_battery(row: &ModelRow) -> Result<BatteryReading, CapabilityError> {
-    if !row.battery_available || row.power_source != PowerSource::Battery {
+    if !row.supports_battery() {
+        return Err(CapabilityError::UnsupportedCapability);
+    }
+    if !(row.battery_available && row.installed && row.control_permissions.read)
+        && row.direct_battery_available()
+    {
+        return scoped::read_battery_direct(row);
+    }
+    if !row.battery_available {
         return Err(CapabilityError::UnsupportedCapability);
     }
     if !row.installed || !row.control_permissions.read {

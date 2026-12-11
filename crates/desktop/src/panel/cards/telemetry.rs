@@ -365,105 +365,125 @@ pub(super) struct CardSummary {
     pub(super) battery: Option<BatteryReadout>,
 }
 
-pub(super) fn summary(row: &ModelRow, telemetry: Option<&CardTelemetry>) -> Option<CardSummary> {
-    let telemetry = telemetry.filter(|_| row.connected)?;
+pub(super) fn summary(
+    row: &ModelRow,
+    telemetry: Option<&CardTelemetry>,
+    shared_battery: Option<&crate::panel::battery::Readout>,
+) -> Option<CardSummary> {
+    if !row.connected {
+        return None;
+    }
     let single = row.connected_count == 1;
     let single_readable = single && row.installed && row.control_permissions.read;
-    let battery = if row.power_source == PowerSource::Battery && single_readable {
-        telemetry.battery.and_then(BatteryReadout::new)
+    let battery = if let Some(readout) = shared_battery.filter(|_| single && row.supports_battery())
+    {
+        BatteryReadout::new(BatteryTelemetry {
+            percent: readout.percent,
+            charging: readout.charging,
+        })
+    } else if row.power_source == PowerSource::Battery && single_readable {
+        telemetry
+            .and_then(|telemetry| telemetry.battery)
+            .and_then(BatteryReadout::new)
     } else {
         None
     };
     let mut metrics = Vec::new();
-    let inspection_available = telemetry
-        .inspection_evidence
-        .as_ref()
-        .map_or(row.installed, |evidence| evidence.matches(row));
-    let inspected_firmware = match &telemetry.inspection {
-        Some(InspectionTelemetry::Firmware { devices, version })
-            if inspection_available && *devices == row.connected_count =>
-        {
-            Some(version)
-        }
-        _ => None,
-    };
-    let detail = match row.category {
-        DeviceCategory::DacAmp => {
-            let verified = telemetry
-                .settings_evidence
-                .as_ref()
-                .map_or(single_readable, |evidence| evidence.matches(row))
-                .then_some(&telemetry.settings);
-            let direct = telemetry
-                .direct_settings
-                .as_ref()
-                .filter(|(evidence, _)| evidence.matches(row))
-                .map(|(_, settings)| settings);
-            let routes = verified.into_iter().chain(direct);
-            if let Some(value) = routes.clone().find_map(|settings| settings.volume) {
-                metrics.push(Metric::number("音量", format!("{value}%")));
-            }
-            if let Some(value) = routes.clone().find_map(|settings| settings.amplifier) {
-                metrics.push(Metric::text(
-                    "功放",
-                    text::setting(&Setting::AmplifierMode(value)),
-                ));
-            }
-            if let Some(value) = routes.clone().find_map(|settings| settings.gain) {
-                metrics.push(Metric::text(
-                    "增益",
-                    text::setting(&Setting::OutputGain(value)),
-                ));
-            }
-            let eq = routes.clone().find_map(|settings| settings.eq.as_deref());
-            eq.map(|eq| CardDetail::Metric(Metric::text("EQ", eq)))
-        }
-        DeviceCategory::AudioBox => match &telemetry.inspection {
-            Some(InspectionTelemetry::Endpoints {
-                devices,
-                playback,
-                capture,
-            }) if inspection_available && *devices == row.connected_count => {
-                metrics.push(Metric::number("播放", playback.to_string()));
-                metrics.push(Metric::number("麦克风", capture.to_string()));
-                Some(CardDetail::Status(match (*devices, *playback, *capture) {
-                    (_, 0, 0) => "未找到播放或麦克风",
-                    (1, _, _) => "Windows 已识别",
-                    _ => "多台设备合计",
-                }))
+    let detail = if let Some(telemetry) = telemetry {
+        let inspection_available = telemetry
+            .inspection_evidence
+            .as_ref()
+            .map_or(row.installed, |evidence| evidence.matches(row));
+        let inspected_firmware = match &telemetry.inspection {
+            Some(InspectionTelemetry::Firmware { devices, version })
+                if inspection_available && *devices == row.connected_count =>
+            {
+                Some(version)
             }
             _ => None,
-        },
-        DeviceCategory::Mouse if single_readable => {
-            if let Some(dpi) = telemetry.mouse.dpi {
-                metrics.push(Metric::number("DPI", dpi.to_string()));
+        };
+        let detail = match row.category {
+            DeviceCategory::DacAmp => {
+                let verified = telemetry
+                    .settings_evidence
+                    .as_ref()
+                    .map_or(single_readable, |evidence| evidence.matches(row))
+                    .then_some(&telemetry.settings);
+                let direct = telemetry
+                    .direct_settings
+                    .as_ref()
+                    .filter(|(evidence, _)| evidence.matches(row))
+                    .map(|(_, settings)| settings);
+                let routes = verified.into_iter().chain(direct);
+                if let Some(value) = routes.clone().find_map(|settings| settings.volume) {
+                    metrics.push(Metric::number("音量", format!("{value}%")));
+                }
+                if let Some(value) = routes.clone().find_map(|settings| settings.amplifier) {
+                    metrics.push(Metric::text(
+                        "功放",
+                        text::setting(&Setting::AmplifierMode(value)),
+                    ));
+                }
+                if let Some(value) = routes.clone().find_map(|settings| settings.gain) {
+                    metrics.push(Metric::text(
+                        "增益",
+                        text::setting(&Setting::OutputGain(value)),
+                    ));
+                }
+                let eq = routes.clone().find_map(|settings| settings.eq.as_deref());
+                eq.map(|eq| CardDetail::Metric(Metric::text("EQ", eq)))
             }
-            if let Some(rate) = telemetry.mouse.report_rate_hz {
-                metrics.push(Metric::number("回报率", format!("{rate} Hz")));
+            DeviceCategory::AudioBox => match &telemetry.inspection {
+                Some(InspectionTelemetry::Endpoints {
+                    devices,
+                    playback,
+                    capture,
+                }) if inspection_available && *devices == row.connected_count => {
+                    metrics.push(Metric::number("播放", playback.to_string()));
+                    metrics.push(Metric::number("麦克风", capture.to_string()));
+                    Some(CardDetail::Status(match (*devices, *playback, *capture) {
+                        (_, 0, 0) => "未找到播放或麦克风",
+                        (1, _, _) => "Windows 已识别",
+                        _ => "多台设备合计",
+                    }))
+                }
+                _ => None,
+            },
+            DeviceCategory::Mouse if single_readable => {
+                if let Some(dpi) = telemetry.mouse.dpi {
+                    metrics.push(Metric::number("DPI", dpi.to_string()));
+                }
+                if let Some(rate) = telemetry.mouse.report_rate_hz {
+                    metrics.push(Metric::number("回报率", format!("{rate} Hz")));
+                }
+                telemetry.mouse.profile.as_deref().map(profile)
             }
-            telemetry.mouse.profile.as_deref().map(profile)
+            DeviceCategory::Keyboard if single_readable => {
+                if let Some(actuation) = telemetry.keyboard.actuation_hundredths_mm {
+                    metrics.push(Metric::number(
+                        "触发点",
+                        format!("{}.{:02} mm", actuation / 100, actuation % 100),
+                    ));
+                }
+                if let Some(rt) = telemetry.keyboard.rapid_trigger {
+                    metrics.push(Metric::text("RT", if rt { "开" } else { "关" }));
+                }
+                telemetry.keyboard.profile.as_deref().map(profile)
+            }
+            DeviceCategory::Mouse | DeviceCategory::Keyboard => None,
+        };
+        match (detail, inspected_firmware) {
+            (None, Some(version)) => {
+                Some(CardDetail::Metric(Metric::number("固件", version.as_str())))
+            }
+            (Some(detail), Some(version)) if row.content_sha256.is_some() => {
+                metrics.push(Metric::number("固件", version.as_str()));
+                Some(detail)
+            }
+            (detail, _) => detail,
         }
-        DeviceCategory::Keyboard if single_readable => {
-            if let Some(actuation) = telemetry.keyboard.actuation_hundredths_mm {
-                metrics.push(Metric::number(
-                    "触发点",
-                    format!("{}.{:02} mm", actuation / 100, actuation % 100),
-                ));
-            }
-            if let Some(rt) = telemetry.keyboard.rapid_trigger {
-                metrics.push(Metric::text("RT", if rt { "开" } else { "关" }));
-            }
-            telemetry.keyboard.profile.as_deref().map(profile)
-        }
-        DeviceCategory::Mouse | DeviceCategory::Keyboard => None,
-    };
-    let detail = match (detail, inspected_firmware) {
-        (None, Some(version)) => Some(CardDetail::Metric(Metric::number("固件", version.as_str()))),
-        (Some(detail), Some(version)) if row.content_sha256.is_some() => {
-            metrics.push(Metric::number("固件", version.as_str()));
-            Some(detail)
-        }
-        (detail, _) => detail,
+    } else {
+        None
     };
     if metrics.is_empty() && detail.is_none() && battery.is_none() {
         return None;
