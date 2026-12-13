@@ -1,6 +1,6 @@
 # Third-party notices
 
-RigPanel 0.1.0 for Windows 11 x64
+RigPanel 0.2.0 for Windows 11 x64
 
 The inventory covers the default-feature desktop and CLI release build on `x86_64-pc-windows-msvc`. Cargo metadata supplies package and source identity. The locked, target-specific Cargo tree selects the active dependencies and excludes development dependencies.
 

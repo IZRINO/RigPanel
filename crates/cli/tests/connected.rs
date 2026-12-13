@@ -2,6 +2,7 @@
 #![cfg(windows)]
 
 use std::{
+    fs,
     path::Path,
     process::{Command, Output},
 };
@@ -24,95 +25,38 @@ fn ok(out: Output) -> String {
 }
 
 #[test]
-#[ignore = "requires a USB-connected H6 Air audio box"]
-fn first_launch_install_inspect_remove() {
+#[ignore = "requires one USB-connected NICEHCK PureAural; checks empty discovery then imported scan without writing grants"]
+fn pureaural_external_discovery_requires_import_and_direct_authorization() {
     let data = tempfile::tempdir().unwrap();
-    let run = |args: &[&str]| cli(data.path(), args);
-    let id = "sony.inzone-h6-air";
-    let scan = ok(run(&["scan"]));
-    assert!(scan.contains(id) && scan.contains("未安装"));
-    assert!(!run(&["inspect", id]).status.success());
-    ok(run(&["install", id]));
-    assert!(ok(run(&["scan"])).contains("已安装"));
-    let status = ok(run(&["inspect", id]));
-    assert!(status.contains("音频盒") && status.contains("播放") && status.contains("麦克风"));
-    assert!(status.contains("此结果不代表声音或麦克风正常。"));
-    println!("{scan}\n{status}");
-    ok(run(&["remove", id]));
-    assert!(!run(&["inspect", id]).status.success());
-}
-
-#[test]
-#[ignore = "requires one USB-connected NICEHCK PureAural with known firmware 0.5"]
-fn pureaural_first_launch_install_inspect_remove() {
-    let data = tempfile::tempdir().unwrap();
-    let run = |args: &[&str]| cli(data.path(), args);
-    let id = "nicehck.pureaural";
-    let scan = ok(run(&["scan"]));
+    let empty_scan = ok(cli(data.path(), &["scan"]));
     assert!(
-        scan.lines()
-            .any(|line| line == "nicehck.pureaural | NICEHCK PureAural | USB-C | 在线 | 未安装"),
-        "{scan}"
+        empty_scan.contains("未发现已导入的设备插件。"),
+        "{empty_scan}"
     );
     assert!(!data.path().join("RigPanel").exists());
 
-    let assert_denied = || {
-        let denied = run(&["inspect", id]);
-        assert!(!denied.status.success() && denied.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&denied.stderr).contains("未开启这项权限"));
-    };
-    assert_denied();
-    ok(run(&["install", id]));
-    let scan_installed = ok(run(&["scan"]));
-    assert!(
-        scan_installed
-            .lines()
-            .any(|line| line == "nicehck.pureaural | NICEHCK PureAural | USB-C | 在线 | 已安装"),
-        "{scan_installed}"
-    );
-    let status = ok(run(&["inspect", id]));
-    assert_eq!(status.trim_end(), "设备 1：固件版本 0.5。");
-    ok(run(&["remove", id]));
-    assert_denied();
-    println!("{scan}\n{status}");
-}
+    let plugins = data.path().join("RigPanel/plugins");
+    fs::create_dir_all(&plugins).unwrap();
+    let candidate = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins/nicehck-pureaural/candidate/nicehck.pureaural.rgp");
+    fs::copy(&candidate, plugins.join("nicehck.pureaural.rgp")).unwrap();
 
-#[test]
-#[ignore = "requires one USB-connected NICEHCK PureAural; performs settings queries only"]
-fn pureaural_reads_seven_settings_with_separate_permission() {
-    let data = tempfile::tempdir().unwrap();
-    let run = |args: &[&str]| cli(data.path(), args);
-    let id = "nicehck.pureaural";
-    assert!(!run(&["grant-read", id]).status.success());
-    ok(run(&["install", id]));
-    assert!(!run(&["settings", id]).status.success());
-    ok(run(&["grant-read", id]));
-    let status = ok(run(&["settings", id]));
-    for label in [
-        "设备音量",
-        "输出增益",
-        "功放模式",
-        "数字滤波器",
-        "麦克风增益",
-        "左右声道平衡",
-    ] {
-        assert!(
-            status
-                .lines()
-                .any(|line| line.starts_with(&format!("{label}：")))
-        );
-    }
+    let scan = ok(cli(data.path(), &["scan"]));
     assert!(
-        status
-            .lines()
-            .any(|line| line.starts_with("均衡器：10 段，全局增益 ")),
-        "{status}"
+        scan.lines()
+            .any(|line| line == "nicehck.pureaural | NICEHCK PureAural | USB-C | 在线 | 未授权"),
+        "{scan}"
     );
-    assert_eq!(status.lines().count(), 7);
-    ok(run(&["remove", id]));
-    assert!(!run(&["settings", id]).status.success());
-    ok(run(&["install", id]));
-    assert!(!run(&["settings", id]).status.success());
-    ok(run(&["remove", id]));
-    println!("{status}");
+    let denied = cli(
+        data.path(),
+        &[
+            "inspect",
+            "nicehck.pureaural",
+            "--direct-hid",
+            "--sha256",
+            "7d3b414df882bb6d754ff161ab10a58b7a21d0ae8fbb6ce387424ac2895cae25",
+        ],
+    );
+    assert!(!denied.status.success() && denied.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("未开启这项权限"));
 }

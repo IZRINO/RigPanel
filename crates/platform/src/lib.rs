@@ -21,9 +21,8 @@ mod registry;
 pub use controls::PureAuralCandidateFixture;
 pub use controls::{
     ApplyResult, ControlPermissions, Controls, SessionBinding, SettingsReadError,
-    apply_custom_setting, apply_setting, check_eq_band_encoding, controls, controls_direct,
-    controls_for_settings, controls_version, inspect_direct, inspect_direct_for_model,
-    read_device_battery, set_control_permission, set_control_permission_version,
+    apply_custom_setting, apply_setting, check_eq_band_encoding, controls_direct,
+    controls_for_settings, inspect_direct, inspect_direct_for_model, read_device_battery,
 };
 pub use direct_grants::{DirectCustomSetting, DirectSetting};
 pub use package_resources::{
@@ -45,23 +44,9 @@ pub use rigpanel_plugin_api::{
     ObservedState, Operation, OutputGain, OwnedCapabilityDescriptor, PowerSource, Reason, Setting,
     SettingKey, SettingValue, Unit, ValueSpec, ValueSpecView,
 };
-use rigpanel_plugin_api::{BundledPlugin, CapabilityManifest};
-use rigpanel_plugin_host::{self as host, BuiltinPlugin, HostError};
+use rigpanel_plugin_host::{self as host, HostError};
 use serde::{Deserialize, Serialize};
 
-type CatalogEntry = (BuiltinPlugin, BundledPlugin);
-
-// Wire slots are permanent. Discovery rows follow catalog order.
-const CATALOG: &[CatalogEntry] = &[
-    (
-        BuiltinPlugin::new(1).unwrap(),
-        rigpanel_inzone_h6_air::PLUGIN,
-    ),
-    (
-        BuiltinPlugin::new(2).unwrap(),
-        rigpanel_nicehck_pureaural::PLUGIN,
-    ),
-];
 const TIMEOUT: Duration = Duration::from_secs(4);
 const DISCOVERY_VERSION: u8 = 1;
 
@@ -145,11 +130,7 @@ impl ModelRow {
 
     /// Predicts the foreground route until a read supplies a session binding.
     pub fn setting_trust_path(&self, _capability: CapabilityId) -> TrustPath {
-        if self.content_sha256.is_some() {
-            TrustPath::DirectHid
-        } else {
-            TrustPath::Bundled
-        }
+        TrustPath::DirectHid
     }
 
     /// Declares canonical `power.battery` on a battery-powered external package.
@@ -167,10 +148,9 @@ impl ModelRow {
             && self.direct_authorization.is_some()
     }
 
-    /// Battery reading is supported on either the Verified/Bundled or DirectHid route.
+    /// Battery reading is supported only via declared external packages.
     pub fn supports_battery(&self) -> bool {
-        self.power_source == PowerSource::Battery
-            && (self.battery_available || self.direct_battery_available())
+        self.direct_battery_available()
     }
 }
 
@@ -287,6 +267,7 @@ struct PassiveDiscovery {
     hid_topologies: HidTopologies,
 }
 
+#[cfg(test)]
 fn decode_discovery(wire: &str) -> Result<Discovery, PlatformError> {
     if wire.len() > host::MAX_REPLY_BYTES {
         return Err(PlatformError::DiscoveryFormat);
@@ -321,7 +302,7 @@ fn discovery_from_presence(
     external_models: &[rigpanel_devices::UsbId],
     present_models: &[rigpanel_devices::UsbId],
 ) -> Discovery {
-    let mut models = presence.into_iter().map(|model| ConnectedModel {
+    let models = presence.into_iter().map(|model| ConnectedModel {
         count: model.count,
         epoch: model
             .evidence
@@ -333,7 +314,7 @@ fn discovery_from_presence(
     });
     Discovery {
         version: DISCOVERY_VERSION,
-        models: models.by_ref().take(CATALOG.len()).collect(),
+        models: Vec::new(),
         external: external_models
             .iter()
             .zip(models)
@@ -351,13 +332,8 @@ fn collect_discovery(
     registry: &Registry,
     scan: impl FnOnce(&[UsbId]) -> Result<(Vec<UsbPresence>, Vec<UsbId>), DiscoveryError>,
 ) -> Result<Discovery, DiscoveryError> {
-    let mut ids: Vec<_> = CATALOG
-        .iter()
-        .map(|(_, p)| p.manifest.matches.usb)
-        .collect();
     let external = registry.external_models();
-    ids.extend(&external);
-    let (presence, present_models) = scan(&ids)?;
+    let (presence, present_models) = scan(&external)?;
     Ok(discovery_from_presence(
         presence,
         &external,
@@ -372,12 +348,12 @@ fn collect_hid_topologies(
 ) -> HidTopologies {
     let interfaces = registry
         .entries()
-        .filter_map(|entry| match entry {
-            Entry::External(package) => Some((
+        .map(|entry| {
+            let Entry::External(package) = entry;
+            (
                 package.manifest().matches.usb(),
                 package.manifest().hid.interface,
-            )),
-            Entry::Bundled(_) => None,
+            )
         })
         .collect::<BTreeSet<_>>();
     let requests = interfaces
@@ -456,23 +432,12 @@ pub enum PlatformError {
 }
 
 trait Backend {
-    fn connected(&self) -> Result<Discovery, PlatformError>;
     fn passive_discovery(&self, registry: &Registry) -> Result<PassiveDiscovery, PlatformError>;
-    fn inspect(
-        &self,
-        worker: host::DeviceWorkerKey<'_>,
-        plugin: BuiltinPlugin,
-    ) -> Result<String, CapabilityError>;
 }
 
 struct Windows;
 
 impl Backend for Windows {
-    fn connected(&self) -> Result<Discovery, PlatformError> {
-        let wire = host::discover(TIMEOUT).map_err(|e| PlatformError::Worker(host_error(e)))?;
-        decode_discovery(&wire)
-    }
-
     fn passive_discovery(&self, registry: &Registry) -> Result<PassiveDiscovery, PlatformError> {
         let models =
             collect_discovery(registry, rigpanel_devices::complete_usb_presence_and_models)
@@ -491,14 +456,6 @@ impl Backend for Windows {
             models,
             hid_topologies,
         })
-    }
-
-    fn inspect(
-        &self,
-        worker: host::DeviceWorkerKey<'_>,
-        plugin: BuiltinPlugin,
-    ) -> Result<String, CapabilityError> {
-        worker.inspect(plugin, TIMEOUT).map_err(host_error)
     }
 }
 
@@ -528,23 +485,6 @@ fn grant_root() -> Result<PathBuf, PlatformError> {
 
 fn plugin_dir(grants: &Path) -> PathBuf {
     grants.with_file_name("plugins")
-}
-
-fn grant_path(root: &Path, manifest: &CapabilityManifest) -> PathBuf {
-    // The filename comes only from the bundled catalog, never a caller-supplied ID.
-    root.join(format!(
-        "{}.v{}.enabled",
-        manifest.plugin_id, manifest.grant_version
-    ))
-}
-
-fn granted(path: &Path) -> Result<bool, PlatformError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() && meta.len() == 0 => Ok(true),
-        Ok(_) => Err(PlatformError::InvalidGrant),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(PlatformError::ReadGrant),
-    }
 }
 
 fn read_small_grant(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, PlatformError> {
@@ -594,62 +534,8 @@ fn persist_small_grant(root: &Path, path: PathBuf, contents: &[u8]) -> Result<()
     Ok(())
 }
 
-fn save_bundled_install(root: &Path, manifest: &CapabilityManifest) -> Result<(), PlatformError> {
-    let path = grant_path(root, manifest);
-    fs::create_dir_all(root).map_err(|_| PlatformError::CreateGrantDir)?;
-    // The bundled RGP1 grant remains an empty, versioned file.
-    match fs::File::create_new(&path) {
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && granted(&path)? => Ok(()),
-        Err(_) => Err(PlatformError::SaveGrant),
-    }
-}
-
-fn lookup(id: &str) -> Result<(usize, &'static CatalogEntry), PlatformError> {
-    CATALOG
-        .iter()
-        .enumerate()
-        .find(|(_, (_, plugin))| plugin.manifest.plugin_id == id)
-        .ok_or(PlatformError::UnknownPlugin)
-}
-
-pub fn is_bundled_plugin(id: &str) -> bool {
-    lookup(id).is_ok()
-}
-
-/// Both sides of RGP1 enforce this before activating the adapter.
-/// Each v1 file authorizes one fixed inspection scope.
-fn authorize_v1(
-    root: &Path,
-    (key, plugin): &CatalogEntry,
-    capability: CapabilityId,
-    op: Operation,
-    class: GrantClass,
-) -> Result<(), CapabilityError> {
-    if (op, class) != (Operation::Read, GrantClass::Inspect) || plugin.manifest.grant_version != 1 {
-        return Err(CapabilityError::PermissionDenied);
-    }
-    if plugin.manifest.required_grant(capability, op)? != class
-        || capability != plugin.inspect_capability
-    {
-        return Err(CapabilityError::UnsupportedCapability);
-    }
-    // Bind existing consent to these scopes independently of the adapter's current declaration.
-    if !matches!(
-        (key.get(), plugin.manifest.plugin_id, capability),
-        (
-            1,
-            "sony.inzone-h6-air",
-            CapabilityId::AudioEndpointInventory
-        ) | (2, "nicehck.pureaural", CapabilityId::DeviceFirmwareVersion)
-    ) {
-        return Err(CapabilityError::PermissionDenied);
-    }
-    match granted(&grant_path(root, &plugin.manifest)) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(CapabilityError::PermissionDenied),
-        Err(_) => Err(CapabilityError::GrantUnavailable),
-    }
+pub fn is_bundled_plugin(_id: &str) -> bool {
+    false
 }
 
 struct Platform<B> {
@@ -665,15 +551,6 @@ impl<B: Backend> Platform<B> {
             grants,
             plugins,
             backend,
-        }
-    }
-
-    fn connected_models(&self) -> Result<Discovery, PlatformError> {
-        let models = self.backend.connected()?;
-        if models.models.len() == CATALOG.len() {
-            Ok(models)
-        } else {
-            Err(PlatformError::CatalogMismatch)
         }
     }
 
@@ -697,51 +574,21 @@ impl<B: Backend> Platform<B> {
         hid_topologies: &HidTopologies,
     ) -> Result<Dashboard, PlatformError> {
         let mut devices = Vec::new();
-        let mut bundled = connected.models.into_iter();
-        for entry in registry.entries() {
+        for Entry::External(package) in registry.entries() {
+            let entry = Entry::External(package);
             let m = entry.manifest();
-            let (presence, image_asset, inspect_capability, inspect_available, installed) =
-                match entry {
-                    Entry::Bundled((_, plugin)) => (
-                        bundled.next(),
-                        plugin.manifest.image_asset,
-                        plugin.inspect_capability,
-                        true,
-                        granted(&grant_path(&self.grants, &plugin.manifest))?,
-                    ),
-                    Entry::External(_) => (
-                        connected
-                            .external
-                            .iter()
-                            .find(|(vid, pid, _)| (*vid, *pid) == (m.usb().vid, m.usb().pid))
-                            .map(|(_, _, model)| model.clone()),
-                        None,
-                        CapabilityId::DeviceFirmwareVersion,
-                        false,
-                        false,
-                    ),
-                };
+            let presence = connected
+                .external
+                .iter()
+                .find(|(vid, pid, _)| (*vid, *pid) == (m.usb().vid, m.usb().pid))
+                .map(|(_, _, model)| model.clone());
             let ConnectedModel { count, epoch } = presence.unwrap_or(ConnectedModel {
                 count: 0,
                 epoch: None,
             });
-            if matches!(entry, Entry::Bundled(_)) && count == 0 && !installed {
-                continue;
-            }
-            let (controls_available, control_permissions) =
-                controls::permissions(&self.grants, entry, installed)
-                    .map_err(PlatformError::Worker)?;
-            let (direct, direct_authorization) = match entry {
-                Entry::External(package) => (
-                    direct_grants::support(package),
-                    direct_grants::authorization(&self.grants, package).ok(),
-                ),
-                Entry::Bundled(_) => Default::default(),
-            };
-            let hid_interface = match entry {
-                Entry::External(package) => Some(package.manifest().hid.interface),
-                Entry::Bundled(_) => None,
-            };
+            let direct = direct_grants::support(package);
+            let direct_authorization = direct_grants::authorization(&self.grants, package).ok();
+            let hid_interface = Some(package.manifest().hid.interface);
             let hid_topology = hid_interface
                 .and_then(|interface| hid_topologies.get(&(m.usb(), interface)).cloned());
             devices.push(ModelRow {
@@ -751,30 +598,27 @@ impl<B: Backend> Platform<B> {
                 connection: m.connection(),
                 category: m.category(),
                 power_source: m.power_source(),
-                image_asset,
-                package_image_declared: matches!(entry, Entry::External(package) if package.manifest().device_image.is_some()),
-                package_presets_declared: matches!(entry, Entry::External(package) if package.manifest().eq_presets.is_some()),
+                image_asset: None,
+                package_image_declared: package.manifest().device_image.is_some(),
+                package_presets_declared: package.manifest().eq_presets.is_some(),
                 connected_count: count,
                 connection_epoch: epoch.map(ConnectionEpoch),
                 hid_interface,
                 hid_topology,
                 plugin_id: m.plugin_id().into(),
                 short_name: m.short_name().into(),
-                inspect_capability,
-                inspect_available,
-                battery_available: entry.battery_available(),
+                inspect_capability: CapabilityId::DeviceFirmwareVersion,
+                inspect_available: false,
+                battery_available: false,
                 content_sha256: entry.fingerprint().map(str::to_owned),
                 declared_capabilities: m.descriptors().map(|d| d.id).collect(),
-                custom_settings: match entry {
-                    Entry::External(package) => package.manifest().settings.clone(),
-                    Entry::Bundled(_) => Vec::new(),
-                },
-                installed,
+                custom_settings: package.manifest().settings.clone(),
+                installed: false,
                 connected: count != 0,
-                controls_available,
-                adjust_available: controls::supports_scope(entry, GrantClass::Adjust),
-                onboard_available: controls::supports_scope(entry, GrantClass::Onboard),
-                control_permissions,
+                controls_available: false,
+                adjust_available: false,
+                onboard_available: false,
+                control_permissions: ControlPermissions::default(),
                 direct_permissions: direct_authorization
                     .map(|authorization| authorization.permissions)
                     .unwrap_or_default(),
@@ -804,134 +648,30 @@ impl<B: Backend> Platform<B> {
         })
     }
 
-    fn inspect(&self, id: &str) -> Result<Inspection, CapabilityError> {
-        self.inspect_version(id, None)
-    }
-
-    fn inspect_version(
-        &self,
-        id: &str,
-        expected: Option<&str>,
-    ) -> Result<Inspection, CapabilityError> {
-        let Ok((_, entry)) = lookup(id) else {
-            return Err(CapabilityError::UnsupportedOperation);
-        };
-        Entry::Bundled(entry).expected(expected)?;
-        self.inspect_requested(
-            entry,
-            entry.1.inspect_capability,
-            Operation::Read,
-            GrantClass::Inspect,
-        )
-    }
-
-    fn inspect_requested(
-        &self,
-        entry: &CatalogEntry,
-        capability: CapabilityId,
-        op: Operation,
-        class: GrantClass,
-    ) -> Result<Inspection, CapabilityError> {
-        authorize_v1(&self.grants, entry, capability, op, class)?;
-        let (key, plugin) = entry;
-        let _lock = controls::lock_if_controlled(&self.grants, Entry::Bundled(entry), false)?;
-        let directory = controls::lock_directory(&self.grants)?;
-        let usb = plugin.manifest.matches.usb;
-        let worker = host::DeviceWorkerKey::new(usb.vid, usb.pid, &directory);
-        let text = self.backend.inspect(worker, *key)?;
-        inspect_wire::decode(plugin, text.as_bytes())
-    }
-
     fn set_installed(&self, id: &str, install: bool) -> Result<(), PlatformError> {
         self.set_installed_version(id, install, None)
-    }
-
-    fn set_device_control_permission(
-        &self,
-        id: &str,
-        expected_sha256: Option<&str>,
-        allow: bool,
-    ) -> Result<(), CapabilityError> {
-        let registry = Registry::for_id(&self.plugins, id);
-        let entry = controls::control_entry(&self.grants, &registry, id, expected_sha256)?;
-        controls::set_device_control_permission(&self.grants, entry, allow, || {
-            self.ensure_unique_target(entry)
-        })
-    }
-
-    fn ensure_unique_target(&self, entry: Entry<'_>) -> Result<(), CapabilityError> {
-        let models = self.connected_models().map_err(|error| match error {
-            PlatformError::Worker(error) => error,
-            _ => CapabilityError::EnumerationFailed,
-        })?;
-        let count = match entry {
-            Entry::Bundled((slot, _)) => CATALOG
-                .iter()
-                .position(|(key, _)| key == slot)
-                .map_or(0, |index| models.models[index].count),
-            Entry::External(_) => {
-                let usb = entry.manifest().usb();
-                models
-                    .external
-                    .iter()
-                    .find(|(vid, pid, _)| (*vid, *pid) == (usb.vid, usb.pid))
-                    .map_or(0, |(_, _, model)| model.count)
-            }
-        };
-        match count {
-            0 => Err(CapabilityError::TargetInvalid),
-            1 => Ok(()),
-            _ => Err(CapabilityError::TargetAmbiguous),
-        }
     }
 
     fn set_installed_version(
         &self,
         id: &str,
         install: bool,
-        expected: Option<&str>,
+        _expected: Option<&str>,
     ) -> Result<(), PlatformError> {
-        let Ok((index, entry)) = lookup(id) else {
-            if install {
-                return Err(PlatformError::Worker(CapabilityError::UnsupportedOperation));
-            }
-            let registry = Registry::scan(&self.plugins);
-            if !rigpanel_plugin_api::valid_plugin_id(id)
-                || (registry.find(id).is_none() && !external::has_grant_record(&self.grants, id))
-            {
-                return Err(PlatformError::UnknownPlugin);
-            }
-            let _host = controls::lock_external_grants(&self.grants, id, false)
-                .map_err(PlatformError::Worker)?;
-            let _worker = controls::lock_external_grants(&self.grants, id, true)
-                .map_err(PlatformError::Worker)?;
-            return external::revoke(&self.grants, id);
-        };
-        let entry_ref = Entry::Bundled(entry)
-            .expected(expected)
-            .map_err(PlatformError::Worker)?;
-        let plugin = &entry.1;
-        let _lock = controls::lock_if_controlled(&self.grants, entry_ref, false)
-            .map_err(PlatformError::Worker)?;
-        let _worker_lock = controls::lock_if_controlled(&self.grants, entry_ref, true)
-            .map_err(PlatformError::Worker)?;
-        let path = grant_path(&self.grants, &plugin.manifest);
-        if !install {
-            match fs::remove_file(&path) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(_) => Err(PlatformError::RemoveGrant),
-            }?;
-            return controls::revoke_all(&self.grants, entry_ref);
+        if install {
+            return Err(PlatformError::Worker(CapabilityError::UnsupportedOperation));
         }
-        if granted(&path)? {
-            return Ok(());
+        let registry = Registry::scan(&self.plugins);
+        if !rigpanel_plugin_api::valid_plugin_id(id)
+            || (registry.find(id).is_none() && !external::has_grant_record(&self.grants, id))
+        {
+            return Err(PlatformError::UnknownPlugin);
         }
-        if self.connected_models()?.models[index].count == 0 {
-            return Err(PlatformError::NoConnectedMatch);
-        }
-        controls::revoke_all(&self.grants, entry_ref)?;
-        save_bundled_install(&self.grants, &plugin.manifest)
+        let _host = controls::lock_external_grants(&self.grants, id, false)
+            .map_err(PlatformError::Worker)?;
+        let _worker = controls::lock_external_grants(&self.grants, id, true)
+            .map_err(PlatformError::Worker)?;
+        external::revoke(&self.grants, id)
     }
 }
 
@@ -944,45 +684,19 @@ pub fn refresh() -> Result<Dashboard, PlatformError> {
 #[cfg(feature = "test-fixtures")]
 #[doc(hidden)]
 pub fn offline_fixture_dashboard() -> Result<Dashboard, PlatformError> {
-    let models = CATALOG
-        .iter()
-        .map(|_| ConnectedModel {
-            count: 0,
-            epoch: None,
-        })
-        .collect();
     Platform::new(grant_root()?, Windows).dashboard(Discovery {
         version: DISCOVERY_VERSION,
-        models,
+        models: Vec::new(),
         external: Vec::new(),
         connected_models: Vec::new(),
     })
-}
-
-pub fn inspect(plugin_id: &str) -> Result<Inspection, CapabilityError> {
-    Platform::new(
-        grant_root().map_err(|_| CapabilityError::GrantUnavailable)?,
-        Windows,
-    )
-    .inspect(plugin_id)
-}
-
-pub fn inspect_version(
-    plugin_id: &str,
-    expected_sha256: Option<&str>,
-) -> Result<Inspection, CapabilityError> {
-    Platform::new(
-        grant_root().map_err(|_| CapabilityError::GrantUnavailable)?,
-        Windows,
-    )
-    .inspect_version(plugin_id, expected_sha256)
 }
 
 pub fn set_installed(plugin_id: &str, installed: bool) -> Result<(), PlatformError> {
     Platform::new(grant_root()?, Windows).set_installed(plugin_id, installed)
 }
 
-/// Use the exact contents previously displayed when authorizing a package.
+/// Revoke external grants for a known installed or previously authorized package.
 pub fn set_installed_version(
     plugin_id: &str,
     installed: bool,
@@ -995,19 +709,6 @@ pub fn set_installed_version(
     )
 }
 
-/// Explicitly allow or revoke all supported settings operations as one decision.
-/// New settings permissions require exactly one connected model match.
-/// A first authorization also enables inspection.
-/// External packages require the exact displayed fingerprint before authorization.
-pub fn set_device_control_permission(
-    plugin_id: &str,
-    expected_sha256: Option<&str>,
-    allow: bool,
-) -> Result<(), CapabilityError> {
-    let root = grant_root().map_err(|_| CapabilityError::GrantUnavailable)?;
-    Platform::new(root, Windows).set_device_control_permission(plugin_id, expected_sha256, allow)
-}
-
 fn reject_external_inspect_wire() -> Result<String, String> {
     inspect_wire::encode_external(Err(CapabilityError::UnsupportedOperation))
         .map_err(|_| String::new())
@@ -1015,7 +716,7 @@ fn reject_external_inspect_wire() -> Result<String, String> {
 
 /// Embed first in each executable's `main`. No UI or logging before dispatch.
 pub fn worker_entry() -> Option<ExitCode> {
-    host::worker_entry_with_routes(
+    host::worker_entry_external_only(
         || {
             let registry = grant_root()
                 .ok()
@@ -1025,27 +726,6 @@ pub fn worker_entry() -> Option<ExitCode> {
                 collect_discovery(&registry, rigpanel_devices::usb_presence_and_models)
                     .map_err(|_| String::new())?,
             )
-        },
-        |key| {
-            let entry = CATALOG
-                .iter()
-                .find(|(k, _)| *k == key)
-                .ok_or_else(String::new)?;
-            inspect_in_worker(&grant_root().map_err(|_| String::new())?, entry)
-                // IPC v1 errors have no body or private device identifiers.
-                .map_err(|_| String::new())
-        },
-        |key, body| {
-            let entry = CATALOG
-                .iter()
-                .find(|(k, _)| *k == key)
-                .ok_or_else(String::new)?;
-            controls::worker(
-                &grant_root().map_err(|_| String::new())?,
-                Entry::Bundled(entry),
-                body,
-            )
-            .map_err(|_| String::new())
         },
         |_| reject_external_inspect_wire(),
         |target, body| {
@@ -1068,10 +748,8 @@ pub fn worker_entry_with_direct_fixture(
         Option<[u64; 8]>,
     ) -> Result<rigpanel_plugin_luau::MockHidTransport, CapabilityError>,
 ) -> Option<ExitCode> {
-    host::worker_entry_with_routes(
+    host::worker_entry_external_only(
         || Err(String::new()),
-        |_| Err(String::new()),
-        |_, _| Err(String::new()),
         |_| Err(String::new()),
         |target, body| {
             let root = grant_root().map_err(|_| String::new())?;
@@ -1080,19 +758,6 @@ pub fn worker_entry_with_direct_fixture(
         },
         None::<fn(&[u8]) -> Result<String, HostError>>,
     )
-}
-
-fn inspect_in_worker(root: &Path, entry: &CatalogEntry) -> Result<String, CapabilityError> {
-    let plugin = &entry.1;
-    let _lock = controls::lock_if_controlled(root, Entry::Bundled(entry), true)?;
-    authorize_v1(
-        root,
-        entry,
-        plugin.inspect_capability,
-        Operation::Read,
-        GrantClass::Inspect,
-    )?;
-    inspect_wire::encode(plugin, &plugin.inspect()?)
 }
 
 #[cfg(test)]

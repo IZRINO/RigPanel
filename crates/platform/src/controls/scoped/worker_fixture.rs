@@ -4,13 +4,7 @@ use rigpanel_plugin_luau::{MockHidTransport, loader};
 
 const PUREAURAL_ID: &str = "nicehck.pureaural";
 
-fn candidate_grants(root: &Path) -> PathBuf {
-    root.with_file_name("candidate").join("grants")
-}
-
 fn candidate(root: &Path) -> Result<Package, CapabilityError> {
-    // Not the live registry. The normal installed package and the reserved
-    // bundled slot remain unavailable to this test-only candidate loader.
     let scan =
         loader::scan(&plugin_dir(root), &[]).map_err(|_| CapabilityError::PermissionDenied)?;
     scan.packages
@@ -19,8 +13,8 @@ fn candidate(root: &Path) -> Result<Package, CapabilityError> {
         .ok_or(CapabilityError::PermissionDenied)
 }
 
-/// The test executable stages the unchanged artifact under isolated
-/// `LOCALAPPDATA/RigPanel/candidate/plugins`. Its RGP2 path only opens fake HID.
+/// Loads the imported `nicehck.pureaural` package from `LOCALAPPDATA/RigPanel/plugins`
+/// and runs it against synthetic HID exchanges in the supervised RGP2 fixture.
 #[doc(hidden)]
 pub struct PureAuralCandidateFixture {
     root: PathBuf,
@@ -29,7 +23,7 @@ pub struct PureAuralCandidateFixture {
 
 impl PureAuralCandidateFixture {
     pub fn load() -> Result<Self, CapabilityError> {
-        let root = candidate_grants(&root()?);
+        let root = root()?;
         let package = candidate(&root)?;
         Ok(Self { root, package })
     }
@@ -117,20 +111,5 @@ pub(crate) fn worker_direct_fixture(
         };
         LuauControl::new_direct_simulated(package, open(binding)?, deadline)
     };
-    if target.plugin_id() != PUREAURAL_ID {
-        return worker_using(root, plugins, target, text, open);
-    }
-    let root = candidate_grants(root);
-    worker_using_store(
-        &root,
-        text,
-        || candidate(&root),
-        |loaded| {
-            let package = loaded.as_ref().map_err(|&error| error)?;
-            (package.content_sha256() == target.expected_sha256())
-                .then_some(package)
-                .ok_or(CapabilityError::PermissionDenied)
-        },
-        open,
-    )
+    worker_using(root, plugins, target, text, open)
 }

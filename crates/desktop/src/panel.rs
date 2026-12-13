@@ -179,10 +179,6 @@ pub(crate) fn resolve_theme_mode(
 
 enum Command {
     Refresh,
-    SetInstalled {
-        id: String,
-        installed: bool,
-    },
     SetDirectPermission {
         preview: Box<DirectGrantPreview>,
         selected: PluginPermissions,
@@ -206,12 +202,6 @@ impl Command {
     fn pending(&self) -> &'static str {
         match self {
             Self::Refresh => "正在查找设备…",
-            Self::SetInstalled {
-                installed: true, ..
-            } => "正在启用设备…",
-            Self::SetInstalled {
-                installed: false, ..
-            } => "正在停用设备…",
             Self::SetDirectPermission { .. } => "正在更新社区直通权限…",
             Self::Inspect(_) => "正在检测设备状态…",
         }
@@ -222,30 +212,6 @@ impl Command {
             Self::Refresh => {
                 let (dashboard, rejected_plugins) = refresh_home_snapshot();
                 Update::Snapshot(dashboard, rejected_plugins, None)
-            }
-            Self::SetInstalled { id, installed } => {
-                match rigpanel_platform::set_installed_version(&id, installed, None) {
-                    Ok(()) => {
-                        let (dashboard, rejected_plugins) = refresh_home_snapshot();
-                        Update::Snapshot(
-                            dashboard,
-                            rejected_plugins,
-                            Some(if installed {
-                                "设备已启用"
-                            } else {
-                                "设备已停用"
-                            }),
-                        )
-                    }
-                    Err(err) => Update::Notice(Notice::error(
-                        if installed {
-                            "未能启用设备"
-                        } else {
-                            "未能停用设备"
-                        },
-                        text::platform_error(err).into(),
-                    )),
-                }
             }
             Self::SetDirectPermission { preview, selected } => {
                 match plugins::set_direct_permissions(&preview, selected) {
@@ -259,12 +225,8 @@ impl Command {
                 }
             }
             Self::Inspect(row) => {
-                let result = if row.content_sha256.is_some() {
-                    rigpanel_platform::inspect_direct_for_model(&row)
-                } else {
-                    rigpanel_platform::inspect_version(&row.plugin_id, None)
-                }
-                .and_then(|report| Ok((text::inspection(&report)?, report)));
+                let result = rigpanel_platform::inspect_direct_for_model(&row)
+                    .and_then(|report| Ok((text::inspection(&report)?, report)));
                 let (dashboard, rejected_plugins) = refresh_home_snapshot();
                 Update::Inspection {
                     row,
@@ -407,9 +369,7 @@ fn model<'a>(dashboard: &'a Dashboard, id: &str) -> Option<&'a ModelRow> {
 }
 
 fn same_connection(before: &ModelRow, after: &ModelRow) -> bool {
-    before.installed
-        && after.installed
-        && before.connected
+    before.connected
         && after.connected
         && before.connected_count == after.connected_count
         && before.content_sha256 == after.content_sha256
@@ -449,8 +409,6 @@ fn home_snapshot_changed(before: &Dashboard, after: &Dashboard) -> bool {
                     || before.connected_count != after.connected_count
                     || before.connection_epoch != after.connection_epoch
                     || before.hid_topology != after.hid_topology
-                    || before.installed != after.installed
-                    || before.control_permissions != after.control_permissions
                     || before.direct_permissions != after.direct_permissions
                     || before.direct_authorization != after.direct_authorization
                     || before.direct_read_authorization != after.direct_read_authorization
@@ -641,24 +599,6 @@ impl Panel {
         if let Some(lifecycle) = &self.lifecycle {
             lifecycle.set_battery(readout);
         }
-    }
-
-    fn enable_device(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self
-            .dashboard
-            .as_ref()
-            .and_then(|dashboard| model(dashboard, id))
-            .is_none_or(|row| row.content_sha256.is_some())
-        {
-            return;
-        }
-        self.begin(
-            Command::SetInstalled {
-                id: id.into(),
-                installed: true,
-            },
-            cx,
-        );
     }
 
     fn ask_direct(
@@ -927,10 +867,6 @@ impl Panel {
             self.smoke_command(command, inspection, cx);
             return;
         }
-        if let Command::SetInstalled { id, .. } = &command {
-            self.telemetry.remove(id);
-            self.telemetry_presets_revision = self.telemetry_presets_revision.wrapping_add(1);
-        }
         self.busy = Some(command.pending());
         let work = cx
             .background_executor()
@@ -1142,35 +1078,20 @@ impl Panel {
                     .as_ref()
                     .ok()
                     .and_then(|dashboard| model(dashboard, &row.plugin_id));
-                let scope = Scope::Inspect(if row.content_sha256.is_some() {
-                    TrustPath::DirectHid
-                } else {
-                    TrustPath::Bundled
-                });
+                let scope = Scope::Inspect(TrustPath::DirectHid);
                 let evidence = ReadEvidence::capture(&row, scope).filter(|evidence| {
                     !recovering && current.is_some_and(|row| evidence.matches(row))
                 });
-                let still_available = !recovering
-                    && row.content_sha256.is_none()
-                    && current.is_some_and(|current| {
-                        row.connected_count == current.connected_count
-                            && current.connected
-                            && current.installed
-                            && (row.connection_epoch.is_none()
-                                || current.connection_epoch.is_none()
-                                || row.connection_epoch == current.connection_epoch)
-                    });
                 if let Some(ticket) = inspection {
                     finish_live_debug(
                         &self.debug_output,
                         ticket,
-                        inspection_debug_result(&result, evidence.is_some() || still_available)
-                            .into(),
+                        inspection_debug_result(&result, evidence.is_some()).into(),
                         cx,
                     );
                 }
                 self.receive(Update::Snapshot(dashboard, rejected_plugins, None), cx);
-                self.record_inspection(row.plugin_id, result, evidence, still_available);
+                self.record_inspection(row.plugin_id, result, evidence);
             }
             Update::Notice(notice) => self.notice = Some(notice),
         }
@@ -1181,7 +1102,6 @@ impl Panel {
         id: String,
         result: Result<(String, Inspection), rigpanel_platform::CapabilityError>,
         evidence: Option<ReadEvidence>,
-        still_available: bool,
     ) {
         self.notice = Some(match (result, evidence) {
             (Ok((detail, report)), Some(evidence)) => {
@@ -1191,7 +1111,6 @@ impl Panel {
                     .record_inspection(&report, evidence);
                 Notice::info("检测结果", detail)
             }
-            (Ok((detail, _)), _) if still_available => Notice::info("本次检测结果", detail),
             (Ok(_), _) => Notice::error(
                 "未能确认设备状态",
                 "请检查设备连接和权限，刷新后重新检测。".into(),
@@ -1297,8 +1216,7 @@ impl Panel {
             .card_readbacks(device)
             .and_then(CardTelemetry::firmware_readback)
             .filter(|(_, evidence)| evidence.matches(device));
-        let prompt_on_entry = (device.controls_available || device.direct_available.settings.read)
-            && !device.control_permissions.read
+        let prompt_on_entry = device.direct_available.settings.read
             && !device.direct_permissions.settings.read
             && device.connected_count == 1
             && self
@@ -1307,7 +1225,8 @@ impl Panel {
         let settings = cx.new(|cx| {
             #[cfg(test)]
             if self.synthetic
-                && (!device.package_presets_declared || device.plugin_id == "smoke.webp")
+                && (!device.package_presets_declared
+                    || matches!(device.plugin_id.as_str(), "fixture.amp" | "smoke.webp"))
             {
                 return SettingsPanel::smoke(
                     device,
@@ -1337,24 +1256,12 @@ impl Panel {
             &settings,
             move |view, _, event: &ControlReadPermissionChanged, cx| {
                 if battery_available {
-                    match event {
-                        ControlReadPermissionChanged::Bundled { read_confirmed } => {
-                            view.battery_permission_changed(
-                                &permission_id,
-                                fingerprint.as_deref(),
-                                *read_confirmed,
-                                cx,
-                            );
-                        }
-                        ControlReadPermissionChanged::Direct { current } => {
-                            view.battery_direct_permission_changed(
-                                &permission_id,
-                                fingerprint.as_deref(),
-                                current.as_deref(),
-                                cx,
-                            );
-                        }
-                    }
+                    view.battery_direct_permission_changed(
+                        &permission_id,
+                        fingerprint.as_deref(),
+                        event.current.as_deref(),
+                        cx,
+                    );
                 }
             },
         );
@@ -1368,8 +1275,10 @@ impl Panel {
             window,
             move |view, source, _: &BackToDevices, window, cx| {
                 #[cfg(test)]
-                if view.synthetic {
-                    view.sync_smoke_permissions(&id, source.read(cx).smoke_permissions());
+                if view.synthetic && id.starts_with("fixture.") {
+                    let (permissions, auth, inspect_auth, read_auth) =
+                        source.read(cx).smoke_direct_state();
+                    view.sync_smoke_permissions(&id, permissions, auth, inspect_auth, read_auth);
                 }
                 if view
                     .dashboard
@@ -1534,6 +1443,7 @@ impl Render for Panel {
                                     .accessibility_id("home-inventory-status")
                                     .role(Role::Label)
                                     .aria_label(pending)
+                                    .aria_value(pending)
                                     .child(
                                         Label::new(pending).text_size(CAPTION).text_color(p.muted),
                                     )
@@ -1543,6 +1453,7 @@ impl Render for Panel {
                                     .accessibility_id("home-inventory-status")
                                     .role(Role::Label)
                                     .aria_label("设备数量待确认")
+                                    .aria_value("设备数量待确认")
                                     .child(
                                         Label::new("设备数量待确认")
                                             .text_size(CAPTION)
@@ -1550,19 +1461,26 @@ impl Render for Panel {
                                     )
                                     .into_any_element(),
                                 HeaderInventory::Omitted => div().into_any_element(),
-                                HeaderInventory::Connected(count) => div()
-                                    .id("home-connected-count")
-                                    .accessibility_id("home-connected-count")
-                                    .role(Role::Label)
-                                    .aria_label(format!("已连接 {count} 台"))
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .text_size(CAPTION)
-                                    .child(Label::new("已连接").text_color(p.muted))
-                                    .child(Label::new(count.to_string()).font(theme::mono_font(cx)))
-                                    .child(Label::new("台").text_color(p.muted))
-                                    .into_any_element(),
+                                HeaderInventory::Connected(count) => {
+                                    let label = format!("已连接 {count} 台");
+                                    div()
+                                        .id("home-connected-count")
+                                        .accessibility_id("home-connected-count")
+                                        .role(Role::Label)
+                                        .aria_label(label.clone())
+                                        .aria_value(label)
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_size(CAPTION)
+                                        .child(Label::new("已连接").text_color(p.muted))
+                                        .child(
+                                            Label::new(count.to_string())
+                                                .font(theme::mono_font(cx)),
+                                        )
+                                        .child(Label::new("台").text_color(p.muted))
+                                        .into_any_element()
+                                }
                             })
                             .child(
                                 Button::new("refresh")
@@ -1729,15 +1647,25 @@ mod tests {
 
     #[test]
     fn session_cache_drops_disconnected_changed_and_disabled_rows() {
-        let device = |count, installed| {
-            model(
+        let device = |count, inspect| {
+            let mut row = model(
                 "a",
                 "Synthetic",
                 DeviceCategory::DacAmp,
                 PowerSource::WiredOnly,
                 count,
-                installed,
-            )
+                false,
+            );
+            row.content_sha256 = Some("a".repeat(64));
+            row.hid_interface = Some(0);
+            row.hid_topology =
+                (count != 0).then(|| HidTopologyEpoch::fixture([1, 1, 2, 1, 3, 1, 0, 0]));
+            row.direct_available.inspect = true;
+            row.direct_permissions.inspect = inspect;
+            row.direct_inspect_authorization =
+                inspect.then(|| DirectAuthorizationEpoch::fixture(1));
+            row.direct_authorization = inspect.then(|| DirectAuthorizationEpoch::fixture(1));
+            row
         };
         let before = Dashboard {
             devices: vec![device(1, true)],
@@ -1755,7 +1683,7 @@ mod tests {
                         result: Observation::Known(version.clone().into()),
                     }],
                 },
-                ReadEvidence::capture(&before.devices[0], Scope::Inspect(TrustPath::Bundled))
+                ReadEvidence::capture(&before.devices[0], Scope::Inspect(TrustPath::DirectHid))
                     .unwrap(),
             );
             item
@@ -1799,20 +1727,6 @@ mod tests {
             );
             cache.insert("a".into(), known());
         }
-
-        // v2 permission loss drops verified settings but does not confer or
-        // revoke the separately consented firmware inspection.
-        let mut settings = HashMap::from([(
-            "a".into(),
-            CardTelemetry::from_settings([&Setting::DeviceVolume(30)], &[]),
-        )]);
-        retain_connected(
-            &mut settings,
-            Some(&before),
-            &before,
-            &ReadRecovery::default(),
-        );
-        assert!(settings.is_empty());
     }
 
     #[test]

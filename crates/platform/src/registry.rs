@@ -1,20 +1,15 @@
-//! Merges the static catalog and inert packages. No adapter is opened here.
+//! Merges inert external packages. No adapter is opened here.
 use super::*;
-use rigpanel_plugin_api::{
-    AtomicUnit, BATTERY_STATUS, DeviceControl, ManifestView, ReadbackRule, TargetRole,
-};
+use rigpanel_plugin_api::{AtomicUnit, BATTERY_STATUS, ManifestView, ReadbackRule, TargetRole};
 use rigpanel_plugin_luau::loader::{self, Package};
-use std::time::Instant;
 
 #[derive(Clone, Copy)]
 pub(super) enum Entry<'a> {
-    Bundled(&'a CatalogEntry),
     External(&'a Package),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrustPath {
-    Bundled,
     DirectHid,
 }
 
@@ -30,17 +25,11 @@ pub(super) struct Registry {
 }
 
 impl Registry {
-    pub(super) fn for_id(plugins: &Path, id: &str) -> Self {
-        if is_bundled_plugin(id) {
-            Self::default()
-        } else {
-            Self::scan(plugins)
-        }
+    pub(super) fn for_id(plugins: &Path, _id: &str) -> Self {
+        Self::scan(plugins)
     }
 
     pub(super) fn scan(plugins: &Path) -> Self {
-        // An unreadable external directory must not disable operations on a
-        // bundled device. The dashboard separately reports an unknown count.
         Self::try_scan(plugins).unwrap_or_default()
     }
 
@@ -51,18 +40,11 @@ impl Registry {
     }
 
     pub(super) fn detailed_scan(plugins: &Path) -> Result<loader::Scan, loader::LoadError> {
-        let reserved: Vec<_> = CATALOG
-            .iter()
-            .map(|(_, plugin)| plugin.manifest.plugin_id)
-            .collect();
-        loader::scan(plugins, &reserved)
+        loader::scan(plugins, &[])
     }
 
     pub(super) fn entries(&self) -> impl Iterator<Item = Entry<'_>> {
-        CATALOG
-            .iter()
-            .map(Entry::Bundled)
-            .chain(self.packages.iter().map(Entry::External))
+        self.packages.iter().map(Entry::External)
     }
 
     pub(super) fn external_models(&self) -> Vec<rigpanel_devices::UsbId> {
@@ -113,65 +95,18 @@ pub(super) fn declares_canonical_battery(manifest: ManifestView<'_>) -> bool {
 
 impl<'a> Entry<'a> {
     pub(super) fn manifest(self) -> ManifestView<'a> {
-        match self {
-            Self::Bundled((_, plugin)) => plugin.manifest.view(),
-            Self::External(p) => p.manifest().view(),
-        }
-    }
-
-    pub(super) fn controls_available(self) -> bool {
-        match self {
-            Self::Bundled((_, plugin)) => plugin.controls.is_some(),
-            Self::External(_) => false,
-        }
-    }
-
-    pub(super) fn battery_available(self) -> bool {
-        match self {
-            Self::Bundled((_, plugin)) => {
-                declares_canonical_battery(self.manifest()) && plugin.controls.is_some()
-            }
-            Self::External(_) => false,
-        }
-    }
-
-    pub(super) fn setting_ids(self) -> impl Iterator<Item = CapabilityId> + 'a {
-        match self {
-            Self::Bundled((_, p)) => p.controls.map_or(&[][..], |c| c.scopes),
-            Self::External(_) => &[][..],
-        }
-        .iter()
-        .map(|&(id, _)| id)
+        let Self::External(p) = self;
+        p.manifest().view()
     }
 
     pub(super) fn eq_sample_rate(self) -> Option<u32> {
-        match self {
-            Self::Bundled((_, plugin)) => plugin.controls?.eq_sample_rate_hz,
-            Self::External(p) => p.manifest().eq_sample_rate_hz,
-        }
-    }
-
-    pub(super) fn open(
-        self,
-        target: Option<[u64; 8]>,
-        deadline: Instant,
-    ) -> Result<Box<dyn DeviceControl>, CapabilityError> {
-        match self {
-            Self::Bundled((_, plugin)) => {
-                let control = plugin
-                    .controls
-                    .ok_or(CapabilityError::UnsupportedCapability)?;
-                (control.open)(target, deadline.saturating_duration_since(Instant::now()))
-            }
-            Self::External(_) => Err(CapabilityError::UnsupportedCapability),
-        }
+        let Self::External(p) = self;
+        p.manifest().eq_sample_rate_hz
     }
 
     pub(super) fn fingerprint(self) -> Option<&'a str> {
-        match self {
-            Self::External(p) => Some(p.content_sha256()),
-            Self::Bundled(_) => None,
-        }
+        let Self::External(p) = self;
+        Some(p.content_sha256())
     }
 
     pub(super) fn expected(self, expected: Option<&str>) -> Result<Self, CapabilityError> {
@@ -187,23 +122,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn external_packages_never_expose_verified_controls_battery_or_open() {
+    fn external_packages_keep_expected_fingerprint_and_allow_formerly_bundled_ids() {
         let archive = loader::parse(
             loader::PackageFormat::SingleFile,
             include_bytes!("../../../plugins/examples/pureaural-demo.rgp.luau"),
         )
         .unwrap();
         let entry = Entry::External(&archive);
-        assert!(!entry.controls_available());
-        assert!(!entry.battery_available());
-        assert!(entry.setting_ids().next().is_none());
-        assert!(matches!(
-            entry.open(None, Instant::now() + controls::DEVICE_BUDGET),
-            Err(CapabilityError::UnsupportedCapability)
-        ));
+        assert_eq!(entry.fingerprint(), Some(archive.content_sha256()));
+        assert!(entry.expected(Some(archive.content_sha256())).is_ok());
+        assert_eq!(
+            entry.expected(Some(&"0".repeat(64))).err(),
+            Some(CapabilityError::PermissionDenied)
+        );
 
-        let bundled = Entry::Bundled(&CATALOG[1]);
-        assert!(bundled.controls_available());
-        assert!(bundled.setting_ids().next().is_some());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../plugins/nicehck-pureaural/candidate/nicehck.pureaural.rgp"),
+            dir.path().join("nicehck.pureaural.rgp"),
+        )
+        .unwrap();
+        let scan = Registry::detailed_scan(dir.path()).unwrap();
+        assert!(scan.rejected.is_empty());
+        assert_eq!(scan.packages.len(), 1);
+        assert_eq!(scan.packages[0].manifest().plugin_id, "nicehck.pureaural");
     }
 }

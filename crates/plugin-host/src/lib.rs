@@ -27,9 +27,28 @@ const SHA256_HEX_BYTES: usize = 64;
 #[cfg(windows)]
 const HEADER: usize = REQUEST_PREFIX + 3;
 
-/// Stable non-zero slot in the embedding platform's first-party catalogue.
-/// This is not a program name, filesystem path, or permission to load code.
-pub type BuiltinPlugin = std::num::NonZeroU8;
+const FIRST_ALLOCATABLE_SLOT: u8 = 3;
+
+/// Permanent non-zero slot in the embedding platform's catalogue.
+/// Slots `1` and `2` are permanently retired and cannot be constructed or dispatched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuiltinPlugin(std::num::NonZeroU8);
+
+impl BuiltinPlugin {
+    pub const fn new(slot: u8) -> Option<Self> {
+        if slot < FIRST_ALLOCATABLE_SLOT {
+            return None;
+        }
+        match std::num::NonZeroU8::new(slot) {
+            Some(slot) => Some(Self(slot)),
+            None => None,
+        }
+    }
+
+    pub const fn get(self) -> u8 {
+        self.0.get()
+    }
+}
 
 /// External routing accepts a validated logical ID and content fingerprint only.
 #[derive(Clone, Copy, Debug)]
@@ -475,7 +494,7 @@ pub fn worker_entry_with(
 ) -> Option<ExitCode> {
     worker_entry_inner(
         discover,
-        inspect,
+        Some(inspect),
         None::<fn(BuiltinPlugin, &str) -> Result<String, String>>,
         None::<fn(ExternalTarget<'_>) -> Result<String, String>>,
         None::<fn(ExternalTarget<'_>, &str) -> Result<String, String>>,
@@ -492,7 +511,7 @@ pub fn worker_entry_with_control(
 ) -> Option<ExitCode> {
     worker_entry_inner(
         discover,
-        inspect,
+        Some(inspect),
         Some(control),
         None::<fn(ExternalTarget<'_>) -> Result<String, String>>,
         None::<fn(ExternalTarget<'_>, &str) -> Result<String, String>>,
@@ -513,8 +532,26 @@ pub fn worker_entry_with_routes(
 ) -> Option<ExitCode> {
     worker_entry_inner(
         discover,
-        inspect,
+        Some(inspect),
         Some(control),
+        Some(inspect_external),
+        Some(control_external),
+        offline,
+    )
+}
+
+/// Entry point with built-in inspect/control/health routes disabled.
+/// Keeps `Discover`, `InspectExternal`, `ControlExternal`, and `Offline` active.
+pub fn worker_entry_external_only(
+    discover: impl FnOnce() -> Result<String, String>,
+    inspect_external: impl FnOnce(ExternalTarget<'_>) -> Result<String, String>,
+    control_external: impl FnOnce(ExternalTarget<'_>, &str) -> Result<String, String>,
+    offline: Option<impl FnOnce(&[u8]) -> Result<String, HostError>>,
+) -> Option<ExitCode> {
+    worker_entry_inner(
+        discover,
+        None::<fn(BuiltinPlugin) -> Result<String, String>>,
+        None::<fn(BuiltinPlugin, &str) -> Result<String, String>>,
         Some(inspect_external),
         Some(control_external),
         offline,
@@ -534,7 +571,7 @@ fn has_worker_job() -> bool {
 
 fn worker_entry_inner(
     discover: impl FnOnce() -> Result<String, String>,
-    inspect: impl FnOnce(BuiltinPlugin) -> Result<String, String>,
+    inspect: Option<impl FnOnce(BuiltinPlugin) -> Result<String, String>>,
     control: Option<impl FnOnce(BuiltinPlugin, &str) -> Result<String, String>>,
     inspect_external: Option<impl FnOnce(ExternalTarget<'_>) -> Result<String, String>>,
     control_external: Option<impl FnOnce(ExternalTarget<'_>, &str) -> Result<String, String>>,
@@ -550,18 +587,19 @@ fn worker_entry_inner(
     let handle = || -> Option<()> {
         let (operation, body) =
             read_request(&mut io::stdin().lock(), |operation| match operation {
+                Operation::Health(_) | Operation::Inspect(_) => inspect.is_some(),
                 Operation::Control(_) => control.is_some(),
                 Operation::InspectExternal => inspect_external.is_some() && has_worker_job(),
                 Operation::ControlExternal => control_external.is_some() && has_worker_job(),
                 Operation::Offline => offline.is_some() && has_worker_job(),
-                _ => true,
+                Operation::Discover => true,
             })?;
         let private =
             |result: Result<String, String>| result.map_err(|_| HostError::OperationFailed);
         let result = match operation {
             Operation::Discover => private(discover()),
             Operation::Health(_) => Ok(String::new()),
-            Operation::Inspect(plugin) => private(inspect(plugin)),
+            Operation::Inspect(plugin) => private(inspect?(plugin)),
             Operation::Control(plugin) => {
                 private(control?(plugin, std::str::from_utf8(&body).ok()?))
             }

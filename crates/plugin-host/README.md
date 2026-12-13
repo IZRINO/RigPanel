@@ -2,7 +2,7 @@
 
 `discover` 枚举平台设备并静态读取插件清单。`inspect` 和 `control` 使用内置槽位，`inspect_external` 和 `control_external` 使用插件 ID 与内容指纹。平台核验操作授权，`health_check` 验证 IPC。接口为同步调用，桌面在后台使用。此 crate 管理管道与工作进程生命周期。
 
-可执行文件进入 `main` 时先调用 `worker_entry_with_routes`，得到 `Some(exit_code)` 就直接退出。只支持内置路由的入口可以使用 `worker_entry_with_control` 或 `worker_entry_with`。平台为内置插件分配稳定的非零槽号。CLI 和桌面插件管理共用平台提供的离线路由。
+可读性入口在进入 `main` 时先调用 `worker_entry_external_only`（或在测试中调用 `worker_entry_with_routes` / `worker_entry_with_control` / `worker_entry_with`），得到 `Some(exit_code)` 就直接退出。历史内置槽位 `1` 与 `2` 已永久退役，任何健康检查、内置检查或内置控制请求在打开设备前一律拒绝。CLI 和桌面插件管理共用平台提供的离线路由。
 
 ## 公共帧格式
 

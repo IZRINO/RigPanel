@@ -297,9 +297,7 @@ impl Installed {
             packages
                 .entries()
                 .filter_map(|entry| {
-                    let crate::registry::Entry::External(package) = entry else {
-                        return None;
-                    };
+                    let crate::registry::Entry::External(package) = entry;
                     let id = &package.manifest().plugin_id;
                     let version = Version::parse(package.manifest().version.as_deref()?).ok()?;
                     let identity = verified_origin(grants, package).map(|origin| origin.identity);

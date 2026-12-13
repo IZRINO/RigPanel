@@ -11,8 +11,6 @@ use crate::panel::readbacks::{ReadEvidence, Scope};
 pub(in crate::panel) struct CardTelemetry {
     inspection: Option<InspectionTelemetry>,
     inspection_evidence: Option<ReadEvidence>,
-    settings: SettingsTelemetry,
-    settings_evidence: Option<ReadEvidence>,
     direct_settings: Option<(ReadEvidence, SettingsTelemetry)>,
     eq_presets: Option<Vec<EqPreset>>,
     pub(in crate::panel) battery: Option<BatteryTelemetry>,
@@ -110,11 +108,6 @@ impl InspectionTelemetry {
 }
 
 impl CardTelemetry {
-    #[cfg(test)]
-    pub(in crate::panel) fn observe_inspection(&mut self, inspection: &Inspection) {
-        self.inspection = InspectionTelemetry::new(inspection);
-    }
-
     pub(in crate::panel) fn record_inspection(
         &mut self,
         inspection: &Inspection,
@@ -159,21 +152,14 @@ impl CardTelemetry {
     }
 
     pub(in crate::panel) fn retain_for(&mut self, row: &ModelRow, same_connection: bool) {
-        if !self.inspection_evidence.as_ref().map_or(
-            row.content_sha256.is_none() && same_connection && row.installed,
-            |evidence| evidence.matches(row),
-        ) {
+        if !self
+            .inspection_evidence
+            .as_ref()
+            .is_some_and(|evidence| evidence.matches(row))
+        {
             self.clear_inspection();
         }
-        if !self.settings_evidence.as_ref().map_or(
-            row.content_sha256.is_none()
-                && same_connection
-                && row.control_permissions.read
-                && row.connected_count == 1,
-            |evidence| evidence.matches(row),
-        ) {
-            self.settings = SettingsTelemetry::default();
-            self.settings_evidence = None;
+        if !(same_connection && row.direct_permissions.settings.read && row.connected_count == 1) {
             self.battery = None;
             self.mouse = MouseTelemetry::default();
             self.keyboard = KeyboardTelemetry::default();
@@ -185,27 +171,12 @@ impl CardTelemetry {
         {
             self.direct_settings = None;
         }
-        let has_eq = self.settings.eq.is_some()
-            || self
-                .direct_settings
-                .as_ref()
-                .is_some_and(|(_, settings)| settings.eq.is_some());
+        let has_eq = self
+            .direct_settings
+            .as_ref()
+            .is_some_and(|(_, settings)| settings.eq.is_some());
         if !has_eq {
             self.eq_presets = None;
-        }
-    }
-
-    #[cfg(test)]
-    pub(in crate::panel) fn from_settings<'a>(
-        values: impl IntoIterator<Item = &'a Setting>,
-        presets: &[EqPreset],
-    ) -> Self {
-        let settings = SettingsTelemetry::from_values(values);
-        let eq_presets = settings.eq.is_some().then(|| presets.to_vec());
-        Self {
-            settings,
-            eq_presets,
-            ..Self::default()
         }
     }
 
@@ -216,21 +187,16 @@ impl CardTelemetry {
         presets: Option<&[EqPreset]>,
     ) {
         match evidence.scope() {
-            Scope::Read(TrustPath::Bundled) => {
-                self.settings = SettingsTelemetry::from_values(values);
-                self.settings_evidence = Some(evidence);
-            }
             Scope::Read(TrustPath::DirectHid) => {
                 self.direct_settings = Some((evidence, SettingsTelemetry::from_values(values)));
             }
             Scope::Inspect(_) => unreachable!("settings need read evidence"),
         }
         if let Some(presets) = presets
-            && (self.settings.eq.is_some()
-                || self
-                    .direct_settings
-                    .as_ref()
-                    .is_some_and(|(_, settings)| settings.eq.is_some()))
+            && self
+                .direct_settings
+                .as_ref()
+                .is_some_and(|(_, settings)| settings.eq.is_some())
         {
             self.eq_presets = Some(presets.to_vec());
         }
@@ -242,46 +208,31 @@ impl CardTelemetry {
         presets: Option<&[EqPreset]>,
     ) -> Self {
         let mut telemetry = Self::default();
-        for path in [TrustPath::Bundled, TrustPath::DirectHid] {
-            if let Some(evidence) = ReadEvidence::capture(row, Scope::Read(path)) {
-                telemetry.record_settings(
-                    evidence,
-                    confirmed
-                        .readings
-                        .iter()
-                        .filter(|(id, _)| confirmed.binding.trust_path(*id) == path)
-                        .filter_map(|(_, reading)| reading.as_ref().ok()),
-                    presets,
-                );
-            }
+        let path = TrustPath::DirectHid;
+        if let Some(evidence) = ReadEvidence::capture(row, Scope::Read(path)) {
+            telemetry.record_settings(
+                evidence,
+                confirmed
+                    .readings
+                    .iter()
+                    .filter(|(id, _)| confirmed.binding.trust_path(*id) == path)
+                    .filter_map(|(_, reading)| reading.as_ref().ok()),
+                presets,
+            );
         }
         telemetry
     }
 
     pub(in crate::panel) fn replace_settings(&mut self, fresh: Self) {
-        self.settings = fresh.settings;
-        self.settings_evidence = fresh.settings_evidence;
         self.direct_settings = fresh.direct_settings;
         self.eq_presets = fresh.eq_presets;
     }
 
-    fn valid_settings<'a>(
-        &'a self,
-        row: &ModelRow,
-    ) -> impl Iterator<Item = &'a SettingsTelemetry> + Clone {
-        let single_readable =
-            row.connected_count == 1 && row.installed && row.control_permissions.read;
-        let verified = self
-            .settings_evidence
-            .as_ref()
-            .map_or(single_readable, |evidence| evidence.matches(row))
-            .then_some(&self.settings);
-        let direct = self
-            .direct_settings
+    fn valid_settings<'a>(&'a self, row: &ModelRow) -> Option<&'a SettingsTelemetry> {
+        self.direct_settings
             .as_ref()
             .filter(|(evidence, _)| evidence.matches(row))
-            .map(|(_, settings)| settings);
-        verified.into_iter().chain(direct)
+            .map(|(_, settings)| settings)
     }
 
     pub(in crate::panel) fn has_confirmed_eq(&self, row: &ModelRow) -> bool {
@@ -289,7 +240,7 @@ impl CardTelemetry {
             && row.category == DeviceCategory::DacAmp
             && self
                 .valid_settings(row)
-                .any(|settings| settings.eq.is_some())
+                .is_some_and(|settings| settings.eq.is_some())
     }
 
     pub(in crate::panel) fn update_eq_presets(&mut self, presets: Vec<EqPreset>) -> bool {
@@ -302,7 +253,6 @@ impl CardTelemetry {
 
     pub(in crate::panel) fn is_empty(&self) -> bool {
         self.inspection.is_none()
-            && self.settings.is_empty()
             && self
                 .direct_settings
                 .as_ref()
@@ -431,7 +381,7 @@ pub(in crate::panel) fn summary(
         return None;
     }
     let single = row.connected_count == 1;
-    let single_readable = single && row.installed && row.control_permissions.read;
+    let single_readable = single && row.direct_permissions.settings.read;
     let battery = if let Some(readout) = shared_battery.filter(|_| single && row.supports_battery())
     {
         BatteryReadout::new(BatteryTelemetry {
@@ -450,7 +400,7 @@ pub(in crate::panel) fn summary(
         let inspection_available = telemetry
             .inspection_evidence
             .as_ref()
-            .map_or(row.installed, |evidence| evidence.matches(row));
+            .is_some_and(|evidence| evidence.matches(row));
         let inspected_firmware = match &telemetry.inspection {
             Some(InspectionTelemetry::Firmware { devices, version })
                 if inspection_available && *devices == row.connected_count =>
@@ -461,23 +411,23 @@ pub(in crate::panel) fn summary(
         };
         let detail = match row.category {
             DeviceCategory::DacAmp => {
-                let routes = telemetry.valid_settings(row);
-                if let Some(value) = routes.clone().find_map(|settings| settings.volume) {
+                let settings = telemetry.valid_settings(row);
+                if let Some(value) = settings.and_then(|settings| settings.volume) {
                     metrics.push(Metric::number("音量", format!("{value}%")));
                 }
-                if let Some(value) = routes.clone().find_map(|settings| settings.amplifier) {
+                if let Some(value) = settings.and_then(|settings| settings.amplifier) {
                     metrics.push(Metric::text(
                         "功放",
                         text::setting(&Setting::AmplifierMode(value)),
                     ));
                 }
-                if let Some(value) = routes.clone().find_map(|settings| settings.gain) {
+                if let Some(value) = settings.and_then(|settings| settings.gain) {
                     metrics.push(Metric::text(
                         "增益",
                         text::setting(&Setting::OutputGain(value)),
                     ));
                 }
-                let eq = routes.clone().find_map(|settings| settings.eq.as_ref());
+                let eq = settings.and_then(|settings| settings.eq.as_ref());
                 eq.map(|curve| {
                     CardDetail::Metric(Metric::text(
                         "EQ",
@@ -532,7 +482,7 @@ pub(in crate::panel) fn summary(
             (None, Some(version)) => {
                 Some(CardDetail::Metric(Metric::number("固件", version.as_str())))
             }
-            (Some(detail), Some(version)) if row.content_sha256.is_some() => {
+            (Some(detail), Some(version)) => {
                 metrics.push(Metric::number("固件", version.as_str()));
                 Some(detail)
             }

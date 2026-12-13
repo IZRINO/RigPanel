@@ -6,9 +6,9 @@ use gpui_kit::{Context, Window, component::ThemeMode};
 use rigpanel_platform::{
     BatteryReading, CapabilityId, Connection, ConnectionEpoch, ControlPermissions,
     CustomSettingKey, Dashboard, DeviceCategory, DirectAuthorizationEpoch, DirectCustomSetting,
-    EndpointCounts, FirmwareVersion, HidCollectionSpec, HidTopologyEpoch, Inspection, ModelRow,
-    Observation, ObservedState, PowerSource,
-    plugin_management::{DirectGrantPreview, PluginInfo},
+    DirectSetting, EndpointCounts, FirmwareVersion, GrantClass, HidCollectionSpec,
+    HidTopologyEpoch, Inspection, ModelRow, Observation, ObservedState, PowerSource,
+    plugin_management::{DirectGrantPreview, PluginInfo, PluginPermissions},
 };
 
 use crate::{app_settings::AppSettingsStore, lifecycle::PrimaryInstance};
@@ -39,9 +39,9 @@ pub(super) fn model(
     category: DeviceCategory,
     power_source: PowerSource,
     connected_count: usize,
-    installed: bool,
+    _installed: bool,
 ) -> ModelRow {
-    let controls_available = category == DeviceCategory::DacAmp;
+    let dac = category == DeviceCategory::DacAmp;
     ModelRow {
         name: name.into(),
         vendor_id: 0xf103,
@@ -66,27 +66,24 @@ pub(super) fn model(
             DeviceCategory::AudioBox => CapabilityId::AudioEndpointInventory,
             _ => CapabilityId::DeviceFirmwareVersion,
         },
-        inspect_available: true,
-        battery_available: power_source == PowerSource::Battery,
+        inspect_available: false,
+        battery_available: false,
         content_sha256: None,
         declared_capabilities: Vec::new(),
         custom_settings: Vec::new(),
-        installed,
+        installed: false,
         connected: connected_count != 0,
-        controls_available,
-        adjust_available: controls_available,
-        onboard_available: controls_available,
-        control_permissions: ControlPermissions {
-            read: matches!(category, DeviceCategory::Mouse),
-            ..Default::default()
-        },
+        controls_available: false,
+        adjust_available: false,
+        onboard_available: false,
+        control_permissions: ControlPermissions::default(),
         direct_permissions: Default::default(),
         direct_authorization: None,
         direct_inspect_authorization: None,
         direct_read_authorization: None,
         direct_available: Default::default(),
         direct_settings: Vec::new(),
-        eq_sample_rate_hz: controls_available.then_some(96_000),
+        eq_sample_rate_hz: dac.then_some(96_000),
     }
 }
 
@@ -95,7 +92,7 @@ pub(super) fn direct_preview(row: &ModelRow) -> DirectGrantPreview {
         PluginInfo {
             name: row.name.clone(),
             plugin_id: row.plugin_id.clone(),
-            distribution_version: "0.1.0".into(),
+            distribution_version: "0.2.0".into(),
             vendor_id: row.vendor_id,
             product_id: row.product_id,
             connection: row.connection,
@@ -308,6 +305,10 @@ impl Panel {
             panel.rejected_plugins = rigpanel_platform::plugin_management::list()
                 .map(|list| list.rejected.len())
                 .unwrap_or(0);
+            if sources::initial_scan_hold() {
+                panel.begin(Command::Refresh, cx);
+                return panel;
+            }
             panel.dashboard = Some(Dashboard {
                 devices: Vec::new(),
                 connected_models: sources::device_connected()
@@ -319,6 +320,7 @@ impl Panel {
         }
         use DeviceCategory::{AudioBox, DacAmp, Keyboard, Mouse};
         use PowerSource::{Battery, WiredOnly};
+        let topology = HidTopologyEpoch::fixture([1, 1, 2, 1, 3, 1, 0, 0]);
         let mut keyboard = model(
             concat!(
                 "fixture.keyboard.mmmmmmmmmmmmmmm",
@@ -333,44 +335,142 @@ impl Panel {
         );
         keyboard.content_sha256 =
             Some("a536c2f759e1bc84367a3d5b9dfe8434a8bc012c3b458a27cc8fd5d9f5e11976".into());
-        keyboard.inspect_available = false;
         keyboard.direct_available.inspect = true;
         keyboard.hid_interface = Some(0);
-        keyboard.hid_topology = Some(HidTopologyEpoch::fixture([1, 1, 2, 1, 3, 1, 0, 0]));
+        keyboard.hid_topology = Some(topology.clone());
         keyboard.declared_capabilities = vec![CapabilityId::DeviceFirmwareVersion];
-        let amp = model("fixture.amp", "测试耳放", DacAmp, WiredOnly, 1, true);
-        let devices = vec![
-            amp,
-            model("fixture.mouse", "测试无线鼠标", Mouse, Battery, 1, true),
-            keyboard,
-            model(
-                "fixture.offline",
-                "离线测试音频盒 · 带有很长中文名称的合成桌面设备（只读）",
-                AudioBox,
-                WiredOnly,
-                0,
-                true,
-            ),
-            model(
-                "fixture.audio",
-                "已连接测试音频盒",
-                AudioBox,
-                WiredOnly,
-                1,
-                true,
-            ),
+
+        let mut amp = model("fixture.amp", "测试耳放", DacAmp, WiredOnly, 1, false);
+        amp.content_sha256 = Some("1".repeat(64));
+        amp.package_presets_declared = true;
+        amp.hid_interface = Some(0);
+        amp.hid_topology = Some(topology.clone());
+        amp.declared_capabilities = vec![
+            CapabilityId::DeviceFirmwareVersion,
+            CapabilityId::AudioDeviceVolume,
+            CapabilityId::AudioOutputGain,
+            CapabilityId::AudioAmplifierMode,
+            CapabilityId::AudioDigitalFilter,
+            CapabilityId::AudioMicGain,
+            CapabilityId::AudioChannelBalance,
+            CapabilityId::AudioPeq,
         ];
-        let mut mouse = CardTelemetry::default();
-        mouse.battery = Some(BatteryTelemetry {
+        amp.direct_settings = vec![
+            DirectSetting {
+                capability: CapabilityId::AudioDeviceVolume,
+                write: Some(GrantClass::Adjust),
+            },
+            DirectSetting {
+                capability: CapabilityId::AudioOutputGain,
+                write: Some(GrantClass::Adjust),
+            },
+            DirectSetting {
+                capability: CapabilityId::AudioAmplifierMode,
+                write: Some(GrantClass::Adjust),
+            },
+            DirectSetting {
+                capability: CapabilityId::AudioDigitalFilter,
+                write: Some(GrantClass::Adjust),
+            },
+            DirectSetting {
+                capability: CapabilityId::AudioMicGain,
+                write: Some(GrantClass::Adjust),
+            },
+            DirectSetting {
+                capability: CapabilityId::AudioChannelBalance,
+                write: Some(GrantClass::Adjust),
+            },
+            DirectSetting {
+                capability: CapabilityId::AudioPeq,
+                write: Some(GrantClass::Onboard),
+            },
+        ];
+        amp.direct_available = PluginPermissions {
+            inspect: true,
+            settings: ControlPermissions {
+                read: true,
+                adjust: true,
+                onboard: true,
+            },
+            background_battery: false,
+        };
+        amp.direct_permissions = PluginPermissions {
+            inspect: true,
+            ..Default::default()
+        };
+        amp.direct_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+        amp.direct_inspect_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+
+        let mut mouse = model("fixture.mouse", "测试无线鼠标", Mouse, Battery, 1, false);
+        mouse.content_sha256 = Some("2".repeat(64));
+        mouse.hid_interface = Some(0);
+        mouse.hid_topology = Some(topology.clone());
+        mouse.declared_capabilities = vec![CapabilityId::DeviceFirmwareVersion];
+        mouse.direct_available = PluginPermissions {
+            inspect: true,
+            settings: ControlPermissions::default(),
+            background_battery: true,
+        };
+        mouse.direct_permissions = PluginPermissions {
+            inspect: true,
+            settings: ControlPermissions {
+                read: true,
+                adjust: false,
+                onboard: false,
+            },
+            background_battery: true,
+        };
+        mouse.direct_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+        mouse.direct_inspect_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+        mouse.direct_read_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+
+        let mut offline = model(
+            "fixture.offline",
+            "离线测试音频盒 · 带有很长中文名称的合成桌面设备（只读）",
+            AudioBox,
+            WiredOnly,
+            0,
+            false,
+        );
+        offline.content_sha256 = Some("4".repeat(64));
+        offline.hid_interface = Some(0);
+        offline.declared_capabilities = vec![CapabilityId::AudioEndpointInventory];
+        offline.direct_available.inspect = true;
+        offline.direct_permissions.inspect = true;
+        offline.direct_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+        offline.direct_inspect_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+
+        let mut audio = model(
+            "fixture.audio",
+            "已连接测试音频盒",
+            AudioBox,
+            WiredOnly,
+            1,
+            false,
+        );
+        audio.content_sha256 = Some("5".repeat(64));
+        audio.hid_interface = Some(0);
+        audio.hid_topology = Some(topology);
+        audio.declared_capabilities = vec![CapabilityId::AudioEndpointInventory];
+        audio.direct_available.inspect = true;
+        audio.direct_permissions.inspect = true;
+        audio.direct_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+        audio.direct_inspect_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+
+        let devices = vec![amp, mouse, keyboard, offline, audio];
+        let mut mouse_telemetry = CardTelemetry::default();
+        mouse_telemetry.battery = Some(BatteryTelemetry {
             percent: 18,
             charging: false,
         });
-        mouse.mouse = MouseTelemetry {
+        mouse_telemetry.mouse = MouseTelemetry {
             dpi: Some(1600),
             report_rate_hz: Some(4000),
             profile: Some("灵敏度 A".into()),
         };
-        panel.telemetry.insert("fixture.mouse".into(), mouse);
+        panel
+            .telemetry
+            .insert("fixture.mouse".into(), mouse_telemetry);
         let connected_models = devices
             .iter()
             .filter(|row| row.connected)
@@ -383,14 +483,23 @@ impl Panel {
         panel
     }
 
-    pub(super) fn sync_smoke_permissions(&mut self, id: &str, permissions: ControlPermissions) {
+    pub(super) fn sync_smoke_permissions(
+        &mut self,
+        id: &str,
+        permissions: PluginPermissions,
+        auth: Option<DirectAuthorizationEpoch>,
+        inspect_auth: Option<DirectAuthorizationEpoch>,
+        read_auth: Option<DirectAuthorizationEpoch>,
+    ) {
         if let Some(row) = self
             .dashboard
             .as_mut()
             .and_then(|d| d.devices.iter_mut().find(|row| row.plugin_id == id))
         {
-            row.control_permissions = permissions;
-            row.installed |= permissions.read;
+            row.direct_permissions = permissions;
+            row.direct_authorization = auth;
+            row.direct_inspect_authorization = inspect_auth;
+            row.direct_read_authorization = read_auth;
         }
     }
 
@@ -403,7 +512,19 @@ impl Panel {
         match command {
             Command::Refresh => {
                 let zero_plugins = zero_plugins_smoke();
+                if zero_plugins {
+                    self.busy = Some(command.pending());
+                    cx.notify();
+                }
                 let work = cx.background_executor().spawn(async move {
+                    if zero_plugins {
+                        for _ in 0..200 {
+                            if !sources::initial_scan_hold() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    }
                     if zero_plugins && sources::refresh_failed() {
                         return (
                             Err(rigpanel_platform::PlatformError::PluginInventory),
@@ -425,17 +546,28 @@ impl Panel {
                     let (dashboard, rejected_plugins, source_connected) = work.await;
                     match dashboard {
                         Ok(mut dashboard) => {
+                            let explicit_counts = sources::connected_counts();
                             // A real temporary package and grant store, an entirely
                             // synthetic connected device and settings transport.
                             for row in dashboard.devices.iter_mut() {
-                                if matches!(
+                                if let Some(&count) = explicit_counts.get(&row.plugin_id) {
+                                    row.connected = count != 0;
+                                    row.connected_count = count;
+                                    row.connection_epoch =
+                                        (count != 0).then(|| ConnectionEpoch::fixture(2));
+                                    row.hid_interface = Some(0);
+                                    row.hid_topology = (count != 0).then(|| {
+                                        HidTopologyEpoch::fixture([1, 2, 2, 2, 3, 2, 0, 0])
+                                    });
+                                } else if matches!(
                                     row.plugin_id.as_str(),
                                     "smoke.webp"
                                         | "smoke.custom-read"
                                         | "smoke.custom-mixed"
                                         | "smoke.microphone-gain"
                                         | "smoke.sources"
-                                ) && (row.plugin_id != "smoke.sources" || source_connected)
+                                ) && (row.plugin_id != "smoke.sources"
+                                    || source_connected)
                                 {
                                     mark_external_connected(row);
                                 }
@@ -445,6 +577,7 @@ impl Panel {
                             }
                             let _ = view.update(cx, |view, cx| {
                                 if zero_plugins {
+                                    view.busy = None;
                                     dashboard.connected_models = dashboard
                                         .devices
                                         .iter()
@@ -462,6 +595,7 @@ impl Panel {
                                         ),
                                         cx,
                                     );
+                                    view.refresh_plugin_catalog_when_idle(cx);
                                 } else if let Some(mut current) = view.dashboard.take() {
                                     view.rejected_plugins = rejected_plugins;
                                     current
@@ -486,7 +620,9 @@ impl Panel {
                         }
                         Err(err) if zero_plugins => {
                             let _ = view.update(cx, |view, cx| {
+                                view.busy = None;
                                 view.receive(super::Update::Snapshot(Err(err), 0, None), cx);
+                                view.refresh_plugin_catalog_when_idle(cx);
                                 cx.notify();
                             });
                         }
@@ -494,34 +630,6 @@ impl Panel {
                     }
                 })
                 .detach();
-            }
-            Command::SetInstalled { id, installed } => {
-                self.telemetry.remove(&id);
-                if let Some(row) = self
-                    .dashboard
-                    .as_mut()
-                    .unwrap()
-                    .devices
-                    .iter_mut()
-                    .find(|row| row.plugin_id == id)
-                {
-                    self.notice = Some(if row.content_sha256.is_some() && installed {
-                        Notice::error(
-                            "未能启用设备",
-                            "外部插件包不支持直接启用，请使用社区直通授权。".into(),
-                        )
-                    } else {
-                        row.installed = installed;
-                        Notice::info(
-                            if installed {
-                                "设备已启用"
-                            } else {
-                                "设备已停用"
-                            },
-                            String::new(),
-                        )
-                    });
-                }
             }
             Command::SetDirectPermission { preview, selected } => {
                 let id = preview.plugin.plugin_id;
@@ -563,12 +671,10 @@ impl Panel {
                 ) {
                     super::controls::record_direct_operation("custom-inspect");
                 }
-                let path = if row.content_sha256.is_some() {
-                    rigpanel_platform::TrustPath::DirectHid
-                } else {
-                    rigpanel_platform::TrustPath::Bundled
-                };
-                let evidence = super::ReadEvidence::capture(&row, super::Scope::Inspect(path));
+                let evidence = super::ReadEvidence::capture(
+                    &row,
+                    super::Scope::Inspect(rigpanel_platform::TrustPath::DirectHid),
+                );
                 let result = row
                     .connected
                     .then(|| inspection(&row))
@@ -577,16 +683,11 @@ impl Panel {
                     finish_live_debug(
                         &self.debug_output,
                         ticket,
-                        inspection_debug_result(&result, true).into(),
+                        inspection_debug_result(&result, evidence.is_some()).into(),
                         cx,
                     );
                 }
-                self.record_inspection(
-                    row.plugin_id,
-                    result,
-                    evidence,
-                    row.content_sha256.is_none(),
-                );
+                self.record_inspection(row.plugin_id, result, evidence);
             }
         }
         cx.notify();

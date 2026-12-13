@@ -36,12 +36,9 @@ impl Readout {
 }
 
 #[derive(Clone, Eq, PartialEq)]
-enum BatteryAuthorization {
-    Bundled,
-    Direct {
-        generation: DirectAuthorizationEpoch,
-        topology: HidTopologyEpoch,
-    },
+struct BatteryAuthorization {
+    generation: DirectAuthorizationEpoch,
+    topology: HidTopologyEpoch,
 }
 
 #[derive(Eq, PartialEq)]
@@ -80,40 +77,26 @@ fn connected_battery(row: &ModelRow) -> bool {
 }
 
 fn has_battery_consent(row: &ModelRow) -> bool {
-    (row.content_sha256.is_none()
-        && row.battery_available
-        && row.installed
-        && row.control_permissions.read)
-        || row.direct_battery_authorized()
+    row.direct_battery_authorized()
 }
 
 fn authorized_target(row: &ModelRow) -> Option<(ConnectionEpoch, BatteryAuthorization)> {
-    if !connected_battery(row) || row.connected_count != 1 {
+    if !connected_battery(row) || row.connected_count != 1 || !row.direct_battery_authorized() {
         return None;
     }
     let epoch = row.connection_epoch.as_ref()?.clone();
-    if row.content_sha256.is_none()
-        && row.battery_available
-        && row.installed
-        && row.control_permissions.read
-    {
-        return Some((epoch, BatteryAuthorization::Bundled));
-    }
-    if row.direct_battery_authorized() {
-        let topology = row
-            .hid_topology
-            .as_ref()
-            .filter(|topology| !topology.is_empty())?
-            .clone();
-        return Some((
-            epoch,
-            BatteryAuthorization::Direct {
-                generation: row.direct_authorization?,
-                topology,
-            },
-        ));
-    }
-    None
+    let topology = row
+        .hid_topology
+        .as_ref()
+        .filter(|topology| !topology.is_empty())?
+        .clone();
+    Some((
+        epoch,
+        BatteryAuthorization {
+            generation: row.direct_authorization?,
+            topology,
+        },
+    ))
 }
 
 fn pollable_target(
@@ -250,17 +233,6 @@ impl Monitor {
     ) -> bool {
         self.advance_revision();
         self.reconcile_filtered(dashboard, recovery_required)
-    }
-
-    fn permission_changed(&mut self, id: &str, fingerprint: Option<&str>, read: bool) -> bool {
-        self.advance_revision();
-        if !read
-            && let Status::Available(sample) = &self.status
-            && sample.is_from(id, fingerprint)
-        {
-            return self.replace_status(Status::NeedsAuthorization);
-        }
-        false
     }
 
     fn direct_permission_changed(
@@ -417,20 +389,6 @@ impl Panel {
         }
     }
 
-    pub(super) fn battery_permission_changed(
-        &mut self,
-        id: &str,
-        fingerprint: Option<&str>,
-        read: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if self.app_settings().show_battery_in_taskbar
-            && self.battery.permission_changed(id, fingerprint, read)
-        {
-            self.publish_battery(cx);
-        }
-    }
-
     pub(super) fn battery_direct_permission_changed(
         &mut self,
         id: &str,
@@ -581,29 +539,25 @@ mod tests {
 
     #[test]
     fn displays_only_a_current_authorized_battery_sample() {
+        let mut wired = direct_battery_row();
+        wired.plugin_id = "fixture.wired".into();
+        wired.name = "Wired".into();
+        wired.power_source = PowerSource::WiredOnly;
+        wired.direct_permissions.settings.read = true;
+        wired.direct_permissions.background_battery = true;
+        wired.direct_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+
+        let mut wireless = direct_battery_row();
+        wireless.plugin_id = "fixture.wireless".into();
+        wireless.name = "Wireless".into();
+        wireless.direct_permissions.settings.read = true;
+        wireless.direct_permissions.background_battery = true;
+        wireless.direct_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+
         let mut dashboard = Dashboard {
             connected_models: Vec::new(),
-            devices: vec![
-                model(
-                    "fixture.wired",
-                    "Wired",
-                    DeviceCategory::Mouse,
-                    PowerSource::WiredOnly,
-                    1,
-                    true,
-                ),
-                model(
-                    "fixture.wireless",
-                    "Wireless",
-                    DeviceCategory::Mouse,
-                    PowerSource::Battery,
-                    1,
-                    true,
-                ),
-            ],
+            devices: vec![wired, wireless],
         };
-        // A wired device cannot contribute even if its adapter reports support.
-        dashboard.devices[0].battery_available = true;
         for (percent, charging) in [(74, false), (18, false), (24, true)] {
             let observed = Status::observe(&dashboard, |row| {
                 assert_eq!(row.plugin_id, "fixture.wireless");
@@ -636,7 +590,7 @@ mod tests {
             Status::AwaitingReading
         ));
         dashboard.devices[1].connection_epoch = epoch;
-        dashboard.devices[1].control_permissions.read = false;
+        dashboard.devices[1].direct_permissions.settings.read = false;
         assert!(matches!(
             Status::observe(&dashboard, no_read),
             Status::NeedsAuthorization
@@ -649,16 +603,15 @@ mod tests {
     }
 
     fn battery_dashboard() -> Dashboard {
+        let mut row = direct_battery_row();
+        row.plugin_id = "fixture.wireless".into();
+        row.name = "Wireless".into();
+        row.direct_permissions.settings.read = true;
+        row.direct_permissions.background_battery = true;
+        row.direct_authorization = Some(DirectAuthorizationEpoch::fixture(1));
         Dashboard {
             connected_models: Vec::new(),
-            devices: vec![model(
-                "fixture.wireless",
-                "Wireless",
-                DeviceCategory::Mouse,
-                PowerSource::Battery,
-                1,
-                true,
-            )],
+            devices: vec![row],
         }
     }
 
@@ -669,12 +622,12 @@ mod tests {
     #[test]
     fn dashboard_changes_clear_the_sample_and_discard_an_older_poll() {
         let changes: [fn(&mut ModelRow); 6] = [
-            |row| row.control_permissions.read = false,
-            |row| row.installed = false,
+            |row| row.direct_permissions.settings.read = false,
+            |row| row.direct_permissions.background_battery = false,
             |row| row.connected = false,
             |row| row.connection_epoch = None,
             |row| row.connected_count = 2,
-            |row| row.content_sha256 = Some("replacement".into()),
+            |row| row.content_sha256 = Some("b".repeat(64)),
         ];
         for change in changes {
             let mut dashboard = battery_dashboard();
@@ -691,24 +644,6 @@ mod tests {
             assert!(!monitor.finish_poll(revision, outdated));
             assert!(monitor.status.readout().is_none());
         }
-    }
-
-    #[test]
-    fn permission_event_invalidates_a_poll_before_the_dashboard_refreshes() {
-        let dashboard = battery_dashboard();
-        let mut monitor = Monitor::default();
-        assert!(monitor.finish_poll(monitor.revision, sample(&dashboard)));
-        assert!(!monitor.permission_changed("fixture.wireless", Some("older"), false));
-        assert!(monitor.status.readout().is_some());
-        let revision = monitor.revision;
-
-        assert!(monitor.permission_changed("fixture.wireless", None, false));
-        assert!(matches!(monitor.status, Status::NeedsAuthorization));
-        assert!(!monitor.finish_poll(revision, sample(&dashboard)));
-
-        let revision = monitor.revision;
-        assert!(!monitor.permission_changed("fixture.wireless", None, false));
-        assert!(!monitor.finish_poll(revision, sample(&dashboard)));
     }
 
     #[test]

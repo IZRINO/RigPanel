@@ -180,15 +180,11 @@ impl Render for PluginManagement {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LocalListSection {
     External,
-    Bundled,
     DebugOutput,
 }
 
-pub(super) const LOCAL_LIST_SECTIONS: [LocalListSection; 3] = [
-    LocalListSection::External,
-    LocalListSection::Bundled,
-    LocalListSection::DebugOutput,
-];
+pub(super) const LOCAL_LIST_SECTIONS: [LocalListSection; 2] =
+    [LocalListSection::External, LocalListSection::DebugOutput];
 
 impl PluginManagement {
     fn list(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -203,7 +199,6 @@ impl PluginManagement {
                         LocalListSection::External => {
                             self.external_section(p, cx).into_any_element()
                         }
-                        LocalListSection::Bundled => self.bundled_section(p).into_any_element(),
                         LocalListSection::DebugOutput => {
                             self.debug_output.clone().into_any_element()
                         }
@@ -231,7 +226,7 @@ impl PluginManagement {
                     div()
                         .px_4()
                         .py_4()
-                        .child(Label::new("还没有外部插件").font_weight(FontWeight::SEMIBOLD))
+                        .child(Label::new("还没有已导入的插件").font_weight(FontWeight::SEMIBOLD))
                         .child(help(
                             "可导入 .rgp.luau 或 .rgp 文件。操控设备需要另行授权。",
                             p,
@@ -270,7 +265,7 @@ impl PluginManagement {
                     .justify_between()
                     .items_center()
                     .gap_2()
-                    .child(heading("plugin-external", "外部插件", SECTION_TITLE))
+                    .child(heading("plugin-external", "已导入插件", SECTION_TITLE))
                     .child(
                         button("plugin-list-refresh", "刷新列表")
                             .small()
@@ -281,41 +276,6 @@ impl PluginManagement {
                     ),
             )
             .child(external)
-    }
-
-    fn bundled_section(&self, p: Palette) -> Div {
-        let list = self.results.as_ref();
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(heading("plugin-bundled", "随附插件", SECTION_TITLE))
-            .child(surface(p).children(list.into_iter().flat_map(|list| {
-                list.bundled.iter().enumerate().map(|(index, plugin)| {
-                    row(index + 1 < list.bundled.len(), p)
-                        .child(heading(
-                            format!("plugin-bundled:{}", plugin.plugin_id),
-                            plugin.name.clone(),
-                            CARD_TITLE,
-                        ))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_x_4()
-                                .gap_y_1()
-                                .child(help(format!("发行版本 {}", plugin.distribution_version), p))
-                                .child(help(
-                                    format!(
-                                        "目标设备 {:04X}:{:04X}",
-                                        plugin.vendor_id, plugin.product_id
-                                    ),
-                                    p,
-                                ))
-                                .child(help(format!("插件 ID  {}", plugin.plugin_id), p)),
-                        )
-                })
-            })))
     }
 
     fn loaded_row(
@@ -1438,11 +1398,7 @@ mod tests {
     fn local_list_places_plugins_first_and_debug_output_last() {
         assert_eq!(
             LOCAL_LIST_SECTIONS,
-            [
-                LocalListSection::External,
-                LocalListSection::Bundled,
-                LocalListSection::DebugOutput,
-            ]
+            [LocalListSection::External, LocalListSection::DebugOutput]
         );
     }
 

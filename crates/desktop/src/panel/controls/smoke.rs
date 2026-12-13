@@ -11,8 +11,9 @@ use std::{
 
 use gpui_kit::{Context, Window};
 use rigpanel_platform::{
-    AmplifierMode, CapabilityId, DigitalFilter, EqBand, EqPreset, FirmwareVersion, GrantClass,
-    OutputGain, PresetGroup, PresetSource, TrustPath,
+    AmplifierMode, CapabilityId, DigitalFilter, DirectAuthorizationEpoch, EqBand, EqPreset,
+    GrantClass, OutputGain, PresetGroup, PresetSource, TrustPath,
+    plugin_management::PluginPermissions,
 };
 
 use super::{
@@ -36,16 +37,30 @@ pub(super) fn refresh_custom_model(id: &str) -> Result<ModelRow, CapabilityError
 pub(super) struct Fixture(Arc<Mutex<State>>);
 
 struct State {
-    permissions: ControlPermissions,
+    direct_permissions: PluginPermissions,
+    auth_epoch: u64,
+    inspect_epoch: u64,
+    read_epoch: u64,
     values: Vec<Setting>,
     custom_values: HashMap<&'static str, CustomValue>,
     presets: Vec<EqPreset>,
-    official: Vec<EqPreset>,
 }
 
 impl SettingsPanel {
-    pub(in crate::panel) fn smoke_permissions(&self) -> ControlPermissions {
-        self.row.control_permissions
+    pub(in crate::panel) fn smoke_direct_state(
+        &self,
+    ) -> (
+        PluginPermissions,
+        Option<DirectAuthorizationEpoch>,
+        Option<DirectAuthorizationEpoch>,
+        Option<DirectAuthorizationEpoch>,
+    ) {
+        (
+            self.row.direct_permissions,
+            self.row.direct_authorization,
+            self.row.direct_inspect_authorization,
+            self.row.direct_read_authorization,
+        )
     }
 
     pub(in crate::panel) fn smoke(
@@ -58,14 +73,41 @@ impl SettingsPanel {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut view = Self::initial_view(device, firmware, debug_output, recovery, cx);
-        view.fixture = Some(Fixture::new(view.row.control_permissions));
+        view.fixture = Some(Fixture::new(view.row.direct_permissions));
         view.activate(prompt_on_entry, window, cx);
         view
     }
 }
 
+fn fixture_plugin_presets(base: &EqCurve) -> Vec<EqPreset> {
+    [
+        ("烟测曲线", PresetGroup::Music),
+        ("烟测音乐二", PresetGroup::Music),
+        ("烟测音乐三", PresetGroup::Music),
+        ("烟测音乐四", PresetGroup::Music),
+        ("烟测脚步", PresetGroup::Game),
+        ("烟测枪声", PresetGroup::Game),
+        ("烟测语音", PresetGroup::Game),
+        ("烟测氛围", PresetGroup::Game),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (name, group))| {
+        let mut curve = base.clone();
+        curve.bands[0].gain_cdb = index as i16 * 100;
+        EqPreset {
+            name: name.into(),
+            description: "此曲线来自合成测试。".into(),
+            group,
+            source: PresetSource::Plugin,
+            curve,
+        }
+    })
+    .collect()
+}
+
 impl Fixture {
-    fn new(permissions: ControlPermissions) -> Self {
+    fn new(direct_permissions: PluginPermissions) -> Self {
         let mut curve = EqCurve {
             bands: [32, 63, 125, 250, 500, 1_000, 2_000, 4_000, 8_000, 16_000].map(
                 |frequency_hz| EqBand {
@@ -88,32 +130,12 @@ impl Fixture {
             Setting::ChannelBalance(0),
             Setting::Peq(curve.clone()),
         ];
-        let official = [
-            ("烟测曲线", PresetGroup::Music),
-            ("烟测音乐二", PresetGroup::Music),
-            ("烟测音乐三", PresetGroup::Music),
-            ("烟测音乐四", PresetGroup::Music),
-            ("烟测脚步", PresetGroup::Game),
-            ("烟测枪声", PresetGroup::Game),
-            ("烟测语音", PresetGroup::Game),
-            ("烟测氛围", PresetGroup::Game),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(index, (name, group))| {
-            let mut curve = curve.clone();
-            curve.bands[0].gain_cdb = index as i16 * 100;
-            EqPreset {
-                name: name.into(),
-                description: "此曲线来自合成测试。".into(),
-                group,
-                source: PresetSource::VendorOfficial,
-                curve,
-            }
-        })
-        .collect();
+        let presets = fixture_plugin_presets(&curve);
         Self(Arc::new(Mutex::new(State {
-            permissions,
+            direct_permissions,
+            auth_epoch: 1,
+            inspect_epoch: 1,
+            read_epoch: 1,
             values,
             custom_values: HashMap::from([
                 ("preset_index", CustomValue::Integer(7)),
@@ -121,8 +143,7 @@ impl Fixture {
                 ("offset", CustomValue::Integer(-2_147_483_645)),
                 ("mode", CustomValue::Choice("normal".into())),
             ]),
-            presets: Vec::new(),
-            official,
+            presets,
         })))
     }
 
@@ -140,36 +161,41 @@ impl Fixture {
         ) {
             return state.execute_custom(command, row);
         }
+        let standard_caps = [
+            CapabilityId::AudioDeviceVolume,
+            CapabilityId::AudioOutputGain,
+            CapabilityId::AudioAmplifierMode,
+            CapabilityId::AudioDigitalFilter,
+            CapabilityId::AudioMicGain,
+            CapabilityId::AudioChannelBalance,
+            CapabilityId::AudioPeq,
+        ];
         match command {
-            Command::Read | Command::ReadForeground { .. } => {
-                Update::read(if state.permissions.read {
-                    Ok(Controls::fixture(
-                        state.permissions,
-                        state.values.clone(),
-                        Some(FirmwareVersion::parse("0.5").unwrap()),
-                    ))
+            Command::ReadForeground { .. } => {
+                Update::read(if state.direct_permissions.settings.read {
+                    let perms = state.direct_permissions.settings;
+                    let mut controls =
+                        Controls::fixture(Default::default(), state.values.clone(), None)
+                            .with_fixture_direct(perms, &standard_caps);
+                    controls.writable.retain(|id| {
+                        if *id == CapabilityId::AudioPeq {
+                            perms.onboard
+                        } else {
+                            perms.adjust
+                        }
+                    });
+                    Ok(controls)
                 } else {
                     Err(ReadFailure {
-                        path: Some(TrustPath::Bundled),
+                        path: Some(TrustPath::DirectHid),
                         error: CapabilityError::PermissionDenied,
                     })
                 })
             }
-            Command::SetControlPermission { allow } => {
-                state.permissions = ControlPermissions {
-                    read: allow,
-                    adjust: allow,
-                    onboard: allow,
-                };
-                Update::Permission {
-                    allow,
-                    result: Ok(()),
-                }
-            }
             Command::Apply {
                 expected, desired, ..
             } => Update::Applied {
-                path: TrustPath::Bundled,
+                path: TrustPath::DirectHid,
                 write: super::WriteReadback::without_snapshot(state.apply(&expected, &desired)),
                 setting: desired,
             },
@@ -182,8 +208,14 @@ impl Fixture {
             },
             Command::RefreshPresets => {
                 state.presets.retain(|p| p.group == PresetGroup::Custom);
-                let official = state.official.clone();
-                state.presets.extend(official);
+                let plugin_presets = match state.values.iter().find_map(|v| match v {
+                    Setting::Peq(curve) => Some(curve),
+                    _ => None,
+                }) {
+                    Some(curve) => fixture_plugin_presets(curve),
+                    None => Vec::new(),
+                };
+                state.presets.extend(plugin_presets);
                 Update::Presets {
                     changed: PresetChange::Refresh,
                     result: Ok(LoadedPluginPresets {
@@ -226,10 +258,57 @@ impl Fixture {
                     }),
                 }
             }
-            Command::PreviewDirect | Command::SetDirectPermission { .. } => Update::DirectPreview(
-                Err(rigpanel_platform::plugin_management::ManagementError::PluginUnavailable),
-            ),
-            Command::Inspect => unreachable!("bundled firmware is checked from its device card"),
+            Command::PreviewDirect => {
+                Update::DirectPreview(Ok(Box::new(crate::panel::smoke::direct_preview(row))))
+            }
+            Command::SetDirectPermission {
+                preview: _,
+                selected,
+            } => {
+                let previous = state.direct_permissions;
+                state.direct_permissions = selected;
+                if selected != previous {
+                    state.auth_epoch += 1;
+                }
+                if selected.inspect != previous.inspect {
+                    state.inspect_epoch += 1;
+                }
+                if selected.settings.read != previous.settings.read {
+                    state.read_epoch += 1;
+                }
+                let mut updated = row.clone();
+                updated.direct_permissions = selected;
+                updated.direct_authorization = (selected != PluginPermissions::default())
+                    .then(|| DirectAuthorizationEpoch::fixture(state.auth_epoch));
+                updated.direct_inspect_authorization = selected
+                    .inspect
+                    .then(|| DirectAuthorizationEpoch::fixture(state.inspect_epoch));
+                updated.direct_read_authorization = selected
+                    .settings
+                    .read
+                    .then(|| DirectAuthorizationEpoch::fixture(state.read_epoch));
+                Update::DirectPermission {
+                    result: Ok(()),
+                    current: Ok(Box::new(updated)),
+                }
+            }
+            Command::Inspect => {
+                let result = crate::panel::readbacks::ReadEvidence::capture(
+                    row,
+                    crate::panel::readbacks::Scope::Inspect(TrustPath::DirectHid),
+                )
+                .ok_or(CapabilityError::PermissionDenied)
+                .map(|proof| {
+                    (
+                        rigpanel_platform::FirmwareVersion::parse("0.5").unwrap(),
+                        proof,
+                    )
+                });
+                Update::Inspected {
+                    result,
+                    current: Ok(Box::new(row.clone())),
+                }
+            }
             Command::ApplyCustom { .. } => unreachable!("no custom setting on this fixture"),
         }
     }
@@ -268,7 +347,7 @@ fn execute_microphone_gain(command: Command, row: &ModelRow) -> Update {
             record_direct_operation("mic-read");
             Update::read(Ok(fixture(current())))
         }
-        Command::Read | Command::ReadForeground { .. } => Update::read(Err(ReadFailure {
+        Command::ReadForeground { .. } => Update::read(Err(ReadFailure {
             path: Some(TrustPath::DirectHid),
             error: CapabilityError::PermissionDenied,
         })),
@@ -406,7 +485,7 @@ impl State {
             Command::SetDirectPermission { preview, selected } => {
                 set_direct(row, &preview, selected)
             }
-            Command::Read | Command::ReadForeground { .. } => {
+            Command::ReadForeground { .. } => {
                 record_direct_operation("custom-unexpected-read");
                 Update::read(Err(ReadFailure {
                     path: Some(TrustPath::DirectHid),
@@ -471,14 +550,6 @@ impl State {
             Command::SetDirectPermission { preview, selected } => {
                 set_direct(row, &preview, selected)
             }
-            Command::Read => Update::read(Err(ReadFailure {
-                path: Some(TrustPath::DirectHid),
-                error: CapabilityError::UnsupportedOperation,
-            })),
-            Command::SetControlPermission { allow } => Update::Permission {
-                allow,
-                result: Err(CapabilityError::UnsupportedOperation),
-            },
             _ => unreachable!("direct package offers only its bundled EQ presets"),
         }
     }
@@ -488,12 +559,13 @@ impl State {
         expected: &Setting,
         desired: &Setting,
     ) -> Result<ApplyResult, CapabilityError> {
+        let permissions = self.direct_permissions.settings;
         let writable = if matches!(desired, Setting::Peq(_)) {
-            self.permissions.onboard
+            permissions.onboard
         } else {
-            self.permissions.adjust
+            permissions.adjust
         };
-        if !self.permissions.read || !writable {
+        if !permissions.read || !writable {
             return Err(CapabilityError::PermissionDenied);
         }
         let current = self
@@ -563,13 +635,26 @@ pub(in crate::panel) fn record_direct_operation(operation: &str) {
 #[test]
 fn fixture_binding_does_not_name_a_real_device() {
     let values = vec![Setting::DeviceVolume(42)];
-    let controls = Controls::fixture(ControlPermissions::default(), values, None);
+    let controls = Controls::fixture(ControlPermissions::default(), values.clone(), None);
     assert_eq!(
         rigpanel_platform::apply_setting(
             &controls.binding,
             Setting::DeviceVolume(42),
             Setting::DeviceVolume(45),
         ),
-        Err(CapabilityError::UnsupportedCapability)
+        Err(CapabilityError::UnsupportedOperation)
+    );
+    let direct_controls = Controls::fixture(ControlPermissions::default(), values, None)
+        .with_fixture_direct(
+            ControlPermissions::default(),
+            &[CapabilityId::AudioDeviceVolume],
+        );
+    assert_eq!(
+        rigpanel_platform::apply_setting(
+            &direct_controls.binding,
+            Setting::DeviceVolume(42),
+            Setting::DeviceVolume(45),
+        ),
+        Err(CapabilityError::PermissionDenied)
     );
 }

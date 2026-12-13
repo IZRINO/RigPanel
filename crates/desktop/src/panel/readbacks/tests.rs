@@ -240,17 +240,23 @@ fn losing_a_unique_proven_physical_connection_clears_both_readings() {
 }
 
 #[test]
-fn external_packages_never_capture_bundled_read_or_inspect_evidence() {
-    let mut row = direct_model("fixture.external-bundled-rejected");
+fn external_packages_ignore_stale_legacy_flags_and_require_direct_evidence() {
+    let mut row = direct_model("fixture.external-direct-required");
     row.installed = true;
     row.inspect_available = true;
     row.control_permissions.read = true;
 
-    assert!(ReadEvidence::capture(&row, Scope::Inspect(TrustPath::Bundled)).is_none());
-    assert!(ReadEvidence::capture(&row, Scope::Read(TrustPath::Bundled)).is_none());
     assert!(ReadEvidence::capture(&row, Scope::Inspect(TrustPath::DirectHid)).is_some());
     assert!(ReadEvidence::capture(&row, Scope::Read(TrustPath::DirectHid)).is_some());
+    assert!(super::can_inspect_now(&row));
 
     row.direct_permissions.inspect = false;
     assert!(!super::can_inspect_now(&row));
+    assert!(ReadEvidence::capture(&row, Scope::Inspect(TrustPath::DirectHid)).is_none());
+
+    row.direct_permissions.inspect = true;
+    row.content_sha256 = None;
+    assert!(!super::can_inspect_now(&row));
+    assert!(ReadEvidence::capture(&row, Scope::Inspect(TrustPath::DirectHid)).is_none());
+    assert!(ReadEvidence::capture(&row, Scope::Read(TrustPath::DirectHid)).is_none());
 }

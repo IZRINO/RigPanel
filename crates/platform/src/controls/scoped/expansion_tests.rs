@@ -59,9 +59,12 @@ fn an_explicit_direct_inspection_grant_enables_the_existing_model_and_only_inspe
         Observation::Known(Value::FirmwareVersion("0.5".parse().unwrap()))
     );
     assert_eq!(
-        Platform::new(root.clone(), Windows)
-            .inspect_version(DEMO_ID, Some(package.content_sha256())),
-        Err(CapabilityError::UnsupportedOperation)
+        Platform::new(root, Windows).set_installed_version(
+            DEMO_ID,
+            true,
+            Some(package.content_sha256()),
+        ),
+        Err(PlatformError::Worker(CapabilityError::UnsupportedOperation))
     );
 }
 
@@ -292,7 +295,6 @@ fn old_pilot_setting_read_grant_never_authorizes_exported_firmware_inspection() 
     let (generation, permits) = direct_details(&root, package).unwrap();
     assert!(permits.settings.read);
     assert!(!permits.inspect);
-    assert!(!Entry::External(package).controls_available());
     assert_eq!(
         inspect_direct_with(&root, package, |_| {
             panic!("host dispatched fixed inspection using settings read authority");
@@ -661,13 +663,7 @@ fn battery_model_row(root: &Path, id: &str) -> ModelRow {
     let mut row = Platform::new(root.to_path_buf(), Windows)
         .dashboard(Discovery {
             version: DISCOVERY_VERSION,
-            models: CATALOG
-                .iter()
-                .map(|_| ConnectedModel {
-                    count: 0,
-                    epoch: None,
-                })
-                .collect(),
+            models: Vec::new(),
             external: vec![(
                 0x1234,
                 0x5680,

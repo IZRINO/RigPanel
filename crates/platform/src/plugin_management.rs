@@ -1,9 +1,6 @@
 //! Blocking plugin management APIs. Discovery and import only parse inert data.
 use super::plugin_sources::{SourceIdentity, SourceKind};
-use super::{
-    CATALOG, PlatformError, Registry, controls, external, grant_root, host_error,
-    is_bundled_plugin, plugin_dir,
-};
+use super::{PlatformError, Registry, controls, external, grant_root, host_error, plugin_dir};
 use rigpanel_plugin_api::{CapabilityError, CapabilityId, Connection, DeviceCategory, PowerSource};
 use rigpanel_plugin_host::{self as host, HostError};
 use rigpanel_plugin_luau::loader::{self, Package, PackageFormat, Scan};
@@ -264,20 +261,10 @@ pub struct RejectedPlugin {
     pub error: LoadError,
 }
 
-#[derive(Clone, Debug)]
-pub struct BundledPluginInfo {
-    pub name: String,
-    pub plugin_id: String,
-    pub distribution_version: String,
-    pub vendor_id: u16,
-    pub product_id: u16,
-}
-
 #[derive(Debug)]
 pub struct PluginList {
     pub external: Vec<ManagedPlugin>,
     pub rejected: Vec<RejectedPlugin>,
-    pub bundled: Vec<BundledPluginInfo>,
     pub scan_error: Option<LoadError>,
 }
 
@@ -484,19 +471,6 @@ impl Manager {
         let mut list = PluginList {
             external: Vec::new(),
             rejected: Vec::new(),
-            bundled: CATALOG
-                .iter()
-                .map(|(_, plugin)| {
-                    let manifest = &plugin.manifest;
-                    BundledPluginInfo {
-                        name: manifest.device.into(),
-                        plugin_id: manifest.plugin_id.into(),
-                        distribution_version: env!("CARGO_PKG_VERSION").into(),
-                        vendor_id: manifest.matches.usb.vid,
-                        product_id: manifest.matches.usb.pid,
-                    }
-                })
-                .collect(),
             scan_error: None,
         };
         let scan = match self.scan() {
@@ -700,9 +674,7 @@ impl Manager {
                     rejection.path == file.path && rejection.raw_sha256.as_ref() == Some(expected)
                 });
                 let rejection = rejection.ok_or(ManagementError::Changed)?;
-                if let Some(manifest) = &rejection.manifest
-                    && !is_bundled_plugin(&manifest.plugin_id)
-                {
+                if let Some(manifest) = &rejection.manifest {
                     id = Some(manifest.plugin_id.as_str());
                 }
             }
@@ -926,9 +898,6 @@ fn read_scanned_package(package: &Package) -> Result<(PackageFormat, Vec<u8>), M
 }
 
 fn current_package<'a>(scan: &'a Scan, id: &str) -> Result<Option<&'a Package>, ManagementError> {
-    if is_bundled_plugin(id) {
-        return Err(LoadError::ReservedPluginId.into());
-    }
     if scan.rejected.iter().any(|rejection| {
         rejection.error == LoadError::DuplicatePluginId
             && rejection

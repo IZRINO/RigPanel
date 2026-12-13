@@ -132,10 +132,8 @@ fn installed_package<'a>(
     registry: &'a crate::Registry,
     id: &str,
 ) -> &'a rigpanel_plugin_luau::loader::Package {
-    match registry.find(id).unwrap() {
-        crate::registry::Entry::External(package) => package,
-        _ => panic!("fixture is an external plugin"),
-    }
+    let crate::registry::Entry::External(package) = registry.find(id).unwrap();
+    package
 }
 
 fn clock() -> Arc<AtomicU64> {
@@ -1057,18 +1055,42 @@ fn cutover_0_2_0_host_gate_blocks_old_and_prerelease_hosts_and_allows_cutover_ho
         https.clone(),
         clock(),
         fixture::keys(),
-        "0.1.0",
+        "0.2.0",
     );
     serve_index(
         &sources,
         &https,
         OFFICIAL,
+        from_ref(&pureaural_entry),
+        Some(2),
+    )
+    .unwrap();
+    let allowed = select(&sources, OFFICIAL, "1.1.0");
+    assert_eq!(allowed.problem, None);
+    https.push_index(pureaural_bytes, None);
+    let preview = sources.preview(&allowed.selection).unwrap();
+    assert_eq!(sources.confirm(&preview).unwrap(), ImportDisposition::New);
+
+    let temp_0_1 = tempfile::tempdir().unwrap();
+    let https_0_1 = Arc::new(ScriptedHttps::default());
+    let sources_0_1 = open_with_version(
+        &temp_0_1,
+        None,
+        https_0_1.clone(),
+        clock(),
+        fixture::keys(),
+        "0.1.0",
+    );
+    serve_index(
+        &sources_0_1,
+        &https_0_1,
+        OFFICIAL,
         from_ref(&pureaural_0_1_0),
         Some(1),
     )
     .unwrap();
-    let reserved = select(&sources, OFFICIAL, "1.1.0");
-    assert_eq!(reserved.problem, Some(CandidateProblem::Reserved));
+    let compatible_0_1 = select(&sources_0_1, OFFICIAL, "1.1.0");
+    assert_eq!(compatible_0_1.problem, None);
 }
 
 #[test]
@@ -1151,11 +1173,12 @@ fn official_cutover_retires_pilot_stops_recommendation_and_enforces_sequence_imm
         pureaural.entry().min_rigpanel_version,
         Version::parse("0.2.0").unwrap()
     );
+    assert_eq!(pureaural.problem, None);
+    https.push_index(pureaural_bytes, None);
+    let pureaural_preview = sources.preview(&pureaural.selection).unwrap();
     assert_eq!(
-        pureaural.problem,
-        Some(CandidateProblem::Compatibility(
-            Incompatibility::RequiresNewerHost
-        ))
+        sources.confirm(&pureaural_preview).unwrap(),
+        ImportDisposition::New
     );
 
     assert_eq!(
@@ -1184,7 +1207,7 @@ fn official_cutover_retires_pilot_stops_recommendation_and_enforces_sequence_imm
         &sources,
         &https,
         OFFICIAL,
-        &[pureaural_entry, demo_entry],
+        &[pureaural_entry.clone(), demo_entry.clone()],
         Some(3),
     )
     .unwrap();
@@ -1194,11 +1217,33 @@ fn official_cutover_retires_pilot_stops_recommendation_and_enforces_sequence_imm
             .iter()
             .all(|c| c.entry().plugin_id != "example.pureaural-peq-direct")
     );
+    assert_eq!(select(&sources, OFFICIAL, "1.1.0").problem, None);
+    assert_eq!(select(&sources, OFFICIAL, "1.0.0").problem, None);
+
+    // 0.1.0 host still gates out 0.2.0 entries via RequiresNewerHost.
+    let temp_old = tempfile::tempdir().unwrap();
+    let https_old = Arc::new(ScriptedHttps::default());
+    let old_sources = open_with_version(
+        &temp_old,
+        None,
+        https_old.clone(),
+        clock(),
+        fixture::keys(),
+        "0.1.0",
+    );
+    serve_index(
+        &old_sources,
+        &https_old,
+        OFFICIAL,
+        &[pureaural_entry, demo_entry],
+        Some(3),
+    )
+    .unwrap();
     assert_eq!(
-        select(&sources, OFFICIAL, "1.1.0").problem,
+        select(&old_sources, OFFICIAL, "1.1.0").problem,
         Some(CandidateProblem::Compatibility(
             Incompatibility::RequiresNewerHost
         ))
     );
-    assert_eq!(select(&sources, OFFICIAL, "1.0.0").problem, None);
+    assert_eq!(select(&old_sources, OFFICIAL, "1.0.0").problem, None);
 }

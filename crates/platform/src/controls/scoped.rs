@@ -265,15 +265,13 @@ fn direct_package<'a>(
 ) -> Result<&'a Package, CapabilityError> {
     let target =
         host::ExternalTarget::new(id, sha).map_err(|_| CapabilityError::PermissionDenied)?;
-    match control_entry(
+    let Entry::External(package) = control_entry(
         root,
         registry,
         target.plugin_id(),
         Some(target.expected_sha256()),
-    )? {
-        Entry::External(package) => Ok(package),
-        Entry::Bundled(_) => Err(CapabilityError::PermissionDenied),
-    }
+    )?;
+    Ok(package)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -282,16 +280,9 @@ pub struct SettingsReadError {
     pub error: CapabilityError,
 }
 
-/// This is the only automatic device-page entry. Discovery, home and tray
-/// callers continue to use the static dashboard or explicit bundled controls.
+/// Only authorized DirectHid packages may be read on the device page.
 pub fn controls_for_settings(row: &ModelRow) -> Result<Controls, SettingsReadError> {
-    if row.content_sha256.is_none() {
-        return controls_version(&row.plugin_id, None).map_err(|error| SettingsReadError {
-            path: TrustPath::Bundled,
-            error,
-        });
-    }
-    if !row.direct_permissions.settings.read {
+    if row.content_sha256.is_none() || !row.direct_permissions.settings.read {
         return Err(SettingsReadError {
             path: TrustPath::DirectHid,
             error: CapabilityError::PermissionDenied,
@@ -733,9 +724,7 @@ pub(super) fn apply(
     expected: Setting,
     desired: Setting,
 ) -> Result<ApplyResult, CapabilityError> {
-    let Entry::External(package) = entry else {
-        return Err(CapabilityError::PermissionDenied);
-    };
+    let Entry::External(package) = entry;
     apply_direct(
         root,
         package,
