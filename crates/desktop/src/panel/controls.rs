@@ -238,7 +238,6 @@ enum Command {
         desired: CustomValue,
     },
     LoadPresets,
-    RefreshPresets,
     SavePreset {
         replacing: Option<String>,
         name: String,
@@ -280,10 +279,9 @@ impl Command {
             | Self::SetDirectPermission { .. }
             | Self::Apply { .. }
             | Self::ApplyCustom { .. } => Channel::Device,
-            Self::LoadPresets
-            | Self::RefreshPresets
-            | Self::SavePreset { .. }
-            | Self::DeletePreset { .. } => Channel::Presets,
+            Self::LoadPresets | Self::SavePreset { .. } | Self::DeletePreset { .. } => {
+                Channel::Presets
+            }
         }
     }
 
@@ -295,7 +293,6 @@ impl Command {
             Self::SetDirectPermission { .. } => "正在更新社区直通权限…",
             Self::Apply { .. } | Self::ApplyCustom { .. } => "正在同步设备…",
             Self::LoadPresets => "正在读取本地预设…",
-            Self::RefreshPresets => "正在获取官方预设…",
             Self::SavePreset { .. } => "正在保存自定义预设…",
             Self::DeletePreset { .. } => "正在删除自定义预设…",
         }
@@ -351,15 +348,6 @@ impl Command {
             Self::LoadPresets => Update::Presets {
                 changed: PresetChange::Load,
                 result: load_presets_for_row(row),
-            },
-            Self::RefreshPresets => Update::Presets {
-                changed: PresetChange::Refresh,
-                result: platform::refresh_official_presets(id)
-                    .and_then(|_| platform::load_presets(id))
-                    .map(|presets| LoadedPluginPresets {
-                        presets,
-                        custom_error: None,
-                    }),
             },
             Self::SavePreset {
                 replacing,
@@ -446,7 +434,6 @@ fn refresh_device(plugin_id: &str) -> Result<ModelRow, CapabilityError> {
 
 enum PresetChange {
     Load,
-    Refresh,
     Save(String),
     Delete(String),
 }
@@ -834,10 +821,7 @@ impl SettingsPanel {
             custom_inputs: CustomInputs::default(),
             pending_custom: None,
             readback_watch: None,
-            equalizer: EqualizerEditor::new(
-                device.content_sha256.is_some(),
-                device.package_presets_declared,
-            ),
+            equalizer: EqualizerEditor::new(device.package_presets_declared),
             debug_output,
             #[cfg(test)]
             fixture: None,
@@ -1116,7 +1100,7 @@ impl SettingsPanel {
                 Ok(loaded) => {
                     self.equalizer.load_presets(loaded.presets);
                     self.preset_status.notice = match changed {
-                        PresetChange::Load | PresetChange::Refresh => None,
+                        PresetChange::Load => None,
                         PresetChange::Save(name) => {
                             self.equalizer.saved(name);
                             Some(Notice::info("自定义预设已保存到本机", String::new()))
@@ -1138,7 +1122,6 @@ impl SettingsPanel {
                             "未能读取插件附带的预设"
                         }
                         PresetChange::Load => "未能读取本地预设",
-                        PresetChange::Refresh => "未能获取官方预设",
                         PresetChange::Save(_) => "未能保存自定义预设",
                         PresetChange::Delete(_) => "未能删除自定义预设",
                     };
@@ -2281,7 +2264,6 @@ mod tests {
             InvalidPreset,
             DuplicatePreset,
             PresetNotFound,
-            PresetSource,
         ] {
             let failure = apply_failure(Err(error)).unwrap();
             assert!(!failure.invalidates_readings, "{error:?}");
@@ -2300,16 +2282,17 @@ mod tests {
         };
         let mut presets = OperationStatus::default();
         assert!(!read_cmd().can_start(&device, &presets));
-        assert!(Command::RefreshPresets.can_start(&device, &presets));
+        assert!(Command::LoadPresets.can_start(&device, &presets));
 
-        presets.pending = Some(Command::RefreshPresets.pending());
-        assert!(!Command::RefreshPresets.can_start(&device, &presets));
+        let delete_cmd = Command::DeletePreset { name: "x".into() };
+        presets.pending = Some(Command::LoadPresets.pending());
+        assert!(!delete_cmd.can_start(&device, &presets));
         assert!(!Command::LoadPresets.can_start(&device, &presets));
         assert!(!read_cmd().can_start(&device, &presets));
 
         device.pending = None;
         assert!(read_cmd().can_start(&device, &presets));
-        assert!(!Command::RefreshPresets.can_start(&device, &presets));
+        assert!(!Command::LoadPresets.can_start(&device, &presets));
     }
 
     #[test]

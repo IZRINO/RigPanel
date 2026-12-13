@@ -1,16 +1,16 @@
 # 功能大纲与演进路线
 
-当前开发面向 NICEHCK PureAural。H6 Air 的开发与验收暂停，`0.1.0` 宿主支持读取其 USB 音频盒端点清单。4B 计划退役该随附入口和永久槽 `1`。[PureAural 开发记录](pureaural-development.md) · [H6 Air 原验收表](phase-one.md)
+当前开发面向 NICEHCK PureAural。H6 Air 的开发与验收暂停；`0.1.0` 曾提供其 USB 音频盒只读端点检查，`0.2.0` 已退役该随附入口和永久槽 `1`。[PureAural 开发记录](pureaural-development.md) · [H6 Air 原验收表](phase-one.md)
 
 ## NICEHCK PureAural 开发顺序
 
-桌面已接入七项设备设置、八套官方预设和高级均衡器。固件 `0.5` 的单机内置验收覆盖六项标量写入与恢复、十段 PEQ 与独立 DAC 全局增益的断电保留，以及完整退出前后播放和采集连续性。其他固件的兼容性待验证。[内置实机验收](pureaural-development.md#2026-12-02-实机验收) · [网页与协议证据](research/nicehck-pureaural.md)
+`0.1.0` 桌面曾接入七项设备设置、八套官方预设和高级均衡器。固件 `0.5` 的单机内置验收覆盖六项标量写入与恢复、十段 PEQ 与独立 DAC 全局增益的断电保留，以及完整退出前后播放和采集连续性（均保留为 `0.1.0` 历史证据）。其他固件的兼容性待验证。[内置实机验收](pureaural-development.md#2026-12-02-实机验收) · [网页与协议证据](research/nicehck-pureaural.md)
 
-外部 Luau 插件使用静态发现、指纹绑定授权和受监督的 worker。`Verified` 路径目前覆盖 PureAural 的固件版本、设备音量和输出增益。3A 社区直通与 3B 清单 v3 专属设置已实现，PureAural `0.5` 单机试点通过了外部十段 PEQ 与独立 DAC 全局增益的提交、断电保留和恢复，并核对了只读预设编号。此前未内置支持的新外设免编译接入、同型号双机隔离、休眠唤醒隔离和可写专属项仍待实物验收。[单机试点](pureaural-development.md#2026-12-06-里程碑-3-单机试点) · [Windows 真机复验](testing.md#luau-外部插件-windows-真机复验)
+外部 Luau 插件使用静态发现、指纹绑定授权和受监督的 worker。3A 社区直通与 3B 清单 v3 专属设置已实现，PureAural `0.5` 单机试点通过了外部十段 PEQ 与独立 DAC 全局增益的提交、断电保留和恢复，并核对了只读预设编号。此前未内置支持的新外设免编译接入、同型号双机隔离、休眠唤醒隔离和可写专属项仍待实物验收。[单机试点](pureaural-development.md#2026-12-06-里程碑-3-单机试点) · [Windows 真机复验](testing.md#luau-外部插件-windows-真机复验)
 
 4A 静态 HTTPS 插件源与离线分发已实现，官方源 `IZRINO/RigPanel-Plugins` 已首发签名索引。[实施顺序与验收](plugin-management-design.md) · [正式源首发与安装门禁](testing.md#正式源首发与安装门禁)
 
-4B 已定档，等待实现与验收。先补齐外部插件的设备能力、预设管理和操作体验，再用 `0.2.0` 候选宿主与确切的 `nicehck.pureaural` 包完成切换验收。正式版退役随附插件、永久槽 `1` / `2` 和旧厂商预设拉取路径，采用受限 HID 直通。官方包包含合成示例预设并进入该版安装器的离线快照。桌面视觉与交互按浅色、深色及跟随系统三种模式统一验收。[4B 路线与矩阵](milestone4-plugin-registry-and-decoupling.md) · [外部插件能力拉齐](external-plugin-parity-design.md) · [桌面 UI 规范](desktop-ui-refinement.md)
+4B 正在按 `0.2.0` 推进：已退役随附设备插件、永久槽 `1` / `2` 和厂商在线预设拉取路径（`#24`、`#25`，遗留 `official.json` 忽略且原样留盘），外部 `nicehck.pureaural` 候选包已通过离线编解码、随包合成预设和同 ID 本机自定义预设的层 1 验收；桌面详情与均衡器打磨、安装器官方快照门禁及 `0.2.0` 正式包实物切换验收仍在推进中。[4B 路线与矩阵](milestone4-plugin-registry-and-decoupling.md) · [外部插件能力拉齐](external-plugin-parity-design.md) · [桌面 UI 规范](desktop-ui-refinement.md)
 
 ## 主软件功能大纲
 
@@ -35,7 +35,7 @@
 
 | 能力域 | Sony INZONE H6 Air（一期） | ATK 鼠标（二期待准入） | 华硕天选磁轴键盘（二期待准入） |
 | --- | --- | --- | --- |
-| `audio.*` | `0.1.0` 提供只读端点检查，4B 计划退役该入口。播放/采集音量与静音、全套预设与自定义 EQ、DRC、测麦、侧音、AGC 均未实现；空间声音可选。 | 不在该设备计划内 | 不在该设备计划内 |
+| `audio.*` | `0.1.0` 曾提供只读端点检查，`0.2.0` 已退役该入口。播放/采集音量与静音、全套预设与自定义 EQ、DRC、测麦、侧音、AGC 均未实现；空间声音可选。 | 不在该设备计划内 | 不在该设备计划内 |
 | `mouse.*` / `keyboard.*` | 不在一期范围 | 规划：DPI 档与 X/Y、回报率、按键重映射；LOD、防抖只按证据纳入。 | 规划：改键、层、磁轴触发点、RT；SOCD、回报率只按证据纳入。 |
 | `macro.*` | 不在一期范围 | 规划：按键绑定宏、板载编译及槽读回，是否支持待实测。 | 板载宏可选，待实测；不从改键能力推断。 |
 | `lighting.*` | 不在一期范围 | 可选，待实测 | 规划：基础灯效、亮度，分区与原语待实测。 |
@@ -71,5 +71,5 @@
 ## Phase 3：跨设备编排与运行时评审
 
 - **跨设备场景、宏与灯效。** 场景只编排已获准且已绑定的单能力调用。分别给出各设备的结果和未恢复项；不能把耳机、键盘、鼠标描述成一个原子事务。统一宏与灯效编辑不等于主软件托管执行；输入注入、焦点丢失、权限与安全停止须另审。
-- **本地 CLI 自动化。** 通用机器可读 JSON 模式仍在规划中，涵盖版本化输入、预检、结构化结果与退出码，沿用桌面相同的授权与目标重验证。`0.1.0` CLI 支持发现、安装和移除、固件或端点检查、设置读取与授权（含 `grant-direct`）、离线调试（`plugin check`、`plugin test`、`plugin watch`）、HID 集合枚举（`hid list [--toml]`）和插件源离线发布工具（`plugin source`）。外部插件安装需确认 `content_sha256`，修改包后须重新确认该版本和操作权限。
+- **本地 CLI 自动化。** 通用机器可读 JSON 模式仍在规划中，涵盖版本化输入、预检、结构化结果与退出码，沿用桌面相同的授权与目标重验证。`0.2.0` CLI 支持发现（`scan`）、直通授权和移除（`grant-direct`、`remove`）、显式直通检查与设置读取（`inspect --direct-hid`、`settings --direct-hid`）、离线调试（`plugin check`、`plugin test`、`plugin watch`）、HID 集合枚举（`hid list [--toml]`）和插件源离线发布工具（`plugin source`）。外部插件操作需确认 `content_sha256`，修改包后须重新确认该版本和操作权限。
 - **其他外部运行时待独立评审。** 扩展到 WASM 或受限 Sidecar 时，仍需新 ADR 评审包来源与签名、模型和 IPC 兼容、最小权限与操作级重授权、资源上限与沙箱隔离、撤销、版本回滚及插件失败后基础音频和其他设备的连续性。商店、动态 DLL、后台常驻服务和提权驱动需独立决策。

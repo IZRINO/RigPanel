@@ -42,7 +42,6 @@ pub enum CapabilityError {
     InvalidPreset,
     DuplicatePreset,
     PresetNotFound,
-    PresetSource,
 }
 
 impl CapabilityError {

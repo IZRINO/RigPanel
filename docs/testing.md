@@ -13,7 +13,7 @@ cargo build --release --locked -p rigpanel-desktop -p rigpanel-cli
 git diff --check
 ```
 
-测试覆盖物理设备和 HID 集合归属、一次授予和撤销控制权限、旧单项授权兼容、RGP0 / RGP1 / RGP2、有变化的写前快照、失败后停写、PEQ 量化、预设校验和本地存储。宿主使用自带的测试进程注入故障。`#[ignore]` 的外部接口和实物用例按下面的命令单独运行。
+测试覆盖物理设备和 HID 集合归属、外部直通权限授予/撤销与旧记录兼容、RGP0 / RGP1 / RGP2（含槽 `1`/`2` 退役拒绝）、有变化的写前快照、失败后停写、PEQ 量化、包内与本机自定义预设校验、遗留 `official.json` 忽略与逐字节保留及本地存储。宿主使用自带的测试进程注入故障。`#[ignore]` 的外部接口和实物用例按下面的命令单独运行。
 
 ## Luau 插件离线验证
 
@@ -170,7 +170,7 @@ CLI 用例在独立临时 `LOCALAPPDATA` 运行 `plugin check <制品> --candida
 
 ### 正式切换门禁
 
-4B 尚待实现与验收。执行完整矩阵时固定 `0.2.0` 宿主构建、`nicehck.pureaural` 包原字节和完整内容指纹。分别记录自动化、实物与安装门禁的结果。[4B 验收矩阵](milestone4-plugin-registry-and-decoupling.md#验收矩阵) · [正式切换发布](plugin-source-publishing.md#4b-正式切换发布)
+4B 随附插件与槽位退役（`#24`）、厂商在线预设退役（`#25`）及零插件主页烟测已完成层 1 软件验证；桌面详情与均衡器打磨、安装器官方快照强校验门禁、正式包实物切换验收与正式发布仍在进行中。执行完整矩阵时固定 `0.2.0` 宿主构建、`nicehck.pureaural` 包原字节和完整内容指纹。分别记录自动化、实物与安装门禁的结果。[4B 验收矩阵](milestone4-plugin-registry-and-decoupling.md#验收矩阵) · [正式切换发布](plugin-source-publishing.md#4b-正式切换发布)
 
 - **切换与离线。** 使用隔离的 `LOCALAPPDATA`，覆盖断网干净安装、旧版原位升级、同 ID 本地包冲突、正式索引与离线快照一致性、旧槽 `1` / `2` 请求拒绝和同型号互斥。验证旧随附授权、旧 `Verified` 授权及可能扩大操作范围的旧直通授权在切换宿主中失效。可证明范围未扩大的本地包直通授权可接续。用兼容的同 ID 制品核对替换后的重新授权与绑定。断网启动时核对预设列表使用随包合成预设和本机自定义预设，忽略旧厂商缓存。
 - **实物与恢复。** 在独立 Windows 11 x64 普通用户环境，用候选正式包核对固件、六项标量、十段 PEQ、独立 DAC 全局增益和只读预设编号。保留已验证的基线，逐项复验同值跳过、断电保留、读回、人工恢复、拔插、同型号双机和休眠隔离。发生超时或结果不明时沿用停写、等待 worker 退出和独立只读核查的顺序。基础播放和采集分别实测。此前未支持的 HID 实物免编译接入、可写专属项和支持标准 `power.battery` 的实物各自留证。现有 PureAural `0.5` 单机结果作为对照。[单机试点](pureaural-development.md#2026-12-06-里程碑-3-单机试点) · [外部能力验收](external-plugin-parity-design.md)
@@ -204,7 +204,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.
 
 在单一缩放的显示器上，可用 `-SharedUiOnly -RenderDpi 120` 或 `-RenderDpi 144` 给合成窗口发送 DPI 变化，分别核对 125% 和 150% 的原生渲染。报告中区分此夹具与实际显示器缩放。脚本退出时清除本次隔离数据的只读属性并删除数据和测试注册表键，截图留在 `-OutputDir` 供检查。
 
-脚本用 Windows UI Automation 查找原生窗口中的可见节点，检查一、二、三列卡片网格及合成设备的电池、未启用和离线状态。详情流程核对一次授权、自动读取、八套预设、改值与读回、未确认时停写及重新读取、离线曲线另存和撤销授权。也核对卡片菜单检测、返回后的工况摘要及频响图点击选段。
+脚本用 Windows UI Automation 查找原生窗口中的可见节点，检查一、二、三列卡片网格及合成设备的电池、未启用和离线状态。详情流程核对社区直通授权、自动读取、随包合成预设浏览、改值与读回、未确认时停写及重新读取、本地曲线另存和撤销授权。也核对卡片菜单检测、返回后的工况摘要及频响图点击选段。
 
 应用设置流程检查键盘导航、开关和单选项的即时保存、关于信息及完整声明翻页。脚本用隔离的 `HKCU\Software\RigPanel\NativeSmoke\<id>` 核对自启动命令的启用、参数更新和撤销，再检查关闭到托盘、重复与静默启动、托盘打开和退出。合成设备操作只存在于测试进程内，测试进程使用独立的 `LOCALAPPDATA`。真实登录自启和电量实物读取需要独立验收。
 
@@ -212,9 +212,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.
 
 「插件专属设置」流程检查标准分区、分组顺序、开关、整数与档位的键盘操作、只读与权限不足、忙态、精确整数提交及匹配读回。纯专属包以独立的 `DirectHid/read` 进入设备页并自动读取。烟测核对读取后的包指纹变化、撤销授权及读回不一致会清除读数和草稿，检查手动重读前的模拟报文记录。平台另用合成连接代次验证连接变化和同指纹重授会使旧快照失效。
 
-插件管理流程核对外部、异常和随附三类条目，取消和确认导入及同 ID 替换，并实际运行示例的 RGP0 校验和夹具测试。烟测以隔离路径代替原生选取操作，后续预览、确认和发布使用正式逻辑。合成包验证透明 PNG、WebP 的实际渲染像素、损坏图回退线稿，以及标为「插件附带」的曲线预览和应用按钮的权限门槛。`Esc` 返回「我的设备」。
+插件管理流程核对外部和异常条目并断言随附入口已移除，取消和确认导入及同 ID 替换，并实际运行示例的 RGP0 校验和夹具测试。烟测以隔离路径代替原生选取操作，后续预览、确认和发布使用正式逻辑。合成包验证透明 PNG、WebP 的实际渲染像素、损坏图回退线稿，以及标为「插件附带」的曲线预览和应用按钮的权限门槛。`Esc` 返回「我的设备」。
 
-预设分组专项可用 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.ps1 -PresetGroupsOnly` 单独运行。它导入合成 v1、v2 包，验证离线的「插件附带」入口、v2 声明顺序及组内顺序、独立来源和额外的宿主「自定义」组。切组不启动预览，点击插件预设仅本机预览，设备应用保持禁用。脚本退出时先清除隔离快照的只读属性，再删除该次的隔离数据。在验收记录中注明实际系统版本。
+预设分组专项可用 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.ps1 -PresetGroupsOnly` 单独运行（运行前在 PowerShell 5.1 会话重设 `$env:PSModulePath = "$PSHOME\Modules"`）。它使用独立临时 `LOCALAPPDATA` 与临时截图目录，导入合成 v1、v2 包，并在磁盘预置遗留 `official.json` 验证其内容既不出现在预设列表也不被改动（逐字节保留）、界面不存在厂商预设刷新入口；同时核对离线的「插件附带」入口、v2 声明顺序及组内顺序、独立来源和额外的宿主「自定义」组，切组不启动预览、点击预设仅本机预览且设备应用保持禁用，并在离线状态完成另存、重命名、预览和删除（零 HID I/O）。脚本退出时先清除隔离快照的只读属性，再删除该次的隔离数据。在验收记录中注明实际系统版本。
 
 调试输出流程使用合成日志和设备结果，分别核对采集与筛选等级、组合重跑两步各自的日志预算、折叠、清空、跨页保留和实机白名单摘要。两种复制写入隔离的测试文件，检查摘要字段、离线原文确认和转义。夹具选择、取消、文件缺失、同 ID 替换、损坏包删除后重新导入都在临时目录验收。
 
@@ -236,20 +236,19 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-installe
 
 ## PureAural 实物只读
 
-本节命令用于 `0.1.0` 随附适配器，供切换验收对照。[4B 切换验收](#4b-切换验收)
+`0.1.0` 随附适配器的 `first_launch_install_inspect_remove` 与 `pureaural_reads_seven_settings_with_separate_permission` 已在 `0.2.0` 随内置槽 `2` 退役。当前 `0.2.0` 实物只读入口使用临时 `LOCALAPPDATA` 核对零插件空扫描、导入外部包扫描与未授权拒绝：[4B 切换验收](#4b-切换验收)
 
 在普通用户环境连接一台已知固件为 `0.5` 的 PureAural：
 
 ```powershell
-cargo test --locked -p rigpanel-cli --test connected pureaural_first_launch_install_inspect_remove -- --ignored --exact --nocapture
-cargo test --locked -p rigpanel-cli --test connected pureaural_reads_seven_settings_with_separate_permission -- --ignored --exact --nocapture
+cargo test --locked -p rigpanel-cli --test connected pureaural_external_discovery_requires_import_and_direct_authorization -- --ignored --exact --nocapture
 ```
 
-两项用例使用临时授权目录。第一项核对已知固件 `0.5`。第二项核对 CLI 单独授予读取权限后能读齐六项标量与十段 PEQ，停用后再次启用须重新授权。桌面一次授权包含设备支持的调节权限；只读验收时可沿用 CLI 的 `grant-read`，再进入桌面设置核对自动读回和只读状态。运行测试时关闭其他调音工具的设备连接。[样机环境和集合特征](research/nicehck-pureaural.md#hid-请求与设备读回)
+运行测试时关闭其他调音工具的设备连接。若需通过 CLI 做直通实机读取，可先用 `grant-direct <插件 ID> --sha256 <完整指纹> --allow inspect,read` 确认范围，再运行 `inspect` / `settings --direct-hid --sha256 <完整指纹>`。[样机环境和集合特征](research/nicehck-pureaural.md#hid-请求与设备读回)
 
 ## Luau 外部插件 Windows 真机复验
 
-本节记录 `0.1.0` 的外部已核验路径。`0.2.0` 采用 4B 矩阵验收受限 HID 直通。[4B 切换验收](#4b-切换验收)
+本节记录 `0.1.0` 的外部已核验路径历史证据。`0.2.0` 已退役 `Verified` 分路并统一采用受限 HID 直通（`DirectHid`）。[4B 切换验收](#4b-切换验收)
 
 在独立 Windows 11 x64 测试环境以普通用户执行。这里验证 PureAural `3302:4322` 的已核验外部路径，覆盖固件版本、设备音量和输出增益。宿主核验 USB 物理归属及 HID 集合 `MI_00`、usage page `0x000C`、usage `0x0001`、输入输出均为 64 字节、双向报告 ID `0x4B`。查询只接受 Rust 已知的能力报文，读值须与 Rust 独立解码一致，写入只接受该设置的经预检报文及零填充，且须确认固件 `0.5`。外部 PEQ 和专属编号按下方直通实物步骤验收。[型号协议证据](research/nicehck-pureaural.md#hid-请求与设备读回)
 
@@ -262,13 +261,17 @@ cargo test --locked -p rigpanel-cli --test connected pureaural_reads_seven_setti
 
 ## 预设和均衡器界面
 
-本节 HTTPS 用例验证 `0.1.0` 厂商预设路径。4B 改用随包合成预设和本地自建曲线验证离线流程。[4B 切换验收](#4b-切换验收)
+`0.2.0` 已移除厂商在线预设拉取入口与 `official.json` 读取。均衡器在断网时加载包内声明的合成预设与 `%LOCALAPPDATA%\RigPanel\presets\<plugin_id>\custom.json` 中的同 ID 本机自定义曲线，并完整忽略、原样保留遗留 `official.json`。使用隔离临时目录验证本地预设存储、均衡器状态机、呈现文本及原生桌面预设分组（运行桌面烟测前先重设 `$env:PSModulePath = "$PSHOME\Modules"`，并在完成后删除临时 `-OutputDir` 与测试数据）：
 
 ```powershell
-cargo test --locked -p rigpanel-platform presets::tests::official_server_supplies_pureaural_curves -- --ignored --exact
+cargo test --locked -p rigpanel-platform presets
+cargo test --locked -p rigpanel-platform --features test-fixtures --test scoped_worker
+cargo test --locked -p rigpanel-desktop equalizer
+cargo test --locked -p rigpanel-presentation
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.ps1 -PresetGroupsOnly
 ```
 
-该用例在临时目录通过 HTTPS 获取型号配置，验证并缓存 8 套预设。手工检查可用独立的 `LOCALAPPDATA`，核对先显示缓存、后台刷新失败后仍保留缓存和自定义预设。切换分组和本地保存、改名、删除不得写设备；在合成设备上核对选择预设、松开滑块、表格有效输入停顿 250 ms 或按 Enter 会提交，权限不足和无效输入不得提交，失败后不得自动重放。检查表格和滑块布局、标准化、取消删除及确认删除。
+上述测试核对启动/刷新不访问厂商预设服务、桌面无厂商刷新入口、断网下浏览随包合成示例与同 `plugin_id` 自定义曲线、遗留 `official.json` 忽略且逐字节保留、切换分组和本地预览/另存/改名/删除不触发 HID 写入；同时在桌面测试中核对表格和滑块布局、标准化、取消删除与确认删除。`0.1.0` 历史厂商 HTTPS 曲线的实测记录保留在[开发记录](pureaural-development.md#验证范围)与[调研文档](research/nicehck-pureaural.md#预设应用和持久化)。
 
 ## PureAural 写入验收
 
@@ -290,16 +293,13 @@ PEQ 挑选一套可明确区分的预设及非零全局增益。用宿主的完�
 
 ## H6 Air 实物只读
 
-以下为 `0.1.0` 随附入口的验收命令。4B 对永久槽 `1` 验收退役后的拒绝行为。[4B 切换验收](#4b-切换验收)
-
-插好 H6 Air 随附 USB 音频盒后：
+H6 Air 的随附插件与永久槽 `1` 已在 `0.2.0` 退役（CLI `first_launch_install_inspect_remove` 已移除）；以下 `rigpanel-devices` 只读底层端点检查仍可供硬件对照：
 
 ```powershell
 cargo test --locked -p rigpanel-devices --test connected_h6_air -- --ignored --nocapture
-cargo test --locked -p rigpanel-cli --test connected first_launch_install_inspect_remove -- --ignored --exact --nocapture
 ```
 
-第二条只在临时目录写入或移除测试授权。手工 UI 验收顺序为启动 → 找到 H6 Air → 启用设备 → 检测状态 → 停用设备 → 刷新。拔掉且未启用时应从清单中隐藏。启用后拔掉仍应显示离线并允许停用。扫描失败时应显示错误提示。
+`0.1.0` 的 CLI 与 UI H6 Air 验收流程已随内置槽 `1` 在 `0.2.0` 退役，当前仅保留上述底层 `rigpanel-devices` 的 `connected_h6_air` 用例供硬件对照。
 
 已验证系统、驱动提供者、端点数见[硬件证据](research/h6-air.md)，窗口和辅助功能检查见[桌面证据](research/gpui.md)。没有改动系统默认设备，没有在这轮测试中播放或录音。单机运行不能建立整个 Windows 11 x64 版本范围的兼容保证。ARM64、Windows 10 不在当前认证范围。
 

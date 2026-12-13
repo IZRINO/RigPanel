@@ -31,8 +31,8 @@ pub use package_resources::{
     save_plugin_user_preset,
 };
 pub use presets::{
-    EqPreset, PresetGroup, PresetSource, delete_user_preset, load_presets,
-    refresh_official_presets, save_user_preset, unique_matching_preset,
+    EqPreset, PresetGroup, PresetSource, delete_user_preset, load_presets, save_user_preset,
+    unique_matching_preset,
 };
 pub use registry::TrustPath;
 use registry::{DirectTrust, Entry, Registry};

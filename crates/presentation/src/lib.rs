@@ -27,7 +27,6 @@ pub fn connection_label(connection: Connection) -> &'static str {
 
 pub fn preset_source(source: PresetSource) -> &'static str {
     match source {
-        PresetSource::VendorOfficial => "厂商官方",
         PresetSource::LocalCustom => "本机自定义",
         PresetSource::Plugin => "插件附带",
     }
@@ -39,9 +38,8 @@ mod preset_source_tests {
     use rigpanel_platform::PresetSource;
 
     #[test]
-    fn package_presets_have_a_source_distinct_from_vendor_and_user_presets() {
+    fn package_presets_have_a_source_distinct_from_user_presets() {
         assert_eq!(preset_source(PresetSource::Plugin), "插件附带");
-        assert_eq!(preset_source(PresetSource::VendorOfficial), "厂商官方");
         assert_eq!(preset_source(PresetSource::LocalCustom), "本机自定义");
     }
 }
@@ -251,7 +249,6 @@ pub fn error(error: Error) -> &'static str {
         Error::InvalidPreset => "预设名称、说明或曲线参数有误，请调整后重试",
         Error::DuplicatePreset => "已有同名预设，请换个名称",
         Error::PresetNotFound => "这套预设已不存在，请重新选择",
-        Error::PresetSource => "未能获取可用的官方预设，请稍后重试",
     }
 }
 

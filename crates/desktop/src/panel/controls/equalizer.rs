@@ -58,12 +58,6 @@ enum EditTarget {
     PluginPreview,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum PresetSelection {
-    Preview(EqCurve),
-    Apply(EqCurve),
-}
-
 pub(super) struct EqualizerEditor {
     pub(super) presets: Vec<EqPreset>,
     pub(super) presets_loaded: bool,
@@ -83,7 +77,7 @@ impl Default for EqualizerEditor {
             presets_loaded: false,
             draft: None,
             target: EditTarget::Device,
-            group: PresetGroup::Music,
+            group: PresetGroup::Custom,
             selected: None,
             form: None,
             sliders: None,
@@ -93,14 +87,12 @@ impl Default for EqualizerEditor {
 }
 
 impl EqualizerEditor {
-    pub(super) fn new(external: bool, package_presets_declared: bool) -> Self {
+    pub(super) fn new(package_presets_declared: bool) -> Self {
         Self {
             group: if package_presets_declared {
                 PresetGroup::Plugin
-            } else if external {
-                PresetGroup::Custom
             } else {
-                PresetGroup::Music
+                PresetGroup::Custom
             },
             ..Self::default()
         }
@@ -116,11 +108,8 @@ impl EqualizerEditor {
         self.presets_loaded = true;
     }
 
-    fn preset_groups(&self, external: bool, package_presets_declared: bool) -> Vec<PresetGroup> {
-        use PresetGroup::{Custom, Game, Music, Plugin};
-        if !external && !package_presets_declared {
-            return vec![Music, Game, Custom];
-        }
+    fn preset_groups(&self, package_presets_declared: bool) -> Vec<PresetGroup> {
+        use PresetGroup::{Custom, Plugin};
         let mut groups = Vec::new();
         // Package resources arrive in declaration order with non-empty groups.
         for preset in &self.presets {
@@ -146,15 +135,13 @@ impl EqualizerEditor {
             .filter(|(_, preset)| preset.group == self.group)
     }
 
-    fn group_source(&self, external: bool, package_presets_declared: bool) -> PresetSource {
+    fn group_source(&self) -> PresetSource {
         // Empty lists still need a loading/empty label. Populated groups use the data origin.
         self.visible_presets().next().map_or(
             if self.group == PresetGroup::Custom {
                 PresetSource::LocalCustom
-            } else if external || package_presets_declared {
-                PresetSource::Plugin
             } else {
-                PresetSource::VendorOfficial
+                PresetSource::Plugin
             },
             |(_, preset)| preset.source,
         )
@@ -166,28 +153,11 @@ impl EqualizerEditor {
             .find(|preset| preset.group == key.group && preset.name == key.name)
     }
 
-    fn choose_preset(
-        &self,
-        key: &PresetKey,
-        external: bool,
-        can_write_device: bool,
-        finishing: bool,
-    ) -> Option<PresetSelection> {
-        if self.form.is_some() {
+    fn choose_preset(&self, key: &PresetKey, finishing: bool) -> Option<EqCurve> {
+        if self.form.is_some() || finishing {
             return None;
         }
-        let preset = self.find_preset(key)?;
-        if external || preset.source == PresetSource::Plugin {
-            return (!finishing).then(|| PresetSelection::Preview(preset.curve.clone()));
-        }
-        match preset.source {
-            PresetSource::VendorOfficial | PresetSource::LocalCustom
-                if can_write_device && self.follows_device() =>
-            {
-                Some(PresetSelection::Apply(preset.curve.clone()))
-            }
-            _ => None,
-        }
+        self.find_preset(key).map(|preset| preset.curve.clone())
     }
 
     fn start_plugin_preview(&mut self, key: PresetKey) {
@@ -829,32 +799,12 @@ impl SettingsPanel {
     }
 
     fn choose_eq_preset(&mut self, key: PresetKey, window: &mut Window, cx: &mut Context<Self>) {
-        let external = self.row.content_sha256.is_some();
-        let can_write_device = self.can_apply(CapabilityId::AudioPeq);
         let finishing = self.finishing_settings();
-        match self
-            .equalizer
-            .choose_preset(&key, external, can_write_device, finishing)
-        {
-            Some(PresetSelection::Preview(curve)) => {
-                self.equalizer.start_plugin_preview(key);
-                self.equalizer.use_curve(curve, window, cx);
-                self.tab = Tab::Equalizer;
-                cx.notify();
-            }
-            Some(PresetSelection::Apply(curve)) => {
-                let current = self.device_curve();
-                let desired = device_change(self.eq_sample_rate_hz(), curve.clone(), current)
-                    .or_else(|| (current == Some(&curve)).then_some(curve));
-                if let Some(curve) = desired {
-                    self.equalizer.selected = Some(key);
-                    self.equalizer.use_curve(curve.clone(), window, cx);
-                    // Also cancel a stale pending edit when the preset already matches.
-                    self.apply(Setting::Peq(curve), window, cx);
-                    cx.notify();
-                }
-            }
-            None => {}
+        if let Some(curve) = self.equalizer.choose_preset(&key, finishing) {
+            self.equalizer.start_plugin_preview(key);
+            self.equalizer.use_curve(curve, window, cx);
+            self.tab = Tab::Equalizer;
+            cx.notify();
         }
     }
 
@@ -1184,13 +1134,12 @@ impl SettingsPanel {
 
     fn preset_picker(&self, viewport_width: Pixels, quick: bool, cx: &mut Context<Self>) -> Div {
         let editor = &self.equalizer;
-        let external = self.row.content_sha256.is_some();
         let busy = self.preset_busy();
         let muted = Palette::new(cx).muted;
         let current = self.matching_preset();
         let selected = editor.selected_preset();
         let edit = editor.draft.as_ref().and_then(|draft| draft.curve(cx).ok());
-        let source = editor.group_source(external, self.row.package_presets_declared);
+        let source = editor.group_source();
         let presets = editor.visible_presets();
         let empty = presets.clone().next().is_none();
         div()
@@ -1229,7 +1178,7 @@ impl SettingsPanel {
                     "preset-groups",
                     "均衡器预设分组",
                     editor
-                        .preset_groups(external, self.row.package_presets_declared)
+                        .preset_groups(self.row.package_presets_declared)
                         .into_iter()
                         .map(|group| {
                             let (id, label) = group_tab(&group);
@@ -1248,7 +1197,7 @@ impl SettingsPanel {
             .child(
                 Label::new(match source {
                     PresetSource::Plugin => "来源：插件附带 · 选择预设开始预览",
-                    _ => text::preset_source(source),
+                    PresetSource::LocalCustom => text::preset_source(source),
                 })
                 .text_size(CAPTION)
                 .text_color(muted),
@@ -1280,28 +1229,8 @@ impl SettingsPanel {
                     (PresetSource::Plugin, true) => "正在读取插件附带的预设…",
                     (PresetSource::Plugin, false) => "没有可预览的插件预设",
                     (PresetSource::LocalCustom, _) => "尚无自定义预设",
-                    (PresetSource::VendorOfficial, true) => "正在加载官方预设…",
-                    (PresetSource::VendorOfficial, false) => "官方预设暂不可用",
                 };
-                d.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(Label::new(label).text_size(CAPTION).text_color(muted))
-                        .when(source == PresetSource::VendorOfficial && !busy, |row| {
-                            row.child(
-                                eq_button("retry-official-presets")
-                                    .ghost()
-                                    .icon(IconName::RefreshCw)
-                                    .label("重试加载")
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.begin(Command::RefreshPresets, window, cx);
-                                    })),
-                            )
-                        }),
-                )
+                d.child(Label::new(label).text_size(CAPTION).text_color(muted))
             })
             .when_some(self.eq_status(), |d, status| {
                 d.child(Label::new(status).text_size(CAPTION).text_color(muted))
@@ -1616,8 +1545,8 @@ fn eq_warning(id: &'static str, message: String, cx: &App) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::{
-        EditTarget, EqBand, EqPreset, EqualizerEditor, Field, PresetGroup, PresetKey,
-        PresetSelection, PresetSource, device_change, flat_curve, group_tab, unstable_bands,
+        EditTarget, EqBand, EqPreset, EqualizerEditor, Field, PresetGroup, PresetKey, PresetSource,
+        device_change, flat_curve, group_tab, unstable_bands,
     };
 
     fn preset(name: &str, group: PresetGroup, source: PresetSource) -> EqPreset {
@@ -1632,7 +1561,7 @@ mod tests {
 
     #[test]
     fn loading_grouped_package_presets_opens_the_first_declared_group() {
-        let mut editor = EqualizerEditor::new(true, true);
+        let mut editor = EqualizerEditor::new(true);
         editor.load_presets(vec![preset(
             "First packaged game preset",
             PresetGroup::Game,
@@ -1652,7 +1581,7 @@ mod tests {
             id: "at-night".into(),
             label: "深夜 · Night".into(),
         };
-        let mut editor = EqualizerEditor::new(true, true);
+        let mut editor = EqualizerEditor::new(true);
         // The package loader hands the editor its declaration order, not a built-in tab order.
         editor.load_presets(vec![
             preset("Game example", Game, PresetSource::Plugin),
@@ -1662,7 +1591,7 @@ mod tests {
             preset("Night example", night.clone(), PresetSource::Plugin),
             preset("Local curve", Custom, PresetSource::LocalCustom),
         ]);
-        let groups = editor.preset_groups(true, true);
+        let groups = editor.preset_groups(true);
         assert_eq!(groups, [Game, films, Music, night, Custom]);
         let labels: Vec<_> = groups.iter().map(|group| group_tab(group).1).collect();
         assert_eq!(
@@ -1694,45 +1623,41 @@ mod tests {
             } else {
                 PresetSource::Plugin
             };
-            assert_eq!(editor.group_source(true, true), expected_source);
+            assert_eq!(editor.group_source(), expected_source);
             for &name in names {
                 let key = PresetKey {
                     name: name.into(),
                     group: group.clone(),
                 };
-                for can_write_device in [true, false] {
-                    // Only explicit Apply intents dispatch to the device. Both bundled and local
-                    // presets stay preview-only on external packages even when writes are allowed.
-                    assert_eq!(
-                        editor.choose_preset(&key, true, can_write_device, false),
-                        Some(PresetSelection::Preview(flat_curve())),
-                    );
-                    editor.start_plugin_preview(key.clone());
-                    let selected = editor.selected_preset().unwrap();
-                    assert_eq!(selected.name, name);
-                    assert_eq!(selected.source, expected_source);
-                    assert_eq!(editor.target, EditTarget::PluginPreview);
-                    assert_eq!(
-                        editor.device_change(Some(96_000), flat_curve(), Some(&readback)),
-                        None,
-                    );
-                }
+                // Only explicit Apply intents dispatch to the device. Both bundled and local
+                // presets stay preview-only even when writes are allowed.
+                assert_eq!(editor.choose_preset(&key, false), Some(flat_curve()));
+                assert_eq!(editor.choose_preset(&key, true), None);
+                editor.start_plugin_preview(key.clone());
+                let selected = editor.selected_preset().unwrap();
+                assert_eq!(selected.name, name);
+                assert_eq!(selected.source, expected_source);
+                assert_eq!(editor.target, EditTarget::PluginPreview);
+                assert_eq!(
+                    editor.device_change(Some(96_000), flat_curve(), Some(&readback)),
+                    None,
+                );
             }
         }
     }
 
     #[test]
-    fn v1_tabs_and_legacy_vendor_and_local_origins_remain_distinct() {
-        use PresetGroup::{Custom, Game, Music, Plugin};
-        let mut package = EqualizerEditor::new(true, true);
+    fn v1_and_local_only_tabs_preserve_distinct_plugin_and_custom_origins() {
+        use PresetGroup::{Custom, Plugin};
+        let mut package = EqualizerEditor::new(true);
         package.load_presets(vec![
             preset("V1 B", Plugin, PresetSource::Plugin),
             preset("V1 A", Plugin, PresetSource::Plugin),
             preset("User curve", Custom, PresetSource::LocalCustom),
         ]);
-        assert_eq!(package.preset_groups(true, true), [Plugin, Custom]);
+        assert_eq!(package.preset_groups(true), [Plugin, Custom]);
         assert_eq!(group_tab(&package.group).1.as_str(), "插件附带");
-        assert_eq!(package.group_source(true, true), PresetSource::Plugin);
+        assert_eq!(package.group_source(), PresetSource::Plugin);
         assert_eq!(
             package
                 .visible_presets()
@@ -1741,64 +1666,30 @@ mod tests {
             ["V1 B", "V1 A"],
         );
         assert_eq!(
-            package.choose_preset(&PresetKey::from(&package.presets[0]), true, false, false),
-            Some(PresetSelection::Preview(flat_curve())),
+            package.choose_preset(&PresetKey::from(&package.presets[0]), false),
+            Some(flat_curve()),
         );
         package.select_group(&Custom);
-        assert_eq!(package.group_source(true, true), PresetSource::LocalCustom);
+        assert_eq!(package.group_source(), PresetSource::LocalCustom);
         assert_eq!(
-            package.choose_preset(&PresetKey::from(&package.presets[2]), true, false, false),
-            Some(PresetSelection::Preview(flat_curve())),
-        );
-        assert_eq!(
-            package.choose_preset(&PresetKey::from(&package.presets[2]), true, true, false),
-            Some(PresetSelection::Preview(flat_curve())),
+            package.choose_preset(&PresetKey::from(&package.presets[2]), false),
+            Some(flat_curve()),
         );
 
-        // External PEQ package without declared package presets exposes only Custom.
-        let mut peq_no_bundled = EqualizerEditor::new(true, false);
+        // Package without declared package presets exposes only Custom.
+        let mut peq_no_bundled = EqualizerEditor::new(false);
         assert_eq!(peq_no_bundled.group, Custom);
-        assert_eq!(peq_no_bundled.preset_groups(true, false), [Custom]);
-        assert_eq!(
-            peq_no_bundled.group_source(true, false),
-            PresetSource::LocalCustom
-        );
+        assert_eq!(peq_no_bundled.preset_groups(false), [Custom]);
+        assert_eq!(peq_no_bundled.group_source(), PresetSource::LocalCustom);
         peq_no_bundled.load_presets(vec![preset(
             "Offline local",
             Custom,
             PresetSource::LocalCustom,
         )]);
-        assert_eq!(peq_no_bundled.preset_groups(true, false), [Custom]);
+        assert_eq!(peq_no_bundled.preset_groups(false), [Custom]);
         assert_eq!(
-            peq_no_bundled.choose_preset(
-                &PresetKey::from(&peq_no_bundled.presets[0]),
-                true,
-                false,
-                false
-            ),
-            Some(PresetSelection::Preview(flat_curve())),
-        );
-
-        let mut bundled = EqualizerEditor::new(false, false);
-        bundled.load_presets(vec![
-            preset("Vendor preset", Music, PresetSource::VendorOfficial),
-            preset("User curve", Custom, PresetSource::LocalCustom),
-        ]);
-        assert_eq!(bundled.preset_groups(false, false), [Music, Game, Custom]);
-        assert_eq!(
-            bundled.group_source(false, false),
-            PresetSource::VendorOfficial
-        );
-        let key = PresetKey::from(&bundled.presets[0]);
-        assert_eq!(bundled.choose_preset(&key, false, false, false), None);
-        assert_eq!(
-            bundled.choose_preset(&key, false, true, false),
-            Some(PresetSelection::Apply(flat_curve())),
-        );
-        bundled.select_group(&Custom);
-        assert_eq!(
-            bundled.group_source(false, false),
-            PresetSource::LocalCustom
+            peq_no_bundled.choose_preset(&PresetKey::from(&peq_no_bundled.presets[0]), false),
+            Some(flat_curve()),
         );
     }
 
@@ -1811,7 +1702,7 @@ mod tests {
         assert!(curve_fits_sample_rate(&flat_curve(), Some(96_000)));
         assert!(curve_fits_sample_rate(&flat_curve(), None));
 
-        let mut editor = EqualizerEditor::new(true, true);
+        let mut editor = EqualizerEditor::new(true);
         let custom = preset("自建一", PresetGroup::Custom, PresetSource::LocalCustom);
         editor.load_presets(vec![
             preset("包内一", PresetGroup::Plugin, PresetSource::Plugin),
@@ -1909,7 +1800,7 @@ mod tests {
         other.preamp_db = -2;
 
         // 0 matches -> None, unified fallback label is "设备当前：已确认曲线".
-        let mut editor = EqualizerEditor::new(true, true);
+        let mut editor = EqualizerEditor::new(true);
         assert!(!editor.presets_loaded);
         editor.load_presets(vec![EqPreset {
             name: "其他预设".into(),
@@ -2000,7 +1891,7 @@ mod tests {
 
     #[test]
     fn deleting_previewed_custom_preset_unconditionally_exits_plugin_preview() {
-        let mut editor = EqualizerEditor::new(true, true);
+        let mut editor = EqualizerEditor::new(true);
         let custom = preset("自建预览", PresetGroup::Custom, PresetSource::LocalCustom);
         editor.load_presets(vec![
             preset("包内一", PresetGroup::Plugin, PresetSource::Plugin),

@@ -33,7 +33,7 @@
 </p>
 
 > [!NOTE]
-> 当前公开版本为 `v0.1.0` 预览版。`v0.2.0` 正在推进外部插件能力拉齐、移除随附内置设备（全面转向单轨受限 HID 直通）及桌面 UI 重构，进度跟踪见 [Issue #8](https://github.com/IZRINO/RigPanel/issues/8)。
+> 当前公开版本为 `v0.1.0` 预览版。`0.2.0` 开发分支已退役随附设备入口与永久槽 `1`/`2`（转向外部 `.rgp` / `.rgp.luau` 单轨受限 HID 直通）并退役厂商在线预设服务；桌面详情页与均衡器打磨、安装器官方快照校验门禁及 `0.2.0` 实物切换验收仍在进行中，进度跟踪见 [Issue #8](https://github.com/IZRINO/RigPanel/issues/8)。
 
 ## 为什么做 RigPanel
 
@@ -49,7 +49,7 @@
 
 - **原生桌面性能**：基于 Rust 与 [GPUI Kit](https://github.com/longbridge/gpui-kit)（`0.11.0`）构建，支持跟随系统、浅色与深色主题、开机自启与系统托盘驻留。
 - **非管理员运行**：全流程在普通 Windows 用户权限下完成，授权记录独立保存在 `%LOCALAPPDATA%\RigPanel\grants`。
-- **完整参数均衡器**：支持 10 段 PEQ 曲线编辑、独立 DAC 全局增益、本地曲线新建 / 改名 / 删除、原厂预设本地缓存（`v0.1.0`），以及断电保留验证。
+- **完整参数均衡器**：支持 10 段 PEQ 曲线编辑、独立 DAC 全局增益、随包合成示例预设与同 `plugin_id` 本机自定义曲线（`custom.json`），支持断网本地预览、新建、改名与删除（零 HID 写入），以及断电保留验证；启动和刷新不访问厂商预设服务，遗留 `official.json` 缓存忽略并原样留盘。
 - **精确硬件反馈**：滑块拖动本地预览、松手提交；档位、预设与 PEQ 数值须经设备读回确认后才更新为当前状态。
 - **Luau 插件与签名源**：支持 `.rgp` 包内附带设备图像、均衡器预设及清单 v3 插件专属控件（开关、整数、档位）；桌面内置静态 HTTPS 插件源浏览与 Ed25519 验签，已安装插件可完全离线运行。
 - **离线开发与诊断**：CLI 内置 `hid list --toml`、`plugin check`、`plugin test --trace`、`plugin watch` 等离线工具，配合假 HID 夹具与桌面调试抽屉完成免实物回归。
@@ -60,9 +60,9 @@ RigPanel 只声明具备实机验证证据的功能。
 
 | 设备 | 目标固件 / 接口 | 当前状态 | 已验证能力 |
 | --- | --- | --- | --- |
-| **NICEHCK PureAural** | USB-C · 固件 `0.5` | 主力支持 | 音量、输出增益、功放模式、数字滤波、麦克风增益（`1.5 dB` 步进 / `0.5 dB` 读回）、左右平衡、10 段 PEQ 与独立 DAC 全局增益（[内置验收](docs/pureaural-development.md#2026-12-02-实机验收) · [直通试点](docs/pureaural-development.md#2026-12-06-里程碑-3-单机试点)） |
-| **Sony INZONE H6 Air** | USB 音频盒 | 已暂停 | 仅保留端点清单查询；脱离索尼软件与 APO 的原定一期规划暂缓（[一期验收表](docs/phase-one.md)） |
-| 华硕天选磁轴键盘 / ATK 鼠标 | HID | 规划中 | 待 `0.2.0` 单轨插件体系稳定后接入 |
+| **NICEHCK PureAural** | USB-C · 固件 `0.5` | `0.2.0` 外部包层 1 离线验证通过 | `0.1.0` 实物验收覆盖音量、输出增益、功放模式、数字滤波、麦克风增益（`1.5 dB` 步进 / `0.5 dB` 读回）、左右平衡、10 段 PEQ 与独立 DAC 全局增益（[历史内置验收](docs/pureaural-development.md#2026-12-02-实机验收) · [直通试点](docs/pureaural-development.md#2026-12-06-里程碑-3-单机试点)）；`0.2.0` 候选外部包已通过离线编解码、随包合成预设与本地自建曲线验收，正式包实物切换验收待完成 |
+| **Sony INZONE H6 Air** | USB 音频盒 | 已暂停 | `0.2.0` 已退役槽 `1` 随附端点入口；脱离索尼软件与 APO 的原定一期规划暂缓（[一期验收表](docs/phase-one.md)） |
+| 华硕天选磁轴键盘 / ATK 鼠标 | HID | 规划中 | 待 `0.2.0` 外部插件流程完成切换验收后按型号证据接入 |
 
 > 待补齐的实机验证项：同型号双机隔离、休眠唤醒隔离、新外设免编译接入及可写专属设置。完整记录见 [PureAural 开发记录](docs/pureaural-development.md)。
 
@@ -75,16 +75,14 @@ flowchart TB
   subgraph Control["RigPanel 控制面（普通用户权限）"]
     UI["rigpanel-desktop (GPUI)"]
     CLI["rigpanel-cli"]
-    PLAT["rigpanel-platform<br/>状态机 · 授权 · 物理绑定 · 插件源"]
+    PLAT["rigpanel-platform<br/>状态机 · 授权 · 物理绑定 · 本地预设 · 插件源"]
     UI --> PLAT
     CLI --> PLAT
     PLAT -->|"RGP0 / RGP1 / RGP2"| WK["Supervised Worker (Job Object)"]
-    WK --> LUAU["rigpanel-plugin-luau<br/>Luau 沙箱 · Verified / DirectHid"]
-    WK --> BUILTIN["内置适配器 (v0.1.0)"]
+    WK --> LUAU["rigpanel-plugin-luau<br/>Luau 沙箱 · Scoped DirectHid"]
   end
 
   LUAU -->|"Scoped HID I/O"| HW["USB / HID 外设"]
-  BUILTIN -->|"Win32 HID / PnP"| HW
   WIN["Windows 原生音频栈<br/>(播放 / 采集独立运行)"] <-->|"不经过 RigPanel"| HW
 ```
 
@@ -94,7 +92,7 @@ flowchart TB
 | --- | --- | --- |
 | `crates/desktop` | `rigpanel-desktop` | GPUI 桌面客户端、设备设置、PEQ 编辑器与插件管理界面 |
 | `crates/cli` | `rigpanel-cli` | 设备扫描、授权管理、只读检查与离线插件校验 / 调试 CLI |
-| `crates/platform` | `rigpanel-platform` | 控制引擎、授权持久化、会话物理绑定、预设缓存与插件源同步 |
+| `crates/platform` | `rigpanel-platform` | 控制引擎、授权持久化、会话物理绑定、本地预设存储与插件源同步 |
 | `crates/devices` | `rigpanel-devices` | Win32 PnP / HID 设备枚举与底层系统传输封装 |
 | `crates/plugin-api` | `rigpanel-plugin-api` | 静态与外部清单共享的能力契约、标准设置类型与值域校验 |
 | `crates/plugin-host` | `rigpanel-plugin-host` | worker 进程监管（Job Object）及 `RGP0` / `RGP1` / `RGP2` IPC 协议 |
@@ -117,18 +115,17 @@ cargo run --locked -p rigpanel-desktop
 ```
 
 <details>
-<summary><strong>CLI 常用命令（设备扫描与只读检查）</strong></summary>
+<summary><strong>CLI 常用命令（设备扫描、直通授权与只读检查）</strong></summary>
 
 ```powershell
 cargo run --locked -p rigpanel-cli -- scan
-cargo run --locked -p rigpanel-cli -- install nicehck.pureaural
-cargo run --locked -p rigpanel-cli -- inspect nicehck.pureaural
-cargo run --locked -p rigpanel-cli -- grant-read nicehck.pureaural
-cargo run --locked -p rigpanel-cli -- settings nicehck.pureaural
-cargo run --locked -p rigpanel-cli -- remove nicehck.pureaural
+cargo run --locked -p rigpanel-cli -- grant-direct <插件 ID> --sha256 <完整指纹> --allow inspect,read
+cargo run --locked -p rigpanel-cli -- inspect <插件 ID> --direct-hid --sha256 <完整指纹>
+cargo run --locked -p rigpanel-cli -- settings <插件 ID> --direct-hid --sha256 <完整指纹>
+cargo run --locked -p rigpanel-cli -- remove <插件 ID>
 ```
 
-`install` 仅授予固定检查权限，`grant-read` 单独授予设置读取权限；在桌面端执行「撤销控制权限」会撤回设置读写，同时保留既有的固定检查许可。
+`0.2.0` 已退役随附插件与 `install` / `grant-read` 命令：先将 `.rgp` 或 `.rgp.luau` 包导入 `%LOCALAPPDATA%\RigPanel\plugins\`（或通过桌面端导入），`scan` 查看匹配状态与完整 `content_sha256`，`grant-direct` 按逗号分隔权限（`inspect`、`read`、`adjust`、`onboard`、`background_battery`）授予 `DirectHid` 权限；在桌面端或 CLI 撤销权限时可保留或一并撤回既有许可。
 
 </details>
 
@@ -147,7 +144,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-installe
 
 ## 插件开发
 
-`v0.1.0` 外部插件按操作分别经由宿主核验的 `Verified` 路径，或由用户显式确认包指纹与权限的 `DirectHid` 直通路径运行。示例包与夹具位于 `plugins/examples/`。
+`0.2.0` 外部插件统一经由用户显式确认完整包指纹、目标 HID 集合与操作权限的受限 HID 直通（`DirectHid`）运行，已安装插件与包内预设均可完全离线工作。示例包与夹具位于 `plugins/examples/`，`nicehck.pureaural` 候选包位于 `plugins/nicehck-pureaural/candidate/`。
 
 - **接口探测**：运行 `rigpanel-cli hid list --toml` 枚举本机 HID 接口并生成清单片段。
 - **离线验证**：使用 `plugin check`、`plugin test --trace`、`plugin watch` 配合假 HID 夹具完成静态校验、报文追踪与热重载，在桌面「调试输出」抽屉查看诊断摘要。

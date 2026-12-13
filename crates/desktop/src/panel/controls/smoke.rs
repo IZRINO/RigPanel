@@ -206,24 +206,6 @@ impl Fixture {
                     custom_error: None,
                 }),
             },
-            Command::RefreshPresets => {
-                state.presets.retain(|p| p.group == PresetGroup::Custom);
-                let plugin_presets = match state.values.iter().find_map(|v| match v {
-                    Setting::Peq(curve) => Some(curve),
-                    _ => None,
-                }) {
-                    Some(curve) => fixture_plugin_presets(curve),
-                    None => Vec::new(),
-                };
-                state.presets.extend(plugin_presets);
-                Update::Presets {
-                    changed: PresetChange::Refresh,
-                    result: Ok(LoadedPluginPresets {
-                        presets: state.presets.clone(),
-                        custom_error: None,
-                    }),
-                }
-            }
             Command::SavePreset {
                 replacing,
                 name,

@@ -736,4 +736,137 @@ mod tests {
         );
         assert_eq!(fs::read(&custom_file).unwrap(), corrupt_bytes);
     }
+
+    #[test]
+    fn offline_package_and_custom_presets_ignore_and_preserve_legacy_official_cache() {
+        let scratch = tempfile::tempdir().unwrap();
+        let grants = scratch.path().join("grants");
+        let plugins = plugin_dir(&grants);
+        fs::create_dir_all(&plugins).unwrap();
+
+        let id = "nicehck.pureaural";
+        let presets_96k = presets_json_v2(96_000, "随包合成");
+        let (pkg, hash) = build_package_bytes(id, "1.1.0", Some(96_000), Some(&presets_96k));
+        fs::write(plugins.join("nicehck.pureaural.rgp"), &pkg).unwrap();
+
+        let preset_dir = scratch.path().join("presets").join(id);
+        fs::create_dir_all(&preset_dir).unwrap();
+        let official_file = preset_dir.join("official.json");
+
+        let legacy_official_json = r#"{
+  "version": 1,
+  "source_revision": 1,
+  "presets": [
+    {
+      "name": "旧官方曲线一",
+      "description": "遗留厂商缓存",
+      "group": "music",
+      "curve": {
+        "preamp_db": 0,
+        "bands": [
+          { "frequency_hz": 31, "gain_cdb": 0, "q_centi": 100 },
+          { "frequency_hz": 62, "gain_cdb": 0, "q_centi": 100 },
+          { "frequency_hz": 125, "gain_cdb": 0, "q_centi": 100 },
+          { "frequency_hz": 250, "gain_cdb": 0, "q_centi": 100 },
+          { "frequency_hz": 500, "gain_cdb": 0, "q_centi": 100 },
+          { "frequency_hz": 1000, "gain_cdb": 0, "q_centi": 100 },
+          { "frequency_hz": 2000, "gain_cdb": 0, "q_centi": 100 },
+          { "frequency_hz": 4000, "gain_cdb": 0, "q_centi": 100 },
+          { "frequency_hz": 8000, "gain_cdb": 0, "q_centi": 100 },
+          { "frequency_hz": 9000, "gain_cdb": 0, "q_centi": 100 }
+        ]
+      },
+      "source_index": 1
+    }
+  ]
+}
+"#
+        .as_bytes()
+        .to_vec();
+        let corrupt_sentinel = b"\x00corrupt-official-sentinel\xff\r\n{invalid".to_vec();
+
+        for original_bytes in [legacy_official_json, corrupt_sentinel] {
+            fs::write(&official_file, &original_bytes).unwrap();
+            let custom_curve = curve_with_top_frequency(9_000, -1);
+
+            let initial = load_plugin_presets_with_status_in(&grants, id, &hash).unwrap();
+            assert_eq!(initial.custom_error, None);
+            assert_eq!(
+                initial
+                    .presets
+                    .iter()
+                    .map(|p| (p.name.as_str(), p.source))
+                    .collect::<Vec<_>>(),
+                [
+                    ("随包合成 游戏", PresetSource::Plugin),
+                    ("随包合成 音乐", PresetSource::Plugin),
+                ]
+            );
+            assert_eq!(fs::read(&official_file).unwrap(), original_bytes);
+
+            save_plugin_user_preset_in(
+                &grants,
+                id,
+                &hash,
+                None,
+                "同ID自建",
+                "断网新建",
+                custom_curve.clone(),
+            )
+            .unwrap();
+            assert_eq!(fs::read(&official_file).unwrap(), original_bytes);
+
+            let with_custom = load_plugin_presets_in(&grants, id, &hash).unwrap();
+            assert_eq!(
+                with_custom
+                    .iter()
+                    .map(|p| (p.name.as_str(), p.source))
+                    .collect::<Vec<_>>(),
+                [
+                    ("随包合成 游戏", PresetSource::Plugin),
+                    ("随包合成 音乐", PresetSource::Plugin),
+                    ("同ID自建", PresetSource::LocalCustom),
+                ]
+            );
+            assert_eq!(fs::read(&official_file).unwrap(), original_bytes);
+
+            save_plugin_user_preset_in(
+                &grants,
+                id,
+                &hash,
+                Some("同ID自建"),
+                "同ID已改名",
+                "离线重命名",
+                custom_curve,
+            )
+            .unwrap();
+            assert_eq!(
+                load_plugin_presets_in(&grants, id, &hash)
+                    .unwrap()
+                    .iter()
+                    .map(|p| (p.name.as_str(), p.source))
+                    .collect::<Vec<_>>(),
+                [
+                    ("随包合成 游戏", PresetSource::Plugin),
+                    ("随包合成 音乐", PresetSource::Plugin),
+                    ("同ID已改名", PresetSource::LocalCustom),
+                ]
+            );
+            assert_eq!(fs::read(&official_file).unwrap(), original_bytes);
+
+            delete_plugin_user_preset_in(&grants, id, &hash, "同ID已改名").unwrap();
+            assert_eq!(
+                load_plugin_presets_in(&grants, id, &hash)
+                    .unwrap()
+                    .iter()
+                    .map(|p| (p.name.as_str(), p.source))
+                    .collect::<Vec<_>>(),
+                [
+                    ("随包合成 游戏", PresetSource::Plugin),
+                    ("随包合成 音乐", PresetSource::Plugin),
+                ]
+            );
+            assert_eq!(fs::read(&official_file).unwrap(), original_bytes);
+        }
+    }
 }
