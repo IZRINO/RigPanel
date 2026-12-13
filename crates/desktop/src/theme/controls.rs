@@ -338,8 +338,18 @@ impl Switch {
         }
     }
 
+    pub(crate) fn accessibility_id(mut self, id: impl Into<SharedString>) -> Self {
+        self.inner = self.inner.accessibility_id(id);
+        self
+    }
+
     pub(crate) fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
         self.inner = self.inner.accessibility_label(label);
+        self
+    }
+
+    pub(crate) fn aria_description(mut self, description: impl Into<SharedString>) -> Self {
+        self.inner = self.inner.aria_description(description);
         self
     }
 

@@ -52,6 +52,28 @@ const OPEN_ITEM: usize = 1;
 const EXIT_ITEM: usize = 2;
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
+#[cfg(test)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct TrayPresentation {
+    pub(crate) shows_battery_icon: bool,
+    pub(crate) tooltip: String,
+}
+
+#[cfg(test)]
+impl TrayPresentation {
+    pub(crate) fn resolve(show_battery_in_taskbar: bool, readout: Option<&Readout>) -> Self {
+        let battery = readout
+            .filter(|_| show_battery_in_taskbar)
+            .filter(|reading| reading.percent <= 100);
+        let tip = tooltip(battery);
+        let len = tip.iter().position(|&unit| unit == 0).unwrap_or(tip.len());
+        Self {
+            shows_battery_icon: battery.is_some(),
+            tooltip: String::from_utf16_lossy(&tip[..len]),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Lifecycle(Rc<Host>);
 
@@ -257,7 +279,8 @@ impl State {
         let readout = self.readout.borrow();
         let battery = readout
             .as_ref()
-            .filter(|_| self.settings.get().show_battery_in_taskbar);
+            .filter(|_| self.settings.get().show_battery_in_taskbar)
+            .filter(|reading| reading.percent <= 100);
         let icon = battery.and_then(Icon::battery);
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         data.uCallbackMessage = TRAY_CALLBACK;
@@ -282,6 +305,8 @@ impl State {
             return;
         }
         self.tray_available.set(true);
+        #[cfg(test)]
+        record_smoke_tray_state(_icon.is_some(), &data.szTip);
     }
 
     fn remove_tray(&self) {
@@ -295,11 +320,15 @@ impl State {
         // Keep the generated icon alive until the Shell has copied it.
         if self.tray_available.get()
             && let Some((data, _icon)) = self.presentation()
-            && unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } == 0
         {
-            self.tray_available.set(false);
-            self.register_tray();
-            self.recover_hidden_window();
+            if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } == 0 {
+                self.tray_available.set(false);
+                self.register_tray();
+                self.recover_hidden_window();
+            } else {
+                #[cfg(test)]
+                record_smoke_tray_state(_icon.is_some(), &data.szTip);
+            }
         }
         self.tray_available.get()
     }
@@ -518,15 +547,38 @@ unsafe extern "system" fn window_proc(
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
+#[cfg(test)]
+fn record_smoke_tray_state(battery_icon: bool, tip: &[u16; 128]) {
+    let Some(path) =
+        std::env::var_os("RIGPANEL_SMOKE_TRAY_STATE_FILE").filter(|value| !value.is_empty())
+    else {
+        return;
+    };
+    let path = std::path::PathBuf::from(path);
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let len = tip.iter().position(|&unit| unit == 0).unwrap_or(tip.len());
+    let text = String::from_utf16_lossy(&tip[..len]);
+    let Ok(bytes) = serde_json::to_vec(&serde_json::json!({
+        "battery_icon": battery_icon,
+        "tooltip": text,
+    })) else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(parent);
+    if let Ok(mut temp) = tempfile::NamedTempFile::new_in(parent) {
+        use std::io::Write as _;
+        if temp.write_all(&bytes).is_ok() {
+            let _ = temp.persist(&path);
+        }
+    }
+}
+
 fn tooltip(battery: Option<&Readout>) -> [u16; 128] {
     let mut tip = [0; 128];
     if let Some(battery) = battery {
-        let status = if battery.charging {
-            "充电中"
-        } else {
-            "未充电"
-        };
-        let tail = format!(" · {}% · {status}", battery.percent);
+        let tail = format!(" · {}% · {}", battery.percent, battery.charging_label());
         let tail_length = tail.encode_utf16().count();
         let mut cursor = 0;
         for letter in battery.device.chars().filter(|letter| !letter.is_control()) {
@@ -713,5 +765,60 @@ mod tests {
         let text = tip_text(Some(&battery));
         assert!(text.ends_with(" · 100% · 充电中"));
         assert!(text.encode_utf16().count() < 128);
+    }
+
+    #[test]
+    fn tray_presentation_enforces_switch_and_valid_readout_gate() {
+        let valid_charging = Readout {
+            device: "测试无线鼠标".into(),
+            percent: 82,
+            charging: true,
+        };
+        let valid_discharging = Readout {
+            device: "测试无线鼠标".into(),
+            percent: 18,
+            charging: false,
+        };
+        let invalid_percent = Readout {
+            device: "测试无线鼠标".into(),
+            percent: 101,
+            charging: false,
+        };
+
+        assert_eq!(
+            TrayPresentation::resolve(false, Some(&valid_charging)),
+            TrayPresentation {
+                shows_battery_icon: false,
+                tooltip: "RigPanel".into(),
+            }
+        );
+        assert_eq!(
+            TrayPresentation::resolve(true, None),
+            TrayPresentation {
+                shows_battery_icon: false,
+                tooltip: "RigPanel".into(),
+            }
+        );
+        assert_eq!(
+            TrayPresentation::resolve(true, Some(&invalid_percent)),
+            TrayPresentation {
+                shows_battery_icon: false,
+                tooltip: "RigPanel".into(),
+            }
+        );
+        assert_eq!(
+            TrayPresentation::resolve(true, Some(&valid_charging)),
+            TrayPresentation {
+                shows_battery_icon: true,
+                tooltip: "测试无线鼠标 · 82% · 充电中".into(),
+            }
+        );
+        assert_eq!(
+            TrayPresentation::resolve(true, Some(&valid_discharging)),
+            TrayPresentation {
+                shows_battery_icon: true,
+                tooltip: "测试无线鼠标 · 18% · 未充电".into(),
+            }
+        );
     }
 }

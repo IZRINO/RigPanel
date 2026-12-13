@@ -16,6 +16,25 @@ pub(crate) struct Readout {
     pub(crate) charging: bool,
 }
 
+impl Readout {
+    pub(crate) fn charging_label(&self) -> &'static str {
+        if self.charging {
+            "充电中"
+        } else {
+            "未充电"
+        }
+    }
+
+    pub(crate) fn summary(&self) -> String {
+        format!(
+            "{} · {}% · {}",
+            self.device,
+            self.percent,
+            self.charging_label()
+        )
+    }
+}
+
 #[derive(Clone, Eq, PartialEq)]
 enum BatteryAuthorization {
     Bundled,
@@ -134,7 +153,7 @@ fn idle_status(dashboard: &Dashboard) -> Status {
 
 impl Status {
     #[cfg(test)]
-    fn observe(
+    pub(super) fn observe(
         dashboard: &Dashboard,
         read: impl FnMut(&ModelRow) -> Option<BatteryReading>,
     ) -> Self {
@@ -257,6 +276,19 @@ impl Monitor {
             _ => false,
         };
         if !matches_sample {
+            if !matches!(self.status, Status::Available(_))
+                && let Some(row) = current
+                && connected_battery(row)
+            {
+                let next = if pollable_target(row, recovery_required).is_some() {
+                    Status::AwaitingReading
+                } else if !has_battery_consent(row) {
+                    Status::NeedsAuthorization
+                } else {
+                    Status::AwaitingReading
+                };
+                return self.replace_status(next);
+            }
             return false;
         }
         if let Some(row) = current {
@@ -368,11 +400,19 @@ impl Panel {
         dashboard: Option<&Dashboard>,
         cx: &mut Context<Self>,
     ) {
-        if self.app_settings().show_battery_in_taskbar
-            && self
-                .battery
-                .dashboard_changed_filtered(dashboard, |row| self.read_recovery.required(row))
-        {
+        if !self.app_settings().show_battery_in_taskbar {
+            return;
+        }
+        let changed = self
+            .battery
+            .dashboard_changed_filtered(dashboard, |row| self.read_recovery.required(row));
+        #[cfg(test)]
+        let changed = if self.synthetic {
+            self.observe_synthetic_status(dashboard) | changed
+        } else {
+            changed
+        };
+        if changed {
             self.publish_battery(cx);
         }
     }
@@ -426,6 +466,23 @@ impl Panel {
         }
     }
 
+    #[cfg(test)]
+    fn observe_synthetic_status(&mut self, dashboard: Option<&Dashboard>) -> bool {
+        let status = dashboard.map_or_else(Status::default, |dashboard| {
+            Status::observe_filtered(
+                dashboard,
+                |row| self.read_recovery.required(row),
+                |row| {
+                    super::smoke::battery_reading(row).or_else(|| {
+                        let reading = self.telemetry.get(&row.plugin_id)?.battery?;
+                        BatteryReading::new(reading.percent, reading.charging).ok()
+                    })
+                },
+            )
+        });
+        self.battery.replace_status(status)
+    }
+
     pub(super) fn sync_tray_battery(&mut self, cx: &mut Context<Self>) {
         if !self.app_settings().show_battery_in_taskbar {
             self.battery.task = None;
@@ -437,25 +494,24 @@ impl Panel {
         }
         #[cfg(test)]
         if self.synthetic {
-            let status = self
-                .dashboard
-                .as_ref()
-                .map_or_else(Status::default, |dashboard| {
-                    Status::observe_filtered(
-                        dashboard,
-                        |row| self.read_recovery.required(row),
-                        |row| {
-                            let reading = self.telemetry.get(&row.plugin_id)?.battery?;
-                            BatteryReading::new(reading.percent, reading.charging).ok()
-                        },
-                    )
-                });
-            if self.battery.replace_status(status) {
+            let dashboard = self.dashboard.take();
+            let changed = self.observe_synthetic_status(dashboard.as_ref());
+            self.dashboard = dashboard;
+            if changed {
                 self.publish_battery(cx);
             }
             return;
         }
         if self.battery.task.is_none() {
+            if self.dashboard.is_some()
+                && self
+                    .battery
+                    .reconcile_filtered(self.dashboard.as_ref(), |row| {
+                        self.read_recovery.required(row)
+                    })
+            {
+                self.publish_battery(cx);
+            }
             let executor = cx.background_executor().clone();
             self.battery.task = Some(cx.spawn(async move |view, cx| {
                 loop {
@@ -997,5 +1053,47 @@ mod tests {
 
         assert!(!has_battery_consent(&row));
         assert!(authorized_target(&row).is_none());
+    }
+
+    #[test]
+    fn direct_permission_grant_from_needs_authorization_moves_to_awaiting_reading() {
+        let mut row = direct_battery_row();
+        let mut monitor = Monitor::default();
+        assert!(monitor.replace_status(Status::NeedsAuthorization));
+
+        row.direct_permissions.settings.read = true;
+        row.direct_permissions.background_battery = true;
+        row.direct_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+
+        assert!(monitor.direct_permission_changed(
+            &row.plugin_id,
+            row.content_sha256.as_deref(),
+            Some(&row),
+            false,
+        ));
+        assert!(matches!(monitor.status, Status::AwaitingReading));
+        assert!(monitor.status.readout().is_none());
+    }
+
+    #[test]
+    fn enabling_global_switch_reconciles_existing_dashboard_before_first_poll() {
+        let mut row = direct_battery_row();
+        let unauthorized = Dashboard {
+            connected_models: Vec::new(),
+            devices: vec![row.clone()],
+        };
+        let mut monitor = Monitor::default();
+        assert!(monitor.reconcile(Some(&unauthorized)));
+        assert!(matches!(monitor.status, Status::NeedsAuthorization));
+
+        row.direct_permissions.settings.read = true;
+        row.direct_permissions.background_battery = true;
+        row.direct_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+        let authorized = Dashboard {
+            connected_models: Vec::new(),
+            devices: vec![row],
+        };
+        assert!(monitor.reconcile(Some(&authorized)));
+        assert!(matches!(monitor.status, Status::AwaitingReading));
     }
 }
