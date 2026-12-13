@@ -28,8 +28,8 @@ mod suite {
         },
     };
 
-    const PLUGIN: BuiltinPlugin = BuiltinPlugin::new(1).unwrap();
-    const SECOND: BuiltinPlugin = BuiltinPlugin::new(2).unwrap();
+    const PLUGIN: BuiltinPlugin = BuiltinPlugin::new(3).unwrap();
+    const SECOND: BuiltinPlugin = BuiltinPlugin::new(4).unwrap();
     const CASE: &str = "RIGPANEL_TEST_HOST_CASE";
     const MARKER: &str = "RIGPANEL_TEST_HOST_MARKER";
     const PLAIN: Duration = Duration::from_secs(5);
@@ -115,14 +115,14 @@ mod suite {
             .unwrap();
         }
         if let Some(reply) = match case {
-            "control-wrong-reply-version" => Some(&b"RGP1\x04\x02\0\0\0"[..]),
-            "control-wrong-reply-op" => Some(&b"RGP2\x03\x02\0\0\0"[..]),
-            "control-wrong-reply-slot" => Some(&b"RGP2\x04\x01\0\0\0"[..]),
-            "control-bad-reply-status" => Some(&b"RGP2\x04\x02\x01\x01\0x"[..]),
-            "control-short-reply" => Some(&b"RGP2\x04\x02\0\x01\0"[..]),
-            "control-invalid-reply-utf8" => Some(&b"RGP2\x04\x02\0\x01\0\xff"[..]),
-            "control-trailing-reply" => Some(&b"RGP2\x04\x02\0\0\0x"[..]),
-            "control-too-large-reply" => Some(&b"RGP2\x04\x02\0\x01\x80"[..]),
+            "control-wrong-reply-version" => Some(&b"RGP1\x04\x04\0\0\0"[..]),
+            "control-wrong-reply-op" => Some(&b"RGP2\x03\x04\0\0\0"[..]),
+            "control-wrong-reply-slot" => Some(&b"RGP2\x04\x03\0\0\0"[..]),
+            "control-bad-reply-status" => Some(&b"RGP2\x04\x04\x01\x01\0x"[..]),
+            "control-short-reply" => Some(&b"RGP2\x04\x04\0\x01\0"[..]),
+            "control-invalid-reply-utf8" => Some(&b"RGP2\x04\x04\0\x01\0\xff"[..]),
+            "control-trailing-reply" => Some(&b"RGP2\x04\x04\0\0\0x"[..]),
+            "control-too-large-reply" => Some(&b"RGP2\x04\x04\0\x01\x80"[..]),
             _ => None,
         } {
             io::stdin().read_to_end(&mut Vec::new()).unwrap();
@@ -180,12 +180,12 @@ mod suite {
                     return ExitCode::SUCCESS;
                 }
                 "wrong-slot" => {
-                    io::stdout().write_all(b"RGP1\x03\x01\x00\x00\x00").unwrap();
+                    io::stdout().write_all(b"RGP1\x03\x03\x00\x00\x00").unwrap();
                     return ExitCode::SUCCESS;
                 }
                 "invalid-utf8" => {
                     io::stdout()
-                        .write_all(b"RGP1\x03\x01\x00\x01\x00\xff")
+                        .write_all(b"RGP1\x03\x03\x00\x01\x00\xff")
                         .unwrap();
                     return ExitCode::SUCCESS;
                 }
@@ -588,12 +588,35 @@ mod suite {
             );
         }
 
-        let output = direct_worker("direct-external", b"RGP1\x03\x01", Some(&job));
+        let output = direct_worker("direct-external", b"RGP1\x03\x03", Some(&job));
         assert!(
             output.status.success(),
             "built-in inspection must still dispatch"
         );
-        assert_eq!(&output.stdout[..6], b"RGP1\x03\x01");
+        assert_eq!(&output.stdout[..6], b"RGP1\x03\x03");
+    }
+
+    fn retired_slots_one_and_two_cannot_be_constructed_or_dispatched() {
+        assert!(BuiltinPlugin::new(0).is_none());
+        assert!(BuiltinPlugin::new(1).is_none());
+        assert!(BuiltinPlugin::new(2).is_none());
+        assert_eq!(BuiltinPlugin::new(3).map(BuiltinPlugin::get), Some(3));
+
+        // Legacy Health, Inspect, and Control frames for retired slots 1 and 2
+        // must fail before invoking any inspect or control route, while Discover stays active.
+        for frame in [
+            &b"RGP1\x02\x01"[..],     // Health(1)
+            &b"RGP1\x02\x02"[..],     // Health(2)
+            &b"RGP1\x03\x01"[..],     // Inspect(1)
+            &b"RGP1\x03\x02"[..],     // Inspect(2)
+            &b"RGP2\x04\x01\0\0"[..], // Control(1)
+            &b"RGP2\x04\x02\0\0"[..], // Control(2)
+        ] {
+            rejects_request("control", frame, None);
+        }
+        let discover = direct_worker("normal", b"RGP1\x01\x00", None);
+        assert!(discover.status.success());
+        assert_eq!(discover.stdout, b"RGP1\x01\x00\0\x0b\0device-list");
     }
 
     pub fn main() -> ExitCode {
@@ -652,18 +675,20 @@ mod suite {
                 .expect("host can start a healthy worker after the scenario");
             println!("passed: {scenario}");
         }
+        retired_slots_one_and_two_cannot_be_constructed_or_dispatched();
+        println!("passed: retired slots 1 and 2");
         for frame in [
             &b"RGP2\x04\x00\0\0"[..],       // zero slot
-            &b"RGP2\x03\x02\0\0"[..],       // wrong operation
-            &b"RGP2\x04\x02\x01\x80"[..],   // declared body too large
-            &b"RGP2\x04\x02\x01\0"[..],     // truncated body
-            &b"RGP2\x04\x02\x01\0\xff"[..], // invalid UTF-8
-            &b"RGP2\x04\x02\0\0x"[..],      // trailing data
-            &b"RGP1\x03\x02x"[..],          // legacy trailing data
+            &b"RGP2\x03\x04\0\0"[..],       // wrong operation
+            &b"RGP2\x04\x04\x01\x80"[..],   // declared body too large
+            &b"RGP2\x04\x04\x01\0"[..],     // truncated body
+            &b"RGP2\x04\x04\x01\0\xff"[..], // invalid UTF-8
+            &b"RGP2\x04\x04\0\0x"[..],      // trailing data
+            &b"RGP1\x03\x04x"[..],          // legacy trailing data
         ] {
             rejects_request("control", frame, None);
         }
-        rejects_request("normal", b"RGP2\x04\x02\0\0", None);
+        rejects_request("normal", b"RGP2\x04\x04\0\0", None);
         let job = job_with_process_limit(1);
         for frame in [
             &b"RGP1\x05\0\x01\0\0"[..],     // empty external identity

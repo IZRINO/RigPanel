@@ -11,71 +11,44 @@ pub(super) enum Scope {
 }
 
 pub(super) fn can_inspect_now(row: &ModelRow) -> bool {
-    if row.content_sha256.is_some() {
-        ReadEvidence::capture(row, Scope::Inspect(TrustPath::DirectHid)).is_some()
-    } else {
-        row.connected && row.installed && row.inspect_available
-    }
-}
-
-#[derive(Clone, PartialEq, Eq)]
-enum Authorization {
-    Bundled,
-    Direct(DirectAuthorizationEpoch),
+    ReadEvidence::capture(row, Scope::Inspect(TrustPath::DirectHid)).is_some()
 }
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct ReadEvidence {
     plugin_id: String,
-    content_sha256: Option<String>,
+    content_sha256: String,
     scope: Scope,
-    authorization: Authorization,
+    authorization: DirectAuthorizationEpoch,
     connection: ConnectionEpoch,
-    topology: Option<HidTopologyEpoch>,
+    topology: HidTopologyEpoch,
     count: usize,
 }
 
 impl ReadEvidence {
     pub(super) fn capture(row: &ModelRow, scope: Scope) -> Option<Self> {
-        let external = row.content_sha256.is_some();
-        if !row.connected
-            || row.connected_count == 0
-            || ((external || matches!(scope, Scope::Read(_))) && row.connected_count != 1)
-        {
+        let content_sha256 = row.content_sha256.as_ref()?;
+        if !row.connected || row.connected_count != 1 {
             return None;
         }
         let authorization = match scope {
             Scope::Inspect(TrustPath::DirectHid)
-                if external && row.direct_available.inspect && row.direct_permissions.inspect =>
+                if row.direct_available.inspect && row.direct_permissions.inspect =>
             {
-                Authorization::Direct(row.direct_inspect_authorization?)
+                row.direct_inspect_authorization?
             }
-            Scope::Read(TrustPath::DirectHid)
-                if external && row.direct_permissions.settings.read =>
-            {
-                Authorization::Direct(row.direct_read_authorization?)
-            }
-            Scope::Inspect(TrustPath::Bundled)
-                if !external && row.installed && row.inspect_available =>
-            {
-                Authorization::Bundled
-            }
-            Scope::Read(TrustPath::Bundled) if !external && row.control_permissions.read => {
-                Authorization::Bundled
+            Scope::Read(TrustPath::DirectHid) if row.direct_permissions.settings.read => {
+                row.direct_read_authorization?
             }
             _ => return None,
         };
         Some(Self {
             plugin_id: row.plugin_id.clone(),
-            content_sha256: row.content_sha256.clone(),
+            content_sha256: content_sha256.clone(),
             scope,
             authorization,
             connection: row.connection_epoch.clone()?,
-            topology: if external {
-                Some(row.hid_topology.clone()?)
-            } else {
-                None
-            },
+            topology: row.hid_topology.clone()?,
             count: row.connected_count,
         })
     }

@@ -121,19 +121,14 @@ fn pureaural_candidate_checks_the_complete_device_and_runs_both_fixtures_offline
 
     let data = tempfile::tempdir().unwrap();
     let plugin = pureaural_candidate("nicehck.pureaural.rgp");
-    for rejected in [
-        check(data.path(), &plugin, &[]),
-        test_fixture(
-            data.path(),
-            &plugin,
-            &pureaural_candidate("fixture.json"),
-            &[],
-        ),
-    ] {
-        assert_eq!(rejected.status.code(), Some(1));
-        assert!(String::from_utf8_lossy(&rejected.stderr).contains("插件 ID 与随附插件冲突"));
-    }
-    let report = ok(check(data.path(), &plugin, &["--candidate"]));
+    let report = ok(check(data.path(), &plugin, &[]));
+    assert_eq!(ok(check(data.path(), &plugin, &["--candidate"])), report);
+    let _ = ok(test_fixture(
+        data.path(),
+        &plugin,
+        &pureaural_candidate("fixture.json"),
+        &[],
+    ));
     assert!(
         report
             .lines()
@@ -1638,4 +1633,77 @@ fn test_rejects_a_broken_inspect_export_when_firmware_read_is_valid() {
     );
     assert!(output.contains("audio.device.volume：通过"), "{output}");
     assert!(output.contains("audio.output.gain：通过"), "{output}");
+}
+
+#[test]
+fn worker_rejects_retired_slots_one_and_two_and_keeps_generic_pnp_discover() {
+    let data = tempfile::tempdir().unwrap();
+    for frame in [
+        &b"RGP1\x02\x01"[..],     // retired Health(1)
+        &b"RGP1\x02\x02"[..],     // retired Health(2)
+        &b"RGP1\x03\x01"[..],     // retired Inspect(1)
+        &b"RGP1\x03\x02"[..],     // retired Inspect(2)
+        &b"RGP2\x04\x01\0\0"[..], // retired Control(1)
+        &b"RGP2\x04\x02\0\0"[..], // retired Control(2)
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rigpanel-cli"))
+            .env("LOCALAPPDATA", data.path())
+            .arg("--rigpanel-worker")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(frame).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            !out.status.success(),
+            "slot frame {frame:?} was not rejected"
+        );
+        assert!(out.stdout.is_empty(), "slot frame {frame:?} wrote stdout");
+    }
+
+    let mut discover = Command::new(env!("CARGO_BIN_EXE_rigpanel-cli"))
+        .env("LOCALAPPDATA", data.path())
+        .arg("--rigpanel-worker")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    discover
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"RGP1\x01\x00")
+        .unwrap();
+    let out = discover.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(out.stdout.starts_with(b"RGP1\x01\x00\0"));
+    let len = u16::from_le_bytes([out.stdout[7], out.stdout[8]]) as usize;
+    let payload = std::str::from_utf8(&out.stdout[9..9 + len]).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(payload).unwrap();
+    assert_eq!(parsed["version"], 1);
+    assert_eq!(parsed["models"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn retired_bundled_cli_commands_are_rejected() {
+    let data = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["install", "nicehck.pureaural"],
+        vec!["grant-read", "nicehck.pureaural"],
+        vec!["inspect", "nicehck.pureaural"],
+        vec!["settings", "nicehck.pureaural"],
+        vec!["install", "sony.inzone-h6-air"],
+        vec!["inspect", "sony.inzone-h6-air"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_rigpanel-cli"))
+            .env("LOCALAPPDATA", data.path())
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?} unexpectedly succeeded");
+        assert!(out.stdout.is_empty());
+    }
 }

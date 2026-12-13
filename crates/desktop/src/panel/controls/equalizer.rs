@@ -201,12 +201,12 @@ impl EqualizerEditor {
 
     fn device_change(
         &self,
-        plugin_id: &str,
+        sample_rate_hz: Option<u32>,
         curve: EqCurve,
         current: Option<&EqCurve>,
     ) -> Option<EqCurve> {
         if self.follows_device() {
-            device_change(plugin_id, curve, current)
+            device_change(sample_rate_hz, curve, current)
         } else {
             None
         }
@@ -644,11 +644,14 @@ impl Draft {
     }
 }
 
-fn unstable_bands(plugin_id: &str, bands: [Option<EqBand>; 10]) -> [bool; 10] {
+fn unstable_bands(sample_rate_hz: Option<u32>, bands: [Option<EqBand>; 10]) -> [bool; 10] {
+    let Some(sample_rate_hz) = sample_rate_hz else {
+        return [false; 10];
+    };
     bands.map(|band| {
         band.is_some_and(|band| {
             matches!(
-                check_eq_band_encoding(plugin_id, &band),
+                check_eq_band_encoding(sample_rate_hz, &band),
                 Err(CapabilityError::UnsafeWrite | CapabilityError::ConstraintViolation)
             )
         })
@@ -718,10 +721,14 @@ fn curve_fits_sample_rate(curve: &EqCurve, sample_rate_hz: Option<u32>) -> bool 
     })
 }
 
-fn device_change(plugin_id: &str, desired: EqCurve, current: Option<&EqCurve>) -> Option<EqCurve> {
+fn device_change(
+    sample_rate_hz: Option<u32>,
+    desired: EqCurve,
+    current: Option<&EqCurve>,
+) -> Option<EqCurve> {
     (current? != &desired
         && desired.validate().is_ok()
-        && !unstable_bands(plugin_id, desired.bands.map(Some)).contains(&true))
+        && !unstable_bands(sample_rate_hz, desired.bands.map(Some)).contains(&true))
     .then_some(desired)
 }
 
@@ -818,7 +825,7 @@ impl SettingsPanel {
             return None;
         }
         let curve = draft.curve_for(self.eq_sample_rate_hz(), cx).ok()?;
-        editor.device_change(&self.row.plugin_id, curve, self.device_curve())
+        editor.device_change(self.eq_sample_rate_hz(), curve, self.device_curve())
     }
 
     fn choose_eq_preset(&mut self, key: PresetKey, window: &mut Window, cx: &mut Context<Self>) {
@@ -837,7 +844,7 @@ impl SettingsPanel {
             }
             Some(PresetSelection::Apply(curve)) => {
                 let current = self.device_curve();
-                let desired = device_change(&self.row.plugin_id, curve.clone(), current)
+                let desired = device_change(self.eq_sample_rate_hz(), curve.clone(), current)
                     .or_else(|| (current == Some(&curve)).then_some(curve));
                 if let Some(curve) = desired {
                     self.equalizer.selected = Some(key);
@@ -861,7 +868,8 @@ impl SettingsPanel {
             && !self.connection_unverified
             && preset.curve.validate().is_ok()
             && curve_fits_sample_rate(&preset.curve, self.eq_sample_rate_hz())
-            && !unstable_bands(&self.row.plugin_id, preset.curve.bands.map(Some)).contains(&true)
+            && !unstable_bands(self.eq_sample_rate_hz(), preset.curve.bands.map(Some))
+                .contains(&true)
             && self.write_grant(CapabilityId::AudioPeq) == Some(GrantClass::Onboard)
             && self.can_apply(CapabilityId::AudioPeq)
             && !self.finishing_settings()
@@ -957,7 +965,7 @@ impl SettingsPanel {
         let package_preview = editor.target == EditTarget::PluginPreview;
         let curve = draft.curve_for(self.eq_sample_rate_hz(), cx);
         let bands = std::array::from_fn(|index| draft.band(index, cx).ok());
-        let unstable = unstable_bands(&self.row.plugin_id, bands);
+        let unstable = unstable_bands(self.eq_sample_rate_hz(), bands);
         let warning = encoding_warning(&unstable);
         let unconfirmed = editor.follows_device()
             && curve
@@ -1322,7 +1330,7 @@ impl SettingsPanel {
             self.row.content_sha256.is_some() || preset.source == PresetSource::Plugin;
         let previewing = self.equalizer.target == EditTarget::PluginPreview;
         let unsafe_curve =
-            unstable_bands(&self.row.plugin_id, preset.curve.bands.map(Some)).contains(&true);
+            unstable_bands(self.eq_sample_rate_hz(), preset.curve.bands.map(Some)).contains(&true);
         let badge = if active {
             Some("设备当前")
         } else if unconfirmed && preview_only && previewing {
@@ -1705,7 +1713,7 @@ mod tests {
                     assert_eq!(selected.source, expected_source);
                     assert_eq!(editor.target, EditTarget::PluginPreview);
                     assert_eq!(
-                        editor.device_change("nicehck.pureaural", flat_curve(), Some(&readback)),
+                        editor.device_change(Some(96_000), flat_curve(), Some(&readback)),
                         None,
                     );
                 }
@@ -1829,14 +1837,14 @@ mod tests {
         assert_eq!(editor.target, EditTarget::Local);
         assert!(!editor.follows_device());
         assert_eq!(
-            editor.device_change("nicehck.pureaural", local_curve.clone(), Some(&reading)),
+            editor.device_change(Some(96_000), local_curve.clone(), Some(&reading)),
             None
         );
 
         editor.target = EditTarget::Device;
         assert!(editor.follows_device());
         assert_eq!(
-            editor.device_change("nicehck.pureaural", local_curve.clone(), Some(&reading)),
+            editor.device_change(Some(96_000), local_curve.clone(), Some(&reading)),
             Some(local_curve)
         );
     }
@@ -1849,16 +1857,16 @@ mod tests {
 
     #[test]
     fn selecting_a_preset_submits_that_curve_against_the_current_readback() {
-        let plugin = "nicehck.pureaural";
+        let rate = Some(96_000);
         let preset = flat_curve();
         let mut device = preset.clone();
         device.preamp_db = -3;
         assert_eq!(
-            device_change(plugin, preset.clone(), Some(&device)),
+            device_change(rate, preset.clone(), Some(&device)),
             Some(preset.clone())
         );
-        assert_eq!(device_change(plugin, preset.clone(), Some(&preset)), None);
-        assert_eq!(device_change(plugin, preset, None), None);
+        assert_eq!(device_change(rate, preset.clone(), Some(&preset)), None);
+        assert_eq!(device_change(rate, preset, None), None);
     }
 
     #[test]
@@ -1870,10 +1878,7 @@ mod tests {
             gain_cdb: 1200,
             q_centi: 20,
         };
-        assert_eq!(
-            device_change("nicehck.pureaural", desired, Some(&current)),
-            None
-        );
+        assert_eq!(device_change(Some(96_000), desired, Some(&current)), None);
     }
 
     #[test]
@@ -1891,7 +1896,8 @@ mod tests {
         });
         let mut expected = [false; 10];
         expected[2] = true;
-        assert_eq!(unstable_bands("nicehck.pureaural", bands), expected);
+        assert_eq!(unstable_bands(Some(96_000), bands), expected);
+        assert_eq!(unstable_bands(None, bands), [false; 10]);
     }
 
     #[test]

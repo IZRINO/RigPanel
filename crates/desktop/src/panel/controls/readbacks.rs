@@ -9,8 +9,8 @@ use super::{
 };
 use crate::panel::readbacks::{FirmwareReadback, ReadEvidence, Scope};
 
-pub(super) fn read_device(row: &ModelRow, refresh_target: bool, bundled_only: bool) -> Update {
-    let requested = if refresh_target || (bundled_only && row.content_sha256.is_some()) {
+pub(super) fn read_device(row: &ModelRow, refresh_target: bool) -> Update {
+    let requested = if refresh_target {
         match refresh_device(&row.plugin_id) {
             Ok(current) if current.content_sha256 == row.content_sha256 => current,
             Ok(current) => {
@@ -29,10 +29,10 @@ pub(super) fn read_device(row: &ModelRow, refresh_target: bool, bundled_only: bo
     } else {
         row.clone()
     };
-    if requested.content_sha256.is_some()
-        && (requested.connected_count != 1
-            || requested.connection_epoch.is_none()
-            || requested.hid_topology.is_none())
+    if requested.content_sha256.is_none()
+        || requested.connected_count != 1
+        || requested.connection_epoch.is_none()
+        || requested.hid_topology.is_none()
     {
         let error = if requested.connected_count > 1 {
             CapabilityError::TargetAmbiguous
@@ -44,26 +44,7 @@ pub(super) fn read_device(row: &ModelRow, refresh_target: bool, bundled_only: bo
             fresh: Some(Ok(Box::new(requested))),
         };
     }
-    let result = if bundled_only && requested.content_sha256.is_some() {
-        Err(ReadFailure {
-            path: Some(TrustPath::DirectHid),
-            error: CapabilityError::UnsupportedOperation,
-        })
-    } else if bundled_only {
-        rigpanel_platform::controls_version(
-            &requested.plugin_id,
-            requested.content_sha256.as_deref(),
-        )
-        .map_err(|error| ReadFailure {
-            path: Some(TrustPath::Bundled),
-            error,
-        })
-    } else {
-        rigpanel_platform::controls_for_settings(&requested).map_err(ReadFailure::from)
-    };
-    if requested.content_sha256.is_none() {
-        return Update::read(result);
-    }
+    let result = rigpanel_platform::controls_for_settings(&requested).map_err(ReadFailure::from);
     match refresh_device(&row.plugin_id) {
         Ok(current) => Update::Read {
             result: Box::new(result.and_then(|controls| {
@@ -87,16 +68,15 @@ fn confirm_settings(
     requested: &ModelRow,
     current: &ModelRow,
 ) -> Result<Controls, CapabilityError> {
-    for path in [TrustPath::Bundled, TrustPath::DirectHid] {
-        let valid = controls.binding.matches_external_read(requested, path)
-            && matches_read(requested, current, path);
-        if !valid {
-            discard_route(&mut controls, path);
-        } else if !controls.binding.matches_external_read(current, path) {
-            discard_write_authority(&mut controls, path);
-        }
+    let path = TrustPath::DirectHid;
+    let valid = controls.binding.matches_external_read(requested, path)
+        && matches_read(requested, current, path);
+    if !valid {
+        discard_route(&mut controls, path);
+    } else if !controls.binding.matches_external_read(current, path) {
+        discard_write_authority(&mut controls, path);
     }
-    if !controls.permissions.read && !controls.direct_permissions.read {
+    if !controls.direct_permissions.read {
         if current.content_sha256 != requested.content_sha256 {
             return Err(CapabilityError::PermissionDenied);
         }
@@ -199,26 +179,18 @@ pub(super) fn discard_route(controls: &mut Controls, path: TrustPath) {
     controls
         .descriptors
         .retain(|descriptor| keep(descriptor.id));
-    match path {
-        TrustPath::Bundled => {
-            controls.permissions = Default::default();
-            controls.firmware = None;
-        }
-        TrustPath::DirectHid => {
-            controls.direct_permissions = Default::default();
-            controls.custom_readings.clear();
-            controls.custom_descriptors.clear();
-        }
-    }
+    let TrustPath::DirectHid = path;
+    controls.direct_permissions = Default::default();
+    controls.custom_readings.clear();
+    controls.custom_descriptors.clear();
 }
 
 pub(super) fn discard_write_authority(controls: &mut Controls, path: TrustPath) {
     controls
         .writable
         .retain(|id| controls.binding.trust_path(*id) != path);
-    if path == TrustPath::DirectHid {
-        controls.custom_writable.clear();
-    }
+    let TrustPath::DirectHid = path;
+    controls.custom_writable.clear();
 }
 
 pub(super) fn fixed_inspection(row: &ModelRow) -> Update {
@@ -252,6 +224,10 @@ pub(super) fn firmware_is_current(
 
 impl SettingsPanel {
     pub(super) fn watch_readbacks(&mut self, window: &Window, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if self.fixture.is_some() && self.row.plugin_id.starts_with("fixture.") {
+            return;
+        }
         if self.row.content_sha256.is_none()
             || self.device_busy()
             || self.consent_open
@@ -323,27 +299,31 @@ impl SettingsPanel {
             self.inspected_firmware = None;
         }
         let mut lost_settings = false;
-        for path in [TrustPath::Bundled, TrustPath::DirectHid] {
-            let loaded = self.controls.as_ref().is_some_and(|controls| match path {
-                TrustPath::Bundled => controls.permissions.read,
-                TrustPath::DirectHid => controls.direct_permissions.read,
-            });
-            if loaded && !matches_read(&self.row, &current, path) {
-                self.invalidate_path(path, window, cx);
-                lost_settings = true;
-            } else if loaded && let Some(controls) = &mut self.controls {
+        let path = TrustPath::DirectHid;
+        let loaded = self
+            .controls
+            .as_ref()
+            .is_some_and(|controls| controls.direct_permissions.read);
+        if loaded && !matches_read(&self.row, &current, path) {
+            self.invalidate_path(path, window, cx);
+            lost_settings = true;
+        } else if loaded && let Some(controls) = &mut self.controls {
+            let skip = {
                 #[cfg(test)]
-                if self.fixture.is_some() {
-                    continue;
+                {
+                    self.fixture.is_some()
                 }
-                if !controls.binding.matches_external_read(&current, path) {
-                    discard_write_authority(controls, path);
+                #[cfg(not(test))]
+                {
+                    false
                 }
+            };
+            if !skip && !controls.binding.matches_external_read(&current, path) {
+                discard_write_authority(controls, path);
             }
         }
         let display_state_changed = self.connected != current.connected
             || self.row.connected_count != current.connected_count
-            || self.row.control_permissions != current.control_permissions
             || self.row.direct_permissions != current.direct_permissions;
         self.adopt_current_model(current);
         if display_state_changed {

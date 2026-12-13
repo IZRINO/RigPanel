@@ -8,7 +8,7 @@ use rigpanel_platform::ModelRow;
 use rigpanel_presentation as text;
 use std::sync::Arc;
 
-use super::{Command, Panel, illustrations, readbacks::can_inspect_now};
+use super::{Panel, illustrations, readbacks::can_inspect_now};
 use crate::theme::{
     BODY, CAPTION, CARD_TITLE, Palette, RADIUS_CARD, RADIUS_PILL, RADIUS_XS, controls::Button,
     focus_outline, mono_font, ui_font,
@@ -124,7 +124,7 @@ pub(super) fn card(
         .h(px(256.))
         .flex_shrink_0()
         .child(super::reveal_on_focus(card_body))
-        .when(row.installed || row.direct_permissions.inspect, |tile| {
+        .when(row.direct_permissions.inspect, |tile| {
             // The overlay is a sibling of the click target, not its descendant.
             tile.child(
                 div()
@@ -144,9 +144,7 @@ fn header(row: &ModelRow, p: Palette, cx: &App) -> impl IntoElement + use<> {
         .flex()
         .items_start()
         .gap_2()
-        .when(row.installed || row.direct_permissions.inspect, |header| {
-            header.pr(px(34.))
-        })
+        .when(row.direct_permissions.inspect, |header| header.pr(px(34.)))
         .child(
             div()
                 .flex()
@@ -173,9 +171,6 @@ fn header(row: &ModelRow, p: Palette, cx: &App) -> impl IntoElement + use<> {
                         .rounded(RADIUS_XS)
                         .bg(p.raised)
                         .child(caption(connection_label(row), p.muted))
-                        .when(row.content_sha256.is_some(), |pill| {
-                            pill.child(caption("外部插件", p.muted))
-                        })
                         .when(row.connected_count > 1, |pill| {
                             pill.child(
                                 caption(format!("×{}", row.connected_count), p.muted)
@@ -208,7 +203,6 @@ fn actions(row: &ModelRow, busy: bool, cx: &Context<Panel>) -> impl IntoElement 
     let id = row.plugin_id.clone();
     let panel = cx.entity().downgrade();
     let can_inspect = can_inspect_now(row);
-    let can_disable = row.installed;
     let hash = row.content_sha256.clone();
     Button::new("card-menu")
         .accessibility_id(format!("device-actions-{id}"))
@@ -223,8 +217,6 @@ fn actions(row: &ModelRow, busy: bool, cx: &Context<Panel>) -> impl IntoElement 
             let inspect = panel.clone();
             let inspect_id = id.clone();
             let expected_sha256 = hash.clone();
-            let disable = panel.clone();
-            let disable_id = id.clone();
             menu.item(
                 PopupMenuItem::new("检测状态")
                     .icon(IconName::Eye)
@@ -233,23 +225,6 @@ fn actions(row: &ModelRow, busy: bool, cx: &Context<Panel>) -> impl IntoElement 
                         cx.stop_propagation();
                         let _ = inspect.update(cx, |panel, cx| {
                             panel.inspect_device(&inspect_id, expected_sha256.as_deref(), cx);
-                        });
-                    }),
-            )
-            .item(
-                PopupMenuItem::new("停用设备")
-                    .icon(IconName::Minus)
-                    .disabled(!can_disable)
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        let _ = disable.update(cx, |panel, cx| {
-                            panel.begin(
-                                Command::SetInstalled {
-                                    id: disable_id.clone(),
-                                    installed: false,
-                                },
-                                cx,
-                            );
                         });
                     }),
             )
@@ -276,7 +251,7 @@ fn passive_external_footer_hint(row: &ModelRow) -> &'static str {
 fn uninstalled_footer_state(row: &ModelRow, busy: bool) -> (&'static str, &'static str, bool) {
     let row_has_controls = row.settings_available();
     let offline_settings = offline_equalizer_available(row);
-    if row.content_sha256.is_some() && !row_has_controls && row.direct_available.inspect {
+    if !row_has_controls && row.direct_available.inspect {
         let hint = if row.connected {
             "已连接，可授权直通检查"
         } else {
@@ -291,17 +266,12 @@ fn uninstalled_footer_state(row: &ModelRow, busy: bool) -> (&'static str, &'stat
             "可离线管理曲线"
         }
     } else if row.connected {
-        "已连接，可启用"
+        "已连接，可打开设置"
     } else {
-        "连接设备后即可启用"
-    };
-    let action = if row_has_controls {
-        "打开设置"
-    } else {
-        "启用设备"
+        "连接设备后即可打开设置"
     };
     let disabled = busy || (!row.connected && !offline_settings);
-    (hint, action, disabled)
+    (hint, "打开设置", disabled)
 }
 
 fn footer(
@@ -321,16 +291,10 @@ fn footer(
         .border_t_1()
         .border_color(p.border)
         .pt_2();
-    if row.content_sha256.is_some()
-        && !row.inspect_available
-        && !row.direct_available.inspect
-        && !row.direct_available.settings.read
-        && !row.controls_available
-        && !row.installed
-    {
+    if !row.direct_available.inspect && !row.direct_available.settings.read {
         return bottom.child(caption(passive_external_footer_hint(row), p.muted));
     }
-    if !row.installed && data.is_none() && !row.direct_permissions.inspect {
+    if data.is_none() && !row.direct_permissions.inspect {
         let id = row.plugin_id.clone();
         let expected_sha256 = row.content_sha256.clone();
         let row_has_controls = row.settings_available();
@@ -357,8 +321,6 @@ fn footer(
                                 panel.open_settings(&id, expected_sha256.clone(), window, cx);
                             } else if let Some(hash) = expected_sha256.as_deref() {
                                 panel.ask_direct(&id, hash, window, cx);
-                            } else {
-                                panel.enable_device(&id, cx);
                             }
                         })),
                 ),
@@ -370,7 +332,7 @@ fn footer(
             let hint = match (
                 row.connected,
                 row.settings_available(),
-                row.inspect_available || row.direct_available.inspect,
+                row.direct_available.inspect,
             ) {
                 (true, true, _) => "打开设置",
                 (false, true, _) => "打开本地设置",
@@ -558,7 +520,7 @@ mod tests {
         assert_eq!(passive_external_footer_hint(&volume_only), "仅支持离线验证");
         assert_eq!(
             uninstalled_footer_state(&volume_only, false),
-            ("连接设备后即可启用", "打开设置", true)
+            ("连接设备后即可打开设置", "打开设置", true)
         );
     }
 }

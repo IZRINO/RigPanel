@@ -3,16 +3,13 @@ use rigpanel_devices::{HidCollection, UsbId};
 use rigpanel_platform::{
     ApplyResult, ControlPermissions, Controls, PureAuralCandidateFixture, SessionBinding,
     controls_direct, inspect_direct,
-    plugin_management::{ManagementError, PluginPermissions, preview_import},
+    plugin_management::{PluginPermissions, preview_import},
 };
 use rigpanel_plugin_api::{
     AmplifierMode, CapabilityError, CapabilityId, DigitalFilter, FirmwareVersion, Observation,
     OutputGain, Setting, Value,
 };
-use rigpanel_plugin_luau::{
-    MockExchange,
-    loader::{self, LoadError},
-};
+use rigpanel_plugin_luau::{MockExchange, loader};
 use std::{fs, path::Path};
 
 #[path = "peq.rs"]
@@ -580,6 +577,41 @@ fn verify_snapshot_and_firmware(
     );
 }
 
+fn verify_model_locks(data: &Path, candidate: &PureAuralCandidateFixture, read: &Controls) {
+    let locks = data.join("RigPanel/locks");
+    fs::create_dir_all(&locks).unwrap();
+    let baseline = &BASE[0];
+    let desired = &CHANGED[0];
+
+    let host_lock = fs::File::create(locks.join("nicehck.pureaural.host.lock")).unwrap();
+    host_lock.try_lock().unwrap();
+    assert_eq!(
+        exercise_hid(data, &[], || {
+            candidate.apply(
+                &read.binding,
+                baseline.setting.clone(),
+                desired.setting.clone(),
+            )
+        }),
+        Err(CapabilityError::Busy)
+    );
+    drop(host_lock);
+
+    let worker_lock = fs::File::create(locks.join("nicehck.pureaural.worker.lock")).unwrap();
+    worker_lock.try_lock().unwrap();
+    assert_eq!(
+        exercise_hid(data, &[], || {
+            candidate.apply(
+                &read.binding,
+                baseline.setting.clone(),
+                desired.setting.clone(),
+            )
+        }),
+        Err(CapabilityError::Busy)
+    );
+    drop(worker_lock);
+}
+
 fn verify_unconfirmed_and_off_grid(data: &Path, candidate: &PureAuralCandidateFixture) {
     let baseline = &BASE[4];
     let desired = &CHANGED[4];
@@ -640,7 +672,6 @@ pub(super) fn exercise_candidate(data: &Path) {
     let candidate = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../plugins/nicehck-pureaural/candidate")
         .join(FILE);
-    let bytes = fs::read(&candidate).expect("missing PureAural v3 candidate");
     let original = loader::load(&candidate).unwrap();
     assert_eq!(original.manifest().plugin_id, ID);
     assert_eq!(original.manifest().schema_version, 3);
@@ -666,12 +697,37 @@ pub(super) fn exercise_candidate(data: &Path) {
     );
     assert!(matches!(
         preview_import(&candidate),
-        Err(ManagementError::Package(LoadError::ReservedPluginId))
+        Ok(ref preview) if preview.summary().plugin_id == ID
     ));
 
-    let directory = data.join("RigPanel/candidate/plugins");
-    fs::create_dir_all(&directory).unwrap();
-    fs::write(directory.join(FILE), bytes).unwrap();
+    // Legacy bundled grant files on disk must never authorize or alter external PureAural.
+    let grants = data.join("RigPanel/grants");
+    fs::create_dir_all(&grants).unwrap();
+    let legacy_grants: Vec<(&str, Vec<u8>)> = [
+        ("nicehck.pureaural.v1.enabled", b"1\n".to_vec()),
+        (
+            "nicehck.pureaural.controls.v2.read.enabled",
+            b"1\n".to_vec(),
+        ),
+        (
+            "nicehck.pureaural.controls.v2.adjust.enabled",
+            b"1\n".to_vec(),
+        ),
+        (
+            "nicehck.pureaural.controls.v2.onboard.enabled",
+            b"1\n".to_vec(),
+        ),
+        ("nicehck.pureaural.controls.v2.all.enabled", b"1\n".to_vec()),
+        ("sony.inzone-h6-air.v1.enabled", b"1\n".to_vec()),
+    ]
+    .into_iter()
+    .collect();
+    for (name, bytes) in &legacy_grants {
+        fs::write(grants.join(name), bytes).unwrap();
+    }
+
+    let imported = preview_import(&candidate).unwrap();
+    rigpanel_platform::plugin_management::commit_import(&imported).unwrap();
     let candidate = PureAuralCandidateFixture::load().unwrap();
     exercise_hid(data, &[], || {
         let sha = original.content_sha256();
@@ -689,9 +745,17 @@ pub(super) fn exercise_candidate(data: &Path) {
         ));
         assert_eq!(candidate.inspect(), Err(CapabilityError::PermissionDenied));
     });
+    for (name, bytes) in &legacy_grants {
+        assert_eq!(
+            fs::read(grants.join(name)).unwrap(),
+            *bytes,
+            "legacy grant file {name} was altered"
+        );
+    }
 
     verify_scopes(data, &candidate);
     let read = verify_changes(data, &candidate);
+    verify_model_locks(data, &candidate, &read);
     verify_snapshot_and_firmware(data, &candidate, &read);
     verify_unconfirmed_and_off_grid(data, &candidate);
     peq::exercise(data, &candidate);

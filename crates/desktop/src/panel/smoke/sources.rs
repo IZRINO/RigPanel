@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     env, fs,
     io::{Cursor, Write},
     path::{Path, PathBuf},
@@ -27,6 +28,26 @@ pub(super) fn device_connected() -> bool {
 
 pub(super) fn refresh_failed() -> bool {
     root().join("refresh-failed").is_file()
+}
+
+pub(super) fn initial_scan_hold() -> bool {
+    root().join("initial-scan-hold").is_file()
+}
+
+pub(super) fn connected_counts() -> HashMap<String, usize> {
+    let Ok(text) = fs::read_to_string(root().join("connected-counts")) else {
+        return HashMap::new();
+    };
+    let mut counts = HashMap::new();
+    for line in text.lines() {
+        let Some((id, count)) = line.trim().split_once('=') else {
+            continue;
+        };
+        if let Ok(parsed) = count.trim().parse::<usize>() {
+            counts.insert(id.trim().to_owned(), parsed);
+        }
+    }
+    counts
 }
 
 fn package(version: &str, marker: &str) -> Vec<u8> {

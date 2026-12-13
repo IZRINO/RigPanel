@@ -94,10 +94,7 @@ fn custom_package(source: &str) -> (tempfile::TempDir, PathBuf, Registry) {
 fn custom_package_entry(registry: &Registry) -> &Package {
     let Entry::External(package) = registry
         .find(CUSTOM_PLUGIN_ID)
-        .expect("a pure v3 package loads without standard capabilities")
-    else {
-        panic!("expected a v3 package");
-    };
+        .expect("a pure v3 package loads without standard capabilities");
     package
 }
 
@@ -886,9 +883,7 @@ fn new_model_needs_exact_direct_authority_before_worker_opens() {
     let path = plugins.join("test.rgp.luau");
     fs::write(&path, SOURCE.replace("0x3302", "0x7777")).unwrap();
     let registry = Registry::scan(&plugins);
-    let Entry::External(package) = registry.find(PLUGIN_ID).unwrap() else {
-        panic!("test package");
-    };
+    let Entry::External(package) = registry.find(PLUGIN_ID).unwrap();
     let cap = CapabilityId::AudioDeviceVolume;
     let command = Command::ReadAll {
         epoch: None,
@@ -1076,9 +1071,7 @@ fn pureaural_direct_write_shares_legacy_model_locks_across_plugin_ids() {
     )
     .unwrap();
     let registry = Registry::scan(&plugins);
-    let Entry::External(package) = registry.find(PLUGIN_ID).unwrap() else {
-        panic!("test package");
-    };
+    let Entry::External(package) = registry.find(PLUGIN_ID).unwrap();
     let other = registry.find(OTHER_ID).unwrap();
     enable_custom(
         &root,
@@ -1478,9 +1471,7 @@ fn live_scoped_error_contains_no_script_report_or_device_identifier() {
     );
     fs::write(plugins.join(format!("{MARKER}.rgp.luau")), source).unwrap();
     let registry = Registry::scan(&plugins);
-    let Entry::External(package) = registry.find(PLUGIN_ID).unwrap() else {
-        panic!("test package");
-    };
+    let Entry::External(package) = registry.find(PLUGIN_ID).unwrap();
     let (generation, _) = direct_grants::current(&root, package).unwrap();
     direct_grants::save(
         &root,
@@ -1549,9 +1540,7 @@ fn issue_23_scoped_worker_rejects_verified_trust_and_legacy_grants_before_openin
     fs::write(plugins.join("demo.rgp.luau"), SOURCE).unwrap();
 
     let registry = Registry::scan(&plugins);
-    let Entry::External(package) = registry.find(PLUGIN_ID).unwrap() else {
-        panic!("expected external package");
-    };
+    let Entry::External(package) = registry.find(PLUGIN_ID).unwrap();
     let hash = package.content_sha256();
     let grant_version = package.manifest().grant_version;
     for scope in ["inspect", "read", "adjust", "onboard", "control"] {
@@ -1599,13 +1588,6 @@ fn issue_23_scoped_worker_rejects_verified_trust_and_legacy_grants_before_openin
             "raw request: {raw}, reply: {wire}"
         );
     }
-
-    assert!(matches!(
-        controls_in(&root, Entry::External(package), |_| {
-            panic!("legacy Verified controls_in must not open worker");
-        }),
-        Err(CapabilityError::UnsupportedOperation)
-    ));
 }
 
 #[test]

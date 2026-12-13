@@ -1,6 +1,6 @@
 //! Only the supervised offline worker evaluates Luau, with mock HID transport.
 
-use super::{ManagementError, is_bundled_plugin, read_authoring_package};
+use super::{ManagementError, read_authoring_package};
 use rigpanel_plugin_api::{
     CapabilityError, CapabilityId, CustomSettingKey, CustomValue, DeviceControl, ExternalManifest,
     Observation, ObservedState, Operation, Setting, SettingKey, SettingValue, Value, ValueSpecView,
@@ -319,15 +319,12 @@ fn evaluate(
     format: PackageFormat,
     package: &[u8],
     fixture: Option<&[u8]>,
-    candidate: bool,
+    _candidate: bool,
     deadline: Instant,
     diagnostics: &DiagnosticCollector,
 ) -> Result<OfflineResult, OfflineFailure> {
     let package = loader::parse(format, package).map_err(OfflineFailure::Package)?;
     let plugin_id = &package.manifest().plugin_id;
-    if is_bundled_plugin(plugin_id) && !(candidate && package.manifest().schema_version == 3) {
-        return Err(OfflineFailure::Package(LoadError::ReservedPluginId));
-    }
     if let Some(fixture) = fixture {
         let (version, cases) = parse_fixture(fixture, plugin_id)?;
         let cases = run_fixture(&package, version, cases, deadline, diagnostics)?;

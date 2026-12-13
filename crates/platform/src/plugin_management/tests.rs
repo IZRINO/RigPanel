@@ -352,7 +352,6 @@ fn scans_reject_duplicate_ids_and_recheck_rejected_files_before_removal() {
     fs::write(&broken, b"broken").unwrap();
     let list = manager.list().unwrap();
     assert!(list.external.is_empty());
-    assert_eq!(list.bundled.len(), 2);
     assert_eq!(list.rejected.len(), 3);
     assert_eq!(
         manager.commit_import(&picked),

@@ -2,7 +2,7 @@ mod direct;
 mod hid;
 mod plugin;
 
-use rigpanel_platform::{CapabilityError, CapabilityId, CustomValue, GrantClass, Setting};
+use rigpanel_platform::{CapabilityError, CapabilityId, CustomValue, Setting};
 use rigpanel_presentation as text;
 use std::{
     ffi::OsString,
@@ -11,12 +11,8 @@ use std::{
 };
 
 const HELP: &str = "RigPanel · Windows 11 外设诊断\n\
-    scan                列出设备和本地插件（不安装）\n\
-    install <插件 ID>    选装已连接设备的随附插件\n\
-    inspect <插件 ID>    运行已选装随附插件的只读检查\n\
-    grant-read <插件 ID> 授权读取随附设备设置\n\
+    scan                列出已导入插件与匹配状态\n\
     grant-direct <插件 ID> --sha256 <完整指纹> --allow <类别,类别>  交互确认外部插件社区直通授权\n\
-    settings <插件 ID>   读取当前随附设备设置\n\
     inspect|settings <插件 ID> --direct-hid --sha256 <完整指纹>  显式使用已授权社区直通\n\
     remove <插件 ID>     撤销授权，无须连接设备\n\
     plugin check <路径> [--log-level <级别>]  离线检查 Luau 插件\n\
@@ -32,7 +28,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
         [cmd] if cmd == "scan" => {
             let panel = rigpanel_platform::refresh().map_err(text::platform_error)?;
             if panel.devices.is_empty() {
-                println!("未发现匹配的设备或已选装的插件。");
+                println!("未发现已导入的设备插件。");
             }
             for row in panel.devices {
                 println!(
@@ -41,16 +37,10 @@ fn run(args: &[OsString]) -> Result<(), String> {
                     row.name,
                     text::connection(&row),
                     if row.connected { "在线" } else { "离线" },
-                    if row.content_sha256.is_some() {
-                        if text::plugin_permissions(row.direct_permissions).is_empty() {
-                            "未授权"
-                        } else {
-                            "已授权直通"
-                        }
-                    } else if row.installed {
-                        "已安装"
+                    if text::plugin_permissions(row.direct_permissions).is_empty() {
+                        "未授权"
                     } else {
-                        "未安装"
+                        "已授权直通"
                     }
                 );
                 if let Some(hash) = &row.content_sha256 {
@@ -78,22 +68,13 @@ fn run(args: &[OsString]) -> Result<(), String> {
                 }
             }
         }
-        [cmd, id] if cmd == "install" => {
-            let id = id.to_str().ok_or(HELP)?;
-            if !rigpanel_platform::is_bundled_plugin(id) {
-                return Err(
-                    "外部插件使用社区直通授权：请从 scan 复制完整指纹并运行 grant-direct <插件 ID> --sha256 <完整指纹> --allow <类别,类别>"
-                        .into(),
-                );
-            }
-            rigpanel_platform::set_installed(id, true).map_err(text::platform_error)?;
-            println!("插件已安装");
+        [cmd, _id] if cmd == "install" => {
+            return Err(
+                "随附插件已退役；外部插件请导入后运行 grant-direct <插件 ID> --sha256 <完整指纹> --allow <类别,类别>"
+                    .into(),
+            );
         }
-        [cmd, id, flag, _sha] if cmd == "install" && flag == "--sha256" => {
-            let id = id.to_str().ok_or(HELP)?;
-            if rigpanel_platform::is_bundled_plugin(id) {
-                return Err("随附插件使用 install <插件 ID>".into());
-            }
+        [cmd, _id, flag, _sha] if cmd == "install" && flag == "--sha256" => {
             return Err(
                 "外部插件不再支持 install --sha256，请改用 grant-direct <插件 ID> --sha256 <完整指纹> --allow <类别,类别>"
                     .into(),
@@ -104,21 +85,21 @@ fn run(args: &[OsString]) -> Result<(), String> {
             rigpanel_platform::set_installed(id, false).map_err(text::platform_error)?;
             println!("已撤销插件授权");
         }
-        [cmd, id] if cmd == "inspect" => {
-            let id = id.to_str().ok_or(HELP)?;
-            let result =
-                rigpanel_platform::inspect(id).and_then(|report| text::inspection(&report));
-            println!("{}", result.map_err(text::error)?);
+        [cmd, _id] if cmd == "inspect" => {
+            return Err(
+                "随附插件已退役；请改用 inspect <插件 ID> --direct-hid --sha256 <完整指纹>".into(),
+            );
         }
-        [cmd, id] if cmd == "grant-read" => {
-            let id = id.to_str().ok_or(HELP)?;
-            rigpanel_platform::set_control_permission(id, GrantClass::Inspect, true)
-                .map_err(text::error)?;
-            println!("已授权读取设备设置");
+        [cmd, _id] if cmd == "grant-read" => {
+            return Err(
+                "随附插件已退役；请改用 grant-direct <插件 ID> --sha256 <完整指纹> --allow <类别,类别>"
+                    .into(),
+            );
         }
-        [cmd, id] if cmd == "settings" => {
-            let id = id.to_str().ok_or(HELP)?;
-            show_settings(rigpanel_platform::controls(id).map_err(text::error)?)?;
+        [cmd, _id] if cmd == "settings" => {
+            return Err(
+                "随附插件已退役；请改用 settings <插件 ID> --direct-hid --sha256 <完整指纹>".into(),
+            );
         }
         [cmd, id, hash_flag, sha, allow_flag, allow]
             if cmd == "grant-direct" && hash_flag == "--sha256" && allow_flag == "--allow" =>
