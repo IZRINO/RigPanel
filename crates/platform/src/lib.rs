@@ -27,12 +27,13 @@ pub use controls::{
 };
 pub use direct_grants::{DirectCustomSetting, DirectSetting};
 pub use package_resources::{
-    PluginDeviceImage, PluginImageFormat, delete_plugin_user_preset, load_plugin_device_images,
-    load_plugin_presets, save_plugin_user_preset,
+    LoadedPluginPresets, PluginDeviceImage, PluginImageFormat, delete_plugin_user_preset,
+    load_plugin_device_images, load_plugin_presets, load_plugin_presets_with_status,
+    save_plugin_user_preset,
 };
 pub use presets::{
     EqPreset, PresetGroup, PresetSource, delete_user_preset, load_presets,
-    refresh_official_presets, save_user_preset,
+    refresh_official_presets, save_user_preset, unique_matching_preset,
 };
 pub use registry::TrustPath;
 use registry::{DirectTrust, Entry, Registry};

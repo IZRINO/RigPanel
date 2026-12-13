@@ -9,7 +9,7 @@ use std::{
 use gpui_kit::component::{Disableable, Icon, IconName, Sizable, Theme, ThemeMode, label::Label};
 use gpui_kit::{prelude::*, *};
 use rigpanel_platform::{
-    CapabilityError, Dashboard, Inspection, ModelRow, Observation, PlatformError, Reason,
+    CapabilityError, Dashboard, EqPreset, Inspection, ModelRow, Observation, PlatformError, Reason,
     TrustPath,
     plugin_management::{self as plugins, DirectGrantPreview, PluginPermissions},
 };
@@ -463,6 +463,64 @@ fn discard_uncertain_model(
     }
 }
 
+struct TelemetryPresetTarget {
+    plugin_id: String,
+    content_sha256: Option<String>,
+}
+
+fn telemetry_preset_targets(
+    dashboard: Option<&Dashboard>,
+    telemetry: &HashMap<String, CardTelemetry>,
+    recovery: &ReadRecovery,
+    synthetic: bool,
+) -> Vec<TelemetryPresetTarget> {
+    let Some(dashboard) = dashboard else {
+        return Vec::new();
+    };
+    dashboard
+        .devices
+        .iter()
+        .filter(|row| !synthetic || !row.plugin_id.starts_with("fixture."))
+        .filter(|row| !recovery.required(row))
+        .filter(|row| {
+            telemetry
+                .get(&row.plugin_id)
+                .is_some_and(|cache| cache.has_confirmed_eq(row))
+        })
+        .map(|row| TelemetryPresetTarget {
+            plugin_id: row.plugin_id.clone(),
+            content_sha256: row.content_sha256.clone(),
+        })
+        .collect()
+}
+
+fn apply_loaded_telemetry_presets(
+    dashboard: Option<&Dashboard>,
+    telemetry: &mut HashMap<String, CardTelemetry>,
+    recovery: &ReadRecovery,
+    loaded: Vec<(String, Option<String>, Vec<EqPreset>)>,
+) -> bool {
+    let Some(dashboard) = dashboard else {
+        return false;
+    };
+    let mut changed = false;
+    for (plugin_id, expected_sha256, presets) in loaded {
+        let Some(row) = model(dashboard, &plugin_id) else {
+            continue;
+        };
+        if recovery.required(row) || row.content_sha256 != expected_sha256 {
+            continue;
+        }
+        if let Some(cache) = telemetry.get_mut(&plugin_id)
+            && cache.has_confirmed_eq(row)
+            && cache.update_eq_presets(presets)
+        {
+            changed = true;
+        }
+    }
+    changed
+}
+
 struct Panel {
     dashboard: Option<Dashboard>,
     busy: Option<&'static str>,
@@ -470,6 +528,7 @@ struct Panel {
     scan_error: Option<String>,
     rejected_plugins: usize,
     telemetry: HashMap<String, CardTelemetry>,
+    telemetry_presets_revision: u64,
     home_readback_watch: Option<Task<()>>,
     home_scan_failed: bool,
     device_images: illustrations::DeviceImages,
@@ -682,6 +741,7 @@ impl Panel {
             scan_error: None,
             rejected_plugins: 0,
             telemetry: HashMap::new(),
+            telemetry_presets_revision: 0,
             home_readback_watch: None,
             home_scan_failed: false,
             device_images: illustrations::DeviceImages::default(),
@@ -827,6 +887,7 @@ impl Panel {
         }
         if let Command::SetInstalled { id, .. } = &command {
             self.telemetry.remove(id);
+            self.telemetry_presets_revision = self.telemetry_presets_revision.wrapping_add(1);
         }
         self.busy = Some(command.pending());
         let work = cx
@@ -910,6 +971,7 @@ impl Panel {
             Ok(dashboard) => self.accept_dashboard(dashboard, cx),
             Err(_) => {
                 self.telemetry.clear();
+                self.telemetry_presets_revision = self.telemetry_presets_revision.wrapping_add(1);
                 self.home_scan_failed = true;
                 self.battery_dashboard_changed(None, cx);
             }
@@ -930,6 +992,60 @@ impl Panel {
         self.home_scan_failed = false;
         self.update_plugin_source_matches(cx);
         self.load_device_images(cx);
+        self.refresh_telemetry_presets(cx);
+    }
+
+    pub(in crate::panel) fn refresh_telemetry_presets(&mut self, cx: &mut Context<Self>) {
+        self.telemetry_presets_revision = self.telemetry_presets_revision.wrapping_add(1);
+        let revision = self.telemetry_presets_revision;
+        #[cfg(test)]
+        let synthetic = self.synthetic;
+        #[cfg(not(test))]
+        let synthetic = false;
+        let targets = telemetry_preset_targets(
+            self.dashboard.as_ref(),
+            &self.telemetry,
+            &self.read_recovery,
+            synthetic,
+        );
+        if targets.is_empty() {
+            return;
+        }
+        let work = cx.background_executor().spawn(async move {
+            targets
+                .into_iter()
+                .filter_map(|target| {
+                    let presets = match target.content_sha256.as_deref() {
+                        Some(sha256) => {
+                            rigpanel_platform::load_plugin_presets_with_status(
+                                &target.plugin_id,
+                                sha256,
+                            )
+                            .ok()?
+                            .presets
+                        }
+                        None => rigpanel_platform::load_presets(&target.plugin_id).ok()?,
+                    };
+                    Some((target.plugin_id, target.content_sha256, presets))
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |view, cx| {
+            let loaded = work.await;
+            let _ = view.update(cx, |view, cx| {
+                if view.telemetry_presets_revision == revision
+                    && apply_loaded_telemetry_presets(
+                        view.dashboard.as_ref(),
+                        &mut view.telemetry,
+                        &view.read_recovery,
+                        loaded,
+                    )
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn card_readbacks(&self, row: &ModelRow) -> Option<&CardTelemetry> {
@@ -963,6 +1079,7 @@ impl Panel {
                 self.update_plugin_source_matches(cx);
                 self.load_device_images(cx);
                 self.telemetry.clear();
+                self.telemetry_presets_revision = self.telemetry_presets_revision.wrapping_add(1);
                 self.battery_dashboard_changed(None, cx);
                 let err = text::platform_error(err);
                 let detail = match done {
@@ -1547,7 +1664,7 @@ mod tests {
         telemetry.record_settings(
             ReadEvidence::capture(&row, Scope::Read(TrustPath::DirectHid)).unwrap(),
             [&Setting::DeviceVolume(30)],
-            &[],
+            None,
         );
         let dashboard = Dashboard {
             devices: vec![row],
@@ -1654,5 +1771,141 @@ mod tests {
             &ReadRecovery::default(),
         );
         assert!(settings.is_empty());
+    }
+
+    #[test]
+    fn telemetry_preset_refresh_targets_only_valid_confirmed_eq_and_guards_stale_fingerprints() {
+        use super::{apply_loaded_telemetry_presets, telemetry_preset_targets};
+        use rigpanel_platform::{EqBand, EqCurve, EqPreset, PresetGroup, PresetSource};
+
+        let make_direct_dac = |id: &str, hash: &str| {
+            let mut row = model(
+                id,
+                "Synthetic DAC",
+                DeviceCategory::DacAmp,
+                PowerSource::WiredOnly,
+                1,
+                false,
+            );
+            row.content_sha256 = Some(hash.to_owned());
+            row.direct_permissions.settings.read = true;
+            row.direct_read_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+            row.hid_topology = Some(HidTopologyEpoch::fixture([1, 1, 2, 1, 3, 1, 0, 0]));
+            row
+        };
+
+        let curve = EqCurve {
+            bands: [EqBand {
+                frequency_hz: 1000,
+                gain_cdb: 100,
+                q_centi: 100,
+            }; 10],
+            preamp_db: -1,
+        };
+        let hash_v1 = "a".repeat(64);
+        let hash_v2 = "b".repeat(64);
+        let ext = make_direct_dac("example.dac", &hash_v1);
+        let no_eq = make_direct_dac("example.no-eq", &hash_v1);
+        let mut recovering_row = make_direct_dac("example.recovering", &hash_v1);
+        recovering_row.product_id += 1;
+        let fixture_row = make_direct_dac("fixture.amp", &hash_v1);
+
+        let mut ext_cache = CardTelemetry::default();
+        ext_cache.record_settings(
+            ReadEvidence::capture(&ext, Scope::Read(TrustPath::DirectHid)).unwrap(),
+            [&Setting::Peq(curve.clone())],
+            None,
+        );
+        let mut no_eq_cache = CardTelemetry::default();
+        no_eq_cache.record_settings(
+            ReadEvidence::capture(&no_eq, Scope::Read(TrustPath::DirectHid)).unwrap(),
+            [&Setting::DeviceVolume(42)],
+            None,
+        );
+        let mut rec_cache = CardTelemetry::default();
+        rec_cache.record_settings(
+            ReadEvidence::capture(&recovering_row, Scope::Read(TrustPath::DirectHid)).unwrap(),
+            [&Setting::Peq(curve.clone())],
+            None,
+        );
+        let mut fix_cache = CardTelemetry::default();
+        fix_cache.record_settings(
+            ReadEvidence::capture(&fixture_row, Scope::Read(TrustPath::DirectHid)).unwrap(),
+            [&Setting::Peq(curve.clone())],
+            None,
+        );
+
+        let recovery = ReadRecovery::default();
+        recovery.require_for_test(&recovering_row, CapabilityId::AudioPeq);
+        let dashboard = Dashboard {
+            devices: vec![
+                ext.clone(),
+                no_eq.clone(),
+                recovering_row.clone(),
+                fixture_row.clone(),
+            ],
+            connected_models: Vec::new(),
+        };
+        let mut telemetry = HashMap::from([
+            (ext.plugin_id.clone(), ext_cache),
+            (no_eq.plugin_id.clone(), no_eq_cache),
+            (recovering_row.plugin_id.clone(), rec_cache),
+            (fixture_row.plugin_id.clone(), fix_cache),
+        ]);
+
+        // Synthetic mode skips fixture.* while still targeting real external DACs with confirmed EQ.
+        let targets = telemetry_preset_targets(Some(&dashboard), &telemetry, &recovery, true);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].plugin_id, ext.plugin_id);
+        assert_eq!(targets[0].content_sha256.as_deref(), Some(hash_v1.as_str()));
+
+        // Stale fingerprint result is ignored without mutating cache.
+        let preset = EqPreset {
+            name: "新预设".into(),
+            description: String::new(),
+            group: PresetGroup::Custom,
+            source: PresetSource::LocalCustom,
+            curve,
+        };
+        assert!(!apply_loaded_telemetry_presets(
+            Some(&dashboard),
+            &mut telemetry,
+            &recovery,
+            vec![(ext.plugin_id.clone(), Some(hash_v2), vec![preset.clone()])],
+        ));
+        assert_eq!(
+            super::cards::summary(&ext, telemetry.get(&ext.plugin_id), None)
+                .unwrap()
+                .detail,
+            Some(super::cards::CardDetail::Metric(
+                super::cards::Metric::text("EQ", "已确认曲线")
+            ))
+        );
+
+        // Matching fingerprint resolves the card EQ label immediately, and repeating same presets returns false.
+        assert!(apply_loaded_telemetry_presets(
+            Some(&dashboard),
+            &mut telemetry,
+            &recovery,
+            vec![(
+                ext.plugin_id.clone(),
+                Some(hash_v1.clone()),
+                vec![preset.clone()]
+            )],
+        ));
+        assert_eq!(
+            super::cards::summary(&ext, telemetry.get(&ext.plugin_id), None)
+                .unwrap()
+                .detail,
+            Some(super::cards::CardDetail::Metric(
+                super::cards::Metric::text("EQ", "新预设")
+            ))
+        );
+        assert!(!apply_loaded_telemetry_presets(
+            Some(&dashboard),
+            &mut telemetry,
+            &recovery,
+            vec![(ext.plugin_id.clone(), Some(hash_v1), vec![preset])],
+        ));
     }
 }

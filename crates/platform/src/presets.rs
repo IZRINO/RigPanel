@@ -65,6 +65,28 @@ pub struct EqPreset {
     pub source: PresetSource,
 }
 
+/// Match a validated curve against the currently available presets under an
+/// optional Nyquist limit, returning the preset only when it matches uniquely.
+pub fn unique_matching_preset<'a>(
+    curve: &EqCurve,
+    presets: &'a [EqPreset],
+    sample_rate_hz: Option<u32>,
+) -> Option<&'a EqPreset> {
+    if curve.validate().is_err()
+        || !sample_rate_hz.is_none_or(|rate| {
+            curve
+                .bands
+                .iter()
+                .all(|band| 2 * u32::from(band.frequency_hz) < rate)
+        })
+    {
+        return None;
+    }
+    let mut matches = presets.iter().filter(|preset| &preset.curve == curve);
+    let preset = matches.next()?;
+    matches.next().is_none().then_some(preset)
+}
+
 pub fn load_presets(plugin_id: &str) -> Result<Vec<EqPreset>, CapabilityError> {
     PresetStore::for_plugin(plugin_id)?.load()
 }
@@ -984,6 +1006,141 @@ mod tests {
         assert_eq!(
             refresh_official_presets("example.other-plugin"),
             Err(CapabilityError::UnsupportedCapability)
+        );
+    }
+
+    #[test]
+    fn unique_matching_preset_compares_all_fields_and_requires_exact_uniqueness() {
+        let base_curve = EqCurve {
+            bands: std::array::from_fn(|index| EqBand {
+                frequency_hz: 100 * (index as u16 + 1),
+                gain_cdb: (index as i16 - 4) * 50,
+                q_centi: 100 + index as u16 * 10,
+            }),
+            preamp_db: -2,
+        };
+        let plugin_preset = EqPreset {
+            name: "包内曲线".into(),
+            description: String::new(),
+            group: PresetGroup::Music,
+            curve: base_curve.clone(),
+            source: PresetSource::Plugin,
+        };
+        let custom_curve = EqCurve {
+            bands: std::array::from_fn(|index| EqBand {
+                frequency_hz: 150 * (index as u16 + 1),
+                gain_cdb: 100,
+                q_centi: 120,
+            }),
+            preamp_db: 1,
+        };
+        let custom_preset = EqPreset {
+            name: "本机曲线".into(),
+            description: String::new(),
+            group: PresetGroup::Custom,
+            curve: custom_curve.clone(),
+            source: PresetSource::LocalCustom,
+        };
+        let library = vec![plugin_preset.clone(), custom_preset.clone()];
+
+        // Unique matches on either bundled or local custom curve.
+        assert_eq!(
+            unique_matching_preset(&base_curve, &library, Some(96_000)),
+            Some(&plugin_preset)
+        );
+        assert_eq!(
+            unique_matching_preset(&custom_curve, &library, Some(96_000)),
+            Some(&custom_preset)
+        );
+
+        // Any single-field difference (preamp_db or one band's freq / gain / q) returns None.
+        let mut diff_preamp = base_curve.clone();
+        diff_preamp.preamp_db = -1;
+        let mut diff_freq = base_curve.clone();
+        diff_freq.bands[9].frequency_hz += 1;
+        let mut diff_gain = base_curve.clone();
+        diff_gain.bands[4].gain_cdb += 1;
+        let mut diff_q = base_curve.clone();
+        diff_q.bands[0].q_centi += 1;
+        for variant in [&diff_preamp, &diff_freq, &diff_gain, &diff_q] {
+            assert_eq!(
+                unique_matching_preset(variant, &library, Some(96_000)),
+                None
+            );
+        }
+
+        // Duplicate across bundled + local custom returns None.
+        let cross_duplicate = vec![
+            plugin_preset.clone(),
+            EqPreset {
+                name: "同曲线副本".into(),
+                description: String::new(),
+                group: PresetGroup::Custom,
+                curve: base_curve.clone(),
+                source: PresetSource::LocalCustom,
+            },
+        ];
+        assert_eq!(
+            unique_matching_preset(&base_curve, &cross_duplicate, Some(96_000)),
+            None
+        );
+
+        // Duplicate within the same source returns None.
+        let bundled_duplicate = vec![
+            plugin_preset.clone(),
+            EqPreset {
+                name: "同源重复".into(),
+                group: PresetGroup::Game,
+                ..plugin_preset.clone()
+            },
+        ];
+        assert_eq!(
+            unique_matching_preset(&base_curve, &bundled_duplicate, Some(96_000)),
+            None
+        );
+        let custom_duplicate = vec![
+            custom_preset.clone(),
+            EqPreset {
+                name: "另一本机".into(),
+                ..custom_preset.clone()
+            },
+        ];
+        assert_eq!(
+            unique_matching_preset(&custom_curve, &custom_duplicate, Some(96_000)),
+            None
+        );
+
+        // Invalid curve or band violating Nyquist limit never matches.
+        let mut high_band = base_curve.clone();
+        high_band.bands[9].frequency_hz = 12_000;
+        let high_library = vec![EqPreset {
+            name: "12k".into(),
+            description: String::new(),
+            group: PresetGroup::Plugin,
+            curve: high_band.clone(),
+            source: PresetSource::Plugin,
+        }];
+        assert_eq!(
+            unique_matching_preset(&high_band, &high_library, Some(24_000)),
+            None
+        );
+        assert_eq!(
+            unique_matching_preset(&high_band, &high_library, Some(48_000)),
+            Some(&high_library[0])
+        );
+
+        let mut invalid_curve = base_curve;
+        invalid_curve.preamp_db = 9;
+        let invalid_library = vec![EqPreset {
+            name: "超界".into(),
+            description: String::new(),
+            group: PresetGroup::Custom,
+            curve: invalid_curve.clone(),
+            source: PresetSource::LocalCustom,
+        }];
+        assert_eq!(
+            unique_matching_preset(&invalid_curve, &invalid_library, None),
+            None
         );
     }
 

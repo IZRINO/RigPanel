@@ -11,14 +11,14 @@ use std::{
 
 use gpui_kit::{Context, Window};
 use rigpanel_platform::{
-    AmplifierMode, CapabilityId, DigitalFilter, EqBand, FirmwareVersion, GrantClass, OutputGain,
-    PresetGroup, PresetSource, TrustPath,
+    AmplifierMode, CapabilityId, DigitalFilter, EqBand, EqPreset, FirmwareVersion, GrantClass,
+    OutputGain, PresetGroup, PresetSource, TrustPath,
 };
 
 use super::{
     ApplyResult, CapabilityError, Command, ControlPermissions, Controls, CustomSettingKey,
-    CustomValue, DebugOutput, EqCurve, EqPreset, ModelRow, PresetChange, ReadFailure, ReadRecovery,
-    Setting, SettingsPanel, Update,
+    CustomValue, DebugOutput, EqCurve, LoadedPluginPresets, ModelRow, PresetChange, ReadFailure,
+    ReadRecovery, Setting, SettingsPanel, Update,
 };
 
 pub(super) fn refresh_custom_model(id: &str) -> Result<ModelRow, CapabilityError> {
@@ -175,7 +175,10 @@ impl Fixture {
             },
             Command::LoadPresets => Update::Presets {
                 changed: PresetChange::Load,
-                result: Ok(state.presets.clone()),
+                result: Ok(LoadedPluginPresets {
+                    presets: state.presets.clone(),
+                    custom_error: None,
+                }),
             },
             Command::RefreshPresets => {
                 state.presets.retain(|p| p.group == PresetGroup::Custom);
@@ -183,7 +186,10 @@ impl Fixture {
                 state.presets.extend(official);
                 Update::Presets {
                     changed: PresetChange::Refresh,
-                    result: Ok(state.presets.clone()),
+                    result: Ok(LoadedPluginPresets {
+                        presets: state.presets.clone(),
+                        custom_error: None,
+                    }),
                 }
             }
             Command::SavePreset {
@@ -202,7 +208,10 @@ impl Fixture {
                 let result = state.save(replacing.as_deref(), preset);
                 Update::Presets {
                     changed: PresetChange::Save(name),
-                    result: result.map(|()| state.presets.clone()),
+                    result: result.map(|()| LoadedPluginPresets {
+                        presets: state.presets.clone(),
+                        custom_error: None,
+                    }),
                 }
             }
             Command::DeletePreset { name } => {
@@ -211,7 +220,10 @@ impl Fixture {
                     .retain(|p| p.group != PresetGroup::Custom || p.name != name);
                 Update::Presets {
                     changed: PresetChange::Delete(name),
-                    result: Ok(state.presets.clone()),
+                    result: Ok(LoadedPluginPresets {
+                        presets: state.presets.clone(),
+                        custom_error: None,
+                    }),
                 }
             }
             Command::PreviewDirect | Command::SetDirectPermission { .. } => Update::DirectPreview(

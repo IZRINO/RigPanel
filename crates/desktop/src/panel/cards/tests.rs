@@ -318,13 +318,216 @@ fn bundled_settings_prefer_exact_preset_matches_and_fall_back_to_inspected_firmw
     telemetry.replace_settings(with_setting(different_preamp));
     assert_eq!(
         summary(&device, Some(&telemetry), None).unwrap().detail,
-        Some(CardDetail::Metric(Metric::text("EQ", "自定义")))
+        Some(CardDetail::Metric(Metric::text("EQ", "已确认曲线")))
     );
     telemetry.replace_settings(CardTelemetry::default());
     assert_eq!(
         summary(&device, Some(&telemetry), None).unwrap().detail,
         Some(CardDetail::Metric(Metric::number("固件", "0.10")))
     );
+}
+
+#[test]
+fn direct_hid_home_card_matches_exact_unique_bundled_or_custom_preset_and_isolates_index() {
+    use rigpanel_platform::{
+        ConnectionEpoch, Controls, CustomSettingKey, CustomValue, DirectAuthorizationEpoch,
+        DirectSetting, GrantClass, HidTopologyEpoch,
+    };
+
+    let sample_curve = |top_hz: u16, gain_cdb: i16, q_centi: u16, preamp_db: i8| {
+        let mut bands =
+            [31, 62, 125, 250, 500, 1_000, 2_000, 4_000, 8_000, top_hz].map(|frequency_hz| {
+                EqBand {
+                    frequency_hz,
+                    gain_cdb: 0,
+                    q_centi: 100,
+                }
+            });
+        bands[5].gain_cdb = gain_cdb;
+        bands[5].q_centi = q_centi;
+        EqCurve { bands, preamp_db }
+    };
+
+    let bundled_curve = sample_curve(16_000, 175, 100, -2);
+    let custom_curve = sample_curve(16_000, -150, 140, 1);
+    let bundled_preset = EqPreset {
+        name: "包内合成".into(),
+        description: String::new(),
+        group: PresetGroup::Music,
+        source: PresetSource::Plugin,
+        curve: bundled_curve.clone(),
+    };
+    let custom_preset = EqPreset {
+        name: "本机自建".into(),
+        description: String::new(),
+        group: PresetGroup::Custom,
+        source: PresetSource::LocalCustom,
+        curve: custom_curve.clone(),
+    };
+
+    let mut device = row(DeviceCategory::DacAmp, PowerSource::WiredOnly);
+    device.installed = false;
+    device.controls_available = false;
+    device.control_permissions = ControlPermissions::default();
+    device.content_sha256 = Some("d".repeat(64));
+    device.eq_sample_rate_hz = Some(96_000);
+    device.connection_epoch = Some(ConnectionEpoch::fixture(1));
+    device.hid_topology = Some(HidTopologyEpoch::fixture([1, 1, 2, 1, 3, 1, 0, 0]));
+    device.direct_available.settings = ControlPermissions {
+        read: true,
+        adjust: false,
+        onboard: true,
+    };
+    device.direct_permissions.settings = device.direct_available.settings;
+    device.direct_read_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+    device.direct_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+    device.direct_settings = vec![DirectSetting {
+        capability: CapabilityId::AudioPeq,
+        write: Some(GrantClass::Onboard),
+    }];
+
+    let direct_controls = |readings: Vec<Setting>, preset_index: Option<i32>| {
+        let mut controls = Controls::fixture(ControlPermissions::default(), readings, None)
+            .with_fixture_direct(
+                device.direct_permissions.settings,
+                &[CapabilityId::AudioPeq],
+            );
+        if let Some(index) = preset_index {
+            controls.custom_readings.push((
+                CustomSettingKey {
+                    plugin_id: device.plugin_id.clone(),
+                    id: "peq_preset_index".into(),
+                },
+                Ok(CustomValue::Integer(index)),
+            ));
+        }
+        controls
+    };
+
+    // Unique match with bundled preset + ignored peq_preset_index.
+    let library = vec![bundled_preset.clone(), custom_preset.clone()];
+    let controls = direct_controls(vec![Setting::Peq(bundled_curve.clone())], Some(7));
+    let cache = CardTelemetry::from_controls(&device, &controls, Some(&library));
+    assert_eq!(
+        summary(&device, Some(&cache), None).unwrap().detail,
+        Some(CardDetail::Metric(Metric::text("EQ", "包内合成")))
+    );
+
+    // Unique match with local custom preset.
+    let controls_custom = direct_controls(vec![Setting::Peq(custom_curve.clone())], Some(0));
+    let cache_custom = CardTelemetry::from_controls(&device, &controls_custom, Some(&library));
+    assert_eq!(
+        summary(&device, Some(&cache_custom), None).unwrap().detail,
+        Some(CardDetail::Metric(Metric::text("EQ", "本机自建")))
+    );
+
+    // Any single field difference (preamp_db, frequency_hz, gain_cdb, q_centi) falls back to "已确认曲线".
+    let mut diff_preamp = bundled_curve.clone();
+    diff_preamp.preamp_db = 0;
+    let mut diff_freq = bundled_curve.clone();
+    diff_freq.bands[0].frequency_hz = 32;
+    let mut diff_gain = bundled_curve.clone();
+    diff_gain.bands[5].gain_cdb = 176;
+    let mut diff_q = bundled_curve.clone();
+    diff_q.bands[5].q_centi = 101;
+    for variant in [diff_preamp, diff_freq, diff_gain, diff_q] {
+        let controls = direct_controls(vec![Setting::Peq(variant)], Some(1));
+        let cache = CardTelemetry::from_controls(&device, &controls, Some(&library));
+        assert_eq!(
+            summary(&device, Some(&cache), None).unwrap().detail,
+            Some(CardDetail::Metric(Metric::text("EQ", "已确认曲线")))
+        );
+    }
+
+    // LoadPresets race: controls arrives before presets -> initially "已确认曲线", then resolves via update_eq_presets.
+    let mut race_cache = CardTelemetry::from_controls(&device, &controls, None);
+    assert!(race_cache.has_confirmed_eq(&device));
+    assert_eq!(
+        summary(&device, Some(&race_cache), None).unwrap().detail,
+        Some(CardDetail::Metric(Metric::text("EQ", "已确认曲线")))
+    );
+    assert!(race_cache.update_eq_presets(library.clone()));
+    assert!(!race_cache.update_eq_presets(library.clone()));
+    assert_eq!(
+        summary(&device, Some(&race_cache), None).unwrap().detail,
+        Some(CardDetail::Metric(Metric::text("EQ", "包内合成")))
+    );
+
+    // Duplicate across bundled + local custom, or same-source duplicates -> "已确认曲线".
+    let duplicate_cross = vec![
+        bundled_preset.clone(),
+        EqPreset {
+            name: "包内副本".into(),
+            description: String::new(),
+            group: PresetGroup::Custom,
+            source: PresetSource::LocalCustom,
+            curve: bundled_curve.clone(),
+        },
+    ];
+    assert!(race_cache.update_eq_presets(duplicate_cross));
+    assert_eq!(
+        summary(&device, Some(&race_cache), None).unwrap().detail,
+        Some(CardDetail::Metric(Metric::text("EQ", "已确认曲线")))
+    );
+    let duplicate_same_source = vec![
+        bundled_preset.clone(),
+        EqPreset {
+            name: "同源重曲线".into(),
+            group: PresetGroup::Game,
+            ..bundled_preset.clone()
+        },
+    ];
+    assert!(race_cache.update_eq_presets(duplicate_same_source));
+    assert_eq!(
+        summary(&device, Some(&race_cache), None).unwrap().detail,
+        Some(CardDetail::Metric(Metric::text("EQ", "已确认曲线")))
+    );
+
+    // Dynamic recomputation on rename / delete restores unique match.
+    assert!(race_cache.update_eq_presets(vec![EqPreset {
+        name: "已改名包内".into(),
+        ..bundled_preset
+    }]));
+    assert_eq!(
+        summary(&device, Some(&race_cache), None).unwrap().detail,
+        Some(CardDetail::Metric(Metric::text("EQ", "已改名包内")))
+    );
+    assert!(race_cache.update_eq_presets(vec![custom_preset]));
+    assert_eq!(
+        summary(&device, Some(&race_cache), None).unwrap().detail,
+        Some(CardDetail::Metric(Metric::text("EQ", "已确认曲线")))
+    );
+
+    // Nyquist incompatible sample rate excludes matching even when curve equals preset.
+    let mut strict_device = device.clone();
+    strict_device.eq_sample_rate_hz = Some(24_000);
+    let cache_24k = CardTelemetry::from_controls(&strict_device, &controls, Some(&library));
+    assert_eq!(
+        summary(&strict_device, Some(&cache_24k), None)
+            .unwrap()
+            .detail,
+        Some(CardDetail::Metric(Metric::text("EQ", "已确认曲线")))
+    );
+
+    // Missing or errored AudioPeq hides EQ completely.
+    let mut missing_peq = direct_controls(vec![Setting::DeviceVolume(42)], Some(3));
+    missing_peq.readings.push((
+        CapabilityId::AudioPeq,
+        Err(rigpanel_platform::CapabilityError::TimedOut),
+    ));
+    let missing_cache = CardTelemetry::from_controls(&device, &missing_peq, Some(&library));
+    assert!(!missing_cache.has_confirmed_eq(&device));
+    let missing_summary = summary(&device, Some(&missing_cache), None).unwrap();
+    assert_eq!(missing_summary.metrics, [Metric::number("音量", "42%")]);
+    assert_eq!(missing_summary.detail, None);
+
+    // Replacing package fingerprint clears old DirectHid curve and cached presets.
+    let mut replaced = device;
+    replaced.content_sha256 = Some("e".repeat(64));
+    let mut retained = race_cache;
+    retained.retain_for(&replaced, true);
+    assert!(retained.is_empty());
+    assert!(!retained.has_confirmed_eq(&replaced));
 }
 
 #[test]
@@ -339,7 +542,7 @@ fn compatibility_probe_is_not_a_fixed_firmware_inspection() {
         Some(FirmwareVersion::parse("0.5").unwrap()),
     );
 
-    let cache = CardTelemetry::from_controls(&device, &controls, &[]);
+    let cache = CardTelemetry::from_controls(&device, &controls, Some(&[]));
     let visible = summary(&device, Some(&cache), None).unwrap();
     assert_eq!(visible.metrics, [Metric::number("音量", "42%")]);
     assert_eq!(visible.detail, None);
