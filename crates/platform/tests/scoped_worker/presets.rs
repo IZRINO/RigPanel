@@ -273,12 +273,14 @@ pub(super) fn exercise(data: &Path) {
     let beta_curve = curve(8_000, -120, 1);
 
     // 1. Offline / unauthorized browsing, group inspection, local create, save-as, rename,
-    //    delete, replacement, rollback, re-import and ID isolation emit ZERO HID reports.
-    let custom_file_alpha = data
-        .join("RigPanel")
-        .join("presets")
-        .join(ID_ALPHA)
-        .join("custom.json");
+    //    delete, replacement, rollback, re-import and ID isolation emit ZERO HID reports,
+    //    while ignoring and preserving legacy official.json files byte-for-byte.
+    let preset_dir_alpha = data.join("RigPanel").join("presets").join(ID_ALPHA);
+    fs::create_dir_all(&preset_dir_alpha).unwrap();
+    let official_file_alpha = preset_dir_alpha.join("official.json");
+    let legacy_official_bytes = b"\x00legacy-vendor-official-cache\xff\r\n{\"presets\":[{\"name\":\"\xe6\x97\xa7\xe5\x8e\x82\xe5\x95\x86\"}]}\r\n".to_vec();
+    fs::write(&official_file_alpha, &legacy_official_bytes).unwrap();
+    let custom_file_alpha = preset_dir_alpha.join("custom.json");
     exercise_hid(data, &[], || {
         let dashboard = offline_fixture_dashboard().unwrap();
         let row_alpha = dashboard
@@ -307,6 +309,10 @@ pub(super) fn exercise(data: &Path) {
                 (&PresetGroup::Game, "96k包 游戏", PresetSource::Plugin),
                 (&PresetGroup::Music, "96k包 音乐", PresetSource::Plugin),
             ]
+        );
+        assert_eq!(
+            fs::read(&official_file_alpha).unwrap(),
+            legacy_official_bytes
         );
         save_plugin_user_preset(
             ID_ALPHA,
@@ -354,6 +360,10 @@ pub(super) fn exercise(data: &Path) {
                 ("高频自建", PresetSource::LocalCustom),
             ]
         );
+        assert_eq!(
+            fs::read(&official_file_alpha).unwrap(),
+            legacy_official_bytes
+        );
         let merged_beta = load_plugin_presets(ID_BETA, &sha_beta).unwrap();
         assert_eq!(
             merged_beta
@@ -386,6 +396,10 @@ pub(super) fn exercise(data: &Path) {
             ]
         );
         assert_eq!(fs::read(&custom_file_alpha).unwrap(), preserved_bytes);
+        assert_eq!(
+            fs::read(&official_file_alpha).unwrap(),
+            legacy_official_bytes
+        );
 
         // Replacement with a non-PEQ version disables presets while keeping custom.json intact.
         let sha_no_peq = import_package(data, "alpha-nopeq.rgp", ID_ALPHA, "2.0.0", None, None);
@@ -399,6 +413,10 @@ pub(super) fn exercise(data: &Path) {
             Err(CapabilityError::UnsupportedCapability)
         );
         assert_eq!(fs::read(&custom_file_alpha).unwrap(), preserved_bytes);
+        assert_eq!(
+            fs::read(&official_file_alpha).unwrap(),
+            legacy_official_bytes
+        );
 
         // Removal and re-import of compatible 96 kHz package recovers all original local curves.
         let installed = list_plugins()
@@ -422,6 +440,10 @@ pub(super) fn exercise(data: &Path) {
             merged_alpha
         );
         assert_eq!(fs::read(&custom_file_alpha).unwrap(), preserved_bytes);
+        assert_eq!(
+            fs::read(&official_file_alpha).unwrap(),
+            legacy_official_bytes
+        );
     });
 
     // 2. Authorized entry read is checked on its own timeline; subsequent local preset actions

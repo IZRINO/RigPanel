@@ -2925,7 +2925,32 @@ function Test-GroupedPluginPresets {
     $source = '来源：插件附带 · 选择预设开始预览'
     $music = @('烟测音乐乙示例', '烟测音乐甲示例')
     $ioBefore = if ([IO.File]::Exists($directIoFile)) { @(Get-Content -LiteralPath $directIoFile) }
+    $legacyDir = Join-Path $data 'RigPanel\presets\smoke.grouped'
+    [void][IO.Directory]::CreateDirectory($legacyDir)
+    $legacyOfficial = Join-Path $legacyDir 'official.json'
+    $legacyBands = @(31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000 | ForEach-Object {
+        @{ frequency_hz = $_; gain_cdb = 0; q_centi = 100 }
+    })
+    $legacyJson = (@{
+        version = 1
+        source_revision = 1
+        presets = @(@{
+            name = '旧厂商缓存曲线'
+            description = '遗留厂商缓存'
+            group = 'music'
+            curve = @{ bands = $legacyBands; preamp_db = 0 }
+            source_index = 1
+        })
+    } | ConvertTo-Json -Compress -Depth 8) + "`r`n"
+    $legacyBytes = [Text.Encoding]::UTF8.GetBytes($legacyJson)
+    [IO.File]::WriteAllBytes($legacyOfficial, $legacyBytes)
+
     Open-SmokePresetPackage 'smoke.grouped' '合成分组耳放' -GroupedPresets
+    if (@(Find-SmokeId 'retry-official-presets').Count -ne 0 -or
+        @(Find-Node '重试加载').Count -ne 0 -or
+        @(Find-Node '旧厂商缓存曲线').Count -ne 0) {
+        throw 'Retired official preset UI or legacy official cache appeared'
+    }
     Assert-PresetOrder @('游戏', '烟测影院', '音乐', '烟测夜间', '自定义') ([System.Windows.Automation.ControlType]::TabItem)
     Assert-PresetGroup @('烟测游戏示例') ($music + @('烟测影院示例', '烟测夜间示例')) $true
     [void](Wait-Node $source)
@@ -2934,6 +2959,9 @@ function Test-GroupedPluginPresets {
     [void](Wait-Node $source)
     Click-Node '音乐'
     Assert-PresetGroup $music @('烟测游戏示例', '烟测影院示例', '烟测夜间示例') $true
+    if (@(Find-Node '旧厂商缓存曲线').Count -ne 0) {
+        throw 'Legacy official cache curve surfaced in music group'
+    }
     Assert-PresetOrder $music ([System.Windows.Automation.ControlType]::Button)
     [void](Wait-Node $source)
     Click-Node '烟测夜间'
@@ -2942,16 +2970,54 @@ function Test-GroupedPluginPresets {
     Click-Node '自定义'
     [void](Wait-Node '本机自定义')
     [void](Wait-Node '尚无自定义预设')
+    if (@(Find-Node '旧厂商缓存曲线').Count -ne 0) {
+        throw 'Legacy official cache curve surfaced in custom group'
+    }
     Click-Node '音乐'
     [void](Wait-Node $music[0] -Enabled)
     if (@(Find-Node '预设预览').Count -or @(Find-SmokeId 'apply-plugin-preset').Count) {
         throw 'Switching preset groups unexpectedly started a preset preview'
     }
     Assert-OfflinePresetPreview $music[0]
+    Click-Element (Scroll-ToPluginNode '另存为')
+    [void](Wait-Node '另存为自定义预设')
+    Click-Node '保存到本机'
+    [void](Wait-Node '自定义预设已保存到本机')
+    Click-Node '关闭预设提示'
+    Wait-NodeGone '关闭预设提示'
+
+    [RigPanelWindow]::Scroll($handle, 12)
+    Click-Element (Scroll-ToPluginNode '烟测音乐乙示例 副本 的更多操作')
+    Click-Element (Wait-Node '重命名预设' ([System.Windows.Automation.ControlType]::MenuItem) -Enabled)
+    [void](Wait-Node '重命名预设')
+    $nameInput = Wait-Node '预设名称' ([System.Windows.Automation.ControlType]::Edit) -Enabled
+    $nameValue = $nameInput.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+    $nameValue.SetValue('smoke-renamed')
+    Wait-Condition { $nameValue.Current.Value -ceq 'smoke-renamed' } 'Rename form did not accept the new preset name'
+    Click-Node '保存到本机'
+    [void](Wait-Node '自定义预设已保存到本机')
+    Click-Node '关闭预设提示'
+    Wait-NodeGone '关闭预设提示'
+
+    [RigPanelWindow]::Scroll($handle, 12)
+    Assert-OfflinePresetPreview 'smoke-renamed'
+    [RigPanelWindow]::Scroll($handle, 12)
+    Click-Element (Scroll-ToPluginNode 'smoke-renamed 的更多操作')
+    Click-Element (Wait-Node '删除预设' ([System.Windows.Automation.ControlType]::MenuItem) -Enabled)
+    Invoke-PromptButton '删除预设'
+    [void](Wait-Node '自定义预设已删除')
+    [void](Wait-Node '尚无自定义预设')
+    Click-Node '关闭预设提示'
+    Wait-NodeGone '关闭预设提示'
+
     Assert-DirectIo $ioBefore
-    [RigPanelWindow]::Key($handle, 0x1b)
+    if (![IO.File]::Exists($legacyOfficial) -or
+        ![System.Linq.Enumerable]::SequenceEqual([IO.File]::ReadAllBytes($legacyOfficial), $legacyBytes)) {
+        throw 'Offline preset operations modified or removed legacy official.json'
+    }
+    Click-Element (Wait-SmokeId 'settings-back' -Enabled)
     [void](Wait-Node '我的设备')
-    Write-Output 'Grouped package presets verified declaration order, within-group order, separate source, and preview-only behavior while offline.'
+    Write-Output 'Grouped package presets verified declaration order, within-group order, separate source, offline CRUD with zero HID I/O, and byte-exact official.json preservation.'
 }
 
 function Test-PluginManagement {
