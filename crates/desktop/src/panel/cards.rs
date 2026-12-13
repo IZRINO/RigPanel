@@ -16,9 +16,11 @@ use crate::theme::{
 
 mod telemetry;
 pub(super) use telemetry::CardTelemetry;
-use telemetry::{BatteryReadout, BatteryTone, CardDetail, CardSummary, Metric, summary};
+use telemetry::{BatteryReadout, BatteryTone, CardSummary};
 #[cfg(test)]
-pub(super) use telemetry::{BatteryTelemetry, MouseTelemetry};
+pub(super) use telemetry::{BatteryTelemetry, CardDetail, Metric, MouseTelemetry, summary};
+#[cfg(not(test))]
+use telemetry::{CardDetail, Metric, summary};
 
 pub(super) fn connection_label(row: &ModelRow) -> &'static str {
     text::connection_label(row.connection)

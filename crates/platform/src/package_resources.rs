@@ -81,6 +81,14 @@ fn manifest_accepts_curve(manifest: &ExternalManifest, curve: &EqCurve) -> bool 
     })
 }
 
+/// Bundled package curves merged with compatible local custom curves, plus any
+/// storage failure that prevented loading `custom.json` without blocking bundled curves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedPluginPresets {
+    pub presets: Vec<EqPreset>,
+    pub custom_error: Option<CapabilityError>,
+}
+
 /// Load static package curves merged with compatible local custom curves for
 /// this exact package without initializing a plugin or contacting a device.
 /// Package groups are contiguous and in library display order. Local custom
@@ -92,6 +100,16 @@ pub fn load_plugin_presets(
 ) -> Result<Vec<EqPreset>, CapabilityError> {
     let grants = grant_root().map_err(|_| CapabilityError::SettingsStorage)?;
     load_plugin_presets_in(&grants, plugin_id, expected_sha256)
+}
+
+/// Load static package curves merged with compatible local custom curves while
+/// tolerating an invalid or corrupted `custom.json` on disk (without touching it).
+pub fn load_plugin_presets_with_status(
+    plugin_id: &str,
+    expected_sha256: &str,
+) -> Result<LoadedPluginPresets, CapabilityError> {
+    let grants = grant_root().map_err(|_| CapabilityError::SettingsStorage)?;
+    load_plugin_presets_with_status_in(&grants, plugin_id, expected_sha256)
 }
 
 /// Save a local custom curve for this exact package after verifying it against
@@ -132,13 +150,28 @@ fn load_plugin_presets_in(
     plugin_id: &str,
     expected_sha256: &str,
 ) -> Result<Vec<EqPreset>, CapabilityError> {
+    let loaded = load_plugin_presets_with_status_in(grants, plugin_id, expected_sha256)?;
+    if let Some(error) = loaded.custom_error {
+        return Err(error);
+    }
+    Ok(loaded.presets)
+}
+
+fn load_plugin_presets_with_status_in(
+    grants: &Path,
+    plugin_id: &str,
+    expected_sha256: &str,
+) -> Result<LoadedPluginPresets, CapabilityError> {
     let data_root = grants.parent().ok_or(CapabilityError::SettingsStorage)?;
     let target = host::ExternalTarget::new(plugin_id, expected_sha256)
         .map_err(|_| CapabilityError::PermissionDenied)?;
     let registry = Registry::scan(&plugin_dir(grants));
     let package = registry.verify(target)?;
     if !manifest_supports_peq(package.manifest()) {
-        return Ok(Vec::new());
+        return Ok(LoadedPluginPresets {
+            presets: Vec::new(),
+            custom_error: None,
+        });
     }
     let mut presets: Vec<EqPreset> = package
         .eq_presets()
@@ -160,13 +193,22 @@ fn load_plugin_presets_in(
             })
         })
         .collect();
-    let custom = presets::load_custom_presets(data_root, plugin_id)?;
-    presets.extend(
-        custom
-            .into_iter()
-            .filter(|preset| manifest_accepts_curve(package.manifest(), &preset.curve)),
-    );
-    Ok(presets)
+    let custom_error = match presets::load_custom_presets(data_root, plugin_id) {
+        Ok(custom) => {
+            presets.extend(
+                custom
+                    .into_iter()
+                    .filter(|preset| manifest_accepts_curve(package.manifest(), &preset.curve)),
+            );
+            None
+        }
+        Err(CapabilityError::SettingsStorage) => Some(CapabilityError::SettingsStorage),
+        Err(error) => return Err(error),
+    };
+    Ok(LoadedPluginPresets {
+        presets,
+        custom_error,
+    })
 }
 
 fn save_plugin_user_preset_in(
@@ -597,5 +639,101 @@ mod tests {
             load_plugin_presets_in(&grants, id, &hash_peq),
             Ok(Vec::new())
         );
+    }
+
+    #[test]
+    fn corrupt_custom_json_keeps_bundled_presets_without_touching_disk_or_relaxing_strict_apis() {
+        let scratch = tempfile::tempdir().unwrap();
+        let grants = scratch.path().join("grants");
+        let plugins = plugin_dir(&grants);
+        fs::create_dir_all(&plugins).unwrap();
+
+        let id = "example.corrupt-custom";
+        let presets_96k = presets_json_v2(96_000, "包内示例");
+        let (pkg, hash) = build_package_bytes(id, "1.0.0", Some(96_000), Some(&presets_96k));
+        fs::write(plugins.join("corrupt.rgp"), &pkg).unwrap();
+
+        let custom_dir = scratch.path().join("presets").join(id);
+        fs::create_dir_all(&custom_dir).unwrap();
+        let custom_file = custom_dir.join("custom.json");
+
+        for bad_bytes in [
+            b"{not valid json".as_slice(),
+            br#"{"version":2,"source_revision":null,"presets":[]}"#.as_slice(),
+            r#"{"version":1,"source_revision":null,"presets":[{"name":"坏","description":"","group":"custom","curve":{"preamp_db":99,"bands":[{"frequency_hz":31,"gain_cdb":0,"q_centi":100},{"frequency_hz":62,"gain_cdb":0,"q_centi":100},{"frequency_hz":125,"gain_cdb":0,"q_centi":100},{"frequency_hz":250,"gain_cdb":0,"q_centi":100},{"frequency_hz":500,"gain_cdb":0,"q_centi":100},{"frequency_hz":1000,"gain_cdb":0,"q_centi":100},{"frequency_hz":2000,"gain_cdb":0,"q_centi":100},{"frequency_hz":4000,"gain_cdb":0,"q_centi":100},{"frequency_hz":8000,"gain_cdb":0,"q_centi":100},{"frequency_hz":16000,"gain_cdb":0,"q_centi":100}]},"source_index":null}]}"#.as_bytes(),
+        ] {
+            fs::write(&custom_file, bad_bytes).unwrap();
+
+            let loaded = load_plugin_presets_with_status_in(&grants, id, &hash).unwrap();
+            assert_eq!(loaded.custom_error, Some(CapabilityError::SettingsStorage));
+            assert_eq!(
+                loaded
+                    .presets
+                    .iter()
+                    .map(|p| (p.name.as_str(), p.source))
+                    .collect::<Vec<_>>(),
+                [
+                    ("包内示例 游戏", PresetSource::Plugin),
+                    ("包内示例 音乐", PresetSource::Plugin),
+                ]
+            );
+            assert_eq!(
+                presets::unique_matching_preset(&loaded.presets[0].curve, &loaded.presets, Some(96_000))
+                    .map(|preset| preset.name.as_str()),
+                Some("包内示例 游戏")
+            );
+            assert_eq!(fs::read(&custom_file).unwrap(), bad_bytes);
+
+            // Strict editor APIs continue returning SettingsStorage and never rewrite custom.json.
+            assert_eq!(
+                load_plugin_presets_in(&grants, id, &hash),
+                Err(CapabilityError::SettingsStorage)
+            );
+            assert_eq!(
+                save_plugin_user_preset_in(
+                    &grants,
+                    id,
+                    &hash,
+                    None,
+                    "新曲线",
+                    "",
+                    curve_with_top_frequency(8_000, 0),
+                ),
+                Err(CapabilityError::SettingsStorage)
+            );
+            assert_eq!(
+                delete_plugin_user_preset_in(&grants, id, &hash, "不存在"),
+                Err(CapabilityError::SettingsStorage)
+            );
+            assert_eq!(fs::read(&custom_file).unwrap(), bad_bytes);
+        }
+
+        // Write lock contention must surface Busy rather than matching bundled presets alone.
+        let lock = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(custom_dir.join("write.lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        assert_eq!(
+            load_plugin_presets_with_status_in(&grants, id, &hash),
+            Err(CapabilityError::Busy)
+        );
+        drop(lock);
+
+        // Non-PEQ replacement does not inspect custom.json at all.
+        let (pkg_no_peq, hash_no_peq) = build_package_bytes(id, "2.0.0", None, None);
+        fs::write(plugins.join("corrupt.rgp"), &pkg_no_peq).unwrap();
+        let corrupt_bytes = fs::read(&custom_file).unwrap();
+        assert_eq!(
+            load_plugin_presets_with_status_in(&grants, id, &hash_no_peq),
+            Ok(LoadedPluginPresets {
+                presets: Vec::new(),
+                custom_error: None,
+            })
+        );
+        assert_eq!(fs::read(&custom_file).unwrap(), corrupt_bytes);
     }
 }

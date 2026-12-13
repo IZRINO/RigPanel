@@ -2,12 +2,12 @@ use super::suite::{Session, Target, exercise_hid};
 use rigpanel_platform::{
     ApplyResult, CapabilityError, CapabilityId, ControlPermissions, EqBand, EqCurve, PresetGroup,
     PresetSource, Setting, apply_setting, controls_direct, delete_plugin_user_preset,
-    load_plugin_presets, offline_fixture_dashboard,
+    load_plugin_presets, load_plugin_presets_with_status, offline_fixture_dashboard,
     plugin_management::{
         PluginPermissions, commit_import, delete as delete_plugin, list as list_plugins,
         preview_direct_grant, preview_import, set_direct_permissions,
     },
-    save_plugin_user_preset,
+    save_plugin_user_preset, unique_matching_preset,
 };
 use rigpanel_plugin_luau::MockExchange;
 use std::{fs, path::Path};
@@ -573,9 +573,138 @@ pub(super) fn exercise(data: &Path) {
     assert_eq!(
         exercise_hid(data, &[], || apply_setting(
             &writable.binding,
-            Setting::Peq(low_curve),
-            Setting::Peq(high_curve),
+            Setting::Peq(low_curve.clone()),
+            Setting::Peq(high_curve.clone()),
         )),
         Err(CapabilityError::TargetInvalid)
+    );
+
+    // 4. Confirmed DirectHid readback matches unique bundled or local custom curve, rejects
+    //    preamp-only diffs and duplicates, recomputes dynamically, and tolerates corrupt custom.json.
+    let loaded_96k = load_plugin_presets_with_status(ID_ALPHA, &sha_96k).unwrap();
+    assert_eq!(loaded_96k.custom_error, None);
+    let bundled_game = loaded_96k
+        .presets
+        .iter()
+        .find(|p| p.name == "96k包 游戏" && p.source == PresetSource::Plugin)
+        .unwrap()
+        .curve
+        .clone();
+    let read_curve = |expected: &EqCurve| {
+        let controls = exercise_hid(
+            data,
+            &[Session {
+                target: Target::Discover,
+                exchanges: vec![read_exchange(expected)],
+            }],
+            || controls_direct(ID_ALPHA, &sha_96k).unwrap(),
+        );
+        match &controls.readings[0] {
+            (CapabilityId::AudioPeq, Ok(Setting::Peq(curve))) => curve.clone(),
+            other => panic!("unexpected PEQ readback: {other:?}"),
+        }
+    };
+
+    let confirmed_bundled = read_curve(&bundled_game);
+    assert_eq!(
+        unique_matching_preset(&confirmed_bundled, &loaded_96k.presets, Some(96_000))
+            .map(|p| p.name.as_str()),
+        Some("96k包 游戏")
+    );
+
+    let confirmed_local = read_curve(&low_curve);
+    assert_eq!(
+        unique_matching_preset(&confirmed_local, &loaded_96k.presets, Some(96_000))
+            .map(|p| p.name.as_str()),
+        Some("通用自建")
+    );
+
+    let mut diff_preamp = bundled_game.clone();
+    diff_preamp.preamp_db = 3;
+    let confirmed_diff_preamp = read_curve(&diff_preamp);
+    assert_eq!(
+        unique_matching_preset(&confirmed_diff_preamp, &loaded_96k.presets, Some(96_000)),
+        None
+    );
+
+    // Local copy with identical curve makes bundled match ambiguous -> None until renamed/deleted.
+    save_plugin_user_preset(
+        ID_ALPHA,
+        &sha_96k,
+        None,
+        "游戏副本",
+        "",
+        bundled_game.clone(),
+    )
+    .unwrap();
+    let with_dup = load_plugin_presets_with_status(ID_ALPHA, &sha_96k).unwrap();
+    assert_eq!(
+        unique_matching_preset(&confirmed_bundled, &with_dup.presets, Some(96_000)),
+        None
+    );
+
+    save_plugin_user_preset(
+        ID_ALPHA,
+        &sha_96k,
+        Some("通用自建"),
+        "新名自建",
+        "",
+        low_curve.clone(),
+    )
+    .unwrap();
+    delete_plugin_user_preset(ID_ALPHA, &sha_96k, "游戏副本").unwrap();
+    let after_rename_delete = load_plugin_presets_with_status(ID_ALPHA, &sha_96k).unwrap();
+    assert_eq!(
+        unique_matching_preset(
+            &confirmed_bundled,
+            &after_rename_delete.presets,
+            Some(96_000)
+        )
+        .map(|p| p.name.as_str()),
+        Some("96k包 游戏")
+    );
+    assert_eq!(
+        unique_matching_preset(&confirmed_local, &after_rename_delete.presets, Some(96_000))
+            .map(|p| p.name.as_str()),
+        Some("新名自建")
+    );
+
+    // 24 kHz package excludes 16 kHz local curve and Nyquist-incompatible confirmed curves.
+    let confirmed_high = read_curve(&high_curve);
+    let sha_24k_check = import_package(
+        data,
+        "alpha-24k-check.rgp",
+        ID_ALPHA,
+        "1.2.0",
+        Some(24_000),
+        Some(&presets_24k),
+    );
+    let loaded_24k_check = load_plugin_presets_with_status(ID_ALPHA, &sha_24k_check).unwrap();
+    assert_eq!(
+        unique_matching_preset(&confirmed_high, &loaded_24k_check.presets, Some(24_000)),
+        None
+    );
+
+    // Corrupting custom.json leaves disk bytes untouched, surfaces SettingsStorage, and still
+    // lets bundled presets match uniquely.
+    let corrupt_bytes = b"{corrupt custom json";
+    fs::write(&custom_file_alpha, corrupt_bytes).unwrap();
+    let loaded_corrupt = load_plugin_presets_with_status(ID_ALPHA, &sha_24k_check).unwrap();
+    assert_eq!(
+        loaded_corrupt.custom_error,
+        Some(CapabilityError::SettingsStorage)
+    );
+    assert_eq!(fs::read(&custom_file_alpha).unwrap(), corrupt_bytes);
+    let bundled_24k = loaded_corrupt
+        .presets
+        .iter()
+        .find(|p| p.name == "24k包 游戏")
+        .unwrap()
+        .curve
+        .clone();
+    assert_eq!(
+        unique_matching_preset(&bundled_24k, &loaded_corrupt.presets, Some(24_000))
+            .map(|p| p.name.as_str()),
+        Some("24k包 游戏")
     );
 }

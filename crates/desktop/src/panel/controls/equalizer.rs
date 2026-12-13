@@ -66,6 +66,7 @@ enum PresetSelection {
 
 pub(super) struct EqualizerEditor {
     pub(super) presets: Vec<EqPreset>,
+    pub(super) presets_loaded: bool,
     draft: Option<Draft>,
     target: EditTarget,
     group: PresetGroup,
@@ -79,6 +80,7 @@ impl Default for EqualizerEditor {
     fn default() -> Self {
         Self {
             presets: Vec::new(),
+            presets_loaded: false,
             draft: None,
             target: EditTarget::Device,
             group: PresetGroup::Music,
@@ -111,6 +113,7 @@ impl EqualizerEditor {
             self.select_group(&first.group);
         }
         self.presets = presets;
+        self.presets_loaded = true;
     }
 
     fn preset_groups(&self, external: bool, package_presets_declared: bool) -> Vec<PresetGroup> {
@@ -243,13 +246,8 @@ impl EqualizerEditor {
         self.find_preset(self.selected.as_ref()?)
     }
 
-    fn matching(&self, current: &EqCurve) -> Option<&EqPreset> {
-        let mut matches = self
-            .presets
-            .iter()
-            .filter(|preset| &preset.curve == current);
-        let preset = matches.next()?;
-        matches.next().is_none().then_some(preset)
+    fn matching(&self, current: &EqCurve, sample_rate_hz: Option<u32>) -> Option<&EqPreset> {
+        rigpanel_platform::unique_matching_preset(current, &self.presets, sample_rate_hz)
     }
 
     fn select_band(&mut self, band: usize, window: &mut Window, cx: &mut Context<SettingsPanel>) {
@@ -334,6 +332,10 @@ impl EqualizerEditor {
         {
             draft.base = curve.clone();
         }
+    }
+
+    pub(super) fn form_open(&self) -> bool {
+        self.form.is_some()
     }
 
     pub(super) fn close_form(&mut self, cx: &mut Context<SettingsPanel>) -> bool {
@@ -799,7 +801,8 @@ impl SettingsPanel {
     }
 
     pub(super) fn matching_preset(&self) -> Option<&EqPreset> {
-        self.equalizer.matching(self.device_curve()?)
+        self.equalizer
+            .matching(self.device_curve()?, self.eq_sample_rate_hz())
     }
 
     pub(super) fn live_eq_curve(&self, cx: &App) -> Option<EqCurve> {
@@ -1244,12 +1247,9 @@ impl SettingsPanel {
             )
             .when_some(self.device_curve(), |d, _| {
                 d.child(
-                    Label::new(device_curve_label(
-                        current,
-                        self.path_for(CapabilityId::AudioPeq),
-                    ))
-                    .text_size(CAPTION)
-                    .text_color(muted),
+                    Label::new(device_curve_label(current))
+                        .text_size(CAPTION)
+                        .text_color(muted),
                 )
             })
             .when(!empty, |d| {
@@ -1568,15 +1568,9 @@ impl SettingsPanel {
     }
 }
 
-fn device_curve_label(matching: Option<&EqPreset>, path: rigpanel_platform::TrustPath) -> String {
+fn device_curve_label(matching: Option<&EqPreset>) -> String {
     matching.map_or_else(
-        || {
-            if path == rigpanel_platform::TrustPath::DirectHid {
-                "设备当前：已确认曲线".into()
-            } else {
-                "设备当前：未匹配预设".into()
-            }
-        },
+        || "设备当前：已确认曲线".into(),
         |preset| format!("设备当前预设：{}", preset.name),
     )
 }
@@ -1903,14 +1897,14 @@ mod tests {
     #[test]
     fn matching_requires_a_unique_curve_and_direct_label_falls_back_to_confirmed_curve() {
         use super::device_curve_label;
-        use rigpanel_platform::TrustPath;
 
         let curve = flat_curve();
         let mut other = curve.clone();
         other.preamp_db = -2;
 
-        // 0 matches -> None, DirectHid shows "设备当前：已确认曲线".
+        // 0 matches -> None, unified fallback label is "设备当前：已确认曲线".
         let mut editor = EqualizerEditor::new(true, true);
+        assert!(!editor.presets_loaded);
         editor.load_presets(vec![EqPreset {
             name: "其他预设".into(),
             description: String::new(),
@@ -1918,38 +1912,84 @@ mod tests {
             source: PresetSource::Plugin,
             curve: other,
         }]);
-        assert_eq!(editor.matching(&curve), None);
+        assert!(editor.presets_loaded);
+        assert_eq!(editor.matching(&curve, Some(96_000)), None);
         assert_eq!(
-            device_curve_label(editor.matching(&curve), TrustPath::DirectHid),
+            device_curve_label(editor.matching(&curve, Some(96_000))),
             "设备当前：已确认曲线"
         );
-        assert_eq!(
-            device_curve_label(editor.matching(&curve), TrustPath::Bundled),
-            "设备当前：未匹配预设"
-        );
 
-        // 1 match -> Some(preset).
+        // Unique match works for both bundled plugin presets and local custom curves.
         let bundled = preset("包内示例", PresetGroup::Music, PresetSource::Plugin);
         editor.load_presets(vec![bundled.clone()]);
-        assert_eq!(editor.matching(&curve), Some(&bundled));
+        assert_eq!(editor.matching(&curve, Some(96_000)), Some(&bundled));
         assert_eq!(
-            device_curve_label(editor.matching(&curve), TrustPath::DirectHid),
+            device_curve_label(editor.matching(&curve, Some(96_000))),
             "设备当前预设：包内示例"
         );
 
-        // 2 identical curves (e.g. bundled preset + saved local copy), even when one is selected -> None.
+        let local = preset("本机示例", PresetGroup::Custom, PresetSource::LocalCustom);
+        editor.load_presets(vec![local.clone()]);
+        assert_eq!(editor.matching(&curve, Some(96_000)), Some(&local));
+        assert_eq!(
+            device_curve_label(editor.matching(&curve, Some(96_000))),
+            "设备当前预设：本机示例"
+        );
+
+        // Any field difference (preamp_db, frequency_hz, gain_cdb, q_centi) falls back.
+        let mut diff_preamp = curve.clone();
+        diff_preamp.preamp_db = 1;
+        let mut diff_freq = curve.clone();
+        diff_freq.bands[0].frequency_hz = 32;
+        let mut diff_gain = curve.clone();
+        diff_gain.bands[5].gain_cdb = 1;
+        let mut diff_q = curve.clone();
+        diff_q.bands[9].q_centi = 101;
+        for variant in [&diff_preamp, &diff_freq, &diff_gain, &diff_q] {
+            assert_eq!(editor.matching(variant, Some(96_000)), None);
+            assert_eq!(
+                device_curve_label(editor.matching(variant, Some(96_000))),
+                "设备当前：已确认曲线"
+            );
+        }
+
+        // Duplicate across bundled + local custom, even when previewing or editing locally -> None.
         let copy = preset(
             "包内示例 副本",
             PresetGroup::Custom,
             PresetSource::LocalCustom,
         );
-        editor.load_presets(vec![bundled, copy.clone()]);
+        editor.load_presets(vec![bundled.clone(), copy.clone()]);
         editor.start_plugin_preview(PresetKey::from(&copy));
-        assert_eq!(editor.matching(&curve), None);
+        assert_eq!(editor.matching(&curve, Some(96_000)), None);
         assert_eq!(
-            device_curve_label(editor.matching(&curve), TrustPath::DirectHid),
+            device_curve_label(editor.matching(&curve, Some(96_000))),
             "设备当前：已确认曲线"
         );
+
+        // Same-source duplicates (2 bundled or 2 local) -> None.
+        let bundled_dup = preset("包内示例二", PresetGroup::Game, PresetSource::Plugin);
+        editor.load_presets(vec![bundled, bundled_dup]);
+        assert_eq!(editor.matching(&curve, Some(96_000)), None);
+        let local_dup = preset("本机示例二", PresetGroup::Custom, PresetSource::LocalCustom);
+        editor.load_presets(vec![local.clone(), local_dup]);
+        assert_eq!(editor.matching(&curve, Some(96_000)), None);
+
+        // Dynamic recomputation: deleting or renaming the duplicate restores the unique match.
+        let mut renamed_dup = local.clone();
+        renamed_dup.name = "改名后本机".into();
+        renamed_dup.curve.preamp_db = 2;
+        editor.load_presets(vec![local.clone(), renamed_dup]);
+        assert_eq!(editor.matching(&curve, Some(96_000)), Some(&local));
+        assert_eq!(
+            device_curve_label(editor.matching(&curve, Some(96_000))),
+            "设备当前预设：本机示例"
+        );
+
+        // Preview / Local targets never change the confirmed curve match, and Nyquist-invalid curves never match.
+        editor.target = EditTarget::Local;
+        assert_eq!(editor.matching(&curve, Some(96_000)), Some(&local));
+        assert_eq!(editor.matching(&curve, Some(24_000)), None);
     }
 
     #[test]

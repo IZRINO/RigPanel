@@ -5,8 +5,8 @@ use gpui_kit::{
 };
 use rigpanel_platform::{
     ApplyResult, CapabilityError, CapabilityId, ControlPermissions, Controls, CustomSettingKey,
-    CustomValue, EqCurve, EqPreset, GrantClass, ModelRow, Operation, SessionBinding, Setting,
-    SettingsReadError, TrustPath,
+    CustomValue, EqCurve, GrantClass, LoadedPluginPresets, ModelRow, Operation, SessionBinding,
+    Setting, SettingsReadError, TrustPath,
     plugin_management::{self as plugins, DirectGrantPreview, ManagementError, PluginPermissions},
 };
 use rigpanel_presentation as text;
@@ -394,7 +394,11 @@ impl Command {
             Self::RefreshPresets => Update::Presets {
                 changed: PresetChange::Refresh,
                 result: platform::refresh_official_presets(id)
-                    .and_then(|_| platform::load_presets(id)),
+                    .and_then(|_| platform::load_presets(id))
+                    .map(|presets| LoadedPluginPresets {
+                        presets,
+                        custom_error: None,
+                    }),
             },
             Self::SavePreset {
                 replacing,
@@ -430,11 +434,14 @@ impl Command {
     }
 }
 
-fn load_presets_for_row(row: &ModelRow) -> Result<Vec<EqPreset>, CapabilityError> {
+fn load_presets_for_row(row: &ModelRow) -> Result<LoadedPluginPresets, CapabilityError> {
     if let Some(hash) = row.content_sha256.as_deref() {
-        rigpanel_platform::load_plugin_presets(&row.plugin_id, hash)
+        rigpanel_platform::load_plugin_presets_with_status(&row.plugin_id, hash)
     } else {
-        rigpanel_platform::load_presets(&row.plugin_id)
+        rigpanel_platform::load_presets(&row.plugin_id).map(|presets| LoadedPluginPresets {
+            presets,
+            custom_error: None,
+        })
     }
 }
 
@@ -534,7 +541,7 @@ enum Update {
     },
     Presets {
         changed: PresetChange,
-        result: Result<Vec<EqPreset>, CapabilityError>,
+        result: Result<LoadedPluginPresets, CapabilityError>,
     },
 }
 
@@ -973,7 +980,13 @@ impl SettingsPanel {
             && !self.needs_read
             && !self.recovery.required(&self.row)
         {
-            CardTelemetry::from_controls(&self.row, controls, &self.equalizer.presets)
+            CardTelemetry::from_controls(
+                &self.row,
+                controls,
+                self.equalizer
+                    .presets_loaded
+                    .then_some(self.equalizer.presets.as_slice()),
+            )
         } else {
             CardTelemetry::default()
         }
@@ -1208,8 +1221,8 @@ impl SettingsPanel {
             Update::Presets { changed, result } => {
                 let first_load = matches!(changed, PresetChange::Load);
                 match result {
-                    Ok(presets) => {
-                        self.equalizer.load_presets(presets);
+                    Ok(loaded) => {
+                        self.equalizer.load_presets(loaded.presets);
                         self.preset_status.notice = match changed {
                             PresetChange::Load | PresetChange::Refresh => None,
                             PresetChange::Save(name) => {
@@ -1223,6 +1236,9 @@ impl SettingsPanel {
                                 Some(Notice::info("自定义预设已删除", String::new()))
                             }
                         };
+                        if let Some(err) = loaded.custom_error {
+                            self.preset_error("未能读取本地预设", err);
+                        }
                     }
                     Err(err) => {
                         let title = match changed {
@@ -1791,6 +1807,12 @@ impl SettingsPanel {
                 window,
                 cx,
             );
+            if self.row.content_sha256.is_some()
+                && self.has_equalizer()
+                && !self.equalizer.form_open()
+            {
+                self.begin(Command::LoadPresets, window, cx);
+            }
         }
     }
 

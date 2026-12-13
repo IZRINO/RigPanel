@@ -386,6 +386,7 @@ impl Panel {
                                         .collect();
                                     view.update_plugin_source_matches(cx);
                                     view.load_device_images(cx);
+                                    view.refresh_telemetry_presets(cx);
                                 }
                                 cx.notify();
                             });

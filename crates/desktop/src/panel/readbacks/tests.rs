@@ -39,7 +39,7 @@ fn readings(row: &ModelRow) -> CardTelemetry {
     cache.record_settings(
         ReadEvidence::capture(row, Scope::Read(TrustPath::DirectHid)).unwrap(),
         &[Setting::DeviceVolume(42)],
-        &[],
+        None,
     );
     cache
 }
