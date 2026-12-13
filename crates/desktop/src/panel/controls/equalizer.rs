@@ -1924,7 +1924,7 @@ mod tests {
             "设备当前：已确认曲线"
         );
         assert_eq!(
-            device_curve_label(editor.matching(&curve), TrustPath::Verified),
+            device_curve_label(editor.matching(&curve), TrustPath::Bundled),
             "设备当前：未匹配预设"
         );
 

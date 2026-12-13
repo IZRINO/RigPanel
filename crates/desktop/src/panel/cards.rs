@@ -142,7 +142,9 @@ fn header(row: &ModelRow, p: Palette, cx: &App) -> impl IntoElement + use<> {
         .flex()
         .items_start()
         .gap_2()
-        .when(row.installed, |header| header.pr(px(34.)))
+        .when(row.installed || row.direct_permissions.inspect, |header| {
+            header.pr(px(34.))
+        })
         .child(
             div()
                 .flex()
@@ -243,7 +245,6 @@ fn actions(row: &ModelRow, busy: bool, cx: &Context<Panel>) -> impl IntoElement 
                                 Command::SetInstalled {
                                     id: disable_id.clone(),
                                     installed: false,
-                                    expected_sha256: None,
                                 },
                                 cx,
                             );
@@ -273,6 +274,14 @@ fn passive_external_footer_hint(row: &ModelRow) -> &'static str {
 fn uninstalled_footer_state(row: &ModelRow, busy: bool) -> (&'static str, &'static str, bool) {
     let row_has_controls = row.settings_available();
     let offline_settings = offline_equalizer_available(row);
+    if row.content_sha256.is_some() && !row_has_controls && row.direct_available.inspect {
+        let hint = if row.connected {
+            "已连接，可授权直通检查"
+        } else {
+            "连接后可授权直通检查"
+        };
+        return (hint, "授权社区直通", busy || !row.connected);
+    }
     let hint = if offline_settings && !row.connected {
         if row.package_presets_declared {
             "可离线预览预设"
@@ -344,8 +353,10 @@ fn footer(
                             cx.stop_propagation();
                             if row_has_controls {
                                 panel.open_settings(&id, expected_sha256.clone(), window, cx);
+                            } else if let Some(hash) = expected_sha256.as_deref() {
+                                panel.ask_direct(&id, hash, window, cx);
                             } else {
-                                panel.enable_device(&id, expected_sha256.as_deref(), window, cx);
+                                panel.enable_device(&id, cx);
                             }
                         })),
                 ),

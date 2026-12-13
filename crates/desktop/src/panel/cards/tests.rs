@@ -40,9 +40,6 @@ fn row(category: DeviceCategory, power_source: PowerSource) -> ModelRow {
         direct_authorization: None,
         direct_inspect_authorization: None,
         direct_read_authorization: None,
-        verified_settings: Vec::new(),
-        verified_authorization: None,
-        verified_inspect_authorization: None,
         direct_available: Default::default(),
         direct_settings: Vec::new(),
         eq_sample_rate_hz: None,
@@ -249,7 +246,34 @@ fn endpoint_totals_require_complete_evidence_for_the_current_online_count() {
 }
 
 #[test]
-fn verified_settings_prefer_exact_preset_matches_and_fall_back_to_inspected_firmware() {
+fn external_inspect_only_footer_prompts_direct_consent_instead_of_verified_enable() {
+    let mut external = row(DeviceCategory::Keyboard, PowerSource::WiredOnly);
+    external.content_sha256 = Some("a".repeat(64));
+    external.installed = false;
+    external.inspect_available = false;
+    external.controls_available = false;
+    external.direct_available.inspect = true;
+    assert_eq!(
+        super::super::uninstalled_footer_state(&external, false),
+        ("已连接，可授权直通检查", "授权社区直通", false)
+    );
+    external.connected = false;
+    assert_eq!(
+        super::super::uninstalled_footer_state(&external, false),
+        ("连接后可授权直通检查", "授权社区直通", true)
+    );
+
+    let mut bundled = row(DeviceCategory::Keyboard, PowerSource::WiredOnly);
+    bundled.installed = false;
+    bundled.controls_available = false;
+    assert_eq!(
+        super::super::uninstalled_footer_state(&bundled, false),
+        ("已连接，可启用", "启用设备", false)
+    );
+}
+
+#[test]
+fn bundled_settings_prefer_exact_preset_matches_and_fall_back_to_inspected_firmware() {
     let mut telemetry = CardTelemetry::default();
     let version = FirmwareVersion::parse("0.10").unwrap();
     telemetry.observe_inspection(&Inspection {

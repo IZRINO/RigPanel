@@ -9,8 +9,8 @@ use super::{
 };
 use crate::panel::readbacks::{FirmwareReadback, ReadEvidence, Scope};
 
-pub(super) fn read_device(row: &ModelRow, refresh_target: bool, verified_only: bool) -> Update {
-    let requested = if refresh_target || (verified_only && row.content_sha256.is_some()) {
+pub(super) fn read_device(row: &ModelRow, refresh_target: bool, bundled_only: bool) -> Update {
+    let requested = if refresh_target || (bundled_only && row.content_sha256.is_some()) {
         match refresh_device(&row.plugin_id) {
             Ok(current) if current.content_sha256 == row.content_sha256 => current,
             Ok(current) => {
@@ -44,13 +44,18 @@ pub(super) fn read_device(row: &ModelRow, refresh_target: bool, verified_only: b
             fresh: Some(Ok(Box::new(requested))),
         };
     }
-    let result = if verified_only {
+    let result = if bundled_only && requested.content_sha256.is_some() {
+        Err(ReadFailure {
+            path: Some(TrustPath::DirectHid),
+            error: CapabilityError::UnsupportedOperation,
+        })
+    } else if bundled_only {
         rigpanel_platform::controls_version(
             &requested.plugin_id,
             requested.content_sha256.as_deref(),
         )
         .map_err(|error| ReadFailure {
-            path: Some(TrustPath::Verified),
+            path: Some(TrustPath::Bundled),
             error,
         })
     } else {
@@ -82,7 +87,7 @@ fn confirm_settings(
     requested: &ModelRow,
     current: &ModelRow,
 ) -> Result<Controls, CapabilityError> {
-    for path in [TrustPath::Verified, TrustPath::DirectHid] {
+    for path in [TrustPath::Bundled, TrustPath::DirectHid] {
         let valid = controls.binding.matches_external_read(requested, path)
             && matches_read(requested, current, path);
         if !valid {
@@ -195,7 +200,7 @@ pub(super) fn discard_route(controls: &mut Controls, path: TrustPath) {
         .descriptors
         .retain(|descriptor| keep(descriptor.id));
     match path {
-        TrustPath::Verified => {
+        TrustPath::Bundled => {
             controls.permissions = Default::default();
             controls.firmware = None;
         }
@@ -318,9 +323,9 @@ impl SettingsPanel {
             self.inspected_firmware = None;
         }
         let mut lost_settings = false;
-        for path in [TrustPath::Verified, TrustPath::DirectHid] {
+        for path in [TrustPath::Bundled, TrustPath::DirectHid] {
             let loaded = self.controls.as_ref().is_some_and(|controls| match path {
-                TrustPath::Verified => controls.permissions.read,
+                TrustPath::Bundled => controls.permissions.read,
                 TrustPath::DirectHid => controls.direct_permissions.read,
             });
             if loaded && !matches_read(&self.row, &current, path) {

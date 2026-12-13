@@ -46,8 +46,17 @@ fn legacy_peq_and_custom_read_does_not_grant_firmware_inspection() {
         ..PluginPermissions::default()
     };
     legacy_grant(root, &package, selected);
-    // These historical markers belong only to the Verified route.
-    external::enable_inspection(root, &package).unwrap();
+    // These historical markers belong only to the retired Verified route.
+    let id = &package.manifest().plugin_id;
+    fs::write(
+        root.join(format!("{id}.external.inspect.grant")),
+        format!(
+            "RigPanel-Luau-Grant-1\n{id}\n{}\n{}\ninspect\n",
+            package.manifest().grant_version,
+            package.content_sha256()
+        ),
+    )
+    .unwrap();
 
     let capabilities = support(&package);
     assert!(capabilities.operations.inspect);
@@ -506,4 +515,161 @@ fn existing_v2_and_legacy_records_never_auto_grant_background_battery() {
         ),
         Err(PlatformError::Worker(CapabilityError::UnsupportedOperation))
     ));
+}
+
+#[test]
+fn issue_23_legacy_direct_hid_migration_checks_identity_generation_and_non_expansion() {
+    let pilot = loader::parse(PackageFormat::Zip, PILOT).unwrap();
+    let pilot_id = &pilot.manifest().plugin_id;
+    let demo = loader::parse(PackageFormat::SingleFile, DEMO.as_bytes()).unwrap();
+    let demo_id = &demo.manifest().plugin_id;
+
+    // 1. Installed pilot with v1 DirectHid (read + onboard) continues PEQ + custom read,
+    //    even if legacy .external.inspect.grant sits on disk, and NEVER gains inspect.
+    {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path();
+        let perms = PluginPermissions {
+            inspect: false,
+            settings: ControlPermissions {
+                read: true,
+                adjust: false,
+                onboard: true,
+            },
+            background_battery: false,
+        };
+        let v1_path = legacy_grant(root, &pilot, perms);
+        let v1_bytes = fs::read(&v1_path).unwrap();
+        fs::write(
+            root.join(format!("{pilot_id}.external.inspect.grant")),
+            format!(
+                "RigPanel-Luau-Grant-1\n{pilot_id}\n{}\n{}\ninspect\n",
+                pilot.manifest().grant_version,
+                pilot.content_sha256()
+            ),
+        )
+        .unwrap();
+
+        let (generation, granted) = current(root, &pilot).unwrap();
+        assert!(!generation.unavailable);
+        assert_eq!(granted, perms);
+        assert!(!granted.inspect);
+        assert_eq!(fs::read(&v1_path).unwrap(), v1_bytes);
+    }
+
+    // 2. "trust": "verified" is rejected on both v1 and v2 records.
+    {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path();
+        let grant = external::reserve_direct_grant(root, pilot_id).unwrap();
+        let pkg_rev = external::revision(root, pilot_id).unwrap().package;
+        let verified_v1 = json!({
+            "version": 1,
+            "plugin_id": pilot_id,
+            "grant_version": pilot.manifest().grant_version,
+            "content_sha256": pilot.content_sha256(),
+            "trust": "verified",
+            "generation": { "package": pkg_rev, "grant": grant },
+            "permissions": {
+                "inspect": false,
+                "settings": { "read": true, "adjust": false, "onboard": false }
+            }
+        });
+        fs::write(
+            path(root, pilot_id, Format::Legacy).unwrap(),
+            serde_json::to_vec(&verified_v1).unwrap(),
+        )
+        .unwrap();
+        let (generation, perms) = current(root, &pilot).unwrap();
+        assert!(generation.unavailable);
+        assert_eq!(perms, PluginPermissions::default());
+
+        let mut verified_v2 = verified_v1;
+        verified_v2["version"] = json!(2);
+        verified_v2["generation"]["observations"] = json!({ "inspect": null, "read": grant });
+        fs::write(
+            path(root, pilot_id, Format::Scoped).unwrap(),
+            serde_json::to_vec(&verified_v2).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            current(root, &pilot),
+            Err(PlatformError::InvalidGrant)
+        ));
+    }
+
+    // 3. Frozen 0.1.0 PureAural collection: v1 inspect=true OR v1 settings.read=true when
+    //    AudioDeviceVolume / AudioOutputGain is declared MUST require re-authorization (unavailable=true).
+    for perms in [
+        PluginPermissions {
+            inspect: true,
+            settings: ControlPermissions::default(),
+            background_battery: false,
+        },
+        PluginPermissions {
+            inspect: false,
+            settings: ControlPermissions {
+                read: true,
+                adjust: true,
+                onboard: false,
+            },
+            background_battery: false,
+        },
+    ] {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path();
+        let v1_path = legacy_grant(root, &demo, perms);
+        let v1_bytes = fs::read(&v1_path).unwrap();
+        let (generation, inherited) = current(root, &demo).unwrap();
+        assert!(generation.unavailable);
+        assert_eq!(inherited, PluginPermissions::default());
+        assert_eq!(fs::read(&v1_path).unwrap(), v1_bytes);
+    }
+
+    // 4. Identity / fingerprint / grant_version / generation mismatches invalidate v1 continuation.
+    for mutation in [
+        "plugin_id",
+        "content_sha256",
+        "grant_version",
+        "package_gen",
+        "zero_grant",
+        "stale_grant",
+    ] {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path();
+        let perms = PluginPermissions {
+            settings: ControlPermissions {
+                read: true,
+                ..ControlPermissions::default()
+            },
+            ..PluginPermissions::default()
+        };
+        let v1_path = legacy_grant(root, &pilot, perms);
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&v1_path).unwrap()).unwrap();
+        match mutation {
+            "plugin_id" => record["plugin_id"] = json!("example.other-id"),
+            "content_sha256" => record["content_sha256"] = json!("0".repeat(64)),
+            "grant_version" => record["grant_version"] = json!(pilot.manifest().grant_version + 1),
+            "package_gen" => record["generation"]["package"] = json!(99),
+            "zero_grant" => record["generation"]["grant"] = json!(0),
+            "stale_grant" => {
+                external::reserve_direct_grant(root, pilot_id).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        fs::write(&v1_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        let (generation, inherited) = current(root, &pilot).unwrap();
+        assert!(
+            generation.unavailable,
+            "mutation {mutation} should mark unavailable"
+        );
+        assert_eq!(
+            inherited,
+            PluginPermissions::default(),
+            "mutation {mutation} should grant nothing"
+        );
+    }
+
+    let _ = demo_id;
 }

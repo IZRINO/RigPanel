@@ -1085,10 +1085,35 @@ function Assert-DirectConsentPreview([string]$ExpectedHash) {
     }
 }
 
+function Assert-NoLegacyVerifiedPluginUi([string]$Id) {
+    $tree = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
+    $all = $tree.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+    foreach ($node in $all) {
+        if (!$node.Current.IsOffscreen -and $node.Current.Name.Contains('已核验协议')) {
+            throw "Legacy verified protocol text remained visible: $($node.Current.Name)"
+        }
+    }
+    if (@(Find-SmokeId "plugin-authorize:$Id").Count -ne 0 -or
+        @(Find-SmokeId "plugin-revoke-settings:$Id").Count -ne 0) {
+        throw "Legacy verified permission button remained for '$Id'"
+    }
+}
+
 function Test-DirectConsentCancellation {
     $rowHash = Scroll-ToPluginNode 'plugin-sha256:smoke.webp' -AutomationId
     $hash = $rowHash.Current.Name -replace '\s', ''
-    Click-Element (Scroll-ToPluginNode 'plugin-direct:smoke.webp' -AutomationId)
+    $scope = Scroll-ToPluginNode 'plugin-direct-scope:smoke.webp' -AutomationId
+    if ($scope.Current.Name -cne '社区直通 · 可授权操作：读取设备设置、保存设置到设备') {
+        throw "Unexpected direct scope summary: $($scope.Current.Name)"
+    }
+    $items = Scroll-ToPluginNode 'plugin-direct-items:smoke.webp' -AutomationId
+    if ($items.Current.Name -cne '直通范围：均衡器 (audio.eq.peq) · 读取、板载保存') {
+        throw "Unexpected direct scope items: $($items.Current.Name)"
+    }
+    Assert-NoLegacyVerifiedPluginUi 'smoke.webp'
+    $directButton = Scroll-ToPluginNode 'plugin-direct:smoke.webp' -AutomationId
+    Save-Shot 'plugins-local-direct-scope'
+    Click-Element $directButton
     Assert-DirectConsentPreview $hash
     Save-Shot 'plugins-direct-consent'
     Click-Element (Wait-SmokeId 'direct-consent-read' -Enabled)
@@ -1118,6 +1143,7 @@ function Test-DirectForeground {
     if ($grant.Current.Name -cne '社区直通 · 已允许：读取设备设置') {
         throw "Read-only authorization had unexpected scope: $($grant.Current.Name)"
     }
+    Assert-NoLegacyVerifiedPluginUi 'smoke.webp'
     Assert-DirectIo @()
     [RigPanelWindow]::Key($handle, 0x1b)
     [void](Wait-Node '我的设备')
@@ -1972,6 +1998,7 @@ for i = 1, 40 do rigpanel.log("debug", "budget-" .. i) end
     if ((Wait-SmokeId 'plugin-rerun:example.pureaural-demo').Current.IsEnabled) {
         throw 'Rerun was enabled before any fixture was chosen'
     }
+    Assert-NoLegacyVerifiedPluginUi 'example.pureaural-demo'
     Click-Element (Wait-SmokeId 'plugin-check:example.pureaural-demo' -Enabled)
     Wait-PluginResult '离线校验通过'
     Save-Shot 'plugins-offline-check'
@@ -2286,7 +2313,7 @@ try {
     [void](Wait-Node '18%')
     Save-Shot 'home-narrow'
     [RigPanelWindow]::Scroll($handle, -8)
-    [void](Wait-Node '启用设备')
+    [void](Wait-Node '授权社区直通')
     [void](Wait-Node '离线')
     Save-Shot 'home-narrow-scrolled'
     [RigPanelWindow]::Scroll($handle, 12)
@@ -2418,30 +2445,61 @@ try {
     Wait-NodeGone '应用设置'
     Write-Output 'About verified the repository link, version, project license, read-only notices, scrolling, and Escape navigation.'
 
-    $consentText = @(
-        '确认启用外部插件'
-        "插件 ID`nfixture.keyboard.mmmmmmmmmmmmmmm`n$('m' * 32)`n$('m' * 16)`nSHA-256"
-        "SHA-256`na536c2f759e1bc84367a3d5b9dfe8434`na8bc012c3b458a27cc8fd5d9f5e11976`n`n声明能力"
-        '固件版本 (device.firmware_version)'
-        '设备音量 (audio.device.volume)'
-        '本次仅授权检查此设备的状态。'
-    )
-    $externalActions = '测试磁轴键盘 的更多操作'
+    $keyboardPlugin = "fixture.keyboard.$('m' * 63)"
+    $keyboardActions = '测试磁轴键盘 的更多操作'
     [void](Wait-Node '外部插件')
-    Click-Node '启用设备'
-    Invoke-PromptButton '取消' 'external-plugin-consent' $consentText
-    [void](Wait-Node '启用设备')
-    if (@(Find-Node $externalActions).Count -ne 0 -or @(Find-Node '设备已启用').Count -ne 0) {
-        throw 'Cancel enabled the external plugin'
+    $enableKeyboard = Wait-SmokeId "enable-device-$keyboardPlugin" -Enabled
+    if ($enableKeyboard.Current.Name -cne '授权社区直通') {
+        throw "Unexpected home action label for external keyboard: $($enableKeyboard.Current.Name)"
     }
-    Click-Node '启用设备'
-    Invoke-PromptButton '启用' -ExpectedText $consentText
-    [void](Wait-Node '设备已启用')
-    [void](Wait-Node $externalActions)
+    Click-Element $enableKeyboard
+    if ((Wait-SmokeId 'direct-consent-title').Current.Name -cne '确认社区直通权限') {
+        throw 'Home direct consent modal had unexpected title'
+    }
+    $wrappedId = "插件 ID  fixture.keyboard.mmmmmmmmmmmmmmm`n$('m' * 32)`n$('m' * 16)"
+    $actualPlugin = ((Wait-SmokeId 'direct-consent-plugin').Current.Name).Replace("`r`n", "`n")
+    if ($actualPlugin -cne $wrappedId) {
+        throw "Home direct consent wrapped plugin ID unexpectedly: $actualPlugin"
+    }
+    if (((Wait-SmokeId 'direct-consent-sha256').Current.Name -replace '\s', '') -cne 'a536c2f759e1bc84367a3d5b9dfe8434a8bc012c3b458a27cc8fd5d9f5e11976') {
+        throw 'Home direct consent did not display the complete plugin SHA-256'
+    }
+    if ((Wait-SmokeId 'direct-consent-settings').Current.Name -cne '固件版本 (device.firmware_version) · 状态检查') {
+        throw 'Home direct consent did not show fixed firmware inspection scope'
+    }
+    if (@(Find-SmokeId 'direct-consent-read').Count -ne 0 -or
+        (Wait-SmokeId 'direct-consent-confirm').Current.IsEnabled) {
+        throw 'Inspect-only home consent offered settings read or enabled confirm early'
+    }
+    Save-Shot 'external-plugin-consent'
+    Click-Element (Wait-SmokeId 'direct-consent-cancel' -Enabled)
+    Wait-Condition { @(Find-SmokeId 'direct-consent-title').Count -eq 0 } 'Direct consent dialog did not close on cancel'
+    [void](Wait-SmokeId "enable-device-$keyboardPlugin" -Enabled)
+    if (@(Find-Node $keyboardActions).Count -ne 0 -or @(Find-Node '社区直通权限已更新').Count -ne 0) {
+        throw 'Cancel authorized the external plugin'
+    }
+    Click-Element (Wait-SmokeId "enable-device-$keyboardPlugin" -Enabled)
+    [void](Wait-SmokeId 'direct-consent-title')
+    Start-Sleep -Milliseconds 150
+    Invoke-NodeKey (Wait-SmokeId 'direct-consent-inspect' -Enabled) 0x20
+    Wait-Condition {
+        $box = @(Find-SmokeId 'direct-consent-inspect')
+        $box.Count -eq 1 -and
+            $box[0].GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Current.ToggleState.ToString() -ceq 'On'
+    } 'Keyboard Space did not toggle direct-consent-inspect'
+    Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
+    [void](Wait-Node '社区直通权限已更新')
+    [void](Wait-Node $keyboardActions)
     Click-Node '关闭设备列表提示'
     # Dismissing the notice moves the device cards up. Use the new bounds.
     Wait-NodeGone '关闭设备列表提示'
-    Write-Output 'External plugin consent displayed the fingerprint and capabilities, and verified cancel/enable.'
+    Click-Node $keyboardActions
+    Click-Element (Wait-Node '检测状态' ([System.Windows.Automation.ControlType]::MenuItem) -Enabled)
+    [void](Wait-Node '检测结果')
+    [void](Wait-Node '0.5' $text)
+    Click-Node '关闭设备列表提示'
+    Wait-NodeGone '关闭设备列表提示'
+    Write-Output 'External plugin direct consent displayed the fingerprint and inspect scope, and verified cancel/authorize/inspect.'
 
     Click-Node '已连接测试音频盒 的更多操作'
     Click-Element (Wait-Node '检测状态' ([System.Windows.Automation.ControlType]::MenuItem) -Enabled)

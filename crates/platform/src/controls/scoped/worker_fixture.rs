@@ -109,9 +109,6 @@ pub(crate) fn worker_direct_fixture(
     text: &str,
     open: impl FnOnce(Option<[u64; 8]>) -> Result<MockHidTransport, CapabilityError>,
 ) -> Result<String, CapabilityError> {
-    if decode::<Body<Command>>(text)?.body().trust != TrustPath::DirectHid {
-        return Err(CapabilityError::UnsupportedOperation);
-    }
     let open = |package: &Package, target: DirectHidTarget<'_>, deadline| {
         let binding = match target {
             DirectHidTarget::Bound(binding) => Some(binding),

@@ -2,7 +2,7 @@ use super::*;
 use crate::plugin_management::PluginPermissions;
 use rigpanel_plugin_api::{CustomValue, OutputGain, Value};
 use rigpanel_plugin_luau::{MockExchange, MockHidTransport};
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 
 const DEMO: &[u8] = include_bytes!("../../../../../plugins/examples/pureaural-demo.rgp.luau");
 const DEMO_ID: &str = "example.pureaural-demo";
@@ -58,7 +58,11 @@ fn an_explicit_direct_inspection_grant_enables_the_existing_model_and_only_inspe
         inspection.observations[0].result,
         Observation::Known(Value::FirmwareVersion("0.5".parse().unwrap()))
     );
-    assert!(!external::installed(&root, package));
+    assert_eq!(
+        Platform::new(root.clone(), Windows)
+            .inspect_version(DEMO_ID, Some(package.content_sha256())),
+        Err(CapabilityError::UnsupportedOperation)
+    );
 }
 
 #[test]
@@ -80,7 +84,7 @@ fn a_fixed_inspection_for_a_device_page_rejects_a_changed_physical_target() {
     .unwrap();
     let (generation, _) = direct_details(&root, package).unwrap();
     let request = encode(&Body::new(
-        TrustPath::DirectHid,
+        DirectTrust::DirectHid,
         vec![Key::Standard(FIRMWARE)],
         Command::InspectForModel {
             epoch: DiscoveryEvidence {
@@ -260,8 +264,17 @@ fn old_pilot_setting_read_grant_never_authorizes_exported_firmware_inspection() 
     let Some(Entry::External(package)) = registry.find(PILOT_ID) else {
         panic!("expected the published pilot package");
     };
-    // Fixed check through the old route was independently authorized.
-    external::enable_inspection(&root, package).unwrap();
+    // Fixed check through the legacy Verified route is gone; even stale markers on disk confer nothing.
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join(format!("{PILOT_ID}.external.inspect.grant")),
+        format!(
+            "RigPanel-Luau-Grant-1\n{PILOT_ID}\n{}\n{}\ninspect\n",
+            package.manifest().grant_version,
+            package.content_sha256()
+        ),
+    )
+    .unwrap();
     let legacy_path = root.join(format!("{PILOT_ID}.external.direct-hid.json"));
     let sequence = external::reserve_direct_grant(&root, PILOT_ID).unwrap();
     let legacy = serde_json::json!({
@@ -279,8 +292,7 @@ fn old_pilot_setting_read_grant_never_authorizes_exported_firmware_inspection() 
     let (generation, permits) = direct_details(&root, package).unwrap();
     assert!(permits.settings.read);
     assert!(!permits.inspect);
-    assert!(external::installed(&root, package));
-    assert!(external::can_inspect(package));
+    assert!(!Entry::External(package).controls_available());
     assert_eq!(
         inspect_direct_with(&root, package, |_| {
             panic!("host dispatched fixed inspection using settings read authority");
@@ -288,7 +300,6 @@ fn old_pilot_setting_read_grant_never_authorizes_exported_firmware_inspection() 
         Err(CapabilityError::PermissionDenied)
     );
     let reply = exchange_scoped_with(
-        TrustPath::DirectHid,
         vec![Key::Standard(FIRMWARE)],
         Stamp::DirectHid(generation),
         Command::Inspect,
@@ -368,7 +379,7 @@ fn a_bound_direct_batch_can_read_the_same_keys_as_an_initial_batch() {
 }
 
 #[test]
-fn foreground_settings_keep_verified_bindings_and_query_only_the_remaining_direct_keys() {
+fn foreground_settings_query_standard_and_custom_keys_exclusively_via_direct_hid() {
     let source = std::str::from_utf8(DEMO)
         .unwrap()
         .replace(
@@ -395,11 +406,21 @@ readback = "exact"
         );
     let (_local_app_data, root, plugins, registry) =
         installed_fixture("demo.rgp.luau", source.as_bytes());
-    let Some(entry @ Entry::External(package)) = registry.find(DEMO_ID) else {
+    let Some(Entry::External(package)) = registry.find(DEMO_ID) else {
         panic!("expected the external sample with one custom key");
     };
-    external::enable_inspection(&root, package).unwrap();
-    set_device_control_permission_locked(&root, entry, true, || Ok(())).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    for scope in ["inspect", "read", "adjust"] {
+        fs::write(
+            root.join(format!("{DEMO_ID}.external.{scope}.grant")),
+            format!(
+                "RigPanel-Luau-Grant-1\n{DEMO_ID}\n{}\n{}\n{scope}\n",
+                package.manifest().grant_version,
+                package.content_sha256()
+            ),
+        )
+        .unwrap();
+    }
     let (initial, _) = direct_details(&root, package).unwrap();
     direct_grants::save(
         &root,
@@ -437,78 +458,62 @@ readback = "exact"
         .into_iter()
         .find(|row| row.plugin_id == DEMO_ID)
         .unwrap();
-    let calls = RefCell::new(Vec::new());
-    let controls = read_foreground_direct(&root, &row, |package, path, body| {
-        calls.borrow_mut().push(path);
-        match path {
-            TrustPath::Verified => {
-                let request = decode::<Body<Command>>(body)?.body();
-                assert_eq!(request.trust, TrustPath::Verified);
-                authorize_command(&root, package, &request)?;
-                let readings = [
-                    Setting::DeviceVolume(45),
-                    Setting::OutputGain(OutputGain::High),
-                ]
-                .into_iter()
-                .map(|value| {
-                    (
-                        value.capability(),
-                        Ok(Readback {
-                            value,
-                            writable: true,
-                            context: None,
-                        }),
-                    )
-                })
-                .collect();
-                let batch = BatchReadback {
-                    target: TARGET,
-                    readings,
-                    firmware: None,
-                };
-                encode(&Body::new(
-                    request.trust,
-                    request.keys,
-                    Ok::<_, CapabilityError>(Outcome::Settings(batch.into())),
-                    request.generation,
-                ))
-            }
-            TrustPath::DirectHid => worker_using(
-                &root,
-                &plugins,
-                target_for(package).unwrap(),
-                body,
-                |package, binding, deadline| {
-                    assert!(matches!(binding, DirectHidTarget::Bound(TARGET)));
-                    let mut reply = vec![0; 64];
-                    reply[..5].copy_from_slice(&[0x4b, 0x80, 0xa1, 1, 1]);
-                    LuauControl::new_direct_simulated(
-                        package,
-                        MockHidTransport::new(
-                            TARGET,
-                            vec![MockExchange::Query {
-                                request: vec![0x4b, 0x80, 0xa1],
-                                replies: vec![reply],
-                            }],
-                        ),
-                        deadline,
-                    )
-                },
-            ),
+    assert!(!row.installed && !row.control_permissions.read);
+    let query = |code, length, value| {
+        let mut reply = vec![0; 64];
+        reply[..5].copy_from_slice(&[0x4b, 0x80, code, length, value]);
+        MockExchange::Query {
+            request: vec![0x4b, 0x80, code],
+            replies: vec![reply],
         }
+    };
+    let dispatches = Cell::new(0);
+    let controls = read_foreground_direct(&root, &row, |package, body| {
+        dispatches.set(dispatches.get() + 1);
+        worker_using(
+            &root,
+            &plugins,
+            target_for(package).unwrap(),
+            body,
+            |package, binding, deadline| {
+                assert!(matches!(binding, DirectHidTarget::Discover));
+                LuauControl::new_direct_simulated(
+                    package,
+                    MockHidTransport::new(
+                        TARGET,
+                        vec![query(0x85, 2, 45), query(0x19, 0, 2), query(0xa1, 1, 1)],
+                    ),
+                    deadline,
+                )
+            },
+        )
     })
     .unwrap();
-    assert_eq!(*calls.borrow(), [TrustPath::Verified, TrustPath::DirectHid]);
+    assert_eq!(dispatches.get(), 1);
+    assert_eq!(controls.readings.len(), 2);
     assert_eq!(
-        controls.writable,
-        [
+        controls.readings[0],
+        (
             CapabilityId::AudioDeviceVolume,
-            CapabilityId::AudioOutputGain
-        ]
+            Ok(Setting::DeviceVolume(45))
+        )
     );
-    for id in controls.writable {
-        assert_eq!(controls.binding.trust_path(id), TrustPath::Verified);
-    }
+    assert_eq!(
+        controls.readings[1],
+        (
+            CapabilityId::AudioOutputGain,
+            Ok(Setting::OutputGain(OutputGain::High))
+        )
+    );
+    assert_eq!(
+        controls.binding.trust_path(CapabilityId::AudioDeviceVolume),
+        TrustPath::DirectHid
+    );
+    assert_eq!(
+        controls.binding.trust_path(CapabilityId::AudioOutputGain),
+        TrustPath::DirectHid
+    );
+    assert!(controls.writable.is_empty());
     assert!(controls.custom_writable.is_empty());
     assert_eq!(controls.custom_readings.len(), 1);
     assert_eq!(controls.custom_readings[0].1, Ok(CustomValue::Bool(true)));
@@ -516,14 +521,10 @@ readback = "exact"
 }
 
 #[test]
-fn newly_exposed_adjustment_cannot_skip_same_handle_firmware_compatibility() {
-    let without_check = std::str::from_utf8(DEMO)
-        .unwrap()
-        .replace("    check_write_support = checked_firmware,", "");
-    let (_local_app_data, root, plugins, registry) =
-        installed_fixture("demo.rgp.luau", without_check.as_bytes());
+fn direct_adjustment_enforces_luau_firmware_compatibility_before_first_write_report() {
+    let (_local_app_data, root, plugins, registry) = installed_fixture("demo.rgp.luau", DEMO);
     let Some(Entry::External(package)) = registry.find(DEMO_ID) else {
-        panic!("expected the external sample without the optional callback");
+        panic!("expected the external sample");
     };
     let (initial, _) = direct_details(&root, package).unwrap();
     direct_grants::save(
@@ -550,6 +551,15 @@ fn newly_exposed_adjustment_cannot_skip_same_handle_firmware_compatibility() {
             replies: vec![reply],
         }
     };
+    let firmware_query = |version: &[u8]| {
+        let mut reply = vec![0; 64];
+        reply[..4].copy_from_slice(&[0x4b, 0x80, 0x0c, version.len() as u8]);
+        reply[4..4 + version.len()].copy_from_slice(version);
+        MockExchange::Query {
+            request: vec![0x4b, 0x80, 0x0c],
+            replies: vec![reply],
+        }
+    };
     let call = |body: &str, frames| {
         worker_using(
             &root,
@@ -566,7 +576,14 @@ fn newly_exposed_adjustment_cannot_skip_same_handle_firmware_compatibility() {
         )
     };
     let controls = read_direct_with(&root, package, None, None, |body| {
-        call(body, vec![query(0x85, 2, 45), query(0x19, 0, 2)])
+        call(
+            body,
+            vec![
+                query(0x85, 2, 45),
+                firmware_query(b"0.6"),
+                query(0x19, 0, 2),
+            ],
+        )
     })
     .unwrap();
     assert_eq!(
@@ -575,14 +592,27 @@ fn newly_exposed_adjustment_cannot_skip_same_handle_firmware_compatibility() {
     );
     assert!(controls.writable.is_empty());
     assert!(controls.firmware.is_none());
+
+    let compatible = read_direct_with(&root, package, None, None, |body| {
+        call(
+            body,
+            vec![
+                query(0x85, 2, 45),
+                firmware_query(b"0.5"),
+                query(0x19, 0, 2),
+            ],
+        )
+    })
+    .unwrap();
+    assert!(compatible.writable.contains(&volume));
     assert_eq!(
         apply_direct_with(
             &root,
             package,
-            &controls.binding,
+            &compatible.binding,
             SettingValue::Standard(Setting::DeviceVolume(45)),
             SettingValue::Standard(Setting::DeviceVolume(46)),
-            |body| call(body, vec![query(0x85, 2, 45)])
+            |body| call(body, vec![query(0x85, 2, 45), firmware_query(b"0.6")]),
         ),
         Err(CapabilityError::UnsupportedFirmware)
     );
@@ -711,7 +741,7 @@ fn direct_battery_enforces_consent_generation_binding_and_worker_validation() {
     // Worker also independently rejects a forged ReadBattery request without background_battery.
     let (read_gen, _) = direct_details(&root, package).unwrap();
     let forged = encode(&Body::new(
-        TrustPath::DirectHid,
+        DirectTrust::DirectHid,
         vec![Key::Standard(BATTERY)],
         Command::ReadBattery {
             epoch: DiscoveryEvidence {
@@ -818,7 +848,7 @@ fn direct_battery_enforces_consent_generation_binding_and_worker_validation() {
     // Worker rejects empty expected_targets before opening HID.
     let (auth_gen, _) = direct_details(&root, package).unwrap();
     let empty_targets_wire = encode(&Body::new(
-        TrustPath::DirectHid,
+        DirectTrust::DirectHid,
         vec![Key::Standard(BATTERY)],
         Command::ReadBattery {
             epoch: DiscoveryEvidence {

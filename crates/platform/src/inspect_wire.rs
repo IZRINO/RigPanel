@@ -1,5 +1,5 @@
 //! Only the successful inspect *body* is structured here. RGP1 framing stays in plugin-host.
-use rigpanel_plugin_api::{BundledPlugin, CapabilityError, CapabilityId, Inspection, ManifestView};
+use rigpanel_plugin_api::{BundledPlugin, CapabilityError, Inspection};
 use rigpanel_plugin_host::MAX_REPLY_BYTES;
 use serde::{Deserialize, Serialize};
 
@@ -10,9 +10,6 @@ struct Body<T> {
     report: T,
 }
 
-const FIRMWARE: CapabilityId = CapabilityId::DeviceFirmwareVersion;
-type ExternalReply = Result<Body<Inspection>, CapabilityError>;
-
 pub(super) fn encode_external(
     result: Result<Inspection, CapabilityError>,
 ) -> Result<String, CapabilityError> {
@@ -22,26 +19,6 @@ pub(super) fn encode_external(
         return Err(CapabilityError::ResponseTooLarge);
     }
     Ok(wire)
-}
-
-pub(super) fn decode_external(
-    manifest: ManifestView<'_>,
-    text: &str,
-) -> Result<Inspection, CapabilityError> {
-    if text.len() > MAX_REPLY_BYTES {
-        return Err(CapabilityError::ResponseTooLarge);
-    }
-    let response: ExternalReply =
-        serde_json::from_str(text).map_err(|_| CapabilityError::InvalidResponse)?;
-    if serde_json::to_string(&response).as_deref().ok() != Some(text) {
-        return Err(CapabilityError::InvalidResponse);
-    }
-    let Body { version, report } = response?;
-    if version != 1 || report.total != 1 {
-        return Err(CapabilityError::InvalidResponse);
-    }
-    report.validate_view(manifest, FIRMWARE)?;
-    Ok(report)
 }
 
 pub(super) fn encode(

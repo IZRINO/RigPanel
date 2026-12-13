@@ -13,11 +13,10 @@ use std::{
 const HELP: &str = "RigPanel · Windows 11 外设诊断\n\
     scan                列出设备和本地插件（不安装）\n\
     install <插件 ID>    选装已连接设备的随附插件\n\
-    install <插件 ID> --sha256 <内容指纹>  选装已确认指纹的外部插件\n\
-    inspect <插件 ID>    运行已选装插件的只读检查\n\
-    grant-read <插件 ID> 授权读取设备设置\n\
-    grant-direct <插件 ID> --sha256 <完整指纹> --allow <类别,类别>  交互确认社区直通授权\n\
-    settings <插件 ID>   读取当前设备设置\n\
+    inspect <插件 ID>    运行已选装随附插件的只读检查\n\
+    grant-read <插件 ID> 授权读取随附设备设置\n\
+    grant-direct <插件 ID> --sha256 <完整指纹> --allow <类别,类别>  交互确认外部插件社区直通授权\n\
+    settings <插件 ID>   读取当前随附设备设置\n\
     inspect|settings <插件 ID> --direct-hid --sha256 <完整指纹>  显式使用已授权社区直通\n\
     remove <插件 ID>     撤销授权，无须连接设备\n\
     plugin check <路径> [--log-level <级别>]  离线检查 Luau 插件\n\
@@ -42,7 +41,13 @@ fn run(args: &[OsString]) -> Result<(), String> {
                     row.name,
                     text::connection(&row),
                     if row.connected { "在线" } else { "离线" },
-                    if row.installed {
+                    if row.content_sha256.is_some() {
+                        if text::plugin_permissions(row.direct_permissions).is_empty() {
+                            "未授权"
+                        } else {
+                            "已授权直通"
+                        }
+                    } else if row.installed {
                         "已安装"
                     } else {
                         "未安装"
@@ -55,12 +60,19 @@ fn run(args: &[OsString]) -> Result<(), String> {
                         .map(|id| id.as_str())
                         .collect::<Vec<_>>()
                         .join(", ");
+                    let available = text::plugin_permissions(row.direct_available).join("、");
+                    let granted = text::plugin_permissions(row.direct_permissions).join("、");
                     println!(
-                        "  content_sha256: {hash} | 声明能力：{capabilities} | 检查：{}",
-                        if row.inspect_available {
-                            "可用"
+                        "  content_sha256: {hash} | 声明能力：{capabilities} | 直通可授权：{} | 已允许：{}",
+                        if available.is_empty() {
+                            "无".into()
                         } else {
-                            "不可用"
+                            available
+                        },
+                        if granted.is_empty() {
+                            "无".into()
+                        } else {
+                            granted
                         }
                     );
                 }
@@ -70,32 +82,22 @@ fn run(args: &[OsString]) -> Result<(), String> {
             let id = id.to_str().ok_or(HELP)?;
             if !rigpanel_platform::is_bundled_plugin(id) {
                 return Err(
-                    "请从 scan 复制外部插件的内容指纹，使用 install <插件 ID> --sha256 <内容指纹>"
+                    "外部插件使用社区直通授权：请从 scan 复制完整指纹并运行 grant-direct <插件 ID> --sha256 <完整指纹> --allow <类别,类别>"
                         .into(),
                 );
             }
             rigpanel_platform::set_installed(id, true).map_err(text::platform_error)?;
             println!("插件已安装");
         }
-        [cmd, id, flag, sha] if cmd == "install" && flag == "--sha256" => {
-            let (id, sha) = (id.to_str().ok_or(HELP)?, sha.to_str().ok_or(HELP)?);
+        [cmd, id, flag, _sha] if cmd == "install" && flag == "--sha256" => {
+            let id = id.to_str().ok_or(HELP)?;
             if rigpanel_platform::is_bundled_plugin(id) {
                 return Err("随附插件使用 install <插件 ID>".into());
             }
-            let target = rigpanel_plugin_host::ExternalTarget::new(id, sha)
-                .map_err(|_| "请检查插件 ID 和指纹，指纹须为 64 位小写十六进制")?;
-            rigpanel_platform::set_installed_version(
-                target.plugin_id(),
-                true,
-                Some(target.expected_sha256()),
-            )
-            .map_err(|error| match error {
-                rigpanel_platform::PlatformError::Worker(
-                    rigpanel_platform::CapabilityError::PermissionDenied,
-                ) => "插件指纹不匹配，请重新扫描并核对内容",
-                _ => text::platform_error(error),
-            })?;
-            println!("插件已安装");
+            return Err(
+                "外部插件不再支持 install --sha256，请改用 grant-direct <插件 ID> --sha256 <完整指纹> --allow <类别,类别>"
+                    .into(),
+            );
         }
         [cmd, id] if cmd == "remove" => {
             let id = id.to_str().ok_or(HELP)?;

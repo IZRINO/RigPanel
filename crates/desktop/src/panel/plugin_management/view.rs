@@ -294,22 +294,7 @@ impl PluginManagement {
         let info = &plugin.info;
         let id = &info.plugin_id;
         let disabled = self.busy.is_some();
-        let authorized = text::plugin_permissions(plugin.permissions);
-        let available = text::plugin_permissions(plugin.available);
-        let direct_authorized = text::plugin_permissions(plugin.direct_permissions);
-        let direct_available = text::plugin_permissions(plugin.direct_available);
-        let has_direct = !direct_authorized.is_empty();
-        let status = if plugin.authorization_error.is_some() {
-            "授权状态不可用"
-        } else if available.is_empty() && direct_available.is_empty() {
-            "仅供离线验证"
-        } else if authorized.is_empty() && direct_authorized.is_empty() {
-            "待授权"
-        } else if available == authorized && direct_available == direct_authorized {
-            "已授权"
-        } else {
-            "部分已授权"
-        };
+        let direct = DirectCardSummary::from_plugin(plugin);
         let with_permissions = |change| {
             let plugin = plugin.clone();
             cx.listener(move |view, _, window, cx| {
@@ -355,7 +340,7 @@ impl PluginManagement {
                     .child(
                         status_pill(
                             format!("plugin-permissions:{id}"),
-                            format!("已加载 · {status}"),
+                            format!("已加载 · {}", direct.status),
                             p.muted,
                             p,
                         )
@@ -380,20 +365,23 @@ impl PluginManagement {
                 p,
                 cx,
             ))
-            .when(!authorized.is_empty(), |row| {
-                row.child(help(
-                    format!("已核验协议 · 已允许：{}", authorized.join("、")),
-                    p,
-                ))
-            })
-            .when(has_direct, |row| {
-                row.child(
-                    label(
-                        format!("plugin-direct-granted:{id}"),
-                        format!("社区直通 · 已允许：{}", direct_authorized.join("、")),
-                    )
+            .child(
+                label(format!("plugin-direct-scope:{id}"), direct.scope_line)
                     .text_size(CAPTION)
                     .text_color(p.muted),
+            )
+            .when_some(direct.items_line, |row, items| {
+                row.child(
+                    label(format!("plugin-direct-items:{id}"), items)
+                        .text_size(CAPTION)
+                        .text_color(p.muted),
+                )
+            })
+            .when_some(direct.granted_line, |row, granted| {
+                row.child(
+                    label(format!("plugin-direct-granted:{id}"), granted)
+                        .text_size(CAPTION)
+                        .text_color(p.ink),
                 )
             })
             .when(plugin.authorization_error.is_some(), |row| {
@@ -461,42 +449,17 @@ impl PluginManagement {
                                 view.rerun(rerun_plugin.clone(), window, cx)
                             })),
                     )
-                    .when(!available.is_empty() && available != authorized, |row| {
+                    .when(direct.can_authorize, |row| {
                         row.child(
-                            button(format!("plugin-authorize:{id}"), "授权")
+                            button(format!("plugin-direct:{id}"), direct.direct_button_label)
                                 .small()
                                 .disabled(disabled)
-                                .on_click(with_permissions(PermissionChange::Allow)),
-                        )
-                    })
-                    .when(plugin.permissions.settings != Default::default(), |row| {
-                        row.child(
-                            button(format!("plugin-revoke-settings:{id}"), "撤销已核验设置权限")
-                                .small()
-                                .disabled(disabled)
-                                .on_click(with_permissions(PermissionChange::RevokeSettings)),
-                        )
-                    })
-                    .when(!direct_available.is_empty(), |row| {
-                        row.child(
-                            button(
-                                format!("plugin-direct:{id}"),
-                                if has_direct {
-                                    "管理社区直通权限"
-                                } else {
-                                    "授权社区直通"
-                                },
-                            )
-                            .small()
-                            .disabled(disabled)
-                            .on_click(cx.listener(
-                                move |view, _, window, cx| {
+                                .on_click(cx.listener(move |view, _, window, cx| {
                                     view.choose_direct(&direct_plugin, window, cx);
-                                },
-                            )),
+                                })),
                         )
                     })
-                    .when(!authorized.is_empty() || has_direct, |row| {
+                    .when(direct.can_revoke, |row| {
                         row.child(
                             button(format!("plugin-revoke-all:{id}"), "完整撤销")
                                 .small()
@@ -681,27 +644,10 @@ impl PluginManagement {
     ) -> impl IntoElement {
         let plugin_to_change = plugin.clone();
         let (title, action, detail) = match change {
-            PermissionChange::Allow => (
-                "确认插件权限",
-                "允许所列操作",
-                format!(
-                    "本次允许：{}。",
-                    text::plugin_permissions(plugin.available).join("、")
-                ),
-            ),
-            PermissionChange::RevokeSettings => (
-                "撤销设置权限？",
-                "撤销设置权限",
-                if plugin.permissions.inspect {
-                    "撤销后仍可检查设备状态。".into()
-                } else {
-                    "撤销后此插件将无法读取或修改设置。".into()
-                },
-            ),
             PermissionChange::RevokeAll => (
                 "撤销全部权限？",
                 "完整撤销",
-                "撤销后，此插件将无法检查设备状态或操控设备。".into(),
+                "撤销后，此插件将无法检查设备状态或操控设备。",
             ),
         };
         decision(p)
@@ -1153,4 +1099,186 @@ fn decision(p: Palette) -> Div {
 
 fn decision_actions() -> Div {
     div().flex().flex_wrap().justify_end().gap_2().pt_1()
+}
+
+struct DirectCardSummary {
+    status: &'static str,
+    scope_line: String,
+    items_line: Option<String>,
+    granted_line: Option<String>,
+    can_authorize: bool,
+    can_revoke: bool,
+    direct_button_label: &'static str,
+}
+
+impl DirectCardSummary {
+    fn from_plugin(plugin: &ManagedPlugin) -> Self {
+        let direct_authorized = text::plugin_permissions(plugin.direct_permissions);
+        let direct_available = text::plugin_permissions(plugin.direct_available);
+        let has_direct = !direct_authorized.is_empty();
+        let status = if plugin.authorization_error.is_some() {
+            "授权状态不可用"
+        } else if direct_available.is_empty() {
+            "仅供离线验证"
+        } else if direct_authorized.is_empty() {
+            "待授权"
+        } else if direct_available == direct_authorized {
+            "已授权"
+        } else {
+            "部分已授权"
+        };
+        let scope_line = if direct_available.is_empty() {
+            "社区直通 · 仅支持离线验证，无实机直通操作".to_owned()
+        } else {
+            format!("社区直通 · 可授权操作：{}", direct_available.join("、"))
+        };
+        let items = direct_consent::scope_items(
+            plugin.direct_available,
+            &plugin.direct_settings,
+            &plugin.direct_custom_settings,
+            "后台只读",
+        );
+        let items_line = (!items.is_empty()).then(|| format!("直通范围：{}", items.join("；")));
+        let granted_line =
+            has_direct.then(|| format!("社区直通 · 已允许：{}", direct_authorized.join("、")));
+        Self {
+            status,
+            scope_line,
+            items_line,
+            granted_line,
+            can_authorize: !direct_available.is_empty(),
+            can_revoke: has_direct,
+            direct_button_label: if has_direct {
+                "管理社区直通权限"
+            } else {
+                "授权社区直通"
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DirectCardSummary;
+    use rigpanel_platform::{
+        CapabilityError, CapabilityId, Connection, ControlPermissions, CustomSettingKey,
+        DirectCustomSetting, DirectSetting, GrantClass, HidCollectionSpec,
+        plugin_management::{ManagedPlugin, PluginFile, PluginInfo, PluginPermissions},
+    };
+
+    fn sample_plugin(available: PluginPermissions, granted: PluginPermissions) -> ManagedPlugin {
+        ManagedPlugin {
+            file: PluginFile::fixture("sample.rgp.luau"),
+            info: PluginInfo {
+                name: "Sample".into(),
+                plugin_id: "example.sample".into(),
+                distribution_version: "0.1.0".into(),
+                vendor_id: 0x3302,
+                product_id: 0x4322,
+                connection: Connection::UsbTypeC,
+                hid: HidCollectionSpec {
+                    interface: 0,
+                    usage_page: 0xff01,
+                    usage: 1,
+                    input_bytes: 64,
+                    output_bytes: 64,
+                    input_report_id: 1,
+                    output_report_id: 1,
+                },
+                capabilities: vec![CapabilityId::AudioPeq],
+                custom_setting_labels: Vec::new(),
+                content_sha256: "a".repeat(64),
+            },
+            distribution_source: None,
+            direct_permissions: granted,
+            direct_available: available,
+            direct_settings: vec![DirectSetting {
+                capability: CapabilityId::AudioPeq,
+                write: Some(GrantClass::Onboard),
+            }],
+            direct_custom_settings: Vec::new(),
+            authorization_error: None,
+        }
+    }
+
+    #[test]
+    fn card_summary_reflects_direct_scope_and_grant_state() {
+        let mut offline = sample_plugin(PluginPermissions::default(), PluginPermissions::default());
+        offline.direct_settings.clear();
+        let offline_summary = DirectCardSummary::from_plugin(&offline);
+        assert_eq!(offline_summary.status, "仅供离线验证");
+        assert_eq!(
+            offline_summary.scope_line,
+            "社区直通 · 仅支持离线验证，无实机直通操作"
+        );
+        assert_eq!(offline_summary.items_line, None);
+        assert_eq!(offline_summary.granted_line, None);
+        assert!(!offline_summary.can_authorize);
+        assert!(!offline_summary.can_revoke);
+
+        let available = PluginPermissions {
+            inspect: true,
+            settings: ControlPermissions {
+                read: true,
+                adjust: false,
+                onboard: true,
+            },
+            background_battery: true,
+        };
+        let mut pending = sample_plugin(available, PluginPermissions::default());
+        pending.direct_custom_settings.push(DirectCustomSetting {
+            key: CustomSettingKey {
+                plugin_id: "example.sample".into(),
+                id: "led_mode".into(),
+            },
+            label: "灯光模式".into(),
+            write: Some(GrantClass::Adjust),
+        });
+        let pending_summary = DirectCardSummary::from_plugin(&pending);
+        assert_eq!(pending_summary.status, "待授权");
+        assert_eq!(
+            pending_summary.scope_line,
+            "社区直通 · 可授权操作：检查设备状态、读取设备设置、后台读取电量、保存设置到设备"
+        );
+        assert_eq!(
+            pending_summary.items_line.as_deref(),
+            Some(
+                "直通范围：固件版本 (device.firmware_version) · 状态检查；均衡器 (audio.eq.peq) · 读取、板载保存；灯光模式 (setting.led_mode) · 读取、调节；设备电量 (power.battery) · 后台只读"
+            )
+        );
+        assert_eq!(pending_summary.direct_button_label, "授权社区直通");
+        assert!(pending_summary.can_authorize);
+        assert!(!pending_summary.can_revoke);
+
+        let partial = sample_plugin(
+            available,
+            PluginPermissions {
+                inspect: false,
+                settings: ControlPermissions {
+                    read: true,
+                    adjust: false,
+                    onboard: false,
+                },
+                background_battery: false,
+            },
+        );
+        let partial_summary = DirectCardSummary::from_plugin(&partial);
+        assert_eq!(partial_summary.status, "部分已授权");
+        assert_eq!(
+            partial_summary.granted_line.as_deref(),
+            Some("社区直通 · 已允许：读取设备设置")
+        );
+        assert_eq!(partial_summary.direct_button_label, "管理社区直通权限");
+        assert!(partial_summary.can_revoke);
+
+        let full = sample_plugin(available, available);
+        assert_eq!(DirectCardSummary::from_plugin(&full).status, "已授权");
+
+        let mut errored = partial;
+        errored.authorization_error = Some(CapabilityError::PermissionDenied);
+        assert_eq!(
+            DirectCardSummary::from_plugin(&errored).status,
+            "授权状态不可用"
+        );
+    }
 }

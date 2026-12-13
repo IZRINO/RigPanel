@@ -9,8 +9,9 @@ use std::{
 use gpui_kit::component::{Disableable, Icon, IconName, Sizable, Theme, ThemeMode, label::Label};
 use gpui_kit::{prelude::*, *};
 use rigpanel_platform::{
-    CapabilityError, CapabilityId, Dashboard, Inspection, ModelRow, Observation, PlatformError,
-    Reason, TrustPath,
+    CapabilityError, Dashboard, Inspection, ModelRow, Observation, PlatformError, Reason,
+    TrustPath,
+    plugin_management::{self as plugins, DirectGrantPreview, PluginPermissions},
 };
 use rigpanel_presentation as text;
 
@@ -172,7 +173,10 @@ enum Command {
     SetInstalled {
         id: String,
         installed: bool,
-        expected_sha256: Option<String>,
+    },
+    SetDirectPermission {
+        preview: Box<DirectGrantPreview>,
+        selected: PluginPermissions,
     },
     Inspect(Box<ModelRow>),
 }
@@ -199,6 +203,7 @@ impl Command {
             Self::SetInstalled {
                 installed: false, ..
             } => "正在停用设备…",
+            Self::SetDirectPermission { .. } => "正在更新社区直通权限…",
             Self::Inspect(_) => "正在检测设备状态…",
         }
     }
@@ -209,16 +214,8 @@ impl Command {
                 let (dashboard, rejected_plugins) = refresh_home_snapshot();
                 Update::Snapshot(dashboard, rejected_plugins, None)
             }
-            Self::SetInstalled {
-                id,
-                installed,
-                expected_sha256,
-            } => {
-                match rigpanel_platform::set_installed_version(
-                    &id,
-                    installed,
-                    expected_sha256.as_deref(),
-                ) {
+            Self::SetInstalled { id, installed } => {
+                match rigpanel_platform::set_installed_version(&id, installed, None) {
                     Ok(()) => {
                         let (dashboard, rejected_plugins) = refresh_home_snapshot();
                         Update::Snapshot(
@@ -241,14 +238,22 @@ impl Command {
                     )),
                 }
             }
+            Self::SetDirectPermission { preview, selected } => {
+                match plugins::set_direct_permissions(&preview, selected) {
+                    Ok(()) => {
+                        let (dashboard, rejected_plugins) = refresh_home_snapshot();
+                        Update::Snapshot(dashboard, rejected_plugins, Some("社区直通权限已更新"))
+                    }
+                    Err(err) => {
+                        Update::Notice(Notice::error("未能更新社区直通权限", err.to_string()))
+                    }
+                }
+            }
             Self::Inspect(row) => {
-                let result = if row.direct_permissions.inspect {
+                let result = if row.content_sha256.is_some() {
                     rigpanel_platform::inspect_direct_for_model(&row)
                 } else {
-                    rigpanel_platform::inspect_version(
-                        &row.plugin_id,
-                        row.content_sha256.as_deref(),
-                    )
+                    rigpanel_platform::inspect_version(&row.plugin_id, None)
                 }
                 .and_then(|report| Ok((text::inspection(&report)?, report)));
                 let (dashboard, rejected_plugins) = refresh_home_snapshot();
@@ -437,8 +442,6 @@ fn home_snapshot_changed(before: &Dashboard, after: &Dashboard) -> bool {
                     || before.hid_topology != after.hid_topology
                     || before.installed != after.installed
                     || before.control_permissions != after.control_permissions
-                    || before.verified_authorization != after.verified_authorization
-                    || before.verified_inspect_authorization != after.verified_inspect_authorization
                     || before.direct_permissions != after.direct_permissions
                     || before.direct_authorization != after.direct_authorization
                     || before.direct_read_authorization != after.direct_read_authorization
@@ -490,28 +493,6 @@ struct Panel {
     fixture_paths: Entity<FixturePaths>,
     #[cfg(test)]
     synthetic: bool,
-}
-
-fn plugin_confirmation(id: &str, hash: &str, capabilities: &[CapabilityId]) -> String {
-    let capabilities = capabilities
-        .iter()
-        .map(|id| format!("{} ({})", text::capability(*id), id.as_str()))
-        .collect::<Vec<_>>()
-        .join("\n");
-    // Both identifiers are validated ASCII. Wrap them without hiding any bytes.
-    let lines = |identifier: &str| {
-        identifier
-            .as_bytes()
-            .chunks(32)
-            .map(|line| std::str::from_utf8(line).expect("validated ASCII identifier"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    format!(
-        "插件 ID\n{}\nSHA-256\n{}\n\n声明能力\n{capabilities}",
-        lines(id),
-        lines(hash),
-    )
 }
 
 fn start_live_debug(
@@ -590,47 +571,103 @@ impl Panel {
         }
     }
 
-    fn enable_device(
-        &mut self,
-        id: &str,
-        expected_sha256: Option<&str>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let command = Command::SetInstalled {
-            id: id.into(),
-            installed: true,
-            expected_sha256: expected_sha256.map(str::to_owned),
-        };
-        let Some(hash) = expected_sha256 else {
-            self.begin(command, cx);
-            return;
-        };
-        let Some(row) = self
+    fn enable_device(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self
             .dashboard
             .as_ref()
             .and_then(|dashboard| model(dashboard, id))
+            .is_none_or(|row| row.content_sha256.is_some())
+        {
+            return;
+        }
+        self.begin(
+            Command::SetInstalled {
+                id: id.into(),
+                installed: true,
+            },
+            cx,
+        );
+    }
+
+    fn ask_direct(
+        &mut self,
+        id: &str,
+        expected_sha256: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(_row) = self
+            .dashboard
+            .as_ref()
+            .and_then(|dashboard| model(dashboard, id))
+            .filter(|row| {
+                row.content_sha256.as_deref() == Some(expected_sha256)
+                    && row.connected
+                    && row.direct_available.inspect
+            })
         else {
             return;
         };
-        if row.content_sha256.as_deref() != Some(hash) {
+        #[cfg(test)]
+        if self.synthetic && _row.plugin_id.starts_with("fixture.") {
+            let preview = smoke::direct_preview(_row);
+            self.confirm_direct(preview, window, cx);
             return;
         }
-        let package = plugin_confirmation(id, hash, &row.declared_capabilities);
-        let detail = format!("{package}\n\n本次仅授权检查此设备的状态。");
-        let response = window.prompt(
-            PromptLevel::Warning,
-            "确认启用外部插件",
-            Some(&detail),
-            &[PromptButton::cancel("取消"), PromptButton::new("启用")],
-            cx,
-        );
+        self.home_readback_watch = None;
+        self.busy = Some("正在核对直通授权范围…");
+        let id = id.to_owned();
+        let hash = expected_sha256.to_owned();
+        let work = cx
+            .background_executor()
+            .spawn(async move { plugins::preview_direct_grant(&id, &hash) });
         cx.spawn_in(window, async move |view, cx| {
-            if response.await == Ok(1) {
-                let _ = view.update_in(cx, |view, _, cx| view.begin(command, cx));
-            }
+            let preview = work.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                view.busy = None;
+                match preview {
+                    Ok(preview) => view.confirm_direct(preview, window, cx),
+                    Err(err) => {
+                        view.notice = Some(Notice::error("未能核对直通授权", err.to_string()));
+                        view.refresh_plugin_catalog_when_idle(cx);
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
+        cx.notify();
+    }
+
+    fn confirm_direct(
+        &mut self,
+        preview: DirectGrantPreview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.weak_entity();
+        let grant = preview.clone();
+        direct_consent::open(
+            preview,
+            move |selected, _, cx| {
+                if let Some(selected) = selected {
+                    let _ = view.update(cx, |view, cx| {
+                        view.begin(
+                            Command::SetDirectPermission {
+                                preview: Box::new(grant.clone()),
+                                selected,
+                            },
+                            cx,
+                        );
+                    });
+                }
+            },
+            window,
+            cx,
+        );
     }
 
     fn empty(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -946,10 +983,10 @@ impl Panel {
                     .as_ref()
                     .ok()
                     .and_then(|dashboard| model(dashboard, &row.plugin_id));
-                let scope = Scope::Inspect(if row.direct_permissions.inspect {
+                let scope = Scope::Inspect(if row.content_sha256.is_some() {
                     TrustPath::DirectHid
                 } else {
-                    TrustPath::Verified
+                    TrustPath::Bundled
                 });
                 let evidence = ReadEvidence::capture(&row, scope).filter(|evidence| {
                     !recovering && current.is_some_and(|row| evidence.matches(row))
@@ -1142,7 +1179,7 @@ impl Panel {
             move |view, _, event: &ControlReadPermissionChanged, cx| {
                 if battery_available {
                     match event {
-                        ControlReadPermissionChanged::Verified { read_confirmed } => {
+                        ControlReadPermissionChanged::Bundled { read_confirmed } => {
                             view.battery_permission_changed(
                                 &permission_id,
                                 fingerprint.as_deref(),
@@ -1434,8 +1471,8 @@ impl Render for Panel {
 mod tests {
     #[test]
     fn inspection_summary_preserves_unconfirmed_and_unknown_results() {
-        use super::{CapabilityError, CapabilityId, Inspection, Observation, Reason};
-        use rigpanel_platform::ObservedState;
+        use super::{CapabilityError, Inspection, Observation, Reason};
+        use rigpanel_platform::{CapabilityId, ObservedState};
 
         assert_eq!(
             super::inspection_debug_result(
@@ -1559,7 +1596,7 @@ mod tests {
                         result: Observation::Known(version.clone().into()),
                     }],
                 },
-                ReadEvidence::capture(&before.devices[0], Scope::Inspect(TrustPath::Verified))
+                ReadEvidence::capture(&before.devices[0], Scope::Inspect(TrustPath::Bundled))
                     .unwrap(),
             );
             item

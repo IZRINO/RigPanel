@@ -632,7 +632,6 @@ fn offline_snapshot_zero_plugin_flow_previews_imports_and_authorizes_separately(
         let imported = &list_after_import.external[0];
         assert_eq!(imported.info.plugin_id, "offline.matched");
         assert_eq!(imported.distribution_source, Some(SourceKind::Snapshot));
-        assert_eq!(imported.permissions, PluginPermissions::default());
         assert_eq!(imported.direct_permissions, PluginPermissions::default());
 
         // Step 5: User separately confirms operation authorization.

@@ -195,3 +195,73 @@ fn grant_direct_refuses_the_confirmation_token_from_a_pipe() {
     );
     assert!(!sandbox.path().join("RigPanel/grants").exists());
 }
+
+#[test]
+fn external_legacy_verified_commands_and_grant_files_are_rejected_while_remove_cleans_up() {
+    use rigpanel_plugin_luau::loader::{PackageFormat, parse};
+
+    const ID: &str = "example.pureaural-demo";
+    let sandbox = tempfile::tempdir().unwrap();
+    let plugins = sandbox.path().join("RigPanel/plugins");
+    let grants = sandbox.path().join("RigPanel/grants");
+    std::fs::create_dir_all(&plugins).unwrap();
+    std::fs::create_dir_all(&grants).unwrap();
+    let source = include_bytes!("../../../plugins/examples/pureaural-demo.rgp.luau");
+    let package = parse(PackageFormat::SingleFile, source).unwrap();
+    let sha = package.content_sha256();
+    std::fs::write(plugins.join("demo.rgp.luau"), source).unwrap();
+
+    let legacy_paths: Vec<PathBuf> = ["inspect", "read", "adjust", "onboard", "control"]
+        .into_iter()
+        .map(|scope| {
+            let path = grants.join(format!("{ID}.external.{scope}.grant"));
+            std::fs::write(
+                &path,
+                format!("RigPanel-Luau-Grant-1\n{ID}\n1\n{sha}\n{scope}\n"),
+            )
+            .unwrap();
+            path
+        })
+        .collect();
+
+    let scan = Command::new(env!("CARGO_BIN_EXE_rigpanel-cli"))
+        .env("LOCALAPPDATA", sandbox.path())
+        .arg("scan")
+        .output()
+        .unwrap();
+    assert!(scan.status.success());
+    let scan_stdout = String::from_utf8(scan.stdout).unwrap();
+    assert!(scan_stdout.contains(ID), "{scan_stdout}");
+    assert!(scan_stdout.contains("直通可授权："), "{scan_stdout}");
+    assert!(!scan_stdout.contains("已安装"), "{scan_stdout}");
+    assert!(!scan_stdout.contains("检查：可用"), "{scan_stdout}");
+
+    for args in [
+        vec!["install", ID],
+        vec!["install", ID, "--sha256", sha],
+        vec!["inspect", ID],
+        vec!["grant-read", ID],
+        vec!["settings", ID],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_rigpanel-cli"))
+            .env("LOCALAPPDATA", sandbox.path())
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?} unexpectedly succeeded");
+    }
+
+    let removed = Command::new(env!("CARGO_BIN_EXE_rigpanel-cli"))
+        .env("LOCALAPPDATA", sandbox.path())
+        .args(["remove", ID])
+        .output()
+        .unwrap();
+    assert!(
+        removed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
+    for path in &legacy_paths {
+        assert!(!path.exists());
+    }
+}

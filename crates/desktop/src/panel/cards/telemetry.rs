@@ -204,7 +204,7 @@ impl CardTelemetry {
         presets: &[EqPreset],
     ) {
         match evidence.scope() {
-            Scope::Read(TrustPath::Verified) => {
+            Scope::Read(TrustPath::Bundled) => {
                 self.settings = SettingsTelemetry::from_values(values, Some(presets));
                 self.settings_evidence = Some(evidence);
             }
@@ -222,7 +222,7 @@ impl CardTelemetry {
         presets: &[EqPreset],
     ) -> Self {
         let mut telemetry = Self::default();
-        for path in [TrustPath::Verified, TrustPath::DirectHid] {
+        for path in [TrustPath::Bundled, TrustPath::DirectHid] {
             if let Some(evidence) = ReadEvidence::capture(row, Scope::Read(path)) {
                 telemetry.record_settings(
                     evidence,

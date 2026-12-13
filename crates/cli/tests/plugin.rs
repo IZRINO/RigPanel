@@ -1579,7 +1579,7 @@ fn assert_resource_failure(out: Output, resource_kind: &str) {
 }
 
 #[test]
-fn external_install_requires_the_reviewed_package_hash() {
+fn external_plugins_reject_install_and_point_to_grant_direct() {
     let data = tempfile::tempdir().unwrap();
     let id = OsStr::new("example.pureaural-demo");
     let root = data.path().join("RigPanel");
@@ -1595,7 +1595,7 @@ fn external_install_requires_the_reviewed_package_hash() {
     let omitted = cli(data.path(), &[install, id]);
     assert!(!omitted.status.success());
     let error = String::from_utf8(omitted.stderr).unwrap();
-    assert!(error.contains("--sha256"), "{error}");
+    assert!(error.contains("grant-direct"), "{error}");
 
     let stale = "0".repeat(64);
     let out = cli(
@@ -1604,7 +1604,7 @@ fn external_install_requires_the_reviewed_package_hash() {
     );
     assert!(!out.status.success());
     let error = String::from_utf8(out.stderr).unwrap();
-    assert!(error.contains("指纹"), "{error}");
+    assert!(error.contains("grant-direct"), "{error}");
     assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
 }
 

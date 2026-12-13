@@ -238,3 +238,19 @@ fn losing_a_unique_proven_physical_connection_clears_both_readings() {
         assert!(after_refresh(&row, after).is_none(), "{scenario}");
     }
 }
+
+#[test]
+fn external_packages_never_capture_bundled_read_or_inspect_evidence() {
+    let mut row = direct_model("fixture.external-bundled-rejected");
+    row.installed = true;
+    row.inspect_available = true;
+    row.control_permissions.read = true;
+
+    assert!(ReadEvidence::capture(&row, Scope::Inspect(TrustPath::Bundled)).is_none());
+    assert!(ReadEvidence::capture(&row, Scope::Read(TrustPath::Bundled)).is_none());
+    assert!(ReadEvidence::capture(&row, Scope::Inspect(TrustPath::DirectHid)).is_some());
+    assert!(ReadEvidence::capture(&row, Scope::Read(TrustPath::DirectHid)).is_some());
+
+    row.direct_permissions.inspect = false;
+    assert!(!super::can_inspect_now(&row));
+}
