@@ -106,6 +106,9 @@ impl Panel {
         let Some(preferences) = &mut self.preferences else {
             return;
         };
+        if !should_persist_change(&preferences.loaded, change) {
+            return;
+        }
         let store = preferences.store.clone();
         let startup = preferences.loaded.startup;
         preferences.saving = true;
@@ -262,57 +265,12 @@ impl Panel {
     fn system_settings(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let preferences = self.preferences.as_ref().expect("preferences installed");
         let settings = self.app_settings();
-        let status = preferences.loaded.startup;
-        let minimized = match status {
-            StartupStatus::Minimized => {
-                settings.launch_on_startup && settings.start_minimized_to_tray
-            }
-            StartupStatus::Normal => false,
-            _ => settings.start_minimized_to_tray,
-        };
-        let startup_help = match status {
-            StartupStatus::DifferentCommand => {
-                "当前自启动项指向其他命令。关闭后可为此版本重新开启。"
-            }
-            StartupStatus::Unavailable => "无法确认 Windows 自启动状态。请检查账户权限后重试。",
-            StartupStatus::Minimized if !minimized => {
-                "Windows 自启动项请求隐藏窗口。请重新保存应用偏好后启用。"
-            }
-            _ => "登录当前 Windows 账户后启动 RigPanel。",
-        };
-        let battery_help: SharedString = if !settings.show_battery_in_taskbar {
-            "启用后可在托盘查看支持设备的电量和充电状态。".into()
-        } else {
-            match self.battery_status() {
-                battery::Status::NoSupportedDevice => {
-                    "当前未连接支持电量读取的无线设备，接入后自动显示。".into()
-                }
-                battery::Status::DiscoveryUnavailable => {
-                    "暂时无法检测设备连接，稍后自动重试。".into()
-                }
-                battery::Status::NeedsAuthorization => {
-                    "支持电量读取的设备已连接，请先在对应插件的直通权限中允许读取及后台电量。"
-                        .into()
-                }
-                battery::Status::AwaitingReading => {
-                    "支持电量读取的设备已连接，暂未读取到电量。".into()
-                }
-                battery::Status::Available(sample) => {
-                    let reading = &sample.readout;
-                    format!(
-                        "托盘显示 {} · {}% · {}",
-                        reading.device,
-                        reading.percent,
-                        if reading.charging {
-                            "充电中"
-                        } else {
-                            "未充电"
-                        },
-                    )
-                    .into()
-                }
-            }
-        };
+        let system_switches =
+            system_switch_presentation(settings, preferences.loaded.startup, preferences.saving);
+        let battery_status = self.battery_status();
+        let battery_help = battery_help_text(settings.show_battery_in_taskbar, battery_status);
+        let battery_mono = settings.show_battery_in_taskbar
+            && matches!(battery_status, battery::Status::Available(_));
         div()
             .flex()
             .flex_col()
@@ -335,26 +293,39 @@ impl Panel {
             .child(
                 section_surface(p)
                     .child(setting_row(
-                        "开机自启动",
-                        startup_help,
+                        SettingRowCopy {
+                            label: "开机自启动",
+                            help_id: "launch-on-startup-help",
+                            explanation: system_switches.startup_help.into(),
+                            disabled: system_switches.launch_on_startup_disabled,
+                            mono_numbers: false,
+                        },
                         Switch::new("launch-on-startup")
+                            .accessibility_id("launch-on-startup")
                             .accessibility_label("开机自启动")
-                            .checked(status.on().unwrap_or(settings.launch_on_startup))
-                            .disabled(preferences.saving)
+                            .aria_description(system_switches.startup_help)
+                            .checked(system_switches.launch_on_startup_checked)
+                            .disabled(system_switches.launch_on_startup_disabled)
                             .on_change(cx.listener(|view, &on, window, cx| {
                                 view.change_app_setting(Change::LaunchOnStartup(on), window, cx);
                             })),
                         p,
+                        cx,
                     ))
                     .child(setting_row(
-                        "自启动时最小化到托盘",
-                        "开机自启动后自动隐藏到系统托盘，不弹出主窗口。",
+                        SettingRowCopy {
+                            label: "自启动时最小化到托盘",
+                            help_id: "start-minimized-to-tray-help",
+                            explanation: system_switches.minimized_help.into(),
+                            disabled: system_switches.start_minimized_disabled,
+                            mono_numbers: false,
+                        },
                         Switch::new("start-minimized-to-tray")
+                            .accessibility_id("start-minimized-to-tray")
                             .accessibility_label("自启动时最小化到托盘")
-                            .checked(minimized)
-                            .disabled(
-                                preferences.saving || status == StartupStatus::DifferentCommand,
-                            )
+                            .aria_description(system_switches.minimized_help)
+                            .checked(system_switches.start_minimized_checked)
+                            .disabled(system_switches.start_minimized_disabled)
                             .on_change(cx.listener(|view, &on, window, cx| {
                                 view.change_app_setting(
                                     Change::StartMinimizedToTray(on),
@@ -363,14 +334,22 @@ impl Panel {
                                 );
                             })),
                         p,
+                        cx,
                     ))
                     .child(setting_row(
-                        "任务栏显示设备电量",
-                        battery_help,
+                        SettingRowCopy {
+                            label: "任务栏显示设备电量",
+                            help_id: "show-battery-in-taskbar-help",
+                            explanation: battery_help.clone(),
+                            disabled: system_switches.show_battery_disabled,
+                            mono_numbers: battery_mono,
+                        },
                         Switch::new("show-battery-in-taskbar")
+                            .accessibility_id("show-battery-in-taskbar")
                             .accessibility_label("任务栏显示设备电量")
+                            .aria_description(battery_help)
                             .checked(settings.show_battery_in_taskbar)
-                            .disabled(preferences.saving)
+                            .disabled(system_switches.show_battery_disabled)
                             .on_change(cx.listener(|view, &on, window, cx| {
                                 view.change_app_setting(
                                     Change::ShowBatteryInTaskbar(on),
@@ -379,6 +358,7 @@ impl Panel {
                                 );
                             })),
                         p,
+                        cx,
                     ))
                     .child(
                         div()
@@ -575,12 +555,121 @@ fn section_surface(p: Palette) -> Div {
         .bg(p.surface)
 }
 
-fn setting_row(
+fn should_persist_change(loaded: &LoadedSettings, change: Change) -> bool {
+    loaded.file_error || !matches!(change, Change::Theme(theme) if theme == loaded.settings.theme)
+}
+
+struct SystemSwitchPresentation {
+    launch_on_startup_checked: bool,
+    launch_on_startup_disabled: bool,
+    startup_help: &'static str,
+    start_minimized_checked: bool,
+    start_minimized_disabled: bool,
+    minimized_help: &'static str,
+    show_battery_disabled: bool,
+}
+
+fn system_switch_presentation(
+    settings: AppSettings,
+    status: StartupStatus,
+    saving: bool,
+) -> SystemSwitchPresentation {
+    let minimized = match status {
+        StartupStatus::Minimized => settings.launch_on_startup && settings.start_minimized_to_tray,
+        StartupStatus::Normal => false,
+        _ => settings.start_minimized_to_tray,
+    };
+    let startup_help = match status {
+        StartupStatus::DifferentCommand => "当前自启动项指向其他命令。关闭后可为此版本重新开启。",
+        StartupStatus::Unavailable => "无法确认 Windows 自启动状态。请检查账户权限后重试。",
+        StartupStatus::Minimized if !minimized => {
+            "Windows 自启动项请求隐藏窗口。请重新保存应用偏好后启用。"
+        }
+        _ => "登录当前 Windows 账户后启动 RigPanel。",
+    };
+    let minimized_help = if status == StartupStatus::DifferentCommand {
+        "已禁用：当前自启动项指向其他命令，请先关闭「开机自启动」后再为此版本开启。"
+    } else {
+        "开机自启动后自动隐藏到系统托盘，不弹出主窗口。"
+    };
+    SystemSwitchPresentation {
+        launch_on_startup_checked: status.on().unwrap_or(settings.launch_on_startup),
+        launch_on_startup_disabled: saving,
+        startup_help,
+        start_minimized_checked: minimized,
+        start_minimized_disabled: saving || status == StartupStatus::DifferentCommand,
+        minimized_help,
+        show_battery_disabled: saving,
+    }
+}
+
+pub(super) fn battery_help_text(enabled: bool, status: &battery::Status) -> SharedString {
+    if !enabled {
+        return "启用后可在托盘查看支持设备的电量和充电状态。".into();
+    }
+    match status {
+        battery::Status::NoSupportedDevice => {
+            "当前未连接支持电量读取的无线设备，接入后自动显示。".into()
+        }
+        battery::Status::DiscoveryUnavailable => "暂时无法检测设备连接，稍后自动重试。".into(),
+        battery::Status::NeedsAuthorization => {
+            "缺少授权：支持电量读取的设备已连接，请先在对应插件的直通权限中允许读取及后台电量。"
+                .into()
+        }
+        battery::Status::AwaitingReading => {
+            "等待读数：支持电量读取的设备已连接，暂未读取到已确认电量。".into()
+        }
+        battery::Status::Available(sample) => {
+            format!("托盘显示 {}", sample.readout.summary()).into()
+        }
+    }
+}
+
+struct SettingRowCopy {
     label: &'static str,
-    explanation: impl Into<SharedString>,
-    control: Switch,
-    p: Palette,
-) -> impl IntoElement {
+    help_id: &'static str,
+    explanation: SharedString,
+    disabled: bool,
+    mono_numbers: bool,
+}
+
+fn setting_row(copy: SettingRowCopy, control: Switch, p: Palette, cx: &App) -> impl IntoElement {
+    let SettingRowCopy {
+        label,
+        help_id,
+        explanation,
+        disabled,
+        mono_numbers,
+    } = copy;
+    let help_content = if mono_numbers {
+        let ui = theme::ui_font(cx);
+        let mono = theme::mono_font(cx);
+        let mut runs = Vec::<TextRun>::new();
+        for character in explanation.chars() {
+            let font = if character.is_ascii_digit() || character == '%' {
+                &mono
+            } else {
+                &ui
+            };
+            if let Some(last) = runs.last_mut()
+                && last.font == *font
+            {
+                last.len += character.len_utf8();
+            } else {
+                runs.push(TextRun {
+                    len: character.len_utf8(),
+                    font: font.clone(),
+                    color: p.muted,
+                    ..Default::default()
+                });
+            }
+        }
+        StyledText::new(explanation.clone())
+            .with_runs(runs)
+            .into_any_element()
+    } else {
+        explanation.clone().into_any_element()
+    };
     div()
         .min_h(px(62.))
         .px_4()
@@ -600,15 +689,21 @@ fn setting_row(
                 .child(
                     Label::new(label)
                         .id(label)
+                        .text_color(if disabled { p.muted } else { p.ink })
                         .font_weight(FontWeight::SEMIBOLD),
                 )
                 .child(
                     div()
+                        .id(help_id)
+                        .accessibility_id(help_id)
+                        .role(Role::Label)
+                        .aria_label(explanation.clone())
+                        .aria_value(explanation)
                         .text_color(p.muted)
                         .text_size(CAPTION)
                         .whitespace_normal()
                         .line_height(px(16.))
-                        .child(explanation.into()),
+                        .child(help_content),
                 ),
         )
         .child(control.flex_shrink_0())
@@ -648,4 +743,154 @@ fn dependency_row(
         .child(div().min_w_0().flex_1().child(name))
         .child(div().w(px(112.)).flex_shrink_0().child(version))
         .child(div().min_w_0().flex_1().child(license))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AppSettings, Change, LoadedSettings, StartupStatus, ThemePreference, battery,
+        battery_help_text, should_persist_change, system_switch_presentation,
+    };
+    use crate::lifecycle::TrayPresentation;
+    use rigpanel_platform::{
+        ConnectionEpoch, Dashboard, DeviceCategory, DirectAuthorizationEpoch, HidTopologyEpoch,
+        PowerSource,
+    };
+
+    #[test]
+    fn reselecting_active_theme_does_not_request_persistence() {
+        let mut loaded = LoadedSettings {
+            settings: AppSettings {
+                theme: ThemePreference::Dark,
+                ..AppSettings::default()
+            },
+            startup: StartupStatus::Off,
+            file_error: false,
+        };
+        assert!(!should_persist_change(
+            &loaded,
+            Change::Theme(ThemePreference::Dark)
+        ));
+        assert!(should_persist_change(
+            &loaded,
+            Change::Theme(ThemePreference::Light)
+        ));
+        assert!(should_persist_change(
+            &loaded,
+            Change::Theme(ThemePreference::System)
+        ));
+        assert!(should_persist_change(
+            &loaded,
+            Change::ShowBatteryInTaskbar(true)
+        ));
+
+        loaded.file_error = true;
+        assert!(should_persist_change(
+            &loaded,
+            Change::Theme(ThemePreference::Dark)
+        ));
+    }
+
+    #[test]
+    fn different_command_disables_minimized_switch_with_explicit_reason() {
+        let settings = AppSettings {
+            launch_on_startup: true,
+            start_minimized_to_tray: false,
+            ..AppSettings::default()
+        };
+        let different =
+            system_switch_presentation(settings, StartupStatus::DifferentCommand, false);
+        assert!(different.launch_on_startup_checked);
+        assert!(!different.launch_on_startup_disabled);
+        assert!(different.start_minimized_disabled);
+        assert!(different.minimized_help.contains("已禁用"));
+        assert!(different.minimized_help.contains("指向其他命令"));
+        assert!(different.minimized_help.contains("关闭「开机自启动」"));
+        assert!(!different.show_battery_disabled);
+
+        for status in [
+            StartupStatus::Off,
+            StartupStatus::Normal,
+            StartupStatus::Minimized,
+        ] {
+            let normal = system_switch_presentation(settings, status, false);
+            assert!(!normal.start_minimized_disabled);
+            assert_eq!(
+                normal.minimized_help,
+                "开机自启动后自动隐藏到系统托盘，不弹出主窗口。"
+            );
+            assert!(!normal.launch_on_startup_disabled);
+            assert!(!normal.show_battery_disabled);
+        }
+
+        let saving = system_switch_presentation(settings, StartupStatus::Normal, true);
+        assert!(saving.launch_on_startup_disabled);
+        assert!(saving.start_minimized_disabled);
+        assert!(saving.show_battery_disabled);
+    }
+
+    #[test]
+    fn battery_help_matches_tray_presentation_and_distinguishes_missing_auth_and_awaiting() {
+        assert_eq!(
+            battery_help_text(false, &battery::Status::NoSupportedDevice),
+            "启用后可在托盘查看支持设备的电量和充电状态。"
+        );
+        assert_eq!(
+            battery_help_text(true, &battery::Status::NoSupportedDevice),
+            "当前未连接支持电量读取的无线设备，接入后自动显示。"
+        );
+        assert_eq!(
+            battery_help_text(true, &battery::Status::DiscoveryUnavailable),
+            "暂时无法检测设备连接，稍后自动重试。"
+        );
+        assert!(
+            battery_help_text(true, &battery::Status::NeedsAuthorization).starts_with("缺少授权：")
+        );
+        assert!(
+            battery_help_text(true, &battery::Status::AwaitingReading).starts_with("等待读数：")
+        );
+
+        let mut row = super::super::smoke::model(
+            "example.wireless",
+            "测试无线鼠标",
+            DeviceCategory::Mouse,
+            PowerSource::Battery,
+            1,
+            false,
+        );
+        row.content_sha256 = Some("a".repeat(64));
+        row.battery_available = false;
+        row.control_permissions.read = false;
+        row.connection_epoch = Some(ConnectionEpoch::fixture(1));
+        row.hid_topology = Some(HidTopologyEpoch::fixture([1, 1, 2, 1, 3, 1, 0, 0]));
+        row.direct_available.settings.read = true;
+        row.direct_available.background_battery = true;
+        row.direct_permissions.settings.read = true;
+        row.direct_permissions.background_battery = true;
+        row.direct_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+        let dashboard = Dashboard {
+            connected_models: Vec::new(),
+            devices: vec![row],
+        };
+
+        for (percent, charging, expected_tail) in [
+            (82, true, "测试无线鼠标 · 82% · 充电中"),
+            (18, false, "测试无线鼠标 · 18% · 未充电"),
+        ] {
+            let status = battery::Status::observe(&dashboard, |_| {
+                rigpanel_platform::BatteryReading::new(percent, charging).ok()
+            });
+            let readout = match &status {
+                battery::Status::Available(sample) => &sample.readout,
+                _ => panic!("expected available battery sample"),
+            };
+            let tray = TrayPresentation::resolve(true, Some(readout));
+            assert!(tray.shows_battery_icon);
+            assert_eq!(tray.tooltip, expected_tail);
+            assert_eq!(
+                battery_help_text(true, &status),
+                format!("托盘显示 {}", tray.tooltip)
+            );
+        }
+    }
 }

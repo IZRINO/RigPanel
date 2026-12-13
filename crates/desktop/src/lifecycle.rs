@@ -7,6 +7,8 @@ mod tray;
 pub(crate) use instance::PrimaryInstance;
 #[cfg(windows)]
 pub(crate) use tray::Lifecycle;
+#[cfg(all(windows, test))]
+pub(crate) use tray::TrayPresentation;
 
 fn starts_hidden(
     requested: bool,

@@ -1,13 +1,13 @@
 //! Synthetic devices for the isolated, opt-in native window test only.
 
-use std::{ffi::OsStr, process::ExitCode};
+use std::{ffi::OsStr, fs, path::PathBuf, process::ExitCode, time::Duration};
 
 use gpui_kit::{Context, Window, component::ThemeMode};
 use rigpanel_platform::{
-    CapabilityId, Connection, ConnectionEpoch, ControlPermissions, CustomSettingKey, Dashboard,
-    DeviceCategory, DirectAuthorizationEpoch, DirectCustomSetting, EndpointCounts, FirmwareVersion,
-    HidCollectionSpec, HidTopologyEpoch, Inspection, ModelRow, Observation, ObservedState,
-    PowerSource,
+    BatteryReading, CapabilityId, Connection, ConnectionEpoch, ControlPermissions,
+    CustomSettingKey, Dashboard, DeviceCategory, DirectAuthorizationEpoch, DirectCustomSetting,
+    EndpointCounts, FirmwareVersion, HidCollectionSpec, HidTopologyEpoch, Inspection, ModelRow,
+    Observation, ObservedState, PowerSource,
     plugin_management::{DirectGrantPreview, PluginInfo},
 };
 
@@ -139,6 +139,95 @@ pub(super) fn mark_external_connected(row: &mut ModelRow) {
     row.connection_epoch = Some(ConnectionEpoch::fixture(2));
     row.hid_interface = Some(0);
     row.hid_topology = Some(HidTopologyEpoch::fixture([1, 2, 2, 2, 3, 2, 0, 0]));
+}
+
+struct BatteryFixtureState {
+    connected_count: usize,
+    epoch: u64,
+    reading: Option<BatteryReading>,
+}
+
+fn battery_fixture_path() -> Option<PathBuf> {
+    std::env::var_os("RIGPANEL_SMOKE_BATTERY_FIXTURE_FILE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn read_battery_fixture() -> Option<BatteryFixtureState> {
+    let text = fs::read_to_string(battery_fixture_path()?).ok()?;
+    let mut connected_count = 1usize;
+    let mut epoch = 1u64;
+    let mut reading = None;
+    for line in text.lines() {
+        let line = line.trim();
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "connected" => {
+                if let Ok(count) = value.trim().parse::<usize>() {
+                    connected_count = count;
+                }
+            }
+            "epoch" => {
+                if let Ok(parsed) = value.trim().parse::<u64>() {
+                    epoch = parsed;
+                }
+            }
+            "reading" => {
+                let value = value.trim();
+                if value.eq_ignore_ascii_case("none") {
+                    reading = None;
+                } else if let Some((percent, state)) = value.split_once(',')
+                    && let Ok(percent) = percent.trim().parse::<u8>()
+                {
+                    let charging = match state.trim() {
+                        "charging" => Some(true),
+                        "discharging" => Some(false),
+                        _ => None,
+                    };
+                    if let Some(charging) = charging {
+                        reading = BatteryReading::new(percent, charging).ok();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(BatteryFixtureState {
+        connected_count,
+        epoch,
+        reading,
+    })
+}
+
+pub(super) fn battery_reading(row: &ModelRow) -> Option<BatteryReading> {
+    (row.plugin_id == "smoke.battery")
+        .then(read_battery_fixture)
+        .flatten()
+        .and_then(|fixture| fixture.reading)
+}
+
+fn apply_battery_fixture(row: &mut ModelRow) {
+    let Some(fixture) = read_battery_fixture() else {
+        return;
+    };
+    row.connected_count = fixture.connected_count;
+    row.connected = fixture.connected_count != 0;
+    row.connection_epoch =
+        (fixture.connected_count != 0).then(|| ConnectionEpoch::fixture(fixture.epoch));
+    row.hid_interface = Some(0);
+    row.hid_topology =
+        (fixture.connected_count != 0).then(|| HidTopologyEpoch::fixture([1, 2, 2, 2, 3, 2, 0, 0]));
+}
+
+fn parse_simulated_appearance(raw: &str) -> Option<Option<ThemeMode>> {
+    match raw.trim() {
+        "light" => Some(Some(ThemeMode::Light)),
+        "dark" => Some(Some(ThemeMode::Dark)),
+        "" | "system" => Some(None),
+        _ => None,
+    }
 }
 
 /// Exercise the native renderer's DPI-change path on a single-DPI test display.
@@ -338,18 +427,20 @@ impl Panel {
                         Ok(mut dashboard) => {
                             // A real temporary package and grant store, an entirely
                             // synthetic connected device and settings transport.
-                            for row in dashboard.devices.iter_mut().filter(|row| {
-                                matches!(
+                            for row in dashboard.devices.iter_mut() {
+                                if matches!(
                                     row.plugin_id.as_str(),
                                     "smoke.webp"
                                         | "smoke.custom-read"
                                         | "smoke.custom-mixed"
                                         | "smoke.microphone-gain"
                                         | "smoke.sources"
-                                )
-                            }) {
-                                if row.plugin_id != "smoke.sources" || source_connected {
+                                ) && (row.plugin_id != "smoke.sources" || source_connected)
+                                {
                                     mark_external_connected(row);
+                                }
+                                if row.plugin_id == "smoke.battery" {
+                                    apply_battery_fixture(row);
                                 }
                             }
                             let _ = view.update(cx, |view, cx| {
@@ -371,7 +462,7 @@ impl Panel {
                                         ),
                                         cx,
                                     );
-                                } else if let Some(current) = &mut view.dashboard {
+                                } else if let Some(mut current) = view.dashboard.take() {
                                     view.rejected_plugins = rejected_plugins;
                                     current
                                         .devices
@@ -384,6 +475,8 @@ impl Panel {
                                         .map(|row| (row.vendor_id, row.product_id))
                                         .chain(source_connected.then_some(sources::DEVICE))
                                         .collect();
+                                    view.battery_dashboard_changed(Some(&current), cx);
+                                    view.dashboard = Some(current);
                                     view.update_plugin_source_matches(cx);
                                     view.load_device_images(cx);
                                     view.refresh_telemetry_presets(cx);
@@ -461,6 +554,7 @@ impl Panel {
                         },
                     );
                 }
+                self.sync_tray_battery(cx);
             }
             Command::Inspect(row) => {
                 if matches!(
@@ -497,6 +591,76 @@ impl Panel {
         }
         cx.notify();
     }
+
+    fn start_smoke_watchers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = std::env::var_os("RIGPANEL_SMOKE_APPEARANCE_FILE")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+        {
+            let executor = cx.background_executor().clone();
+            let mut last = fs::read_to_string(&path).ok();
+            if let Some(Some(initial)) = last.as_deref().and_then(parse_simulated_appearance) {
+                self.simulated_system_appearance = Some(initial);
+                self.handle_system_appearance_change(initial, window, cx);
+            }
+            self._smoke_tasks
+                .push(cx.spawn_in(window, async move |view, cx| {
+                    loop {
+                        executor.timer(Duration::from_millis(60)).await;
+                        let Ok(raw) = fs::read_to_string(&path) else {
+                            continue;
+                        };
+                        if last.as_deref() == Some(raw.as_str()) {
+                            continue;
+                        }
+                        let Some(parsed) = parse_simulated_appearance(&raw) else {
+                            continue;
+                        };
+                        last = Some(raw);
+                        if view
+                            .update_in(cx, |view, window, cx| {
+                                view.simulated_system_appearance = parsed;
+                                let system =
+                                    parsed.unwrap_or_else(|| ThemeMode::from(window.appearance()));
+                                view.handle_system_appearance_change(system, window, cx);
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }));
+        }
+        if let Some(path) = battery_fixture_path() {
+            self.begin(Command::Refresh, cx);
+            let executor = cx.background_executor().clone();
+            let mut last = fs::read(&path).ok();
+            self._smoke_tasks
+                .push(cx.spawn_in(window, async move |view, cx| {
+                    loop {
+                        executor.timer(Duration::from_millis(80)).await;
+                        let Ok(bytes) = fs::read(&path) else {
+                            continue;
+                        };
+                        if last.as_ref() == Some(&bytes) {
+                            continue;
+                        }
+                        let Ok(started) = view.update_in(cx, |view, _, cx| {
+                            if view.busy.is_some() {
+                                return false;
+                            }
+                            view.begin(Command::Refresh, cx);
+                            true
+                        }) else {
+                            break;
+                        };
+                        if started {
+                            last = Some(bytes);
+                        }
+                    }
+                }));
+        }
+    }
 }
 
 #[test]
@@ -528,6 +692,7 @@ fn native_desktop_smoke() {
                 simulate_monitor_dpi(window);
                 let mut panel = Panel::smoke(window, cx);
                 panel.preferences = Some(Preferences::new(store, loaded));
+                panel.start_smoke_watchers(window, cx);
                 panel
             },
             theme,

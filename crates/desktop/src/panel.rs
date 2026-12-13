@@ -126,18 +126,17 @@ fn run(
                 panel.sync_tray_battery(cx);
                 panel
             });
-            if forced_theme.is_none() {
-                let panel = panel.downgrade();
-                window
-                    .observe_window_appearance(move |window, cx| {
-                        if let Some(panel) = panel.upgrade()
-                            && panel.read(cx).app_settings().theme == ThemePreference::System
-                        {
-                            Theme::sync_system_appearance(Some(window), cx);
-                        }
-                    })
-                    .detach();
-            }
+            let weak = panel.downgrade();
+            window
+                .observe_window_appearance(move |window, cx| {
+                    if let Some(panel) = weak.upgrade() {
+                        let system = ThemeMode::from(window.appearance());
+                        panel.update(cx, |panel, cx| {
+                            panel.handle_system_appearance_change(system, window, cx);
+                        });
+                    }
+                })
+                .detach();
             panel
         }) {
             eprintln!("未能打开 RigPanel 窗口：{err}");
@@ -166,6 +165,16 @@ fn manual_theme(preference: ThemePreference) -> Option<ThemeMode> {
         ThemePreference::Light => Some(ThemeMode::Light),
         ThemePreference::Dark => Some(ThemeMode::Dark),
     }
+}
+
+pub(crate) fn resolve_theme_mode(
+    forced: Option<ThemeMode>,
+    preference: ThemePreference,
+    system: ThemeMode,
+) -> ThemeMode {
+    forced
+        .or_else(|| manual_theme(preference))
+        .unwrap_or(system)
 }
 
 enum Command {
@@ -552,6 +561,10 @@ struct Panel {
     fixture_paths: Entity<FixturePaths>,
     #[cfg(test)]
     synthetic: bool,
+    #[cfg(test)]
+    simulated_system_appearance: Option<ThemeMode>,
+    #[cfg(test)]
+    _smoke_tasks: Vec<Task<()>>,
 }
 
 fn start_live_debug(
@@ -765,6 +778,10 @@ impl Panel {
             fixture_paths: cx.new(|_| FixturePaths::default()),
             #[cfg(test)]
             synthetic: false,
+            #[cfg(test)]
+            simulated_system_appearance: None,
+            #[cfg(test)]
+            _smoke_tasks: Vec::new(),
         }
     }
 
@@ -864,12 +881,34 @@ impl Panel {
             .map_or_else(AppSettings::default, Preferences::settings)
     }
 
+    fn effective_system_appearance(&self, window: &Window) -> ThemeMode {
+        #[cfg(test)]
+        if let Some(simulated) = self.simulated_system_appearance {
+            return simulated;
+        }
+        ThemeMode::from(window.appearance())
+    }
+
+    fn handle_system_appearance_change(
+        &mut self,
+        system: ThemeMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = resolve_theme_mode(self.forced_theme, self.app_settings().theme, system);
+        if Theme::global(cx).mode != next {
+            Theme::change(next, Some(window), cx);
+        }
+    }
+
     fn apply_preferred_theme(&self, window: &mut Window, cx: &mut App) {
-        if self.forced_theme.is_none() {
-            match manual_theme(self.app_settings().theme) {
-                Some(mode) => Theme::change(mode, Some(window), cx),
-                None => Theme::sync_system_appearance(Some(window), cx),
-            }
+        let next = resolve_theme_mode(
+            self.forced_theme,
+            self.app_settings().theme,
+            self.effective_system_appearance(window),
+        );
+        if Theme::global(cx).mode != next {
+            Theme::change(next, Some(window), cx);
         }
     }
 
@@ -1907,5 +1946,72 @@ mod tests {
             &recovery,
             vec![(ext.plugin_id.clone(), Some(hash_v1), vec![preset])],
         ));
+    }
+
+    #[test]
+    fn theme_resolution_follows_system_bidirectionally_and_ignores_system_changes_in_manual_or_forced_mode()
+     {
+        use super::{ThemeMode, ThemePreference, resolve_theme_mode};
+
+        assert_eq!(
+            resolve_theme_mode(None, ThemePreference::System, ThemeMode::Light),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            resolve_theme_mode(None, ThemePreference::System, ThemeMode::Dark),
+            ThemeMode::Dark
+        );
+
+        let sequence = [ThemeMode::Light, ThemeMode::Dark, ThemeMode::Light];
+        let resolved: Vec<_> = sequence
+            .into_iter()
+            .map(|system| resolve_theme_mode(None, ThemePreference::System, system))
+            .collect();
+        assert_eq!(
+            resolved,
+            vec![ThemeMode::Light, ThemeMode::Dark, ThemeMode::Light]
+        );
+
+        assert_eq!(
+            resolve_theme_mode(None, ThemePreference::Light, ThemeMode::Dark),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            resolve_theme_mode(None, ThemePreference::Light, ThemeMode::Light),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            resolve_theme_mode(None, ThemePreference::Dark, ThemeMode::Light),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            resolve_theme_mode(None, ThemePreference::Dark, ThemeMode::Dark),
+            ThemeMode::Dark
+        );
+
+        assert_eq!(
+            resolve_theme_mode(
+                Some(ThemeMode::Dark),
+                ThemePreference::Light,
+                ThemeMode::Light
+            ),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            resolve_theme_mode(
+                Some(ThemeMode::Light),
+                ThemePreference::Dark,
+                ThemeMode::Dark
+            ),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            resolve_theme_mode(
+                Some(ThemeMode::Light),
+                ThemePreference::System,
+                ThemeMode::Dark
+            ),
+            ThemeMode::Light
+        );
     }
 }

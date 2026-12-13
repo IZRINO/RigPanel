@@ -163,22 +163,61 @@ fn painted_button_labels_edges_and_disabled_outlines_meet_contrast_at_rest_hover
 fn switch_track_and_thumb_remain_visible_in_all_four_states() {
     for mode in MODES {
         let p = Palette::for_mode(mode);
+        let mut off_track_vs_surface = 0.0_f32;
+        let mut off_thumb_vs_track = 0.0_f32;
+        let mut on_track_vs_surface = 0.0_f32;
+        let mut on_thumb_vs_track = 0.0_f32;
+        let mut disabled_edge_vs_surface = 0.0_f32;
+        let mut disabled_edge_vs_track = 0.0_f32;
+        let mut disabled_thumb_vs_track = 0.0_f32;
         for checked in [false, true] {
             for disabled in [false, true] {
                 let paint = SwitchPaint::new(p, checked, disabled);
                 for adjacent in surfaces(p) {
                     let track = adjacent.blend(paint.track);
-                    check(
-                        mode,
-                        "track edge",
-                        track.blend(paint.border),
-                        adjacent,
-                        OUTLINE,
-                    );
-                    check(mode, "thumb against track", paint.thumb, track, OUTLINE);
+                    let painted_edge = track.blend(paint.border);
+                    let edge = check(mode, "track edge", painted_edge, adjacent, OUTLINE);
+                    let thumb = check(mode, "thumb against track", paint.thumb, track, OUTLINE);
+                    let interior = if disabled {
+                        Some(check(
+                            mode,
+                            "disabled interior track edge",
+                            painted_edge,
+                            track,
+                            OUTLINE,
+                        ))
+                    } else {
+                        None
+                    };
+                    if adjacent == p.surface {
+                        match (checked, disabled) {
+                            (false, false) => {
+                                off_track_vs_surface = edge;
+                                off_thumb_vs_track = thumb;
+                            }
+                            (true, false) => {
+                                on_track_vs_surface = edge;
+                                on_thumb_vs_track = thumb;
+                            }
+                            (false, true) => {
+                                disabled_edge_vs_surface = edge;
+                                disabled_edge_vs_track = interior.unwrap();
+                                disabled_thumb_vs_track = thumb;
+                            }
+                            (true, true) => {
+                                disabled_edge_vs_surface = disabled_edge_vs_surface.min(edge);
+                                disabled_edge_vs_track =
+                                    disabled_edge_vs_track.min(interior.unwrap());
+                                disabled_thumb_vs_track = disabled_thumb_vs_track.min(thumb);
+                            }
+                        }
+                    }
                 }
             }
         }
+        println!(
+            "{mode:?} switches on surface: off_track={off_track_vs_surface:.2}:1, off_thumb={off_thumb_vs_track:.2}:1, on_track={on_track_vs_surface:.2}:1, on_thumb={on_thumb_vs_track:.2}:1, disabled_edge_outer={disabled_edge_vs_surface:.2}:1, disabled_edge_inner={disabled_edge_vs_track:.2}:1, disabled_thumb={disabled_thumb_vs_track:.2}:1"
+        );
     }
 }
 
@@ -396,5 +435,136 @@ fn plugin_management_direct_scope_and_consent_meet_contrast_thresholds() {
         println!(
             "{mode:?} plugin_management/direct_consent: text ≥{lowest_text:.2}:1, non-text ≥{lowest_clue:.2}:1"
         );
+    }
+}
+
+#[test]
+fn app_settings_theme_segments_switches_and_copy_meet_composited_contrast() {
+    for mode in MODES {
+        let p = Palette::for_mode(mode);
+        let mut lowest_text = f32::INFINITY;
+        let mut lowest_clue = f32::INFINITY;
+
+        // Text on App Settings surfaces: section/row titles, disabled reason, battery readout,
+        // warnings, and repository link.
+        for (name, fg, bg) in [
+            ("app settings section title on canvas", p.ink, p.canvas),
+            ("app settings row title on surface", p.ink, p.surface),
+            ("app settings disabled title on surface", p.muted, p.surface),
+            (
+                "app settings disabled reason on surface",
+                p.muted,
+                p.surface,
+            ),
+            (
+                "app settings battery readout on surface",
+                p.muted,
+                p.surface,
+            ),
+            (
+                "app settings warning on canvas",
+                p.state_ink(p.warning),
+                p.canvas,
+            ),
+            ("app settings link on surface", p.link, p.surface),
+            (
+                "app settings link hover on accent subtle",
+                p.link,
+                p.accent_subtle,
+            ),
+            ("segmented theme selected text", p.ink, p.accent_subtle),
+            ("segmented theme unselected text", p.ink, p.raised),
+            ("segmented theme unselected hover text", p.link, p.raised),
+            (
+                "segmented theme disabled unselected text",
+                p.muted,
+                p.canvas,
+            ),
+            (
+                "segmented theme disabled selected text",
+                p.muted,
+                p.accent_subtle,
+            ),
+            ("close action radio label on surface", p.ink, p.surface),
+            (
+                "close action disabled radio label on surface",
+                p.muted,
+                p.surface,
+            ),
+        ] {
+            lowest_text = lowest_text.min(check(mode, name, fg, bg, TEXT));
+        }
+
+        // Non-text clues on App Settings surfaces: segmented borders, vertical radio indicators,
+        // and 2px focus outline.
+        for (name, fg, bg) in [
+            ("segmented selected border vs surface", p.accent, p.surface),
+            (
+                "segmented selected border vs accent subtle",
+                p.accent,
+                p.accent_subtle,
+            ),
+            (
+                "segmented unselected border vs surface",
+                p.control_border,
+                p.surface,
+            ),
+            (
+                "segmented unselected border vs raised",
+                p.control_border,
+                p.raised,
+            ),
+            (
+                "segmented disabled border vs surface",
+                p.control_border,
+                p.surface,
+            ),
+            (
+                "segmented disabled border vs canvas",
+                p.control_border,
+                p.canvas,
+            ),
+            (
+                "vertical radio unchecked ring vs surface",
+                p.control_border,
+                p.surface,
+            ),
+            (
+                "vertical radio unchecked ring vs raised",
+                p.control_border,
+                p.raised,
+            ),
+            (
+                "vertical radio checked ring vs surface",
+                p.accent,
+                p.surface,
+            ),
+            ("vertical radio checked ring vs raised", p.accent, p.raised),
+            ("vertical radio checked dot vs raised", p.accent, p.raised),
+            ("vertical radio checked dot vs canvas", p.accent, p.canvas),
+        ] {
+            lowest_clue = lowest_clue.min(check(mode, name, fg, bg, OUTLINE));
+        }
+
+        let ring = focus_outline(StyleRefinement::default(), p)
+            .box_shadow
+            .unwrap();
+        let [outer, gap] = ring.as_slice() else {
+            panic!("expected focus band and clearance")
+        };
+        assert_eq!(f32::from(outer.spread_radius - gap.spread_radius), 2.);
+        for (name, fg, bg) in [
+            (
+                "app settings focus outer vs surface",
+                outer.color,
+                p.surface,
+            ),
+            ("app settings focus outer vs canvas", outer.color, p.canvas),
+            ("app settings focus outer vs gap", outer.color, gap.color),
+        ] {
+            lowest_clue = lowest_clue.min(check(mode, name, fg, bg, OUTLINE));
+        }
+
+        println!("{mode:?} app_settings: text ≥{lowest_text:.2}:1, non-text ≥{lowest_clue:.2}:1");
     }
 }
