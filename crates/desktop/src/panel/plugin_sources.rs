@@ -167,6 +167,24 @@ impl SourceService {
         self.manual.contains(&id)
     }
 
+    pub(super) fn active_manual_refreshes(&self) -> Vec<SourceId> {
+        self.manual.iter().copied().collect()
+    }
+
+    pub(super) fn refresh_sources(&mut self, ids: &[SourceId], cx: &mut Context<Self>) {
+        let remaining = MAX_RETRY_CONCURRENCY.saturating_sub(self.manual.len());
+        let mut started = 0;
+        for &id in ids {
+            if started >= remaining {
+                break;
+            }
+            if !self.manual.contains(&id) {
+                self.refresh(id, cx);
+                started += 1;
+            }
+        }
+    }
+
     pub(super) fn refresh_error(&self, id: SourceId) -> Option<SourceError> {
         self.manual_errors.get(&id).copied()
     }

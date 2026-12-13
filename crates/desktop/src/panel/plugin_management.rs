@@ -1,4 +1,4 @@
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{cell::RefCell, collections::HashMap, path::PathBuf, sync::Arc};
 
 use gpui_kit::{component::input::InputState, *};
 use rigpanel_platform::plugin_management::{
@@ -6,7 +6,7 @@ use rigpanel_platform::plugin_management::{
     ManagementError, OfflineOptions, OfflineReport, OfflineResult, OfflineSnapshot,
     PermissionChange, PluginFile, PluginList, TemplateRequest,
 };
-use rigpanel_platform::plugin_sources::{SourcePreview, SourceRow};
+use rigpanel_platform::plugin_sources::{SourceId, SourcePreview, SourceRow};
 use rigpanel_platform::{DeviceCategory, PowerSource};
 use rigpanel_presentation as text;
 
@@ -25,6 +25,8 @@ use sources::SourceForm;
 pub(super) use sources::SourcesPage;
 #[cfg(not(test))]
 use sources::SourcesPage;
+#[cfg(test)]
+pub(crate) use view::source_view::CatalogBannerPaint;
 
 actions!(rigpanel, [BackFromPlugins, RefreshPlugins]);
 
@@ -39,6 +41,7 @@ pub(super) enum PluginManagementEvent {
     Close,
     CatalogChanged,
     RefreshDevices,
+    RetrySources,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,10 +83,89 @@ impl PluginLaunch {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum FocusTarget {
+    Page,
+    ImportButton,
+    TemplateButton,
+    DeleteLoaded(String),
+    DeleteRejected(String),
+    DirectButton(String),
+    RevokeAll(String),
+    CandidatePreview(String),
+    AddSourceButton,
+    EditSource(SourceId),
+    RemoveSource(SourceId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InitialScreenFocus {
+    CancelButton,
+    TemplateDeviceName,
+    SourceUrlInput,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScreenKind {
+    ImportLocal,
+    ImportSource,
+    Permissions,
+    Delete,
+    Template,
+    SourceForm,
+    RemoveSource,
+}
+
+pub(super) fn initial_focus_for(kind: ScreenKind) -> InitialScreenFocus {
+    match kind {
+        ScreenKind::Template => InitialScreenFocus::TemplateDeviceName,
+        ScreenKind::SourceForm => InitialScreenFocus::SourceUrlInput,
+        ScreenKind::ImportLocal
+        | ScreenKind::ImportSource
+        | ScreenKind::Permissions
+        | ScreenKind::Delete
+        | ScreenKind::RemoveSource => InitialScreenFocus::CancelButton,
+    }
+}
+
+pub(super) fn return_focus_on_cancel(
+    return_to: &FocusTarget,
+    available: impl Fn(&FocusTarget) -> bool,
+) -> FocusTarget {
+    if available(return_to) {
+        return_to.clone()
+    } else {
+        FocusTarget::Page
+    }
+}
+
+pub(super) fn return_focus_on_complete(
+    kind: ScreenKind,
+    return_to: &FocusTarget,
+    available: impl Fn(&FocusTarget) -> bool,
+) -> FocusTarget {
+    match kind {
+        ScreenKind::Template => FocusTarget::TemplateButton,
+        ScreenKind::SourceForm => {
+            if available(return_to) {
+                return_to.clone()
+            } else {
+                FocusTarget::Page
+            }
+        }
+        ScreenKind::ImportLocal
+        | ScreenKind::ImportSource
+        | ScreenKind::Permissions
+        | ScreenKind::Delete
+        | ScreenKind::RemoveSource => FocusTarget::Page,
+    }
+}
+
 pub(super) struct PluginManagement {
     focus: FocusHandle,
-    import_focus: FocusHandle,
     cancel_focus: FocusHandle,
+    focus_targets: RefCell<HashMap<FocusTarget, FocusHandle>>,
+    return_focus: Option<FocusTarget>,
     results: Option<PluginList>,
     screen: Option<Screen>,
     busy: Option<&'static str>,
@@ -142,6 +224,20 @@ enum Screen {
     Template(TemplateForm),
     SourceForm(SourceForm),
     RemoveSource(SourceRow),
+}
+
+impl Screen {
+    fn kind(&self) -> ScreenKind {
+        match self {
+            Self::Import(ImportReview::Local(_)) => ScreenKind::ImportLocal,
+            Self::Import(ImportReview::Source(_)) => ScreenKind::ImportSource,
+            Self::Permissions(..) => ScreenKind::Permissions,
+            Self::Delete(..) => ScreenKind::Delete,
+            Self::Template(..) => ScreenKind::Template,
+            Self::SourceForm(..) => ScreenKind::SourceForm,
+            Self::RemoveSource(..) => ScreenKind::RemoveSource,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -322,8 +418,9 @@ impl PluginManagement {
         sources.update(cx, |service, cx| service.entered(cx));
         let mut page = Self {
             focus,
-            import_focus: cx.focus_handle(),
             cancel_focus: cx.focus_handle(),
+            focus_targets: RefCell::new(HashMap::new()),
+            return_focus: None,
             results: None,
             screen: None,
             busy: None,
@@ -339,18 +436,75 @@ impl PluginManagement {
         page
     }
 
+    pub(super) fn target_focus(&self, target: FocusTarget, cx: &mut Context<Self>) -> FocusHandle {
+        self.focus_targets
+            .borrow_mut()
+            .entry(target)
+            .or_insert_with(|| cx.focus_handle())
+            .clone()
+    }
+
+    fn target_available(&self, target: &FocusTarget, cx: &App) -> bool {
+        match target {
+            FocusTarget::Page
+            | FocusTarget::ImportButton
+            | FocusTarget::TemplateButton
+            | FocusTarget::AddSourceButton => true,
+            FocusTarget::DeleteLoaded(id)
+            | FocusTarget::DirectButton(id)
+            | FocusTarget::RevokeAll(id) => self
+                .results
+                .as_ref()
+                .is_some_and(|list| list.external.iter().any(|p| &p.info.plugin_id == id)),
+            FocusTarget::DeleteRejected(name) => self.results.as_ref().is_some_and(|list| {
+                list.rejected
+                    .iter()
+                    .any(|p| p.file.can_delete() && p.file.name().to_string_lossy() == *name)
+            }),
+            FocusTarget::CandidatePreview(key) => {
+                self.sources.read(cx).catalog().is_some_and(|catalog| {
+                    catalog.candidates.iter().any(|c| {
+                        format!(
+                            "{}:{}:{}",
+                            c.source.id,
+                            c.entry().plugin_id,
+                            c.entry().version
+                        ) == *key
+                    })
+                })
+            }
+            FocusTarget::EditSource(id) | FocusTarget::RemoveSource(id) => self
+                .sources
+                .read(cx)
+                .catalog()
+                .is_some_and(|catalog| catalog.sources.iter().any(|s| s.id == *id)),
+        }
+    }
+
+    fn focus_target(&self, target: FocusTarget, window: &mut Window, cx: &mut Context<Self>) {
+        if target == FocusTarget::Page || !self.target_available(&target, cx) {
+            self.focus.focus(window, cx);
+        } else {
+            self.target_focus(target, cx).focus(window, cx);
+        }
+    }
+
+    fn prune_focus_targets(&self, cx: &App) {
+        let active_return = self.return_focus.as_ref();
+        self.focus_targets
+            .borrow_mut()
+            .retain(|target, _| active_return == Some(target) || self.target_available(target, cx));
+    }
+
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
         }
-        if let Some(screen) = self.screen.take() {
+        if let Some(_screen) = self.screen.take() {
             self.feedback = None;
-            let restore = if matches!(screen, Screen::Import(ImportReview::Local(_))) {
-                &self.import_focus
-            } else {
-                &self.focus
-            };
-            restore.focus(window, cx);
+            let return_to = self.return_focus.take().unwrap_or(FocusTarget::Page);
+            let target = return_focus_on_cancel(&return_to, |t| self.target_available(t, cx));
+            self.focus_target(target, window, cx);
             cx.notify();
         } else if self
             .source_page
@@ -380,10 +534,30 @@ impl PluginManagement {
         cx.notify();
     }
 
-    fn show(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
+    fn show(
+        &mut self,
+        screen: Screen,
+        return_to: FocusTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let kind = screen.kind();
+        let input_focus = match &screen {
+            Screen::Template(form) => Some(form.name.clone()),
+            Screen::SourceForm(form) => Some(form.url.clone()),
+            _ => None,
+        };
         self.screen = Some(screen);
+        self.return_focus = Some(return_to);
         self.feedback = None;
-        self.cancel_focus.focus(window, cx);
+        match initial_focus_for(kind) {
+            InitialScreenFocus::CancelButton => self.cancel_focus.focus(window, cx),
+            InitialScreenFocus::TemplateDeviceName | InitialScreenFocus::SourceUrlInput => {
+                if let Some(input) = input_focus {
+                    input.update(cx, |state, cx| state.focus(window, cx));
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -461,6 +635,7 @@ impl PluginManagement {
                     Ok(Outcome::Preview(preview)) => {
                         view.show(
                             Screen::Import(ImportReview::Local(Arc::new(preview))),
+                            FocusTarget::ImportButton,
                             window,
                             cx,
                         );
@@ -496,10 +671,16 @@ impl PluginManagement {
                         view.feedback = Some(feedback);
                     }
                     Ok(Outcome::SourceChanged(feedback)) => {
-                        view.screen = None;
+                        let completed = view.screen.take().map(|s| s.kind());
+                        let return_to = view.return_focus.take().unwrap_or(FocusTarget::Page);
                         view.feedback = Some(feedback);
                         view.sources.update(cx, |service, cx| service.entered(cx));
-                        view.focus.focus(window, cx);
+                        let next_focus = completed.map_or(FocusTarget::Page, |kind| {
+                            return_focus_on_complete(kind, &return_to, |t| {
+                                view.target_available(t, cx)
+                            })
+                        });
+                        view.focus_target(next_focus, window, cx);
                     }
                     Ok(Outcome::Cancelled) => {}
                     Err(error) => {
@@ -521,7 +702,8 @@ impl PluginManagement {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.screen = None;
+        let completed = self.screen.take().map(|s| s.kind());
+        let return_to = self.return_focus.take().unwrap_or(FocusTarget::Page);
         self.results = match list {
             Ok(list) => Some(list),
             Err(err) => {
@@ -531,9 +713,13 @@ impl PluginManagement {
                 None
             }
         };
+        self.prune_focus_targets(cx);
         self.feedback = Some(feedback);
         self.sources.update(cx, |service, cx| service.read(cx));
-        self.focus.focus(window, cx);
+        let next_focus = completed.map_or(FocusTarget::Page, |kind| {
+            return_focus_on_complete(kind, &return_to, |t| self.target_available(t, cx))
+        });
+        self.focus_target(next_focus, window, cx);
         cx.emit(PluginManagementEvent::CatalogChanged);
     }
 
@@ -655,10 +841,17 @@ impl PluginManagement {
     ) {
         let page = cx.weak_entity();
         let grant = preview.clone();
+        let plugin_id = preview.plugin.plugin_id.clone();
         direct_consent::open(
             preview,
             move |selected, window, cx| {
-                let Some(selected) = selected else { return };
+                let Some(selected) = selected else {
+                    let plugin_id = plugin_id.clone();
+                    let _ = page.update(cx, |view, cx| {
+                        view.focus_target(FocusTarget::DirectButton(plugin_id), window, cx);
+                    });
+                    return;
+                };
                 let grant = grant.clone();
                 let _ = page.update(cx, |view, cx| {
                     view.start(
@@ -798,6 +991,33 @@ impl PluginManagement {
     }
 
     fn copy_fingerprint(&mut self, hash: &str, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if std::env::var_os("RIGPANEL_NATIVE_SMOKE").as_deref() == Some(std::ffi::OsStr::new("1"))
+            && let Some(path) = std::env::var_os("RIGPANEL_SMOKE_FINGERPRINT_CLIPBOARD_FILE")
+        {
+            let value = hash.to_owned();
+            cx.background_executor()
+                .spawn(async move {
+                    use std::{io::Write, path::Path};
+
+                    let path = Path::new(&path);
+                    let mut probe = tempfile::NamedTempFile::new_in(
+                        path.parent()
+                            .expect("smoke fingerprint clipboard probe directory"),
+                    )
+                    .expect("create smoke fingerprint clipboard probe");
+                    probe
+                        .write_all(value.as_bytes())
+                        .expect("write smoke fingerprint clipboard probe");
+                    probe
+                        .persist(path)
+                        .expect("replace smoke fingerprint clipboard probe");
+                })
+                .detach();
+            self.feedback = Some(Feedback::success("已复制完整 SHA-256 指纹", ""));
+            cx.notify();
+            return;
+        }
         cx.write_to_clipboard(ClipboardItem::new_string(hash.to_owned()));
         self.feedback = Some(Feedback::success("已复制完整 SHA-256 指纹", ""));
         cx.notify();
@@ -1012,4 +1232,93 @@ fn test_worker(snapshot: &OfflineSnapshot, log_level: plugins::LogLevel) -> Repo
         return snapshot.test_with_worker(options, std::path::Path::new(&worker));
     }
     snapshot.test(options, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        FocusTarget, InitialScreenFocus, ScreenKind, initial_focus_for, return_focus_on_cancel,
+        return_focus_on_complete,
+    };
+
+    #[test]
+    fn initial_focus_lands_on_cancel_for_destructive_screens_and_device_name_for_template() {
+        assert_eq!(
+            initial_focus_for(ScreenKind::Delete),
+            InitialScreenFocus::CancelButton
+        );
+        assert_eq!(
+            initial_focus_for(ScreenKind::RemoveSource),
+            InitialScreenFocus::CancelButton
+        );
+        assert_eq!(
+            initial_focus_for(ScreenKind::ImportLocal),
+            InitialScreenFocus::CancelButton
+        );
+        assert_eq!(
+            initial_focus_for(ScreenKind::ImportSource),
+            InitialScreenFocus::CancelButton
+        );
+        assert_eq!(
+            initial_focus_for(ScreenKind::Permissions),
+            InitialScreenFocus::CancelButton
+        );
+        assert_eq!(
+            initial_focus_for(ScreenKind::Template),
+            InitialScreenFocus::TemplateDeviceName
+        );
+        assert_eq!(
+            initial_focus_for(ScreenKind::SourceForm),
+            InitialScreenFocus::SourceUrlInput
+        );
+    }
+
+    #[test]
+    fn cancel_restores_trigger_focus_when_entry_exists_and_falls_back_to_page_when_missing() {
+        let delete_btn = FocusTarget::DeleteLoaded("example.demo".into());
+        assert_eq!(
+            return_focus_on_cancel(&delete_btn, |_| true),
+            FocusTarget::DeleteLoaded("example.demo".into())
+        );
+        assert_eq!(
+            return_focus_on_cancel(&delete_btn, |_| false),
+            FocusTarget::Page
+        );
+    }
+
+    #[test]
+    fn template_completion_and_cancel_both_restore_template_entry_focus() {
+        let entry = FocusTarget::TemplateButton;
+        assert_eq!(
+            return_focus_on_cancel(&entry, |t| *t == FocusTarget::TemplateButton),
+            FocusTarget::TemplateButton
+        );
+        assert_eq!(
+            return_focus_on_complete(ScreenKind::Template, &entry, |_| true),
+            FocusTarget::TemplateButton
+        );
+    }
+
+    #[test]
+    fn delete_completion_returns_to_page_while_delete_cancel_returns_to_plugin_delete_button() {
+        let loaded_delete = FocusTarget::DeleteLoaded("example.demo".into());
+        assert_eq!(
+            return_focus_on_cancel(&loaded_delete, |t| *t == loaded_delete),
+            loaded_delete
+        );
+        assert_eq!(
+            return_focus_on_complete(ScreenKind::Delete, &loaded_delete, |_| false),
+            FocusTarget::Page
+        );
+
+        let rejected_delete = FocusTarget::DeleteRejected("broken.rgp.luau".into());
+        assert_eq!(
+            return_focus_on_cancel(&rejected_delete, |t| *t == rejected_delete),
+            rejected_delete
+        );
+        assert_eq!(
+            return_focus_on_complete(ScreenKind::Delete, &rejected_delete, |_| false),
+            FocusTarget::Page
+        );
+    }
 }

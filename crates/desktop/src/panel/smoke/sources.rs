@@ -126,6 +126,8 @@ struct Fixtures {
     mirror_index: Vec<u8>,
     withdrawn_index: Vec<u8>,
     mirror_artifact: (String, Vec<u8>),
+    empty_index: Vec<u8>,
+    bad_signature_index: Vec<u8>,
 }
 
 impl HttpTransport for Fixtures {
@@ -137,11 +139,17 @@ impl HttpTransport for Fixtures {
         {
             let _ = writeln!(journal, "GET {}", url.path());
         }
+        if url.host_str() == Some("mirror.example") && self.source.join("mirror-offline").is_file()
+        {
+            return Err(ProtocolError::Network);
+        }
         let withdrawn = self.source.join("withdrawn").is_file();
         let body = match (url.host_str(), url.path()) {
             (Some("community.example"), "/index.json") => &self.community_index,
             (Some("mirror.example"), "/index.json") if withdrawn => &self.withdrawn_index,
             (Some("mirror.example"), "/index.json") => &self.mirror_index,
+            (Some("empty.example"), "/index.json") => &self.empty_index,
+            (Some("bad-signature.example"), "/index.json") => &self.bad_signature_index,
             (Some("community.example"), path) if path == self.community_artifact.0 => {
                 &self.community_artifact.1
             }
@@ -177,13 +185,28 @@ impl HttpTransport for Fixtures {
     }
 }
 
+fn bad_signature_index() -> Vec<u8> {
+    let mut envelope: Value =
+        serde_json::from_slice(&index(&[], Some(1))).expect("valid signed envelope");
+    let sig = envelope["signature"]["ed25519"]
+        .as_str()
+        .expect("signature hex");
+    let first = if sig.starts_with('0') { '1' } else { '0' };
+    envelope["signature"]["ed25519"] = json!(format!("{first}{}", &sig[1..]));
+    serde_json::to_vec(&envelope).expect("tampered signed envelope")
+}
+
 pub(super) fn open() -> Result<PluginSources, SourceError> {
     let base = root();
     fs::create_dir_all(&base).map_err(|_| SourceError::Storage)?;
     let staging = tempfile::tempdir_in(&base).map_err(|_| SourceError::Storage)?;
-    let (old, old_bytes) = entry(staging.path(), "1.0.0", "official snapshot")?;
+    let (mut old, old_bytes) = entry(staging.path(), "1.0.0", "official snapshot")?;
+    old["verification_status"] = json!("hardware_validated");
+    old["evidence_url"] =
+        json!("https://github.com/IZRINO/RigPanel/blob/main/docs/pureaural-development.md");
     let (competing, competing_bytes) = entry(staging.path(), "1.0.0", "third-party alternative")?;
-    let (new, new_bytes) = entry(staging.path(), "2.0.0", "official mirror")?;
+    let (mut new, new_bytes) = entry(staging.path(), "2.0.0", "official mirror")?;
+    new["verification_status"] = json!("offline_checked");
     let (mut unsupported, _) = entry(staging.path(), "3.0.0", "incompatible host version")?;
     unsupported["min_rigpanel_version"] = json!("99.0.0");
     let relative = |entry: &Value| {
@@ -192,9 +215,15 @@ pub(super) fn open() -> Result<PluginSources, SourceError> {
             .expect("validated synthetic relative artifact")
             .to_owned()
     };
-    let snapshot = base.join("snapshot");
+    let no_snapshot =
+        env::var_os("RIGPANEL_SMOKE_NO_SNAPSHOT").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let snapshot = if no_snapshot {
+        base.join("missing-snapshot")
+    } else {
+        base.join("snapshot")
+    };
     let selected = snapshot.join(relative(&old));
-    if !selected.exists() {
+    if !no_snapshot && !selected.exists() {
         fs::create_dir_all(selected.parent().expect("synthetic artifact parent"))
             .map_err(|_| SourceError::Storage)?;
         fs::write(&selected, old_bytes).map_err(|_| SourceError::Storage)?;
@@ -216,9 +245,16 @@ pub(super) fn open() -> Result<PluginSources, SourceError> {
         mirror_artifact: (format!("/{}", relative(&new)), new_bytes),
         mirror_index: index(&[new, unsupported], Some(2)),
         withdrawn_index: index(&[], Some(3)),
+        empty_index: index(&[], None),
+        bad_signature_index: bad_signature_index(),
     };
     let withdrawn = root().join("withdrawn");
+    let stale_clock = root().join("stale-clock");
     PluginSources::fixture_with(&snapshot, Arc::new(fixtures), move || {
-        if withdrawn.is_file() { 100_000 } else { 10_000 }
+        if withdrawn.is_file() || stale_clock.is_file() {
+            100_000
+        } else {
+            10_000
+        }
     })
 }

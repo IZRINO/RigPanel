@@ -423,7 +423,32 @@ pub(crate) fn native_link(
         .accessibility_label(label.clone())
         .aria_description(href.clone())
         .href(href)
-        .open_with(|url, _, _, cx| cx.open_url(url))
+        .open_with(|url, _, _, cx| {
+            #[cfg(test)]
+            if std::env::var_os("RIGPANEL_NATIVE_SMOKE").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+                && let Some(path) = std::env::var_os("RIGPANEL_SMOKE_OPEN_URL_FILE")
+            {
+                let value = url.to_owned();
+                cx.background_executor()
+                    .spawn(async move {
+                        use std::{io::Write, path::Path};
+
+                        let path = Path::new(&path);
+                        let mut probe = tempfile::NamedTempFile::new_in(
+                            path.parent().expect("smoke open url probe directory"),
+                        )
+                        .expect("create smoke open url probe");
+                        probe
+                            .write_all(value.as_bytes())
+                            .expect("write smoke open url probe");
+                        probe.persist(path).expect("replace smoke open url probe");
+                    })
+                    .detach();
+                return;
+            }
+            cx.open_url(url);
+        })
         .cursor_pointer()
         .rounded(RADIUS_SM)
         .text_size(BODY)
