@@ -139,6 +139,24 @@ impl Entry {
             _ => Err(Incompatibility::UnsupportedManifest),
         }
     }
+
+    /// Compare an entry against a Cargo/SemVer host version string, including
+    /// optional pre-release or build metadata. Pre-releases of `min_rigpanel_version`
+    /// remain below the final release gate.
+    pub fn host_compatibility(&self, host_semver: &str) -> Result<(), Incompatibility> {
+        let version = host_semver.split('+').next().unwrap_or(host_semver);
+        let (core, prerelease) = version
+            .split_once('-')
+            .map_or((version, false), |(core, _)| (core, true));
+        let Ok(host) = Version::parse(core) else {
+            return Err(Incompatibility::RequiresNewerHost);
+        };
+        self.compatibility(host)?;
+        if prerelease && host == self.min_rigpanel_version {
+            return Err(Incompatibility::RequiresNewerHost);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

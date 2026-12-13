@@ -9,7 +9,7 @@ use artifacts::{Installed, Snapshot};
 use cache::{Cache, Flight, State, Store};
 use protocol::{
     Entry, HttpTransport, HttpsTransport, Incompatibility, IndexResponse, IndexUrl,
-    OFFICIAL_INDEX_URL, OfficialKeys, ProtocolError, Version, fetch_index, parse_index,
+    OFFICIAL_INDEX_URL, OfficialKeys, ProtocolError, fetch_index, parse_index,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -271,6 +271,7 @@ struct Service {
     keys: OfficialKeys,
     https: Arc<dyn HttpTransport>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    host_version: &'static str,
 }
 
 /// Snapshot resources are app-relative, never resolved against the working directory.
@@ -320,6 +321,24 @@ impl PluginSources {
         https: Arc<dyn HttpTransport>,
         clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     ) -> Result<Self, SourceError> {
+        Self::open_at_version(
+            grants,
+            snapshot_dir,
+            keys,
+            https,
+            clock,
+            env!("CARGO_PKG_VERSION"),
+        )
+    }
+
+    fn open_at_version(
+        grants: PathBuf,
+        snapshot_dir: Option<&Path>,
+        keys: OfficialKeys,
+        https: Arc<dyn HttpTransport>,
+        clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+        host_version: &'static str,
+    ) -> Result<Self, SourceError> {
         let snapshot = snapshot_dir.and_then(|path| match std::fs::symlink_metadata(path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             _ => Some(Snapshot::read(path, &keys)),
@@ -338,6 +357,7 @@ impl PluginSources {
             keys,
             https,
             clock,
+            host_version,
         })))
     }
 
@@ -368,6 +388,7 @@ impl PluginSources {
                         network.identity(),
                         entry,
                         &installed,
+                        self.0.host_version,
                     ));
                 }
             }
@@ -383,6 +404,7 @@ impl PluginSources {
                         SourceIdentity::Official,
                         entry,
                         &installed,
+                        self.0.host_version,
                     ));
                 }
             }
@@ -511,8 +533,12 @@ impl PluginSources {
             .current_row(&self.state(), selection)
             .ok_or(SourceError::Changed)?;
         let installed = Installed::read(&self.0.grants);
-        if let Some(problem) = candidate_problem(&selection.entry, &selection.identity, &installed)
-        {
+        if let Some(problem) = candidate_problem(
+            &selection.entry,
+            &selection.identity,
+            &installed,
+            self.0.host_version,
+        ) {
             return Err(SourceError::Incompatible(problem));
         }
         let (bytes, package) =
@@ -593,12 +619,13 @@ fn candidate_problem(
     entry: &Entry,
     identity: &SourceIdentity,
     installed: &Installed,
+    host_version: &str,
 ) -> Option<CandidateProblem> {
+    if let Err(reason) = host_compatibility(entry, host_version) {
+        return Some(CandidateProblem::Compatibility(reason));
+    }
     if crate::is_bundled_plugin(&entry.plugin_id) {
         return Some(CandidateProblem::Reserved);
-    }
-    if let Err(reason) = host_compatibility(entry, env!("CARGO_PKG_VERSION")) {
-        return Some(CandidateProblem::Compatibility(reason));
     }
     let same = installed.for_source(&entry.plugin_id, identity)?;
     (same.version == entry.version && same.content_sha256 != entry.content_sha256)
@@ -606,18 +633,7 @@ fn candidate_problem(
 }
 
 fn host_compatibility(entry: &Entry, cargo_version: &str) -> Result<(), Incompatibility> {
-    // Cargo already validated the host SemVer. Index versions themselves must
-    // stay stable-only, while a host build can carry pre-release or build data.
-    let version = cargo_version.split('+').next().unwrap_or(cargo_version);
-    let (core, prerelease) = version
-        .split_once('-')
-        .map_or((version, false), |(core, _)| (core, true));
-    let host = Version::parse(core).expect("Cargo provides a valid host version");
-    entry.compatibility(host)?;
-    if prerelease && host == entry.min_rigpanel_version {
-        return Err(Incompatibility::RequiresNewerHost);
-    }
-    Ok(())
+    entry.host_compatibility(cargo_version)
 }
 
 fn candidate(
@@ -626,8 +642,9 @@ fn candidate(
     identity: SourceIdentity,
     entry: &Arc<Entry>,
     installed: &Installed,
+    host_version: &str,
 ) -> Candidate {
-    let problem = candidate_problem(entry, &identity, installed);
+    let problem = candidate_problem(entry, &identity, installed, host_version);
     let update = problem.is_none()
         && installed
             .for_source(&entry.plugin_id, &identity)

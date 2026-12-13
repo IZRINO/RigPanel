@@ -1,3 +1,4 @@
+use super::protocol::Version;
 use super::*;
 use protocol::HttpResponse;
 use std::collections::VecDeque;
@@ -894,4 +895,310 @@ fn background_refresh_uses_daily_success_and_half_hour_failure_deadlines() {
     sources.refresh_due();
     assert_eq!(source(&sources, id).status, SourceStatus::Current);
     assert_eq!(https.requests()[2].1.as_deref(), Some("\"v1\""));
+}
+
+fn open_with_version(
+    temp: &tempfile::TempDir,
+    snapshot: Option<&Path>,
+    https: Arc<dyn HttpTransport>,
+    clock: Arc<AtomicU64>,
+    keys: OfficialKeys,
+    host_version: &'static str,
+) -> PluginSources {
+    PluginSources::open_at_version(
+        temp.path().join("grants"),
+        snapshot,
+        keys,
+        https,
+        Arc::new(move || clock.load(Ordering::SeqCst)),
+        host_version,
+    )
+    .unwrap()
+}
+
+fn v3_package_bytes(plugin_id: &str, version: &str) -> Vec<u8> {
+    format!(
+        r#"--[[rigpanel
+schema_version = 3
+version = "{version}"
+grant_version = 1
+plugin_id = "{plugin_id}"
+device = "Synthetic Cutover Device"
+short_name = "Synthetic"
+category = "dac_amp"
+power_source = "wired_only"
+capabilities = [
+    {{ id = "device.firmware_version", type = "firmware_version", access = "read", readback = "exact" }},
+]
+
+[match]
+vid = 0x7f01
+pid = 0x0038
+connection = "usb"
+
+[hid]
+interface = 0
+usage_page = 0x000c
+usage = 0x0001
+input_bytes = 4
+output_bytes = 4
+input_report_id = 0x4b
+output_report_id = 0x4b
+
+[[settings]]
+id = "indicator"
+label = "Indicator"
+group = "Panel"
+type = "bool"
+access = "read"
+readback = "exact"
+]]
+return {{ read = function() return true end }}
+"#
+    )
+    .into_bytes()
+}
+
+#[test]
+fn cutover_0_2_0_host_gate_blocks_old_and_prerelease_hosts_and_allows_cutover_hosts() {
+    let demo_bytes = v3_package_bytes("fixture.source-demo", "1.1.0");
+    let mut demo_entry = fixture::entry_json(&demo_bytes, "sample.rgp.luau");
+    demo_entry["min_rigpanel_version"] = serde_json::json!("0.2.0");
+
+    let pureaural_bytes =
+        include_bytes!("../../../../plugins/nicehck-pureaural/candidate/nicehck.pureaural.rgp");
+    let mut pureaural_entry = fixture::entry_json(pureaural_bytes, "nicehck.pureaural.rgp");
+    pureaural_entry["min_rigpanel_version"] = serde_json::json!("0.2.0");
+    let pureaural_0_1_0 = fixture::entry_json(pureaural_bytes, "nicehck.pureaural.rgp");
+
+    for host_version in ["0.1.0", "0.2.0-alpha.1", "0.2.0-rc.1", "0.2.0-rc.1+windows"] {
+        let temp = tempfile::tempdir().unwrap();
+        let https = Arc::new(ScriptedHttps::default());
+        let sources = open_with_version(
+            &temp,
+            None,
+            https.clone(),
+            clock(),
+            fixture::keys(),
+            host_version,
+        );
+        serve_index(
+            &sources,
+            &https,
+            OFFICIAL,
+            &[demo_entry.clone(), pureaural_entry.clone()],
+            Some(2),
+        )
+        .unwrap();
+        for id_version in [
+            ("fixture.source-demo", "1.1.0"),
+            ("nicehck.pureaural", "1.1.0"),
+        ] {
+            let candidate = sources
+                .catalog()
+                .unwrap()
+                .candidates
+                .into_iter()
+                .find(|candidate| {
+                    candidate.source.id == OFFICIAL
+                        && candidate.entry().plugin_id == id_version.0
+                        && candidate.entry().version == Version::parse(id_version.1).unwrap()
+                })
+                .expect("listed cutover candidate");
+            assert_eq!(
+                candidate.problem,
+                Some(CandidateProblem::Compatibility(
+                    Incompatibility::RequiresNewerHost
+                )),
+                "{host_version} -> {}",
+                id_version.0
+            );
+            assert_eq!(
+                sources.preview(&candidate.selection).err(),
+                Some(SourceError::Incompatible(CandidateProblem::Compatibility(
+                    Incompatibility::RequiresNewerHost
+                ))),
+                "{host_version} -> {}",
+                id_version.0
+            );
+        }
+        assert_eq!(https.requests().len(), 1);
+        assert!(!temp.path().join("plugins").exists());
+    }
+
+    for host_version in ["0.2.0", "0.2.0+windows", "0.2.1-alpha.1", "0.2.1"] {
+        let temp = tempfile::tempdir().unwrap();
+        let https = Arc::new(ScriptedHttps::default());
+        let sources = open_with_version(
+            &temp,
+            None,
+            https.clone(),
+            clock(),
+            fixture::keys(),
+            host_version,
+        );
+        serve_index(&sources, &https, OFFICIAL, from_ref(&demo_entry), Some(2)).unwrap();
+        let candidate = select(&sources, OFFICIAL, "1.1.0");
+        assert_eq!(candidate.problem, None, "{host_version}");
+        https.push_index(&demo_bytes, None);
+        let preview = sources.preview(&candidate.selection).unwrap();
+        assert_eq!(
+            sources.confirm(&preview).unwrap(),
+            ImportDisposition::New,
+            "{host_version}"
+        );
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let https = Arc::new(ScriptedHttps::default());
+    let sources = open_with_version(
+        &temp,
+        None,
+        https.clone(),
+        clock(),
+        fixture::keys(),
+        "0.1.0",
+    );
+    serve_index(
+        &sources,
+        &https,
+        OFFICIAL,
+        from_ref(&pureaural_0_1_0),
+        Some(1),
+    )
+    .unwrap();
+    let reserved = select(&sources, OFFICIAL, "1.1.0");
+    assert_eq!(reserved.problem, Some(CandidateProblem::Reserved));
+}
+
+#[test]
+fn official_cutover_retires_pilot_stops_recommendation_and_enforces_sequence_immutability() {
+    let temp = tempfile::tempdir().unwrap();
+    let https = Arc::new(ScriptedHttps::default());
+    let sources = open_with(&temp, None, https.clone(), clock(), fixture::keys());
+    let grants = temp.path().join("grants");
+
+    let pilot_bytes = include_bytes!("../../../../plugins/examples/pureaural-peq-direct.rgp");
+    let pilot_entry = fixture::entry_json(pilot_bytes, "pureaural-peq-direct.rgp");
+
+    let pureaural_bytes =
+        include_bytes!("../../../../plugins/nicehck-pureaural/candidate/nicehck.pureaural.rgp");
+    let mut pureaural_entry = fixture::entry_json(pureaural_bytes, "nicehck.pureaural.rgp");
+    pureaural_entry["min_rigpanel_version"] = serde_json::json!("0.2.0");
+
+    let (_, demo_entry) = entry("1.0.0");
+
+    serve_index(&sources, &https, OFFICIAL, from_ref(&pilot_entry), Some(1)).unwrap();
+    let pilot = select(&sources, OFFICIAL, "1.0.0");
+    assert_eq!(pilot.entry().plugin_id, "example.pureaural-peq-direct");
+    assert_eq!(pilot.problem, None);
+
+    https.push_index(pilot_bytes, None);
+    let install_preview = sources.preview(&pilot.selection).unwrap();
+    assert_eq!(
+        sources.confirm(&install_preview).unwrap(),
+        ImportDisposition::New
+    );
+
+    let registry = crate::Registry::scan(&crate::plugin_dir(&grants));
+    let pilot_package = installed_package(&registry, "example.pureaural-peq-direct");
+    let (generation, _) = crate::direct_grants::current(&grants, pilot_package).unwrap();
+    crate::direct_grants::save(
+        &grants,
+        pilot_package,
+        generation,
+        crate::plugin_management::PluginPermissions {
+            inspect: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    https.push_index(pilot_bytes, None);
+    let unconfirmed_pilot_preview = sources.preview(&pilot.selection).unwrap();
+
+    serve_index(
+        &sources,
+        &https,
+        OFFICIAL,
+        from_ref(&pureaural_entry),
+        Some(2),
+    )
+    .unwrap();
+    let cutover_candidates = sources.catalog().unwrap().candidates;
+    assert!(
+        cutover_candidates
+            .iter()
+            .all(|c| c.entry().plugin_id != "example.pureaural-peq-direct")
+    );
+    assert_eq!(
+        sources.confirm(&unconfirmed_pilot_preview),
+        Err(SourceError::Changed)
+    );
+
+    let registry_after_cutover = crate::Registry::scan(&crate::plugin_dir(&grants));
+    let retained_pilot = installed_package(&registry_after_cutover, "example.pureaural-peq-direct");
+    assert!(
+        crate::direct_grants::current(&grants, retained_pilot)
+            .unwrap()
+            .1
+            .inspect
+    );
+
+    let pureaural = select(&sources, OFFICIAL, "1.1.0");
+    assert_eq!(pureaural.entry().plugin_id, "nicehck.pureaural");
+    assert_eq!(
+        pureaural.entry().min_rigpanel_version,
+        Version::parse("0.2.0").unwrap()
+    );
+    assert_eq!(
+        pureaural.problem,
+        Some(CandidateProblem::Compatibility(
+            Incompatibility::RequiresNewerHost
+        ))
+    );
+
+    assert_eq!(
+        serve_index(&sources, &https, OFFICIAL, from_ref(&pilot_entry), Some(1)),
+        Err(SourceError::Rollback)
+    );
+    assert_eq!(
+        serve_index(
+            &sources,
+            &https,
+            OFFICIAL,
+            &[pureaural_entry.clone(), demo_entry.clone()],
+            Some(2),
+        ),
+        Err(SourceError::Equivocation)
+    );
+
+    let mut mutated_pureaural = pureaural_entry.clone();
+    mutated_pureaural["content_sha256"] = serde_json::json!("f".repeat(64));
+    assert_eq!(
+        serve_index(&sources, &https, OFFICIAL, &[mutated_pureaural], Some(3),),
+        Err(SourceError::VersionChanged)
+    );
+
+    serve_index(
+        &sources,
+        &https,
+        OFFICIAL,
+        &[pureaural_entry, demo_entry],
+        Some(3),
+    )
+    .unwrap();
+    let batch3 = sources.catalog().unwrap().candidates;
+    assert!(
+        batch3
+            .iter()
+            .all(|c| c.entry().plugin_id != "example.pureaural-peq-direct")
+    );
+    assert_eq!(
+        select(&sources, OFFICIAL, "1.1.0").problem,
+        Some(CandidateProblem::Compatibility(
+            Incompatibility::RequiresNewerHost
+        ))
+    );
+    assert_eq!(select(&sources, OFFICIAL, "1.0.0").problem, None);
 }
