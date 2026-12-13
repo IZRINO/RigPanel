@@ -57,6 +57,7 @@ impl SourcesPage {
 
 pub(super) struct Download {
     source: SourceId,
+    candidate_key: String,
     selection: SourceSelection,
     signal: DownloadCancellation,
     pub(super) cancelled: bool,
@@ -103,6 +104,7 @@ impl PluginManagement {
                 self.cancel_source_download(cx);
                 if expired_review {
                     self.screen = None;
+                    self.return_focus = None;
                     self.focus.focus(window, cx);
                 }
                 self.feedback = Some(Feedback::error(
@@ -117,6 +119,7 @@ impl PluginManagement {
     pub(super) fn start_source_download(
         &mut self,
         source: SourceId,
+        candidate_key: String,
         selection: SourceSelection,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -136,6 +139,7 @@ impl PluginManagement {
         let signal = DownloadCancellation::default();
         self.source_page.download = Some(Download {
             source,
+            candidate_key,
             selection: selection.clone(),
             signal: signal.clone(),
             cancelled: false,
@@ -152,13 +156,14 @@ impl PluginManagement {
             sources.update(cx, |service, cx| service.finish_download(cx));
             let _ = page.update_in(cx, |view, window, cx| {
                 let download = view.source_page.download.take();
-                if download.is_none_or(|download| download.cancelled) {
+                let Some(download) = download.filter(|download| !download.cancelled) else {
                     cx.notify();
                     return;
-                }
+                };
                 match result {
                     Ok(preview) => view.show(
                         Screen::Import(ImportReview::Source(Arc::new(preview))),
+                        FocusTarget::CandidatePreview(download.candidate_key.clone()),
                         window,
                         cx,
                     ),
@@ -191,6 +196,9 @@ impl PluginManagement {
     ) {
         self.cancel_source_download(cx);
         let value = row.and_then(|row| row.url.clone()).unwrap_or_default();
+        let return_to = row.map_or(FocusTarget::AddSourceButton, |row| {
+            FocusTarget::EditSource(row.id)
+        });
         let form = SourceForm {
             id: row.map(|row| row.id),
             official_mirror: row.is_some_and(|row| row.kind == SourceKind::OfficialMirror),
@@ -200,7 +208,7 @@ impl PluginManagement {
                     .default_value(value)
             }),
         };
-        self.show(Screen::SourceForm(form), window, cx);
+        self.show(Screen::SourceForm(form), return_to, window, cx);
     }
 
     pub(super) fn save_source_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {

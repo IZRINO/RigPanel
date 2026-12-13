@@ -385,7 +385,7 @@ fn value(id: &'static str, text: impl Into<SharedString>) -> Stateful<Div> {
 
 #[cfg(test)]
 mod tests {
-    use super::direct_scope_text;
+    use super::{direct_scope_text, wrap_ascii};
     use rigpanel_platform::{
         CapabilityId, Connection, ControlPermissions, CustomSettingKey, DirectCustomSetting,
         DirectSetting, GrantClass, HidCollectionSpec,
@@ -485,5 +485,16 @@ mod tests {
             direct_scope_text(&mixed),
             "固件版本 (device.firmware_version) · 状态检查\n均衡器 (audio.eq.peq) · 读取、板载保存\n灯光模式 (setting.led_mode) · 读取、调节\n设备电量 (power.battery) · 后台只读（需单独勾选）"
         );
+    }
+
+    #[test]
+    fn wrap_ascii_displays_complete_64_char_sha256_in_two_readable_lines() {
+        let digest = "9c98c70f1d1ce9221f42e0c24950531eff1716a3d174637fcf93a270efe069a7";
+        let wrapped = wrap_ascii(digest);
+        let lines: Vec<_> = wrapped.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].len(), 32);
+        assert_eq!(lines[1].len(), 32);
+        assert_eq!(lines.concat(), digest);
     }
 }

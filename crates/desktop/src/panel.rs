@@ -30,7 +30,7 @@ mod debug_output;
 mod direct_consent;
 pub(crate) mod home;
 mod illustrations;
-mod plugin_management;
+pub(crate) mod plugin_management;
 mod plugin_sources;
 mod readbacks;
 mod selection;
@@ -831,6 +831,9 @@ impl Panel {
                 }
                 PluginManagementEvent::RefreshDevices => {
                     view.request_plugin_catalog_refresh(cx);
+                }
+                PluginManagementEvent::RetrySources => {
+                    view.retry_plugin_sources(cx);
                 }
             },
         ));

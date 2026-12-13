@@ -2,14 +2,521 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::panel::checkbox::checkbox;
 use crate::panel::selection::{Choice, ChoiceGroup};
+use crate::theme::{RADIUS_XS, controls::native_link};
 use rigpanel_platform::plugin_sources::{
-    Candidate, CandidateProblem, Catalog, SourceAction, SourceKind, SourceStatus,
-    protocol::{Incompatibility, VerificationStatus},
+    Candidate, CandidateProblem, Catalog, SourceAction, SourceError, SourceId, SourceKind,
+    SourceStatus,
+    protocol::{Incompatibility, ProtocolError, Url, VerificationStatus},
 };
 
 use super::{super::sources::Section, *};
 
 const PAGE_SIZE: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BadgeTone {
+    Neutral,
+    Accent,
+    Positive,
+    Warning,
+    Danger,
+}
+
+impl BadgeTone {
+    fn ink(self, p: Palette) -> Hsla {
+        match self {
+            Self::Neutral => p.muted,
+            Self::Accent => p.state_ink(p.accent),
+            Self::Positive => p.state_ink(p.online),
+            Self::Warning => p.state_ink(p.warning),
+            Self::Danger => p.state_ink(p.danger),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct StatusBadge {
+    pub(super) text: String,
+    pub(super) tone: BadgeTone,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CandidateBadges {
+    pub(super) compatibility: StatusBadge,
+    pub(super) signature: StatusBadge,
+    pub(super) hardware: StatusBadge,
+    pub(super) permission: StatusBadge,
+}
+
+pub(crate) struct CatalogBannerPaint {
+    pub(crate) fill: Hsla,
+    pub(crate) border: Hsla,
+    pub(crate) icon: Hsla,
+    pub(crate) title: Hsla,
+    pub(crate) detail: Hsla,
+}
+
+impl CatalogBannerPaint {
+    pub(crate) fn info(p: Palette) -> Self {
+        Self {
+            fill: p.accent_subtle,
+            border: p.accent,
+            icon: p.link,
+            title: p.ink,
+            detail: p.muted,
+        }
+    }
+
+    pub(crate) fn warning(p: Palette) -> Self {
+        Self {
+            fill: p.raised,
+            border: p.control_border,
+            icon: p.state_ink(p.warning),
+            title: p.ink,
+            detail: p.muted,
+        }
+    }
+
+    pub(crate) fn danger(p: Palette) -> Self {
+        Self {
+            fill: p.raised,
+            border: p.danger_ink,
+            icon: p.danger_ink,
+            title: p.ink,
+            detail: p.muted,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CatalogBannerKind {
+    Refreshing,
+    SignatureFailed,
+    OfflineWithCache,
+    OfflineNoCache,
+    Stale,
+    NeverRefreshed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CatalogBanner {
+    pub(super) kind: CatalogBannerKind,
+    pub(super) title: &'static str,
+    pub(super) detail: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CatalogEmptyState {
+    NoMatches,
+    AllDisabled,
+    Refreshing,
+    SignatureFailed,
+    OfflineNoCache,
+    NeverRefreshed,
+    EmptyCatalog,
+}
+
+impl CatalogEmptyState {
+    fn message(self) -> &'static str {
+        match self {
+            Self::NoMatches => "当前目录没有匹配已连接设备的插件",
+            Self::AllDisabled => "所有插件源均已停用",
+            Self::Refreshing => "正在加载插件目录…",
+            Self::SignatureFailed => "插件源签名校验未通过，暂无可用候选",
+            Self::OfflineNoCache => "当前无可用缓存或离线快照",
+            Self::NeverRefreshed => "尚未获取任何插件目录",
+            Self::EmptyCatalog => "当前没有可浏览的插件目录",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum CatalogAction {
+    RetryRefresh(Vec<SourceId>),
+    OpenSettings,
+    ShowAll,
+    RefreshDevices,
+    ImportLocal,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CatalogState {
+    pub(super) banner: Option<CatalogBanner>,
+    pub(super) empty: Option<CatalogEmptyState>,
+    pub(super) actions: Vec<CatalogAction>,
+}
+
+pub(super) fn is_signature_error(error: SourceError) -> bool {
+    matches!(
+        error,
+        SourceError::Rollback
+            | SourceError::Equivocation
+            | SourceError::VersionChanged
+            | SourceError::Protocol(
+                ProtocolError::MissingSignature
+                    | ProtocolError::UnknownSigningKey
+                    | ProtocolError::InvalidSignature
+                    | ProtocolError::InvalidOfficialKeyset
+                    | ProtocolError::InvalidOfficialPayload
+            )
+    )
+}
+
+impl CatalogState {
+    pub(super) fn analyze(
+        catalog: &Catalog,
+        service_loading: bool,
+        refreshing_ids: &[SourceId],
+        only_matches: bool,
+        visible_count: usize,
+    ) -> Self {
+        let mut enabled_network_ids = Vec::new();
+        let mut refreshing_sources = Vec::new();
+        let mut signature_failed = Vec::new();
+        let mut other_failed = Vec::new();
+        let mut stale_sources = Vec::new();
+        let mut never_refreshed = Vec::new();
+        let mut has_enabled = false;
+        let mut has_usable_snapshot = false;
+
+        for source in &catalog.sources {
+            if !source.enabled {
+                continue;
+            }
+            has_enabled = true;
+            if source.kind == SourceKind::Snapshot {
+                if source.status == SourceStatus::Current {
+                    has_usable_snapshot = true;
+                } else if let SourceStatus::Failed(error) = source.status {
+                    if is_signature_error(error) {
+                        signature_failed.push((source, error));
+                    } else {
+                        other_failed.push((source, error));
+                    }
+                }
+                continue;
+            }
+            enabled_network_ids.push(source.id);
+            let active_refresh =
+                source.status == SourceStatus::Refreshing || refreshing_ids.contains(&source.id);
+            if active_refresh {
+                refreshing_sources.push(source);
+                continue;
+            }
+            match source.status {
+                SourceStatus::Failed(error) if is_signature_error(error) => {
+                    signature_failed.push((source, error));
+                }
+                SourceStatus::Failed(error) => {
+                    other_failed.push((source, error));
+                }
+                SourceStatus::Stale => {
+                    stale_sources.push(source);
+                }
+                SourceStatus::NeverRefreshed => {
+                    never_refreshed.push(source);
+                }
+                SourceStatus::Current | SourceStatus::Disabled | SourceStatus::Refreshing => {}
+            }
+        }
+
+        let retry_ids = signature_failed
+            .iter()
+            .filter(|(source, _)| source.kind != SourceKind::Snapshot)
+            .map(|(source, _)| source.id)
+            .chain(
+                other_failed
+                    .iter()
+                    .filter(|(source, _)| source.kind != SourceKind::Snapshot)
+                    .map(|(source, _)| source.id),
+            )
+            .chain(stale_sources.iter().map(|source| source.id))
+            .chain(never_refreshed.iter().map(|source| source.id))
+            .collect::<Vec<_>>();
+        let any_refreshing = service_loading || !refreshing_sources.is_empty();
+        let has_candidates = !catalog.candidates.is_empty();
+
+        let banner = if !signature_failed.is_empty() {
+            let summary = signature_failed
+                .iter()
+                .map(|(source, error)| format!("{}：{error}", candidate_source_name(source)))
+                .collect::<Vec<_>>()
+                .join("；");
+            let suffix = if has_candidates {
+                "以下仍显示其余已验证缓存或离线快照。"
+            } else {
+                "为避免加载未通过校验的目录，已阻止使用该索引。"
+            };
+            Some(CatalogBanner {
+                kind: CatalogBannerKind::SignatureFailed,
+                title: "插件源签名校验失败",
+                detail: format!("{summary}。{suffix}"),
+            })
+        } else if !other_failed.is_empty() && !has_candidates {
+            let summary = other_failed
+                .iter()
+                .map(|(source, error)| format!("{}：{error}", candidate_source_name(source)))
+                .collect::<Vec<_>>()
+                .join("；");
+            Some(CatalogBanner {
+                kind: CatalogBannerKind::OfflineNoCache,
+                title: "无法获取插件目录，且没有可用缓存",
+                detail: format!(
+                    "{summary}。请检查网络连接，或在管理来源中核对来源并导入本地插件。"
+                ),
+            })
+        } else if !other_failed.is_empty() && has_candidates {
+            let summary = other_failed
+                .iter()
+                .map(|(source, error)| format!("{}：{error}", candidate_source_name(source)))
+                .collect::<Vec<_>>()
+                .join("；");
+            let source_hint = if has_usable_snapshot {
+                "以下显示上次可用缓存或安装包离线快照。"
+            } else {
+                "以下显示上次验证通过的缓存目录。"
+            };
+            Some(CatalogBanner {
+                kind: CatalogBannerKind::OfflineWithCache,
+                title: "部分插件源刷新失败，正在显示可用目录",
+                detail: format!("{summary}。{source_hint}"),
+            })
+        } else if !stale_sources.is_empty() {
+            let names = stale_sources
+                .iter()
+                .map(|source| candidate_source_name(source))
+                .collect::<Vec<_>>()
+                .join("、");
+            Some(CatalogBanner {
+                kind: CatalogBannerKind::Stale,
+                title: "插件目录缓存已过期",
+                detail: format!(
+                    "{names} 已超过 24 小时刷新期，以下仍显示上次验证过的缓存或离线快照。"
+                ),
+            })
+        } else if any_refreshing {
+            Some(CatalogBanner {
+                kind: CatalogBannerKind::Refreshing,
+                title: "正在刷新插件源目录…",
+                detail: if has_candidates {
+                    "正在核验最新索引，以下先展示可用缓存或离线快照。".to_owned()
+                } else {
+                    "正在向已启用的插件源获取并核验目录。".to_owned()
+                },
+            })
+        } else if !never_refreshed.is_empty() {
+            Some(CatalogBanner {
+                kind: CatalogBannerKind::NeverRefreshed,
+                title: "部分插件源尚未刷新",
+                detail: "可立即刷新在线目录，或在管理来源中查看、停用对应来源。".to_owned(),
+            })
+        } else {
+            None
+        };
+
+        let empty = (visible_count == 0).then_some(if only_matches && has_candidates {
+            CatalogEmptyState::NoMatches
+        } else if !has_enabled {
+            CatalogEmptyState::AllDisabled
+        } else if any_refreshing {
+            CatalogEmptyState::Refreshing
+        } else if !signature_failed.is_empty() {
+            CatalogEmptyState::SignatureFailed
+        } else if !other_failed.is_empty() {
+            CatalogEmptyState::OfflineNoCache
+        } else if !never_refreshed.is_empty() {
+            CatalogEmptyState::NeverRefreshed
+        } else {
+            CatalogEmptyState::EmptyCatalog
+        });
+
+        let mut actions = Vec::new();
+        let mut push_action = |action: CatalogAction| {
+            if !actions.contains(&action) {
+                actions.push(action);
+            }
+        };
+        if let Some(empty_state) = empty {
+            match empty_state {
+                CatalogEmptyState::NoMatches => {
+                    push_action(CatalogAction::ShowAll);
+                    push_action(CatalogAction::RefreshDevices);
+                }
+                CatalogEmptyState::AllDisabled => {
+                    push_action(CatalogAction::OpenSettings);
+                    push_action(CatalogAction::ImportLocal);
+                }
+                CatalogEmptyState::Refreshing => {
+                    push_action(CatalogAction::OpenSettings);
+                }
+                CatalogEmptyState::SignatureFailed | CatalogEmptyState::OfflineNoCache => {
+                    if !retry_ids.is_empty() {
+                        push_action(CatalogAction::RetryRefresh(retry_ids.clone()));
+                    }
+                    push_action(CatalogAction::OpenSettings);
+                    push_action(CatalogAction::ImportLocal);
+                }
+                CatalogEmptyState::NeverRefreshed | CatalogEmptyState::EmptyCatalog => {
+                    let refresh_ids = if retry_ids.is_empty() {
+                        enabled_network_ids.clone()
+                    } else {
+                        retry_ids.clone()
+                    };
+                    if !refresh_ids.is_empty() {
+                        push_action(CatalogAction::RetryRefresh(refresh_ids));
+                    }
+                    push_action(CatalogAction::OpenSettings);
+                    push_action(CatalogAction::ImportLocal);
+                }
+            }
+        }
+        if let Some(banner) = &banner {
+            match banner.kind {
+                CatalogBannerKind::SignatureFailed
+                | CatalogBannerKind::OfflineWithCache
+                | CatalogBannerKind::OfflineNoCache
+                | CatalogBannerKind::Stale
+                | CatalogBannerKind::NeverRefreshed => {
+                    if !retry_ids.is_empty() {
+                        push_action(CatalogAction::RetryRefresh(retry_ids));
+                    }
+                    push_action(CatalogAction::OpenSettings);
+                    if banner.kind == CatalogBannerKind::OfflineNoCache {
+                        push_action(CatalogAction::ImportLocal);
+                    }
+                }
+                CatalogBannerKind::Refreshing => {
+                    push_action(CatalogAction::OpenSettings);
+                }
+            }
+        }
+
+        Self {
+            banner,
+            empty,
+            actions,
+        }
+    }
+}
+
+pub(super) fn candidate_badges(
+    candidate: &Candidate,
+    installed: Option<&ManagedPlugin>,
+) -> CandidateBadges {
+    let entry = candidate.entry();
+    let compatibility = match candidate.problem {
+        None => StatusBadge {
+            text: "兼容当前版本".into(),
+            tone: BadgeTone::Positive,
+        },
+        Some(CandidateProblem::Compatibility(Incompatibility::RequiresNewerHost)) => StatusBadge {
+            text: format!("需 RigPanel {}+", entry.min_rigpanel_version),
+            tone: BadgeTone::Warning,
+        },
+        Some(CandidateProblem::Compatibility(Incompatibility::UnsupportedManifest)) => {
+            StatusBadge {
+                text: format!("不支持清单 v{}", entry.schema_version),
+                tone: BadgeTone::Warning,
+            }
+        }
+        Some(CandidateProblem::Compatibility(Incompatibility::MissingManifestVersion)) => {
+            StatusBadge {
+                text: "缺少分发版本".into(),
+                tone: BadgeTone::Warning,
+            }
+        }
+        Some(CandidateProblem::Reserved) => StatusBadge {
+            text: "ID 为随附保留".into(),
+            tone: BadgeTone::Warning,
+        },
+        Some(CandidateProblem::ReusedVersion) => StatusBadge {
+            text: "同源版本冲突".into(),
+            tone: BadgeTone::Danger,
+        },
+    };
+    let signature = if candidate.source.kind == SourceKind::ThirdParty {
+        StatusBadge {
+            text: "第三方未验签".into(),
+            tone: BadgeTone::Neutral,
+        }
+    } else {
+        StatusBadge {
+            text: "官方已验签".into(),
+            tone: BadgeTone::Positive,
+        }
+    };
+    let hardware = match entry.verification_status {
+        VerificationStatus::HardwareValidated => StatusBadge {
+            text: "实物已验（来源声明）".into(),
+            tone: BadgeTone::Positive,
+        },
+        VerificationStatus::OfflineChecked => StatusBadge {
+            text: "离线检查通过".into(),
+            tone: BadgeTone::Neutral,
+        },
+        VerificationStatus::SourceDeclared => StatusBadge {
+            text: "无实物记录（来源声明）".into(),
+            tone: BadgeTone::Neutral,
+        },
+    };
+    let permission = match installed {
+        Some(plugin) => {
+            let summary = DirectCardSummary::from_plugin(plugin);
+            let tone = match summary.status {
+                "已授权" => BadgeTone::Positive,
+                "部分已授权" => BadgeTone::Accent,
+                "授权状态不可用" => BadgeTone::Warning,
+                _ => BadgeTone::Neutral,
+            };
+            let text = if summary.status == "授权状态不可用" {
+                "本机权限：状态不可用".to_owned()
+            } else {
+                format!("本机权限：已安装 · {}", summary.status)
+            };
+            StatusBadge { text, tone }
+        }
+        None => StatusBadge {
+            text: "本机权限：导入后单独授权".into(),
+            tone: BadgeTone::Neutral,
+        },
+    };
+    CandidateBadges {
+        compatibility,
+        signature,
+        hardware,
+        permission,
+    }
+}
+
+pub(super) fn candidate_source_name(source: &SourceRow) -> String {
+    match source.kind {
+        SourceKind::Official => "官方源".to_owned(),
+        SourceKind::Snapshot => "安装包离线快照".to_owned(),
+        SourceKind::OfficialMirror | SourceKind::ThirdParty => {
+            let base = distribution_kind(source.kind);
+            let Some(url) = source.url.as_deref() else {
+                return base.to_owned();
+            };
+            let Ok(parsed) = Url::parse(url) else {
+                return base.to_owned();
+            };
+            let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+                return base.to_owned();
+            };
+            let path = parsed.path().trim_matches('/');
+            let path = path
+                .strip_suffix("/index.json")
+                .unwrap_or_else(|| path.strip_suffix("index.json").unwrap_or(path))
+                .trim_matches('/');
+            if let Some(owner) = host.strip_suffix(".github.io")
+                && let Some(repo) = path.split('/').next().filter(|segment| !segment.is_empty())
+            {
+                return format!("{base} · {owner}/{repo}");
+            }
+            format!("{base} · {host}")
+        }
+    }
+}
 
 impl PluginManagement {
     pub(super) fn plugin_tabs(
@@ -76,10 +583,41 @@ impl PluginManagement {
                 }
                 (Some(catalog), _) => self.candidate_catalog(catalog, p, cx).into_any_element(),
                 (None, Some(error)) => surface(p)
-                    .child(row(false, p).child(label(
-                        "plugin-source-load-error",
-                        format!("无法读取插件源。{error}"),
-                    )))
+                    .child(
+                        row(false, p)
+                            .gap_3()
+                            .child(
+                                label(
+                                    "plugin-source-load-error",
+                                    format!("无法读取插件源。{error}"),
+                                )
+                                .text_color(p.state_ink(p.danger)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        button("plugin-source-retry-open", "重试读取")
+                                            .small()
+                                            .primary()
+                                            .disabled(self.busy.is_some())
+                                            .on_click(cx.listener(|_, _, _, cx| {
+                                                cx.emit(PluginManagementEvent::RetrySources);
+                                            })),
+                                    )
+                                    .child(
+                                        button("plugin-catalog-import-local", "导入本地插件")
+                                            .small()
+                                            .disabled(self.busy.is_some())
+                                            .on_click(cx.listener(|view, _, window, cx| {
+                                                view.switch_tab(PluginTab::Local, cx);
+                                                view.choose_import(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
                     .into_any_element(),
                 (None, None) => surface(p)
                     .child(row(false, p).child(help("正在读取插件源目录…", p)))
@@ -111,6 +649,7 @@ impl PluginManagement {
                     .child(
                         button("plugin-source-add", "添加插件源")
                             .primary()
+                            .track_focus(&self.target_focus(FocusTarget::AddSourceButton, cx))
                             .icon(IconName::Plus)
                             .disabled(self.busy.is_some())
                             .on_click(cx.listener(|view, _, window, cx| {
@@ -142,6 +681,8 @@ impl PluginManagement {
         let refreshing = self.sources.read(cx).is_refreshing(id);
         let refresh_error = self.sources.read(cx).refresh_error(id);
         let disabled = self.busy.is_some();
+        let edit_focus = self.target_focus(FocusTarget::EditSource(id), cx);
+        let remove_focus = self.target_focus(FocusTarget::RemoveSource(id), cx);
         let edit = source.clone();
         let remove = source.clone();
         div()
@@ -215,6 +756,7 @@ impl PluginManagement {
                                             button(format!("plugin-source-edit:{id}"), "编辑")
                                                 .small()
                                                 .ghost()
+                                                .track_focus(&edit_focus)
                                                 .accessibility_label(format!(
                                                     "编辑{}",
                                                     source_kind(source)
@@ -234,6 +776,7 @@ impl PluginManagement {
                                             button(format!("plugin-source-remove:{id}"), "移除")
                                                 .small()
                                                 .danger_outline()
+                                                .track_focus(&remove_focus)
                                                 .accessibility_label(format!(
                                                     "移除{}",
                                                     source_kind(source)
@@ -244,6 +787,7 @@ impl PluginManagement {
                                                         view.cancel_source_download(cx);
                                                         view.show(
                                                             Screen::RemoveSource(remove.clone()),
+                                                            FocusTarget::RemoveSource(id),
                                                             window,
                                                             cx,
                                                         );
@@ -279,6 +823,83 @@ impl PluginManagement {
             )
     }
 
+    fn render_catalog_actions(
+        &self,
+        actions: &[CatalogAction],
+        retry_label: &'static str,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let disabled = self.busy.is_some();
+        let mut bar = div().flex().flex_wrap().items_center().gap_2();
+        for action in actions {
+            match action {
+                CatalogAction::RetryRefresh(ids) => {
+                    let ids = ids.clone();
+                    bar = bar.child(
+                        button("plugin-catalog-retry-refresh", retry_label)
+                            .small()
+                            .icon(IconName::RefreshCw)
+                            .disabled(disabled || ids.is_empty())
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.sources.update(cx, |service, cx| {
+                                    service.refresh_sources(&ids, cx);
+                                });
+                            })),
+                    );
+                }
+                CatalogAction::OpenSettings => {
+                    bar = bar.child(
+                        button("plugin-catalog-open-settings", "管理来源")
+                            .small()
+                            .disabled(disabled)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.source_page.section = Section::Settings;
+                                cx.notify();
+                            })),
+                    );
+                }
+                CatalogAction::ShowAll => {
+                    bar = bar.child(
+                        button("plugin-catalog-show-all", "显示全部候选")
+                            .small()
+                            .primary()
+                            .disabled(disabled)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.source_page.only_matches = false;
+                                view.source_page.page = 0;
+                                cx.notify();
+                            })),
+                    );
+                }
+                CatalogAction::RefreshDevices => {
+                    bar = bar.child(
+                        button("plugin-catalog-empty-refresh-devices", "刷新设备")
+                            .small()
+                            .icon(IconName::RefreshCw)
+                            .disabled(disabled)
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(PluginManagementEvent::RefreshDevices);
+                            })),
+                    );
+                }
+                CatalogAction::ImportLocal => {
+                    bar = bar.child(
+                        button("plugin-catalog-import-local", "导入本地插件")
+                            .small()
+                            .disabled(disabled)
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.switch_tab(PluginTab::Local, cx);
+                                view.choose_import(window, cx);
+                            })),
+                    );
+                }
+            }
+        }
+        let _ = p;
+        bar
+    }
+
     fn candidate_catalog(
         &self,
         catalog: &Catalog,
@@ -297,16 +918,58 @@ impl PluginManagement {
         let count = visible.len();
         let pages = count.div_ceil(PAGE_SIZE).max(1);
         let page = self.source_page.page.min(pages - 1);
+        let sources_state = self.sources.read(cx);
+        let service_loading = sources_state.is_loading();
+        let refreshing_ids = sources_state.active_manual_refreshes();
+        let network_ids = catalog
+            .sources
+            .iter()
+            .filter(|source| source.enabled && source.kind != SourceKind::Snapshot)
+            .map(|source| source.id)
+            .collect::<Vec<_>>();
+        let state = CatalogState::analyze(
+            catalog,
+            service_loading,
+            &refreshing_ids,
+            self.source_page.only_matches,
+            count,
+        );
+        let retry_label = match state.banner.as_ref().map(|b| b.kind) {
+            Some(CatalogBannerKind::Stale) => "立即刷新",
+            Some(CatalogBannerKind::NeverRefreshed) | None => "刷新插件源",
+            _ => "重试刷新",
+        };
         let mut list = surface(p);
-        if count == 0 {
-            list = list.child(row(false, p).child(label(
-                "plugin-candidates-empty",
-                if self.source_page.only_matches {
-                    "当前目录没有匹配已连接设备的插件"
-                } else {
-                    "当前没有可浏览的插件目录"
-                },
-            )));
+        if let Some(empty_state) = state.empty {
+            let mut empty_row = row(false, p)
+                .gap_2()
+                .child(label("plugin-candidates-empty", empty_state.message()).text_color(p.ink));
+            if state.banner.is_none() {
+                if !state.actions.is_empty() {
+                    empty_row = empty_row.child(self.render_catalog_actions(
+                        &state.actions,
+                        retry_label,
+                        p,
+                        cx,
+                    ));
+                }
+            } else if empty_state == CatalogEmptyState::NoMatches {
+                let empty_only_actions = state
+                    .actions
+                    .iter()
+                    .filter(|a| matches!(a, CatalogAction::ShowAll | CatalogAction::RefreshDevices))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !empty_only_actions.is_empty() {
+                    empty_row = empty_row.child(self.render_catalog_actions(
+                        &empty_only_actions,
+                        retry_label,
+                        p,
+                        cx,
+                    ));
+                }
+            }
+            list = list.child(empty_row);
         }
         for (index, (recommended, candidate)) in visible
             .into_iter()
@@ -322,10 +985,84 @@ impl PluginManagement {
                 cx,
             )));
         }
+        let banner = state.banner.as_ref().map(|banner| {
+            let paint = match banner.kind {
+                CatalogBannerKind::Refreshing | CatalogBannerKind::NeverRefreshed => {
+                    CatalogBannerPaint::info(p)
+                }
+                CatalogBannerKind::OfflineWithCache
+                | CatalogBannerKind::OfflineNoCache
+                | CatalogBannerKind::Stale => CatalogBannerPaint::warning(p),
+                CatalogBannerKind::SignatureFailed => CatalogBannerPaint::danger(p),
+            };
+            let icon = match banner.kind {
+                CatalogBannerKind::Refreshing => IconName::RefreshCw,
+                _ => IconName::CircleAlert,
+            };
+            let banner_actions = state
+                .actions
+                .iter()
+                .filter(|action| {
+                    !(state.empty == Some(CatalogEmptyState::NoMatches)
+                        && matches!(
+                            action,
+                            CatalogAction::ShowAll | CatalogAction::RefreshDevices
+                        ))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            div()
+                .id("plugin-catalog-status")
+                .accessibility_id("plugin-catalog-status")
+                .role(Role::Group)
+                .rounded(RADIUS_MD)
+                .border_1()
+                .border_color(paint.border)
+                .bg(paint.fill)
+                .px_4()
+                .py_3()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .child(
+                            Icon::new(icon)
+                                .mt_1()
+                                .size_4()
+                                .flex_shrink_0()
+                                .text_color(paint.icon),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    label("plugin-catalog-status-title", banner.title)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(paint.title),
+                                )
+                                .child(
+                                    label("plugin-catalog-status-detail", banner.detail.clone())
+                                        .text_size(CAPTION)
+                                        .text_color(paint.detail),
+                                ),
+                        ),
+                )
+                .when(!banner_actions.is_empty(), |box_| {
+                    box_.child(self.render_catalog_actions(&banner_actions, retry_label, p, cx))
+                })
+        });
         div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_3()
             .child(
                 div()
                     .flex()
@@ -357,6 +1094,22 @@ impl PluginManagement {
                                 }),
                             ))
                             .child(
+                                button("plugin-refresh-sources", "刷新目录")
+                                    .small()
+                                    .ghost()
+                                    .icon(IconName::RefreshCw)
+                                    .disabled(
+                                        self.busy.is_some()
+                                            || network_ids.is_empty()
+                                            || service_loading,
+                                    )
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.sources.update(cx, |service, cx| {
+                                            service.refresh_sources(&network_ids, cx);
+                                        });
+                                    })),
+                            )
+                            .child(
                                 button("plugin-refresh-devices", "刷新设备")
                                     .small()
                                     .ghost()
@@ -367,6 +1120,7 @@ impl PluginManagement {
                             ),
                     ),
             )
+            .when_some(banner, |column, banner| column.child(banner))
             .child(list)
             .when(pages > 1, |column| {
                 column.child(
@@ -412,11 +1166,13 @@ impl PluginManagement {
         let source_id = candidate.source.id;
         let id = format!("{source_id}:{}:{}", entry.plugin_id, entry.version);
         let selection = candidate.selection.clone();
-        let tag = match entry.verification_status {
-            VerificationStatus::SourceDeclared => "来源声明",
-            VerificationStatus::OfflineChecked => "离线检查通过",
-            VerificationStatus::HardwareValidated => "实物已验（来源声明）",
-        };
+        let installed = self.results.as_ref().and_then(|list| {
+            list.external.iter().find(|plugin| {
+                plugin.info.plugin_id == entry.plugin_id
+                    && plugin.info.content_sha256 == entry.content_sha256
+            })
+        });
+        let badges = candidate_badges(candidate, installed);
         let disabled = self.busy.is_some()
             || self.sources.read(cx).is_downloading()
             || candidate.problem.is_some();
@@ -458,30 +1214,36 @@ impl PluginManagement {
                                 CARD_TITLE,
                             )),
                     )
-                    .child(
+                    .child({
+                        let candidate_key = id.clone();
                         button(format!("plugin-candidate-preview:{id}"), action)
                             .small()
+                            .when(candidate.problem.is_none(), Button::primary)
+                            .track_focus(
+                                &self.target_focus(FocusTarget::CandidatePreview(id.clone()), cx),
+                            )
                             .accessibility_label(format!(
                                 "{action} · {} · {} · {}",
                                 entry.short_name,
-                                source_kind(&candidate.source),
+                                candidate_source_name(&candidate.source),
                                 entry.version,
                             ))
                             .disabled(disabled)
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.start_source_download(
                                     source_id,
+                                    candidate_key.clone(),
                                     selection.clone(),
                                     window,
                                     cx,
                                 );
-                            })),
-                    ),
+                            }))
+                    }),
             )
             .child(
                 label(
                     format!("plugin-candidate-source:{id}"),
-                    source_name(&candidate.source),
+                    format!("来源：{}{cached}", candidate_source_name(&candidate.source)),
                 )
                 .overflow_hidden()
                 .text_ellipsis()
@@ -489,10 +1251,10 @@ impl PluginManagement {
                 .text_size(CAPTION)
                 .text_color(p.muted),
             )
-            .child(help(format!("版本 {} · {tag}{cached}", entry.version), p))
             .child(help(
                 format!(
-                    "{} · {:04X}:{:04X} · {}",
+                    "版本 {} · {} · {:04X}:{:04X} · {}",
+                    entry.version,
                     entry.plugin_id,
                     entry.device_match.vid,
                     entry.device_match.pid,
@@ -500,7 +1262,7 @@ impl PluginManagement {
                 ),
                 p,
             ))
-            .child(fingerprint(
+            .child(fingerprint_abbreviated(
                 &format!("plugin-candidate-sha256:{id}"),
                 &format!("plugin-candidate-copy:{id}"),
                 "SHA-256",
@@ -508,27 +1270,71 @@ impl PluginManagement {
                 p,
                 cx,
             ))
-            .when(recommended, |row| {
-                row.child(
-                    label(format!("plugin-candidate-match:{id}"), "匹配已连接设备")
-                        .text_size(CAPTION)
-                        .text_color(p.state_ink(p.accent)),
-                )
-            })
-            .when(candidate.update, |row| {
-                row.child(
-                    label(format!("plugin-candidate-update:{id}"), "有更新")
-                        .text_size(CAPTION)
-                        .text_color(p.state_ink(p.accent)),
-                )
-            })
-            .when(candidate.conflict, |row| {
-                row.child(
-                    label(format!("plugin-candidate-conflict:{id}"), "同版指纹冲突")
-                        .text_size(CAPTION)
-                        .text_color(p.state_ink(p.warning)),
-                )
-            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .when(recommended, |row| {
+                        row.child(
+                            div()
+                                .id(format!("plugin-candidate-match:{id}"))
+                                .accessibility_id(format!("plugin-candidate-match:{id}"))
+                                .role(Role::Label)
+                                .aria_value("匹配已连接设备")
+                                .rounded(RADIUS_XS)
+                                .border_1()
+                                .border_color(p.accent)
+                                .bg(p.accent_subtle)
+                                .px(px(6.))
+                                .py(px(2.))
+                                .text_color(p.link)
+                                .text_size(CAPTION)
+                                .child("匹配已连接设备"),
+                        )
+                    })
+                    .when(candidate.update, |row| {
+                        row.child(status_pill(
+                            format!("plugin-candidate-update:{id}"),
+                            "有更新",
+                            p.state_ink(p.accent),
+                            p,
+                        ))
+                    })
+                    .when(candidate.conflict, |row| {
+                        row.child(status_pill(
+                            format!("plugin-candidate-conflict:{id}"),
+                            "同版指纹冲突",
+                            p.state_ink(p.warning),
+                            p,
+                        ))
+                    })
+                    .child(status_pill(
+                        format!("plugin-candidate-compat:{id}"),
+                        badges.compatibility.text,
+                        badges.compatibility.tone.ink(p),
+                        p,
+                    ))
+                    .child(status_pill(
+                        format!("plugin-candidate-signature:{id}"),
+                        badges.signature.text,
+                        badges.signature.tone.ink(p),
+                        p,
+                    ))
+                    .child(status_pill(
+                        format!("plugin-candidate-hardware:{id}"),
+                        badges.hardware.text,
+                        badges.hardware.tone.ink(p),
+                        p,
+                    ))
+                    .child(status_pill(
+                        format!("plugin-candidate-permission:{id}"),
+                        badges.permission.text,
+                        badges.permission.tone.ink(p),
+                        p,
+                    )),
+            )
             .when_some(candidate.problem, |row, problem| {
                 let detail = match problem {
                     CandidateProblem::Compatibility(Incompatibility::RequiresNewerHost) => {
@@ -542,18 +1348,21 @@ impl PluginManagement {
                 row.child(
                     label(format!("plugin-candidate-unavailable:{id}"), detail)
                         .text_size(CAPTION)
-                        .text_color(p.muted),
+                        .text_color(p.state_ink(p.warning)),
                 )
             })
             .when_some(entry.evidence_url.as_ref(), |row, evidence| {
-                let url = evidence.to_string();
                 row.child(
-                    div().flex().child(
-                        button(format!("plugin-candidate-evidence:{id}"), "查看实物记录")
-                            .small()
-                            .ghost()
-                            .on_click(move |_, _, cx| cx.open_url(&url)),
-                    ),
+                    div().flex().child(crate::panel::reveal_on_focus(
+                        native_link(
+                            format!("plugin-candidate-evidence:{id}"),
+                            "查看实物记录",
+                            evidence.clone(),
+                            p,
+                        )
+                        .px_1()
+                        .py(px(2.)),
+                    )),
                 )
             })
     }
@@ -764,4 +1573,609 @@ fn source_health(
         status.push_str(&format!(" · 上次核验：{age}"));
     }
     status
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, io::Cursor, path::Path, sync::Arc};
+
+    use rigpanel_platform::{
+        CapabilityId, Connection, ControlPermissions, HidCollectionSpec,
+        plugin_management::{ManagedPlugin, PluginFile, PluginInfo, PluginPermissions},
+        plugin_sources::{
+            Catalog, PluginSources, SourceAction, SourceError, SourceId, SourceKind, SourceRow,
+            SourceStatus, artifact_metadata, fixture_sign_index,
+            protocol::{HttpResponse, HttpTransport, ProtocolError, Url},
+        },
+    };
+    use serde_json::json;
+
+    use super::{
+        BadgeTone, CatalogAction, CatalogBannerKind, CatalogEmptyState, CatalogState,
+        candidate_badges, candidate_source_name,
+    };
+
+    fn source_id(raw: u64) -> SourceId {
+        serde_json::from_str(&raw.to_string()).expect("valid source id")
+    }
+
+    fn source_row(id: u64, kind: SourceKind, url: Option<&str>, status: SourceStatus) -> SourceRow {
+        SourceRow {
+            id: source_id(id),
+            kind,
+            url: url.map(ToOwned::to_owned),
+            enabled: !matches!(status, SourceStatus::Disabled),
+            status,
+            last_verified: None,
+        }
+    }
+
+    struct StubHttp {
+        third_party: Vec<u8>,
+        mirror: Vec<u8>,
+    }
+
+    impl HttpTransport for StubHttp {
+        fn get(&self, url: &Url, _etag: Option<&str>) -> Result<HttpResponse, ProtocolError> {
+            let body = match url.host_str() {
+                Some("community.example") => self.third_party.clone(),
+                Some("mirror.example") => self.mirror.clone(),
+                _ => return Err(ProtocolError::Network),
+            };
+            Ok(HttpResponse {
+                status: 200,
+                etag: Some("\"v1\"".into()),
+                location: None,
+                content_encoding: None,
+                body: Box::new(Cursor::new(body)),
+            })
+        }
+    }
+
+    fn build_candidate_entry(
+        dir: &Path,
+        id: &str,
+        version: &str,
+        verification_status: &str,
+        evidence_url: Option<&str>,
+        min_rigpanel_version: &str,
+        schema_version: u16,
+    ) -> serde_json::Value {
+        let pkg = format!(
+            r#"--[[rigpanel
+schema_version = 3
+grant_version = 1
+version = "{version}"
+plugin_id = "{id}"
+device = "合成候选设备"
+short_name = "合成候选"
+category = "dac_amp"
+power_source = "wired_only"
+
+[match]
+vid = 0xf102
+pid = 0xaa77
+connection = "usb_type_c"
+
+[hid]
+interface = 0
+usage_page = 0xff01
+usage = 1
+input_bytes = 64
+output_bytes = 64
+input_report_id = 1
+output_report_id = 1
+
+[[settings]]
+id = "preset_index"
+label = "预设编号"
+group = "信息"
+type = "integer"
+min = 0
+max = 10
+step = 1
+access = "read"
+readback = "exact"
+]]
+return {{ read = function() return 1 end }}
+"#
+        );
+        let file = dir.join(format!("{id}-{version}.rgp.luau"));
+        fs::write(&file, pkg.as_bytes()).unwrap();
+        let meta = artifact_metadata(&file).unwrap();
+        let mut entry = json!({
+            "plugin_id": meta.plugin_id,
+            "version": meta.version,
+            "device": meta.device,
+            "short_name": meta.short_name,
+            "category": meta.category,
+            "match": meta.device_match,
+            "format": meta.format.suffix(),
+            "download_url": format!("artifacts/{}/{}/pkg.rgp.luau", "0".repeat(40), meta.raw_sha256),
+            "size_bytes": meta.size_bytes,
+            "content_sha256": meta.content_sha256,
+            "raw_sha256": meta.raw_sha256,
+            "schema_version": schema_version,
+            "min_rigpanel_version": min_rigpanel_version,
+            "verification_status": verification_status,
+        });
+        if let Some(url) = evidence_url {
+            entry["evidence_url"] = json!(url);
+        }
+        entry
+    }
+
+    fn sample_managed(
+        id: &str,
+        sha256: &str,
+        read_granted: bool,
+        adjust_granted: bool,
+    ) -> ManagedPlugin {
+        ManagedPlugin {
+            file: PluginFile::fixture("sample.rgp.luau"),
+            info: PluginInfo {
+                name: "合成候选设备".into(),
+                plugin_id: id.into(),
+                distribution_version: "1.0.0".into(),
+                vendor_id: 0xf102,
+                product_id: 0xaa77,
+                connection: Connection::UsbTypeC,
+                hid: HidCollectionSpec {
+                    interface: 0,
+                    usage_page: 0xff01,
+                    usage: 1,
+                    input_bytes: 64,
+                    output_bytes: 64,
+                    input_report_id: 1,
+                    output_report_id: 1,
+                },
+                capabilities: vec![CapabilityId::DeviceFirmwareVersion],
+                custom_setting_labels: Vec::new(),
+                content_sha256: sha256.into(),
+            },
+            distribution_source: Some(SourceKind::OfficialMirror),
+            direct_permissions: PluginPermissions {
+                inspect: false,
+                settings: ControlPermissions {
+                    read: read_granted,
+                    adjust: adjust_granted,
+                    onboard: false,
+                },
+                background_battery: false,
+            },
+            direct_available: PluginPermissions {
+                inspect: false,
+                settings: ControlPermissions {
+                    read: true,
+                    adjust: true,
+                    onboard: false,
+                },
+                background_battery: false,
+            },
+            direct_settings: Vec::new(),
+            direct_custom_settings: Vec::new(),
+            authorization_error: None,
+        }
+    }
+
+    #[test]
+    fn candidate_source_name_hides_raw_index_urls_and_formats_readable_labels() {
+        let official = source_row(
+            1,
+            SourceKind::Official,
+            Some("https://izrino.github.io/RigPanel-Plugins/index.json"),
+            SourceStatus::Current,
+        );
+        assert_eq!(candidate_source_name(&official), "官方源");
+
+        let snapshot = source_row(0, SourceKind::Snapshot, None, SourceStatus::Current);
+        assert_eq!(candidate_source_name(&snapshot), "安装包离线快照");
+
+        let mirror_gh = source_row(
+            2,
+            SourceKind::OfficialMirror,
+            Some("https://alice.github.io/rigpanel-plugins/index.json?v=1"),
+            SourceStatus::Current,
+        );
+        let mirror_label = candidate_source_name(&mirror_gh);
+        assert_eq!(mirror_label, "官方镜像 · alice/rigpanel-plugins");
+        assert!(!mirror_label.contains("https://"));
+        assert!(!mirror_label.contains("index.json"));
+        assert!(!mirror_label.contains("?v=1"));
+
+        let community = source_row(
+            3,
+            SourceKind::ThirdParty,
+            Some("https://community.example/custom/index.json?scope=public"),
+            SourceStatus::Current,
+        );
+        let community_label = candidate_source_name(&community);
+        assert_eq!(community_label, "第三方源 · community.example");
+        assert!(!community_label.contains("https://"));
+        assert!(!community_label.contains("index.json"));
+    }
+
+    #[test]
+    fn candidate_badges_distinguish_compatibility_signature_hardware_and_local_permissions() {
+        let _iso = crate::panel::home::tests::IsolatedLocalAppData::new();
+        let dir = tempfile::tempdir().unwrap();
+        let e1 = build_candidate_entry(
+            dir.path(),
+            "test.hw",
+            "1.0.0",
+            "hardware_validated",
+            Some("https://example.com/evidence"),
+            "0.1.0",
+            3,
+        );
+        let e2 = build_candidate_entry(
+            dir.path(),
+            "test.incompat",
+            "2.0.0",
+            "offline_checked",
+            None,
+            "99.0.0",
+            3,
+        );
+        let e3 = build_candidate_entry(
+            dir.path(),
+            "test.third",
+            "1.0.0",
+            "source_declared",
+            None,
+            "0.1.0",
+            3,
+        );
+        let mirror_bytes = fixture_sign_index(
+            &serde_json::to_vec(&json!({
+                "index_schema_version": 1,
+                "source_id": "rigpanel",
+                "sequence": 1,
+                "plugins": [e1, e2],
+            }))
+            .unwrap(),
+        );
+        let third_bytes = serde_json::to_vec(&json!({
+            "payload": { "index_schema_version": 1, "plugins": [e3] }
+        }))
+        .unwrap();
+        let backend = PluginSources::fixture_with(
+            &dir.path().join("missing-snapshot"),
+            Arc::new(StubHttp {
+                third_party: third_bytes,
+                mirror: mirror_bytes,
+            }),
+            || 1_000,
+        )
+        .unwrap();
+        backend
+            .change(SourceAction::Add {
+                url: "https://mirror.example/index.json".into(),
+                official_mirror: true,
+            })
+            .unwrap();
+        backend
+            .change(SourceAction::Add {
+                url: "https://community.example/index.json".into(),
+                official_mirror: false,
+            })
+            .unwrap();
+        backend.refresh(source_id(2)).unwrap();
+        backend.refresh(source_id(3)).unwrap();
+        let catalog = backend.catalog().unwrap();
+
+        let hw = catalog
+            .candidates
+            .iter()
+            .find(|c| c.entry().plugin_id == "test.hw")
+            .unwrap();
+        let compat_badges = candidate_badges(hw, None);
+        assert_eq!(compat_badges.compatibility.text, "兼容当前版本");
+        assert_eq!(compat_badges.compatibility.tone, BadgeTone::Positive);
+        assert_eq!(compat_badges.signature.text, "官方已验签");
+        assert_eq!(compat_badges.signature.tone, BadgeTone::Positive);
+        assert_eq!(compat_badges.hardware.text, "实物已验（来源声明）");
+        assert_eq!(compat_badges.hardware.tone, BadgeTone::Positive);
+        assert_eq!(compat_badges.permission.text, "本机权限：导入后单独授权");
+        assert_eq!(compat_badges.permission.tone, BadgeTone::Neutral);
+
+        let partial_pkg = sample_managed("test.hw", &hw.entry().content_sha256, true, false);
+        let partial_badges = candidate_badges(hw, Some(&partial_pkg));
+        assert_eq!(
+            partial_badges.permission.text,
+            "本机权限：已安装 · 部分已授权"
+        );
+        assert_eq!(partial_badges.permission.tone, BadgeTone::Accent);
+
+        let full_pkg = sample_managed("test.hw", &hw.entry().content_sha256, true, true);
+        let full_badges = candidate_badges(hw, Some(&full_pkg));
+        assert_eq!(full_badges.permission.text, "本机权限：已安装 · 已授权");
+        assert_eq!(full_badges.permission.tone, BadgeTone::Positive);
+
+        let incompat = catalog
+            .candidates
+            .iter()
+            .find(|c| c.entry().plugin_id == "test.incompat")
+            .unwrap();
+        let incompat_badges = candidate_badges(incompat, None);
+        assert_eq!(incompat_badges.compatibility.text, "需 RigPanel 99.0.0+");
+        assert_eq!(incompat_badges.compatibility.tone, BadgeTone::Warning);
+        assert_eq!(incompat_badges.hardware.text, "离线检查通过");
+
+        let third = catalog
+            .candidates
+            .iter()
+            .find(|c| c.entry().plugin_id == "test.third")
+            .unwrap();
+        let third_badges = candidate_badges(third, None);
+        assert_eq!(third_badges.signature.text, "第三方未验签");
+        assert_eq!(third_badges.signature.tone, BadgeTone::Neutral);
+        assert_eq!(third_badges.hardware.text, "无实物记录（来源声明）");
+    }
+
+    #[test]
+    fn catalog_state_covers_refreshing_empty_cached_uncached_stale_and_signature_failure_with_actions()
+     {
+        let _iso = crate::panel::home::tests::IsolatedLocalAppData::new();
+        let dir = tempfile::tempdir().unwrap();
+        let e1 = build_candidate_entry(
+            dir.path(),
+            "test.cached",
+            "1.0.0",
+            "offline_checked",
+            None,
+            "0.1.0",
+            3,
+        );
+        let mirror_bytes = fixture_sign_index(
+            &serde_json::to_vec(&json!({
+                "index_schema_version": 1,
+                "source_id": "rigpanel",
+                "sequence": 1,
+                "plugins": [e1],
+            }))
+            .unwrap(),
+        );
+        let backend = PluginSources::fixture_with(
+            &dir.path().join("missing-snapshot"),
+            Arc::new(StubHttp {
+                third_party: b"{}".to_vec(),
+                mirror: mirror_bytes,
+            }),
+            || 1_000,
+        )
+        .unwrap();
+        backend
+            .change(SourceAction::Add {
+                url: "https://mirror.example/index.json".into(),
+                official_mirror: true,
+            })
+            .unwrap();
+        backend.refresh(source_id(2)).unwrap();
+        let real_candidates = backend.catalog().unwrap().candidates;
+
+        // 1. Refreshing state
+        let refreshing = CatalogState::analyze(
+            &Catalog {
+                sources: vec![source_row(
+                    1,
+                    SourceKind::Official,
+                    Some("https://izrino.github.io/RigPanel-Plugins/index.json"),
+                    SourceStatus::Refreshing,
+                )],
+                candidates: Vec::new(),
+            },
+            true,
+            &[source_id(1)],
+            false,
+            0,
+        );
+        assert_eq!(
+            refreshing.banner.as_ref().map(|b| b.kind),
+            Some(CatalogBannerKind::Refreshing)
+        );
+        assert_eq!(refreshing.empty, Some(CatalogEmptyState::Refreshing));
+        assert!(refreshing.actions.contains(&CatalogAction::OpenSettings));
+
+        // 2. Empty directory (current source, 0 entries)
+        let empty = CatalogState::analyze(
+            &Catalog {
+                sources: vec![source_row(
+                    1,
+                    SourceKind::Official,
+                    Some("https://izrino.github.io/RigPanel-Plugins/index.json"),
+                    SourceStatus::Current,
+                )],
+                candidates: Vec::new(),
+            },
+            false,
+            &[],
+            false,
+            0,
+        );
+        assert!(empty.banner.is_none());
+        assert_eq!(empty.empty, Some(CatalogEmptyState::EmptyCatalog));
+        assert!(empty.actions.contains(&CatalogAction::ImportLocal));
+
+        // 3. Offline with usable cache
+        let cached = CatalogState::analyze(
+            &Catalog {
+                sources: vec![source_row(
+                    2,
+                    SourceKind::OfficialMirror,
+                    Some("https://mirror.example/index.json"),
+                    SourceStatus::Failed(SourceError::Protocol(ProtocolError::Network)),
+                )],
+                candidates: real_candidates.clone(),
+            },
+            false,
+            &[],
+            false,
+            real_candidates.len(),
+        );
+        assert_eq!(
+            cached.banner.as_ref().map(|b| b.kind),
+            Some(CatalogBannerKind::OfflineWithCache)
+        );
+        assert!(cached.empty.is_none());
+        assert!(
+            cached
+                .actions
+                .contains(&CatalogAction::RetryRefresh(vec![source_id(2)]))
+        );
+        assert!(cached.actions.contains(&CatalogAction::OpenSettings));
+
+        // 4. Offline without usable cache
+        let uncached = CatalogState::analyze(
+            &Catalog {
+                sources: vec![source_row(
+                    1,
+                    SourceKind::Official,
+                    Some("https://izrino.github.io/RigPanel-Plugins/index.json"),
+                    SourceStatus::Failed(SourceError::Protocol(ProtocolError::Network)),
+                )],
+                candidates: Vec::new(),
+            },
+            false,
+            &[],
+            false,
+            0,
+        );
+        assert_eq!(
+            uncached.banner.as_ref().map(|b| b.kind),
+            Some(CatalogBannerKind::OfflineNoCache)
+        );
+        assert_eq!(uncached.empty, Some(CatalogEmptyState::OfflineNoCache));
+        assert!(uncached.actions.contains(&CatalogAction::ImportLocal));
+
+        // 5. Stale cache
+        let stale = CatalogState::analyze(
+            &Catalog {
+                sources: vec![source_row(
+                    2,
+                    SourceKind::OfficialMirror,
+                    Some("https://mirror.example/index.json"),
+                    SourceStatus::Stale,
+                )],
+                candidates: real_candidates.clone(),
+            },
+            false,
+            &[],
+            false,
+            real_candidates.len(),
+        );
+        assert_eq!(
+            stale.banner.as_ref().map(|b| b.kind),
+            Some(CatalogBannerKind::Stale)
+        );
+        assert!(
+            stale
+                .actions
+                .contains(&CatalogAction::RetryRefresh(vec![source_id(2)]))
+        );
+
+        // 6. Signature verification failure
+        let sig_fail = CatalogState::analyze(
+            &Catalog {
+                sources: vec![source_row(
+                    2,
+                    SourceKind::OfficialMirror,
+                    Some("https://mirror.example/index.json"),
+                    SourceStatus::Failed(SourceError::Protocol(ProtocolError::InvalidSignature)),
+                )],
+                candidates: Vec::new(),
+            },
+            false,
+            &[],
+            false,
+            0,
+        );
+        assert_eq!(
+            sig_fail.banner.as_ref().map(|b| b.kind),
+            Some(CatalogBannerKind::SignatureFailed)
+        );
+        assert_eq!(sig_fail.empty, Some(CatalogEmptyState::SignatureFailed));
+        assert!(sig_fail.actions.contains(&CatalogAction::OpenSettings));
+    }
+
+    #[test]
+    fn catalog_state_handles_filtered_zero_matches_and_all_disabled_sources() {
+        let _iso = crate::panel::home::tests::IsolatedLocalAppData::new();
+        let dir = tempfile::tempdir().unwrap();
+        let e1 = build_candidate_entry(
+            dir.path(),
+            "test.only",
+            "1.0.0",
+            "offline_checked",
+            None,
+            "0.1.0",
+            3,
+        );
+        let mirror_bytes = fixture_sign_index(
+            &serde_json::to_vec(&json!({
+                "index_schema_version": 1,
+                "source_id": "rigpanel",
+                "sequence": 1,
+                "plugins": [e1],
+            }))
+            .unwrap(),
+        );
+        let backend = PluginSources::fixture_with(
+            &dir.path().join("missing-snapshot"),
+            Arc::new(StubHttp {
+                third_party: b"{}".to_vec(),
+                mirror: mirror_bytes,
+            }),
+            || 1_000,
+        )
+        .unwrap();
+        backend
+            .change(SourceAction::Add {
+                url: "https://mirror.example/index.json".into(),
+                official_mirror: true,
+            })
+            .unwrap();
+        backend.refresh(source_id(2)).unwrap();
+        let real_candidates = backend.catalog().unwrap().candidates;
+
+        let no_matches = CatalogState::analyze(
+            &Catalog {
+                sources: vec![source_row(
+                    2,
+                    SourceKind::OfficialMirror,
+                    Some("https://mirror.example/index.json"),
+                    SourceStatus::Current,
+                )],
+                candidates: real_candidates,
+            },
+            false,
+            &[],
+            true,
+            0,
+        );
+        assert!(no_matches.banner.is_none());
+        assert_eq!(no_matches.empty, Some(CatalogEmptyState::NoMatches));
+        assert!(no_matches.actions.contains(&CatalogAction::ShowAll));
+        assert!(no_matches.actions.contains(&CatalogAction::RefreshDevices));
+
+        let disabled = CatalogState::analyze(
+            &Catalog {
+                sources: vec![source_row(
+                    1,
+                    SourceKind::Official,
+                    Some("https://izrino.github.io/RigPanel-Plugins/index.json"),
+                    SourceStatus::Disabled,
+                )],
+                candidates: Vec::new(),
+            },
+            false,
+            &[],
+            false,
+            0,
+        );
+        assert!(disabled.banner.is_none());
+        assert_eq!(disabled.empty, Some(CatalogEmptyState::AllDisabled));
+        assert!(disabled.actions.contains(&CatalogAction::OpenSettings));
+        assert!(disabled.actions.contains(&CatalogAction::ImportLocal));
+    }
 }
