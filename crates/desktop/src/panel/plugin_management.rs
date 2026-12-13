@@ -612,8 +612,6 @@ impl PluginManagement {
         cx: &mut Context<Self>,
     ) {
         let done = match change {
-            PermissionChange::Allow => "插件操作已授权",
-            PermissionChange::RevokeSettings => "已撤销设置权限",
             PermissionChange::RevokeAll => "已撤销全部权限",
         };
         self.start(

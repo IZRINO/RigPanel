@@ -35,14 +35,14 @@ pub use presets::{
     refresh_official_presets, save_user_preset,
 };
 pub use registry::TrustPath;
-use registry::{Entry, Registry};
+use registry::{DirectTrust, Entry, Registry};
 use rigpanel_devices::{DiscoveryError, HidTopologyRequest, UsbId, UsbPresence};
 pub use rigpanel_plugin_api::{
     AmplifierMode, BatteryReading, CapabilityDescriptor, CapabilityError, CapabilityId, Connection,
     CustomSettingKey, CustomValue, DeviceCategory, DigitalFilter, EndpointCounts, EqBand, EqCurve,
-    ExternalSetting, FirmwareVersion, GrantClass, Inspection, Observation, ObservedState,
-    Operation, OutputGain, OwnedCapabilityDescriptor, PowerSource, Reason, Setting, SettingKey,
-    SettingValue, Unit, ValueSpec, ValueSpecView,
+    ExternalSetting, FirmwareVersion, GrantClass, HidCollectionSpec, Inspection, Observation,
+    ObservedState, Operation, OutputGain, OwnedCapabilityDescriptor, PowerSource, Reason, Setting,
+    SettingKey, SettingValue, Unit, ValueSpec, ValueSpecView,
 };
 use rigpanel_plugin_api::{BundledPlugin, CapabilityManifest};
 use rigpanel_plugin_host::{self as host, BuiltinPlugin, HostError};
@@ -117,14 +117,11 @@ pub struct ModelRow {
     pub custom_settings: Vec<ExternalSetting>,
     pub installed: bool,
     pub connected: bool,
+    /// Control permissions are currently authorized.
     pub controls_available: bool,
     pub adjust_available: bool,
     pub onboard_available: bool,
     pub control_permissions: ControlPermissions,
-    /// Standard settings recognized by the transitional Verified route.
-    pub verified_settings: Vec<CapabilityId>,
-    pub verified_authorization: Option<VerifiedAuthorizationEpoch>,
-    pub verified_inspect_authorization: Option<VerifiedAuthorizationEpoch>,
     pub direct_permissions: plugin_management::PluginPermissions,
     /// Full generation for scoped workers and writes.
     pub direct_authorization: Option<DirectAuthorizationEpoch>,
@@ -142,23 +139,15 @@ impl ModelRow {
         self.controls_available
             || self.package_presets_declared
             || self.declared_capabilities.contains(&CapabilityId::AudioPeq)
-            || self.direct_available.inspect
             || self.direct_available.settings.read
     }
 
     /// Predicts the foreground route until a read supplies a session binding.
-    pub fn setting_trust_path(&self, capability: CapabilityId) -> TrustPath {
-        if self.control_permissions.read && self.verified_settings.contains(&capability) {
-            return TrustPath::Verified;
-        }
-        if self
-            .direct_settings
-            .iter()
-            .any(|setting| setting.capability == capability)
-        {
+    pub fn setting_trust_path(&self, _capability: CapabilityId) -> TrustPath {
+        if self.content_sha256.is_some() {
             TrustPath::DirectHid
         } else {
-            TrustPath::Verified
+            TrustPath::Bundled
         }
     }
 
@@ -222,9 +211,6 @@ impl DirectAuthorizationEpoch {
         Self(direct_grants::Generation::active(0, sequence))
     }
 }
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct VerifiedAuthorizationEpoch(u64);
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -476,14 +462,6 @@ trait Backend {
         worker: host::DeviceWorkerKey<'_>,
         plugin: BuiltinPlugin,
     ) -> Result<String, CapabilityError>;
-
-    fn inspect_external(
-        &self,
-        worker: host::DeviceWorkerKey<'_>,
-        target: host::ExternalTarget<'_>,
-    ) -> Result<String, CapabilityError> {
-        worker.inspect_external(target, TIMEOUT).map_err(host_error)
-    }
 }
 
 struct Windows;
@@ -730,7 +708,7 @@ impl<B: Backend> Platform<B> {
                         true,
                         granted(&grant_path(&self.grants, &plugin.manifest))?,
                     ),
-                    Entry::External(package) => (
+                    Entry::External(_) => (
                         connected
                             .external
                             .iter()
@@ -738,8 +716,8 @@ impl<B: Backend> Platform<B> {
                             .map(|(_, _, model)| model.clone()),
                         None,
                         CapabilityId::DeviceFirmwareVersion,
-                        external::can_inspect(package),
-                        external::installed(&self.grants, package),
+                        false,
+                        false,
                     ),
                 };
             let ConnectedModel { count, epoch } = presence.unwrap_or(ConnectedModel {
@@ -752,11 +730,10 @@ impl<B: Backend> Platform<B> {
             let (controls_available, control_permissions) =
                 controls::permissions(&self.grants, entry, installed)
                     .map_err(PlatformError::Worker)?;
-            let (direct, direct_authorization, verified_revision) = match entry {
+            let (direct, direct_authorization) = match entry {
                 Entry::External(package) => (
                     direct_grants::support(package),
                     direct_grants::authorization(&self.grants, package).ok(),
-                    external::revision(&self.grants, &package.manifest().plugin_id).ok(),
                 ),
                 Entry::Bundled(_) => Default::default(),
             };
@@ -797,11 +774,6 @@ impl<B: Backend> Platform<B> {
                 adjust_available: controls::supports_scope(entry, GrantClass::Adjust),
                 onboard_available: controls::supports_scope(entry, GrantClass::Onboard),
                 control_permissions,
-                verified_settings: entry.setting_ids().collect(),
-                verified_authorization: verified_revision
-                    .map(|revision| VerifiedAuthorizationEpoch(revision.session)),
-                verified_inspect_authorization: verified_revision
-                    .map(|revision| VerifiedAuthorizationEpoch(revision.package)),
                 direct_permissions: direct_authorization
                     .map(|authorization| authorization.permissions)
                     .unwrap_or_default(),
@@ -840,40 +812,16 @@ impl<B: Backend> Platform<B> {
         id: &str,
         expected: Option<&str>,
     ) -> Result<Inspection, CapabilityError> {
-        if let Ok((_, entry)) = lookup(id) {
-            Entry::Bundled(entry).expected(expected)?;
-            return self.inspect_requested(
-                entry,
-                entry.1.inspect_capability,
-                Operation::Read,
-                GrantClass::Inspect,
-            );
-        }
-        let registry = Registry::scan(&self.plugins);
-        let Some(entry @ Entry::External(package)) = registry.find(id) else {
-            return Err(
-                if expected.is_some() || external::has_grant_record(&self.grants, id) {
-                    CapabilityError::PermissionDenied
-                } else {
-                    CapabilityError::UnsupportedCapability
-                },
-            );
+        let Ok((_, entry)) = lookup(id) else {
+            return Err(CapabilityError::UnsupportedOperation);
         };
-        entry.expected(expected)?;
-        let _lock = controls::lock(&self.grants, entry, false)?;
-        external::recheck(&self.grants, package)?;
-        if !external::installed(&self.grants, package) {
-            return Err(CapabilityError::PermissionDenied);
-        }
-        if !external::can_inspect(package) {
-            return Err(CapabilityError::UnsupportedCapability);
-        }
-        let target = host::ExternalTarget::new(id, package.content_sha256()).map_err(host_error)?;
-        let directory = controls::lock_directory(&self.grants)?;
-        let usb = entry.manifest().usb();
-        let worker = host::DeviceWorkerKey::new(usb.vid, usb.pid, &directory);
-        let wire = self.backend.inspect_external(worker, target)?;
-        inspect_wire::decode_external(package.manifest().view(), &wire)
+        Entry::Bundled(entry).expected(expected)?;
+        self.inspect_requested(
+            entry,
+            entry.1.inspect_capability,
+            Operation::Read,
+            GrantClass::Inspect,
+        )
     }
 
     fn inspect_requested(
@@ -905,9 +853,6 @@ impl<B: Backend> Platform<B> {
     ) -> Result<(), CapabilityError> {
         let registry = Registry::for_id(&self.plugins, id);
         let entry = controls::control_entry(&self.grants, &registry, id, expected_sha256)?;
-        if allow && matches!(entry, Entry::External(_)) && expected_sha256.is_none() {
-            return Err(CapabilityError::PermissionDenied);
-        }
         controls::set_device_control_permission(&self.grants, entry, allow, || {
             self.ensure_unique_target(entry)
         })
@@ -946,52 +891,20 @@ impl<B: Backend> Platform<B> {
         expected: Option<&str>,
     ) -> Result<(), PlatformError> {
         let Ok((index, entry)) = lookup(id) else {
-            let registry = Registry::scan(&self.plugins);
-            if !install {
-                if !rigpanel_plugin_api::valid_plugin_id(id)
-                    || (registry.find(id).is_none()
-                        && !external::has_grant_record(&self.grants, id))
-                {
-                    return Err(PlatformError::UnknownPlugin);
-                }
-                let _host = controls::lock_external_grants(&self.grants, id, false)
-                    .map_err(PlatformError::Worker)?;
-                let _worker = controls::lock_external_grants(&self.grants, id, true)
-                    .map_err(PlatformError::Worker)?;
-                return external::revoke(&self.grants, id);
+            if install {
+                return Err(PlatformError::Worker(CapabilityError::UnsupportedOperation));
             }
-            let Some(entry @ Entry::External(package)) = registry.find(id) else {
+            let registry = Registry::scan(&self.plugins);
+            if !rigpanel_plugin_api::valid_plugin_id(id)
+                || (registry.find(id).is_none() && !external::has_grant_record(&self.grants, id))
+            {
                 return Err(PlatformError::UnknownPlugin);
-            };
-            let Some(expected) = expected else {
-                return Err(PlatformError::Worker(CapabilityError::PermissionDenied));
-            };
-            entry
-                .expected(Some(expected))
-                .map_err(PlatformError::Worker)?;
-            if !entry.controls_available() && !external::can_inspect(package) {
-                return Err(PlatformError::Worker(
-                    CapabilityError::UnsupportedCapability,
-                ));
             }
             let _host = controls::lock_external_grants(&self.grants, id, false)
                 .map_err(PlatformError::Worker)?;
             let _worker = controls::lock_external_grants(&self.grants, id, true)
                 .map_err(PlatformError::Worker)?;
-            external::recheck(&self.grants, package).map_err(PlatformError::Worker)?;
-            if !external::installed(&self.grants, package)
-                && !self
-                    .connected_models()?
-                    .external
-                    .iter()
-                    .any(|(vid, pid, model)| {
-                        (*vid, *pid) == (entry.manifest().usb().vid, entry.manifest().usb().pid)
-                            && model.count > 0
-                    })
-            {
-                return Err(PlatformError::NoConnectedMatch);
-            }
-            return external::install(&self.grants, package);
+            return external::revoke(&self.grants, id);
         };
         let entry_ref = Entry::Bundled(entry)
             .expected(expected)
@@ -1094,6 +1007,11 @@ pub fn set_device_control_permission(
     Platform::new(root, Windows).set_device_control_permission(plugin_id, expected_sha256, allow)
 }
 
+fn reject_external_inspect_wire() -> Result<String, String> {
+    inspect_wire::encode_external(Err(CapabilityError::UnsupportedOperation))
+        .map_err(|_| String::new())
+}
+
 /// Embed first in each executable's `main`. No UI or logging before dispatch.
 pub fn worker_entry() -> Option<ExitCode> {
     host::worker_entry_with_routes(
@@ -1128,12 +1046,7 @@ pub fn worker_entry() -> Option<ExitCode> {
             )
             .map_err(|_| String::new())
         },
-        |target| {
-            let result = grant_root()
-                .map_err(|_| CapabilityError::PermissionDenied)
-                .and_then(|root| external::inspect_in_worker(&root, &plugin_dir(&root), target));
-            inspect_wire::encode_external(result).map_err(|_| String::new())
-        },
+        |_| reject_external_inspect_wire(),
         |target, body| {
             let Ok(root) = grant_root() else {
                 return serde_json::to_string(&Err::<(), _>(CapabilityError::PermissionDenied))

@@ -4,9 +4,11 @@ use std::{ffi::OsStr, process::ExitCode};
 
 use gpui_kit::{Context, Window, component::ThemeMode};
 use rigpanel_platform::{
-    CapabilityId, Connection, ConnectionEpoch, ControlPermissions, Dashboard, DeviceCategory,
-    EndpointCounts, FirmwareVersion, HidTopologyEpoch, Inspection, ModelRow, Observation,
-    ObservedState, PowerSource,
+    CapabilityId, Connection, ConnectionEpoch, ControlPermissions, CustomSettingKey, Dashboard,
+    DeviceCategory, DirectAuthorizationEpoch, DirectCustomSetting, EndpointCounts, FirmwareVersion,
+    HidCollectionSpec, HidTopologyEpoch, Inspection, ModelRow, Observation, ObservedState,
+    PowerSource,
+    plugin_management::{DirectGrantPreview, PluginInfo},
 };
 
 use crate::{app_settings::AppSettingsStore, lifecycle::PrimaryInstance};
@@ -82,13 +84,53 @@ pub(super) fn model(
         direct_authorization: None,
         direct_inspect_authorization: None,
         direct_read_authorization: None,
-        verified_settings: Vec::new(),
-        verified_authorization: None,
-        verified_inspect_authorization: None,
         direct_available: Default::default(),
         direct_settings: Vec::new(),
         eq_sample_rate_hz: controls_available.then_some(96_000),
     }
+}
+
+pub(super) fn direct_preview(row: &ModelRow) -> DirectGrantPreview {
+    DirectGrantPreview::fixture(
+        PluginInfo {
+            name: row.name.clone(),
+            plugin_id: row.plugin_id.clone(),
+            distribution_version: "0.1.0".into(),
+            vendor_id: row.vendor_id,
+            product_id: row.product_id,
+            connection: row.connection,
+            hid: HidCollectionSpec {
+                interface: row.hid_interface.unwrap_or(0),
+                usage_page: 0xff01,
+                usage: 1,
+                input_bytes: 64,
+                output_bytes: 64,
+                input_report_id: 1,
+                output_report_id: 1,
+            },
+            capabilities: row.declared_capabilities.clone(),
+            custom_setting_labels: row
+                .custom_settings
+                .iter()
+                .map(|setting| setting.label.clone())
+                .collect(),
+            content_sha256: row.content_sha256.clone().unwrap_or_default(),
+        },
+        row.direct_available,
+        row.direct_permissions,
+        row.direct_settings.clone(),
+        row.custom_settings
+            .iter()
+            .map(|setting| DirectCustomSetting {
+                key: CustomSettingKey {
+                    plugin_id: row.plugin_id.clone(),
+                    id: setting.id.clone(),
+                },
+                label: setting.label.clone(),
+                write: setting.write_grant(),
+            })
+            .collect(),
+    )
 }
 
 pub(super) fn mark_external_connected(row: &mut ModelRow) {
@@ -202,21 +244,12 @@ impl Panel {
         );
         keyboard.content_sha256 =
             Some("a536c2f759e1bc84367a3d5b9dfe8434a8bc012c3b458a27cc8fd5d9f5e11976".into());
+        keyboard.inspect_available = false;
+        keyboard.direct_available.inspect = true;
+        keyboard.hid_interface = Some(0);
         keyboard.hid_topology = Some(HidTopologyEpoch::fixture([1, 1, 2, 1, 3, 1, 0, 0]));
-        keyboard.declared_capabilities = vec![
-            CapabilityId::DeviceFirmwareVersion,
-            CapabilityId::AudioDeviceVolume,
-        ];
-        let mut amp = model("fixture.amp", "测试耳放", DacAmp, WiredOnly, 1, true);
-        amp.verified_settings = vec![
-            CapabilityId::AudioDeviceVolume,
-            CapabilityId::AudioOutputGain,
-            CapabilityId::AudioAmplifierMode,
-            CapabilityId::AudioDigitalFilter,
-            CapabilityId::AudioMicGain,
-            CapabilityId::AudioChannelBalance,
-            CapabilityId::AudioPeq,
-        ];
+        keyboard.declared_capabilities = vec![CapabilityId::DeviceFirmwareVersion];
+        let amp = model("fixture.amp", "测试耳放", DacAmp, WiredOnly, 1, true);
         let devices = vec![
             amp,
             model("fixture.mouse", "测试无线鼠标", Mouse, Battery, 1, true),
@@ -368,11 +401,7 @@ impl Panel {
                 })
                 .detach();
             }
-            Command::SetInstalled {
-                id,
-                installed,
-                expected_sha256,
-            } => {
+            Command::SetInstalled { id, installed } => {
                 self.telemetry.remove(&id);
                 if let Some(row) = self
                     .dashboard
@@ -382,8 +411,11 @@ impl Panel {
                     .iter_mut()
                     .find(|row| row.plugin_id == id)
                 {
-                    self.notice = Some(if installed && expected_sha256 != row.content_sha256 {
-                        Notice::error("未能启用设备", "烟测收到的内容指纹不符".into())
+                    self.notice = Some(if row.content_sha256.is_some() && installed {
+                        Notice::error(
+                            "未能启用设备",
+                            "外部插件包不支持直接启用，请使用社区直通授权。".into(),
+                        )
                     } else {
                         row.installed = installed;
                         Notice::info(
@@ -397,6 +429,38 @@ impl Panel {
                     });
                 }
             }
+            Command::SetDirectPermission { preview, selected } => {
+                let id = preview.plugin.plugin_id;
+                let expected_sha256 = preview.plugin.content_sha256;
+                self.telemetry.remove(&id);
+                if let Some(row) = self
+                    .dashboard
+                    .as_mut()
+                    .unwrap()
+                    .devices
+                    .iter_mut()
+                    .find(|row| row.plugin_id == id)
+                {
+                    self.notice = Some(
+                        if row.content_sha256.as_deref() != Some(expected_sha256.as_str()) {
+                            Notice::error("未能更新社区直通权限", "烟测收到的内容指纹不符".into())
+                        } else {
+                            let granted = selected != Default::default();
+                            row.direct_permissions = selected;
+                            row.direct_authorization =
+                                granted.then(|| DirectAuthorizationEpoch::fixture(1));
+                            row.direct_inspect_authorization = selected
+                                .inspect
+                                .then(|| DirectAuthorizationEpoch::fixture(1));
+                            row.direct_read_authorization = selected
+                                .settings
+                                .read
+                                .then(|| DirectAuthorizationEpoch::fixture(1));
+                            Notice::info("社区直通权限已更新", String::new())
+                        },
+                    );
+                }
+            }
             Command::Inspect(row) => {
                 if matches!(
                     row.plugin_id.as_str(),
@@ -404,10 +468,12 @@ impl Panel {
                 ) {
                     super::controls::record_direct_operation("custom-inspect");
                 }
-                let evidence = super::ReadEvidence::capture(
-                    &row,
-                    super::Scope::Inspect(rigpanel_platform::TrustPath::Verified),
-                );
+                let path = if row.content_sha256.is_some() {
+                    rigpanel_platform::TrustPath::DirectHid
+                } else {
+                    rigpanel_platform::TrustPath::Bundled
+                };
+                let evidence = super::ReadEvidence::capture(&row, super::Scope::Inspect(path));
                 let result = row
                     .connected
                     .then(|| inspection(&row))
@@ -420,7 +486,12 @@ impl Panel {
                         cx,
                     );
                 }
-                self.record_inspection(row.plugin_id, result, evidence, true);
+                self.record_inspection(
+                    row.plugin_id,
+                    result,
+                    evidence,
+                    row.content_sha256.is_none(),
+                );
             }
         }
         cx.notify();

@@ -2,7 +2,7 @@ use super::{Panel, TargetStateUnknown, Task};
 use gpui_kit::Context;
 use rigpanel_platform::{
     BatteryReading, ConnectionEpoch, Dashboard, DirectAuthorizationEpoch, HidTopologyEpoch,
-    ModelRow, VerifiedAuthorizationEpoch, read_device_battery,
+    ModelRow, read_device_battery,
 };
 use std::time::{Duration, Instant};
 
@@ -18,9 +18,7 @@ pub(crate) struct Readout {
 
 #[derive(Clone, Eq, PartialEq)]
 enum BatteryAuthorization {
-    Verified {
-        revision: Option<VerifiedAuthorizationEpoch>,
-    },
+    Bundled,
     Direct {
         generation: DirectAuthorizationEpoch,
         topology: HidTopologyEpoch,
@@ -63,7 +61,10 @@ fn connected_battery(row: &ModelRow) -> bool {
 }
 
 fn has_battery_consent(row: &ModelRow) -> bool {
-    (row.battery_available && row.installed && row.control_permissions.read)
+    (row.content_sha256.is_none()
+        && row.battery_available
+        && row.installed
+        && row.control_permissions.read)
         || row.direct_battery_authorized()
 }
 
@@ -72,13 +73,12 @@ fn authorized_target(row: &ModelRow) -> Option<(ConnectionEpoch, BatteryAuthoriz
         return None;
     }
     let epoch = row.connection_epoch.as_ref()?.clone();
-    if row.battery_available && row.installed && row.control_permissions.read {
-        return Some((
-            epoch,
-            BatteryAuthorization::Verified {
-                revision: row.verified_authorization,
-            },
-        ));
+    if row.content_sha256.is_none()
+        && row.battery_available
+        && row.installed
+        && row.control_permissions.read
+    {
+        return Some((epoch, BatteryAuthorization::Bundled));
     }
     if row.direct_battery_authorized() {
         let topology = row
@@ -639,20 +639,19 @@ mod tests {
 
     #[test]
     fn permission_event_invalidates_a_poll_before_the_dashboard_refreshes() {
-        let mut dashboard = battery_dashboard();
-        dashboard.devices[0].content_sha256 = Some("current".into());
+        let dashboard = battery_dashboard();
         let mut monitor = Monitor::default();
         assert!(monitor.finish_poll(monitor.revision, sample(&dashboard)));
         assert!(!monitor.permission_changed("fixture.wireless", Some("older"), false));
         assert!(monitor.status.readout().is_some());
         let revision = monitor.revision;
 
-        assert!(monitor.permission_changed("fixture.wireless", Some("current"), false));
+        assert!(monitor.permission_changed("fixture.wireless", None, false));
         assert!(matches!(monitor.status, Status::NeedsAuthorization));
         assert!(!monitor.finish_poll(revision, sample(&dashboard)));
 
         let revision = monitor.revision;
-        assert!(!monitor.permission_changed("fixture.wireless", Some("current"), false));
+        assert!(!monitor.permission_changed("fixture.wireless", None, false));
         assert!(!monitor.finish_poll(revision, sample(&dashboard)));
     }
 
@@ -985,5 +984,18 @@ mod tests {
         assert!(monitor.status.readout().is_none());
         assert!(!monitor.finish_poll(stale_revision, late_poll));
         assert!(monitor.status.readout().is_none());
+    }
+
+    #[test]
+    fn external_battery_package_never_uses_bundled_consent_path() {
+        let mut row = direct_battery_row();
+        row.battery_available = true;
+        row.installed = true;
+        row.control_permissions.read = true;
+        row.direct_permissions = Default::default();
+        row.direct_authorization = None;
+
+        assert!(!has_battery_consent(&row));
+        assert!(authorized_target(&row).is_none());
     }
 }

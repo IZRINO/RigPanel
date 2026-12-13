@@ -150,7 +150,7 @@ impl Fixture {
                     ))
                 } else {
                     Err(ReadFailure {
-                        path: Some(TrustPath::Verified),
+                        path: Some(TrustPath::Bundled),
                         error: CapabilityError::PermissionDenied,
                     })
                 })
@@ -169,7 +169,7 @@ impl Fixture {
             Command::Apply {
                 expected, desired, ..
             } => Update::Applied {
-                path: TrustPath::Verified,
+                path: TrustPath::Bundled,
                 write: super::WriteReadback::without_snapshot(state.apply(&expected, &desired)),
                 setting: desired,
             },
@@ -460,12 +460,12 @@ impl State {
                 set_direct(row, &preview, selected)
             }
             Command::Read => Update::read(Err(ReadFailure {
-                path: Some(TrustPath::Verified),
-                error: CapabilityError::PermissionDenied,
+                path: Some(TrustPath::DirectHid),
+                error: CapabilityError::UnsupportedOperation,
             })),
             Command::SetControlPermission { allow } => Update::Permission {
                 allow,
-                result: Err(CapabilityError::PermissionDenied),
+                result: Err(CapabilityError::UnsupportedOperation),
             },
             _ => unreachable!("direct package offers only its bundled EQ presets"),
         }

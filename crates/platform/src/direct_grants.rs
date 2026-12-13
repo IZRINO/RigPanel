@@ -110,7 +110,7 @@ struct Record {
     plugin_id: String,
     grant_version: u16,
     content_sha256: String,
-    trust: TrustPath,
+    trust: DirectTrust,
     generation: RecordGeneration,
     permissions: PluginPermissions,
 }
@@ -161,9 +161,6 @@ pub(super) fn standard_setting(
 }
 
 pub(super) fn support(package: &Package) -> Support {
-    if !registry::direct_route_available(package) {
-        return Support::default();
-    }
     let manifest = package.manifest().view();
     let settings: Vec<_> = manifest
         .descriptors()
@@ -222,7 +219,7 @@ fn load(root: &Path, id: &str, format: Format) -> Result<Option<Record>, Platfor
     let record: Record = serde_json::from_slice(&bytes).map_err(|_| PlatformError::InvalidGrant)?;
     if record.version != format as u8
         || record.plugin_id != id
-        || record.trust != TrustPath::DirectHid
+        || record.trust != DirectTrust::DirectHid
         || (matches!(format, Format::Legacy)
             && (record.generation.observations.is_some() || record.permissions.background_battery))
     {
@@ -384,7 +381,7 @@ pub(super) fn save(
         plugin_id: m.plugin_id.clone(),
         grant_version: m.grant_version,
         content_sha256: package.content_sha256().into(),
-        trust: TrustPath::DirectHid,
+        trust: DirectTrust::DirectHid,
         generation: RecordGeneration {
             package: current.generation.package,
             grant,

@@ -333,3 +333,68 @@ fn home_empty_guide_and_banners_meet_composited_text_and_non_text_contrast() {
         println!("{mode:?} home surfaces: text ≥{lowest_text:.2}:1, non-text ≥{lowest_clue:.2}:1");
     }
 }
+
+#[test]
+fn plugin_management_direct_scope_and_consent_meet_contrast_thresholds() {
+    for mode in MODES {
+        let p = Palette::for_mode(mode);
+        // Loaded external plugin card renders on `p.surface`; status pill renders on `p.raised`.
+        let mut lowest_text = f32::INFINITY;
+        let mut lowest_clue = f32::INFINITY;
+
+        for (name, fg, bg) in [
+            ("plugin card granted label", p.ink, p.surface),
+            ("plugin card scope summary", p.muted, p.surface),
+            ("plugin card items line", p.muted, p.surface),
+            ("plugin status pill muted", p.muted, p.raised),
+            ("plugin status pill ink", p.ink, p.raised),
+            (
+                "plugin card warning text",
+                p.state_ink(p.warning),
+                p.surface,
+            ),
+            ("direct consent body", p.ink, p.surface),
+            ("direct consent callout text", p.ink, p.raised),
+            ("direct consent note", p.muted, p.raised),
+            ("direct consent disabled checkbox label", p.muted, p.surface),
+        ] {
+            lowest_text = lowest_text.min(check(mode, name, fg, bg, TEXT));
+        }
+
+        let ring = focus_outline(StyleRefinement::default(), p)
+            .box_shadow
+            .unwrap();
+        let [outer, gap] = ring.as_slice() else {
+            panic!("expected focus band and clearance")
+        };
+        for (name, fg, bg) in [
+            ("plugin warning icon", p.warning, p.surface),
+            (
+                "direct consent warning icon",
+                p.state_ink(p.warning),
+                p.raised,
+            ),
+            (
+                "direct consent unchecked border on surface",
+                p.control_border,
+                p.surface,
+            ),
+            (
+                "direct consent unchecked border on raised",
+                p.control_border,
+                p.raised,
+            ),
+            ("direct consent checked border", p.accent, p.surface),
+            ("direct consent checked fill", p.accent_fill, p.surface),
+            ("direct consent checkmark", p.on_accent, p.accent_fill),
+            ("direct consent disabled checkmark", p.muted, p.raised),
+            ("focus ring on surface", outer.color, p.surface),
+            ("focus ring vs gap", outer.color, gap.color),
+        ] {
+            lowest_clue = lowest_clue.min(check(mode, name, fg, bg, OUTLINE));
+        }
+        println!(
+            "{mode:?} plugin_management/direct_consent: text ≥{lowest_text:.2}:1, non-text ≥{lowest_clue:.2}:1"
+        );
+    }
+}

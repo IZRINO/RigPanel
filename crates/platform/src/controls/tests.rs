@@ -196,7 +196,6 @@ fn battery_worker_requires_read_grant_and_only_reads_the_observation() {
             scopes: &[],
             eq_sample_rate_hz: None,
             open: |_, _| panic!("use the synthetic meter"),
-            external_hid: None,
         }),
     );
     let entry = Entry::Bundled(&catalog);
@@ -837,7 +836,6 @@ fn an_invalidated_binding_is_unusable_in_all_its_clones() {
     let binding = SessionBinding {
         plugin_id: PUREAURAL_ID.to_owned(),
         content_sha256: None,
-        grant_revision: None,
         target: [1; 8],
         contexts: Vec::new(),
         direct: None,
@@ -916,152 +914,92 @@ fn a_v2_grant_does_not_follow_a_bundled_descriptor_into_a_different_scope() {
 }
 
 #[test]
-fn changing_external_bytes_denies_settings_and_apply_in_the_host_and_worker() {
+fn external_legacy_worker_and_verified_control_apis_reject_without_opening_devices() {
     use crate::tests::{EXTERNAL_ID, EXTERNAL_SOURCE};
 
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("grants");
     let plugins = temp.path().join("plugins");
-    fs::create_dir(&plugins).unwrap();
+    fs::create_dir_all(&plugins).unwrap();
+    fs::create_dir_all(&root).unwrap();
     let path = plugins.join("demo.rgp.luau");
     fs::write(&path, EXTERNAL_SOURCE).unwrap();
     let registry = Registry::scan(&plugins);
     let entry = registry.find(EXTERNAL_ID).unwrap();
-    let hash = entry.fingerprint().unwrap();
-    let original_target = host::ExternalTarget::new(EXTERNAL_ID, hash).unwrap();
-    let Entry::External(package) = entry else {
-        panic!("expected external plugin")
-    };
-    external::install(&root, package).unwrap();
-    set_permission(&root, entry, GrantClass::Inspect, true).unwrap();
-    set_permission(&root, entry, GrantClass::Adjust, true).unwrap();
-    let trace = Rc::new(RefCell::new(ReadTrace::default()));
-    let controls = controls_in(&root, entry, |text| {
-        worker_external_with(
-            &root,
-            &plugins,
-            original_target,
-            text,
-            |entry, target, _| {
-                assert_eq!(entry.fingerprint(), Some(hash));
-                assert_eq!(target, None);
-                Ok(Box::new(ReadDevice {
-                    session: 1,
-                    trace: Rc::clone(&trace),
-                    scenario: ReadScenario::default(),
-                    observed_firmware: None,
-                }))
-            },
-        )
-    })
-    .unwrap();
-    assert_eq!(
-        controls.readings,
-        [(
-            CapabilityId::AudioDeviceVolume,
-            Ok(Setting::DeviceVolume(100))
-        )]
-    );
-    assert_eq!(controls.binding.content_sha256.as_deref(), Some(hash));
-    assert!(controls.permissions.adjust);
+    let hash = entry.fingerprint().unwrap().to_owned();
+    let target = host::ExternalTarget::new(EXTERNAL_ID, &hash).unwrap();
 
-    fs::write(&path, EXTERNAL_SOURCE.replace("while true", "while truf")).unwrap();
-    let changed = Registry::scan(&plugins);
-    let edited = changed.find(EXTERNAL_ID).unwrap();
-    let edited_target =
-        host::ExternalTarget::new(EXTERNAL_ID, edited.fingerprint().unwrap()).unwrap();
-    assert_ne!(edited_target.expected_sha256(), hash);
+    for scope in ["inspect", "read", "adjust", "onboard", "control"] {
+        fs::write(
+            root.join(format!("{EXTERNAL_ID}.external.{scope}.grant")),
+            format!("RigPanel-Luau-Grant-1\n{EXTERNAL_ID}\n7\n{hash}\n{scope}\n"),
+        )
+        .unwrap();
+    }
+
+    assert!(!entry.controls_available());
+    assert!(!entry.battery_available());
+    assert!(!supports_scope(entry, GrantClass::Inspect));
+    assert!(!supports_scope(entry, GrantClass::Adjust));
+    assert!(!supports_scope(entry, GrantClass::Onboard));
+    assert_eq!(
+        permissions(&root, entry, true).unwrap(),
+        (false, ControlPermissions::default())
+    );
+    assert_eq!(
+        set_device_control_permission(&root, entry, true, || panic!("must not open")),
+        Err(CapabilityError::UnsupportedOperation)
+    );
     assert!(matches!(
-        controls_in(&root, edited, |_| panic!(
-            "an edited plugin may not dispatch"
-        )),
-        Err(CapabilityError::PermissionDenied)
+        controls_in(&root, entry, |_| panic!("must not dispatch")),
+        Err(CapabilityError::UnsupportedOperation)
     ));
-    let before = Setting::DeviceVolume(100);
-    let desired = Setting::DeviceVolume(30);
+    let epoch = DiscoveryEvidence {
+        power: [0, 0],
+        arrivals: vec![(1, 1)],
+    };
+    assert_eq!(
+        battery_in(&root, entry, &epoch, |_| panic!("must not dispatch")),
+        Err(CapabilityError::UnsupportedOperation)
+    );
+
+    let unbacked_binding = SessionBinding {
+        plugin_id: EXTERNAL_ID.into(),
+        content_sha256: Some(hash.clone()),
+        target: TARGET,
+        contexts: Vec::new(),
+        direct: None,
+        active: Arc::new(AtomicBool::new(true)),
+    };
     assert_eq!(
         apply_setting_in(
             &root,
             &plugins,
-            &controls.binding,
-            before.clone(),
-            desired.clone()
+            &unbacked_binding,
+            Setting::DeviceVolume(100),
+            Setting::DeviceVolume(50),
         ),
         Err(CapabilityError::PermissionDenied)
     );
-    for target in [original_target, edited_target] {
-        for request in [
-            Request::ReadAll,
-            Request::Commit {
-                target: TARGET,
-                before: before.clone(),
-                desired: desired.clone(),
-                context: Some(u64::MAX),
-            },
-        ] {
-            let response = worker_external_with(
-                &root,
-                &plugins,
-                target,
-                &encode(&request).unwrap(),
-                |_, _, _| panic!("no device may be opened for an unapproved package"),
-            )
-            .unwrap();
-            assert!(matches!(
-                decode::<Result<Reply, CapabilityError>>(&response).unwrap(),
-                Err(CapabilityError::PermissionDenied)
-            ));
-        }
+
+    for request in [
+        Request::Bind,
+        Request::ReadAll,
+        Request::Commit {
+            target: TARGET,
+            before: Setting::DeviceVolume(100),
+            desired: Setting::DeviceVolume(50),
+            context: None,
+        },
+    ] {
+        let response =
+            worker_external(&root, &plugins, target, &encode(&request).unwrap()).unwrap();
+        assert!(matches!(
+            decode::<Result<Reply, CapabilityError>>(&response).unwrap(),
+            Err(CapabilityError::UnsupportedOperation)
+        ));
     }
 
-    fs::write(&path, EXTERNAL_SOURCE).unwrap();
-    let request = encode(&Request::Commit {
-        target: TARGET,
-        before,
-        desired,
-        context: Some(u64::MAX),
-    })
-    .unwrap();
-    let response = worker_external_with(
-        &root,
-        &plugins,
-        original_target,
-        &request,
-        |_, target, _| {
-            assert_eq!(target, Some(TARGET));
-            // Change a byte after the worker selected the authenticated snapshot.
-            fs::write(&path, EXTERNAL_SOURCE.replace("while true", "while truf")).unwrap();
-            Ok(Box::new(ReadDevice {
-                session: 2,
-                trace: Rc::clone(&trace),
-                scenario: ReadScenario::default(),
-                observed_firmware: None,
-            }))
-        },
-    )
-    .unwrap();
-    assert!(matches!(
-        decode::<Result<Reply, CapabilityError>>(&response).unwrap(),
-        Err(CapabilityError::PermissionDenied)
-    ));
-    assert_eq!(trace.borrow().reads.len(), 2);
-}
-
-#[test]
-fn stale_external_grant_rejects_an_unloadable_package_by_id() {
-    use crate::tests::{EXTERNAL_ID, EXTERNAL_SOURCE};
-
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("grants");
-    let plugins = temp.path().join("plugins");
-    fs::create_dir(&plugins).unwrap();
-    let path = plugins.join("demo.rgp.luau");
-    fs::write(&path, EXTERNAL_SOURCE).unwrap();
-    let registry = Registry::scan(&plugins);
-    let Entry::External(package) = registry.find(EXTERNAL_ID).unwrap() else {
-        panic!("expected external plugin");
-    };
-    external::install(&root, package).unwrap();
     fs::write(
         &path,
         EXTERNAL_SOURCE.replacen("schema_version = 1", "schema_version = 2", 1),
@@ -1072,111 +1010,4 @@ fn stale_external_grant_rejects_an_unloadable_package_by_id() {
         control_entry(&root, &changed, EXTERNAL_ID, None),
         Err(CapabilityError::PermissionDenied)
     ));
-}
-
-#[test]
-fn a_reimport_and_reauthorization_never_revive_an_old_binding() {
-    use crate::{
-        plugin_management::Manager,
-        tests::{EXTERNAL_ID, EXTERNAL_SOURCE},
-    };
-
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("grants");
-    let plugins = plugin_dir(&root);
-    let manager = Manager::new(root.clone());
-    let picked = temp.path().join("old.rgp.luau");
-    fs::write(&picked, EXTERNAL_SOURCE).unwrap();
-    let import = manager.preview_import(&picked).unwrap();
-    manager.commit_import(&import).unwrap();
-    let registry = Registry::scan(&plugins);
-    let entry = registry.find(EXTERNAL_ID).unwrap();
-    let original_hash = entry.fingerprint().unwrap();
-    set_device_control_permission(&root, entry, true, || Ok(())).unwrap();
-    let target = host::ExternalTarget::new(EXTERNAL_ID, original_hash).unwrap();
-    let trace = Rc::new(RefCell::new(ReadTrace::default()));
-    let observed = controls_in(&root, entry, |text| {
-        worker_external_with(&root, &plugins, target, text, |_, _, _| {
-            Ok(Box::new(ReadDevice {
-                session: 1,
-                trace: Rc::clone(&trace),
-                scenario: ReadScenario::default(),
-                observed_firmware: None,
-            }))
-        })
-    })
-    .unwrap();
-
-    let edited = temp.path().join("new.rgp.luau");
-    fs::write(&edited, format!("{EXTERNAL_SOURCE}\n-- edit\n")).unwrap();
-    manager
-        .commit_import(&manager.preview_import(&edited).unwrap())
-        .unwrap();
-    manager
-        .commit_import(&manager.preview_import(&picked).unwrap())
-        .unwrap();
-    let registry = Registry::scan(&plugins);
-    let entry = registry.find(EXTERNAL_ID).unwrap();
-    assert_eq!(entry.fingerprint(), Some(original_hash));
-    assert!(!is_installed(&root, entry).unwrap());
-    set_device_control_permission(&root, entry, true, || Ok(())).unwrap();
-    let before = trace.borrow().reads.len();
-    assert_eq!(
-        apply_setting_in(
-            &root,
-            &plugins,
-            &observed.binding,
-            Setting::DeviceVolume(100),
-            Setting::DeviceVolume(50),
-        ),
-        Err(CapabilityError::PermissionDenied)
-    );
-    assert_eq!(
-        observed.binding.check_active(),
-        Err(CapabilityError::TargetInvalid)
-    );
-    assert_eq!(trace.borrow().reads.len(), before);
-}
-
-#[test]
-fn an_external_manifest_alone_cannot_grant_a_new_device_protocol_or_firmware_probe() {
-    use crate::tests::{EXTERNAL_ID, EXTERNAL_SOURCE};
-
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("demo.rgp.luau");
-    let inspect_descriptor = concat!(
-        "[[capabilities]]\n",
-        "id = \"device.firmware_version\"\n",
-        "type = \"firmware_version\"\n",
-        "access = \"read\"\n",
-        "readback = \"exact\"\n",
-    );
-    for (source, can_control, can_adjust) in [
-        (EXTERNAL_SOURCE.into(), true, true),
-        (EXTERNAL_SOURCE.replace(inspect_descriptor, ""), true, false),
-        (
-            EXTERNAL_SOURCE.replace("pid = 0x4322", "pid = 0x4323"),
-            false,
-            false,
-        ),
-        (
-            EXTERNAL_SOURCE.replace("input_report_id = 0x4b", "input_report_id = 0x4c"),
-            false,
-            false,
-        ),
-    ] {
-        fs::write(&path, source).unwrap();
-        let registry = Registry::scan(temp.path());
-        let entry = registry.find(EXTERNAL_ID).expect("still discoverable");
-        let Entry::External(package) = entry else {
-            panic!("expected external plugin");
-        };
-        assert_eq!(
-            registry::external_hid_policy(package).is_some(),
-            can_control
-        );
-        assert_eq!(entry.controls_available(), can_control);
-        assert_eq!(supports_scope(entry, GrantClass::Adjust), can_adjust);
-        assert!(!supports_scope(entry, GrantClass::Onboard));
-    }
 }

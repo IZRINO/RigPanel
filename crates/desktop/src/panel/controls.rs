@@ -23,7 +23,7 @@ use super::{
     Notice,
     cards::{CardTelemetry, connection_label},
     debug_output::{DebugOutput, LiveFailure, LiveOperation, LiveOutcome},
-    direct_consent, finish_live_debug, plugin_confirmation,
+    direct_consent, finish_live_debug,
     readbacks::{FirmwareReadback, ReadEvidence, Scope},
     selection::{Choice, ChoiceGroup},
     shell::{PageShell, back_button},
@@ -67,7 +67,7 @@ enum Tab {
 pub(super) struct BackToDevices;
 
 pub(super) enum ControlReadPermissionChanged {
-    Verified { read_confirmed: bool },
+    Bundled { read_confirmed: bool },
     Direct { current: Option<Box<ModelRow>> },
 }
 
@@ -105,6 +105,7 @@ type PendingRecovery = HashMap<(u16, u16), Vec<RecoveryRequirement>>;
 #[derive(PartialEq, Eq)]
 enum RecoveryRequirement {
     // A fresh, authorized read may use a different route after a grant changes.
+    BundledRead,
     Standard(CapabilityId),
     Custom(CustomSettingKey),
 }
@@ -159,12 +160,10 @@ impl ReadRecovery {
                     }
                 }
                 Err(ReadFailure {
-                    path: Some(TrustPath::Verified),
+                    path: Some(TrustPath::Bundled),
                     error,
                 }) if unclear(*error) => {
-                    for &capability in &read_row.verified_settings {
-                        require(RecoveryRequirement::Standard(capability));
-                    }
+                    require(RecoveryRequirement::BundledRead);
                 }
                 Ok(controls) => {
                     for (id, reading) in &controls.readings {
@@ -201,11 +200,17 @@ impl ReadRecovery {
 impl RecoveryRequirement {
     fn confirmed(&self, row: &ModelRow, controls: &Controls) -> bool {
         match self {
+            Self::BundledRead => {
+                row.content_sha256.is_none()
+                    && row.control_permissions.read
+                    && controls.permissions.read
+                    && controls.readings.iter().any(|(_, reading)| reading.is_ok())
+            }
             Self::Standard(capability) => {
                 let path = row.setting_trust_path(*capability);
                 let authorized = match path {
-                    TrustPath::Verified => {
-                        row.verified_settings.contains(capability)
+                    TrustPath::Bundled => {
+                        row.content_sha256.is_none()
                             && row.control_permissions.read
                             && controls.permissions.read
                     }
@@ -736,11 +741,11 @@ fn can_read_direct_settings(row: &ModelRow) -> bool {
 }
 
 fn can_read_settings(row: &ModelRow) -> bool {
-    row.control_permissions.read || can_read_direct_settings(row)
+    (row.content_sha256.is_none() && row.control_permissions.read) || can_read_direct_settings(row)
 }
 
 fn has_live_settings(row: &ModelRow) -> bool {
-    row.controls_available
+    (row.content_sha256.is_none() && row.controls_available)
         || (row.direct_available.settings.read && has_readable_direct_settings(row))
 }
 
@@ -1116,15 +1121,15 @@ impl SettingsPanel {
                         adjust: self.row.adjust_available,
                         onboard: self.row.onboard_available,
                     };
-                    cx.emit(ControlReadPermissionChanged::Verified {
+                    cx.emit(ControlReadPermissionChanged::Bundled {
                         read_confirmed: true,
                     });
                     if self.recovery.required(&self.row) {
                         self.show_recovery_notice();
                     } else if self.can_read_direct_settings() {
-                        self.invalidate_path(TrustPath::Verified, window, cx);
+                        self.invalidate_path(TrustPath::Bundled, window, cx);
                         self.device_status.notice = Some(Notice::info(
-                            "已允许访问已核验设置",
+                            "已允许访问设备设置",
                             "重新读取可更新本页的设备值。".into(),
                         ));
                     } else {
@@ -1133,10 +1138,10 @@ impl SettingsPanel {
                 }
                 Ok(()) => {
                     self.row.control_permissions = ControlPermissions::default();
-                    self.invalidate_path(TrustPath::Verified, window, cx);
+                    self.invalidate_path(TrustPath::Bundled, window, cx);
                     self.device_status.notice =
                         Some(Notice::info("已撤销设备控制权限", String::new()));
-                    cx.emit(ControlReadPermissionChanged::Verified {
+                    cx.emit(ControlReadPermissionChanged::Bundled {
                         read_confirmed: false,
                     });
                 }
@@ -1145,9 +1150,9 @@ impl SettingsPanel {
                     // A storage error can occur during cleanup after the deny
                     // record is already in place. Don't use an old snapshot.
                     self.row.control_permissions = ControlPermissions::default();
-                    self.invalidate_path(TrustPath::Verified, window, cx);
+                    self.invalidate_path(TrustPath::Bundled, window, cx);
                     self.error("未能确认已撤销控制权限", err);
-                    cx.emit(ControlReadPermissionChanged::Verified {
+                    cx.emit(ControlReadPermissionChanged::Bundled {
                         read_confirmed: false,
                     });
                 }
@@ -1303,7 +1308,7 @@ impl SettingsPanel {
         self.discard_staged();
         if result == Err(CapabilityError::PermissionDenied) {
             match path {
-                TrustPath::Verified => self.row.control_permissions = ControlPermissions::default(),
+                TrustPath::Bundled => self.row.control_permissions = ControlPermissions::default(),
                 TrustPath::DirectHid => {
                     self.row.direct_permissions.settings = ControlPermissions::default()
                 }
@@ -1477,17 +1482,17 @@ impl SettingsPanel {
 
     fn permissions_for(&self, capability: CapabilityId) -> ControlPermissions {
         match self.path_for(capability) {
-            TrustPath::Verified => self.row.control_permissions,
+            TrustPath::Bundled => self.row.control_permissions,
             TrustPath::DirectHid => self.row.direct_permissions.settings,
         }
     }
 
     fn trust_label(&self, capability: CapabilityId) -> Option<&'static str> {
         self.row.content_sha256.as_ref()?;
-        Some(match self.path_for(capability) {
-            TrustPath::Verified => "已核验协议",
-            TrustPath::DirectHid => "社区直通",
-        })
+        match self.path_for(capability) {
+            TrustPath::DirectHid => Some("社区直通"),
+            TrustPath::Bundled => None,
+        }
     }
 
     fn can_apply(&self, capability: CapabilityId) -> bool {
@@ -1682,7 +1687,8 @@ impl SettingsPanel {
     }
 
     fn ask_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.row.controls_available
+        if self.row.content_sha256.is_some()
+            || !self.row.controls_available
             || self.has_control_permission()
             || !self.single_target
             || self.device_busy()
@@ -1697,15 +1703,7 @@ impl SettingsPanel {
         } else {
             "允许读取此型号的设备设置。"
         };
-        let mut detail = format!("{}\n\n{scope}", self.row.name);
-        if let Some(hash) = &self.row.content_sha256 {
-            detail.push_str("\n\n");
-            detail.push_str(&plugin_confirmation(
-                &self.row.plugin_id,
-                hash,
-                &self.row.declared_capabilities,
-            ));
-        }
+        let detail = format!("{}\n\n{scope}", self.row.name);
         self.consent_open = true;
         let response = window.prompt(
             PromptLevel::Warning,
@@ -1802,13 +1800,7 @@ impl SettingsPanel {
         } else if !self.single_target {
             "未能确认唯一设备"
         } else if self.row.control_permissions.read {
-            if self.row.content_sha256.is_some() {
-                "已核验设置的权限不完整"
-            } else {
-                "尚未允许完整操控"
-            }
-        } else if self.row.content_sha256.is_some() {
-            "尚未授权已核验设置"
+            "尚未允许完整操控"
         } else {
             "尚未授权设备"
         };
@@ -1850,11 +1842,7 @@ impl SettingsPanel {
                     Button::new("allow-device-control")
                         .small()
                         .primary()
-                        .label(if self.row.content_sha256.is_some() {
-                            "授权已核验设置"
-                        } else {
-                            "允许操控设备"
-                        })
+                        .label("允许操控设备")
                         .disabled(self.finishing_settings())
                         .on_click(cx.listener(|view, _, window, cx| view.ask_control(window, cx))),
                 )
@@ -1990,7 +1978,10 @@ impl Render for SettingsPanel {
         }
         body = match active {
             Tab::Adjust => {
-                if self.row.controls_available && !self.has_control_permission() {
+                if self.row.content_sha256.is_none()
+                    && self.row.controls_available
+                    && !self.has_control_permission()
+                {
                     body = body.child(self.permission_hint(cx));
                 }
                 body.when(self.has_standard_scalars(), |body| {
@@ -2142,17 +2133,14 @@ impl Render for SettingsPanel {
                         ),
                     )
                     .when(
-                        self.row.control_permissions != ControlPermissions::default(),
+                        self.row.content_sha256.is_none()
+                            && self.row.control_permissions != ControlPermissions::default(),
                         |bar| {
                             bar.child(div().flex_1()).child(
                                 Button::new("revoke-device-control")
                                     .ghost()
                                     .small()
-                                    .label(if self.row.content_sha256.is_some() {
-                                        "撤销已核验设置权限"
-                                    } else {
-                                        "撤销控制权限"
-                                    })
+                                    .label("撤销控制权限")
                                     .disabled(self.finishing_settings())
                                     .on_click(cx.listener(|view, _, window, cx| {
                                         view.begin(
@@ -2254,7 +2242,7 @@ mod tests {
         let apply = |result| {
             Update::Applied {
                 setting: Setting::DeviceVolume(21),
-                path: TrustPath::Verified,
+                path: TrustPath::Bundled,
                 write: WriteReadback::without_snapshot(result),
             }
             .live_result()
@@ -2287,71 +2275,63 @@ mod tests {
     }
 
     #[test]
-    fn expanded_direct_availability_preserves_verified_adjustment() {
-        let volume = CapabilityId::AudioDeviceVolume;
+    fn external_package_settings_always_route_through_direct_hid_even_with_stale_control_flags() {
+        let peq = CapabilityId::AudioPeq;
         let mut row = model(
-            "fixture.overlapping-routes",
+            "fixture.external-direct",
             "Synthetic",
             DeviceCategory::DacAmp,
             PowerSource::WiredOnly,
             1,
             true,
         );
-        row.verified_settings = vec![volume];
-        row.direct_settings = vec![DirectSetting {
-            capability: volume,
-            write: Some(rigpanel_platform::GrantClass::Adjust),
-        }];
+        row.content_sha256 = Some("a".repeat(64));
+        row.controls_available = false;
         row.control_permissions = ControlPermissions {
             read: true,
             adjust: true,
-            onboard: false,
+            onboard: true,
         };
-        let controls = Controls::fixture(
-            row.control_permissions,
-            vec![Setting::DeviceVolume(21)],
-            None,
-        );
-        assert_eq!(
-            setting_path(&row, Some(&controls), volume),
-            TrustPath::Verified
-        );
-        assert_eq!(setting_path(&row, None, volume), TrustPath::Verified);
-        row.control_permissions.read = false;
-        assert_eq!(setting_path(&row, None, volume), TrustPath::DirectHid);
-        assert_eq!(
-            setting_path(&row, Some(&controls), volume),
-            TrustPath::Verified
-        );
+        row.direct_available.settings = ControlPermissions {
+            read: true,
+            adjust: false,
+            onboard: true,
+        };
+        row.direct_settings = vec![DirectSetting {
+            capability: peq,
+            write: Some(rigpanel_platform::GrantClass::Onboard),
+        }];
+
+        assert_eq!(row.setting_trust_path(peq), TrustPath::DirectHid);
+        assert_eq!(setting_path(&row, None, peq), TrustPath::DirectHid);
+        assert!(super::has_live_settings(&row));
+        assert!(!super::can_read_settings(&row));
+
+        row.direct_permissions.settings.read = true;
+        assert!(super::can_read_settings(&row));
     }
 
     #[test]
-    fn expanded_direct_failure_can_recover_with_split_verified_and_direct_readings() {
-        let volume = CapabilityId::AudioDeviceVolume;
-        let gain = CapabilityId::AudioOutputGain;
+    fn direct_hid_failure_requires_manual_direct_read_recovery_and_rejects_unconfirmed_or_unauthorized_reads()
+     {
+        let peq = CapabilityId::AudioPeq;
         let mut row = model(
-            "fixture.overlapping-routes",
+            "fixture.direct-recovery",
             "Synthetic",
             DeviceCategory::DacAmp,
             PowerSource::WiredOnly,
             1,
-            true,
+            false,
         );
-        row.verified_settings = vec![volume];
-        row.control_permissions.read = true;
+        row.content_sha256 = Some("a".repeat(64));
+        row.controls_available = false;
+        row.direct_available.settings.read = true;
         row.direct_permissions.settings.read = true;
-        row.direct_settings = vec![
-            DirectSetting {
-                capability: volume,
-                write: None,
-            },
-            DirectSetting {
-                capability: gain,
-                write: None,
-            },
-        ];
-        let mut previous = row.clone();
-        previous.control_permissions.read = false;
+        row.direct_settings = vec![DirectSetting {
+            capability: peq,
+            write: Some(rigpanel_platform::GrantClass::Onboard),
+        }];
+
         let failure = Update::Read {
             result: Box::new(Err(ReadFailure {
                 path: Some(TrustPath::DirectHid),
@@ -2360,118 +2340,73 @@ mod tests {
             fresh: Some(Ok(Box::new(row.clone()))),
         };
         let recovery = ReadRecovery::default();
-        recovery.observe(&previous, &failure, true);
+        recovery.observe(&row, &failure, true);
         assert!(recovery.required(&row));
 
-        let read = Update::read(Ok(Controls::fixture(
-            row.control_permissions,
-            vec![
-                Setting::DeviceVolume(21),
-                Setting::OutputGain(rigpanel_platform::OutputGain::Low),
-            ],
-            None,
-        )
-        .with_fixture_direct(row.direct_permissions.settings, &[gain])));
-        recovery.observe(&row, &read, false);
+        let curve = Setting::Peq(rigpanel_platform::EqCurve {
+            bands: [rigpanel_platform::EqBand {
+                frequency_hz: 1000,
+                gain_cdb: 0,
+                q_centi: 100,
+            }; 10],
+            preamp_db: 0,
+        });
+        let read = |authorized: bool, known: bool| {
+            let mut perms = row.direct_permissions.settings;
+            perms.read = authorized;
+            let mut controls = Controls::fixture(Default::default(), vec![curve.clone()], None)
+                .with_fixture_direct(perms, &[peq]);
+            controls.readings[0] = if known {
+                (peq, Ok(curve.clone()))
+            } else {
+                (peq, Err(CapabilityError::InvalidResponse))
+            };
+            Update::Read {
+                result: Box::new(Ok(controls)),
+                fresh: Some(Ok(Box::new(row.clone()))),
+            }
+        };
+
+        recovery.observe(&row, &read(true, true), false);
         assert!(recovery.required(&row));
-        recovery.observe(&row, &read, true);
+        recovery.observe(&row, &read(false, true), true);
+        assert!(recovery.required(&row));
+        recovery.observe(&row, &read(true, false), true);
+        assert!(recovery.required(&row));
+
+        recovery.observe(&row, &read(true, true), true);
         assert!(!recovery.required(&row));
     }
 
     #[test]
-    fn manual_recovery_confirms_the_same_setting_after_an_authorized_route_change() {
-        let volume = CapabilityId::AudioDeviceVolume;
-        for previous_path in [TrustPath::DirectHid, TrustPath::Verified] {
-            let mut row = model(
-                "fixture.switchable-routes",
-                "Synthetic",
-                DeviceCategory::DacAmp,
-                PowerSource::WiredOnly,
-                1,
-                true,
-            );
-            row.verified_settings = vec![volume];
-            row.direct_settings = vec![DirectSetting {
-                capability: volume,
-                write: None,
-            }];
-            row.direct_permissions.settings.read = true;
-            row.control_permissions.read = previous_path == TrustPath::Verified;
-            let recovery = ReadRecovery::default();
-            recovery.observe(
-                &row,
-                &Update::Applied {
-                    setting: Setting::DeviceVolume(21),
-                    path: previous_path,
-                    write: WriteReadback::without_snapshot(Ok(ApplyResult::Unconfirmed)),
-                },
-                false,
-            );
-            let mut current = row.clone();
-            current.control_permissions.read = !row.control_permissions.read;
-            let reported = current.setting_trust_path(volume);
-            assert_ne!(reported, previous_path);
-            let read = |path, has_read_authority: bool, known: bool| {
-                let mut controls = Controls::fixture(
-                    current.control_permissions,
-                    vec![Setting::DeviceVolume(21)],
-                    None,
-                );
-                if path == TrustPath::DirectHid {
-                    controls = controls
-                        .with_fixture_direct(current.direct_permissions.settings, &[volume]);
-                }
-                if !has_read_authority {
-                    controls.permissions.read = false;
-                    controls.direct_permissions.read = false;
-                }
-                if !known {
-                    controls.readings[0].1 = Err(CapabilityError::InvalidResponse);
-                }
-                Update::Read {
-                    result: Box::new(Ok(controls)),
-                    fresh: Some(Ok(Box::new(current.clone()))),
-                }
-            };
-            for (path, authorized, known, manual) in [
-                (reported, true, true, false),
-                (previous_path, true, true, true),
-                (reported, false, true, true),
-                (reported, true, false, true),
-            ] {
-                recovery.observe(&row, &read(path, authorized, known), manual);
-                assert!(recovery.required(&row));
-            }
-            recovery.observe(&row, &read(reported, true, true), true);
-            assert!(
-                !recovery.required(&row),
-                "{previous_path:?} -> {reported:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn verified_only_cleanup_can_be_recovered_without_direct_read_authority() {
+    fn bundled_cleanup_pending_requires_manual_bundled_read_recovery() {
         let mut row = model(
-            "fixture.two-routes",
+            "fixture.bundled",
             "Synthetic",
             DeviceCategory::DacAmp,
             PowerSource::WiredOnly,
             1,
             true,
         );
-        row.direct_settings = vec![DirectSetting {
-            capability: CapabilityId::AudioPeq,
-            write: None,
-        }];
-        row.verified_settings = vec![CapabilityId::AudioDeviceVolume];
         row.control_permissions.read = true;
+        assert_eq!(
+            setting_path(&row, None, CapabilityId::AudioDeviceVolume),
+            TrustPath::Bundled
+        );
         let recovery = ReadRecovery::default();
         let failed = Update::read(Err(ReadFailure {
-            path: Some(TrustPath::Verified),
+            path: Some(TrustPath::Bundled),
             error: CapabilityError::CleanupPending,
         }));
         recovery.observe(&row, &failed, false);
+        assert!(recovery.required(&row));
+
+        let passive_read = Update::read(Ok(Controls::fixture(
+            row.control_permissions,
+            vec![Setting::DeviceVolume(21)],
+            None,
+        )));
+        recovery.observe(&row, &passive_read, false);
         assert!(recovery.required(&row));
 
         let manual_read = Update::read(Ok(Controls::fixture(

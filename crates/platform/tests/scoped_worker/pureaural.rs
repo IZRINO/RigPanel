@@ -1,13 +1,13 @@
 use super::suite::{Session, Target, exercise_hid, sent_setting_reports};
-use rigpanel_nicehck_pureaural::shareable::POLICY;
+use rigpanel_devices::{HidCollection, UsbId};
 use rigpanel_platform::{
     ApplyResult, ControlPermissions, Controls, PureAuralCandidateFixture, SessionBinding,
     controls_direct, inspect_direct,
     plugin_management::{ManagementError, PluginPermissions, preview_import},
 };
 use rigpanel_plugin_api::{
-    AmplifierMode, CapabilityError, CapabilityId, DigitalFilter, Observation, OutputGain, Setting,
-    Value,
+    AmplifierMode, CapabilityError, CapabilityId, DigitalFilter, FirmwareVersion, Observation,
+    OutputGain, Setting, Value,
 };
 use rigpanel_plugin_luau::{
     MockExchange,
@@ -20,7 +20,6 @@ mod peq;
 
 const ID: &str = "nicehck.pureaural";
 const FILE: &str = "nicehck.pureaural.rgp";
-const FIRMWARE: CapabilityId = CapabilityId::DeviceFirmwareVersion;
 const MIC: CapabilityId = CapabilityId::AudioMicGain;
 const READ: ControlPermissions = ControlPermissions {
     read: true,
@@ -63,12 +62,21 @@ impl Sample {
                 } else {
                     reply[..3].to_vec()
                 };
-                if let Some(bundled) = (POLICY.read_request)(id) {
-                    assert_eq!(request, bundled);
-                    assert_eq!(
-                        (POLICY.decode_read)(id, &reply),
-                        Some(self.setting.to_value())
-                    );
+                match &self.setting {
+                    Setting::DeviceVolume(value) => {
+                        assert_eq!(request, [0x4b, 0x80, 0x85]);
+                        assert_eq!(&reply[..5], [0x4b, 0x80, 0x85, 2, *value]);
+                    }
+                    Setting::OutputGain(gain) => {
+                        let expected = match gain {
+                            OutputGain::Low => 0,
+                            OutputGain::Medium => 1,
+                            OutputGain::High => 2,
+                        };
+                        assert_eq!(request, [0x4b, 0x80, 0x19]);
+                        assert_eq!(&reply[..5], [0x4b, 0x80, 0x19, 0, expected]);
+                    }
+                    _ => {}
                 }
                 MockExchange::Query {
                     request,
@@ -92,8 +100,17 @@ impl Sample {
             .iter()
             .map(|report| hex::decode(report).unwrap())
             .collect();
-        if (POLICY.supports_write)(self.setting.capability()) {
-            assert!((POLICY.permits_write)(&self.setting, &frames));
+        match &self.setting {
+            Setting::DeviceVolume(value) => assert_eq!(frames, [vec![0x4b, 0x01, 0x85, 1, *value]]),
+            Setting::OutputGain(gain) => {
+                let expected = match gain {
+                    OutputGain::Low => 0,
+                    OutputGain::Medium => 1,
+                    OutputGain::High => 2,
+                };
+                assert_eq!(frames, [vec![0x4b, 0x01, 0x19, 1, expected]]);
+            }
+            _ => {}
         }
         let count = frames.len();
         frames
@@ -247,9 +264,7 @@ fn report(hex: &str) -> Vec<u8> {
 }
 
 fn firmware_request() -> Vec<u8> {
-    let request = hex::decode("4b800c").unwrap();
-    assert_eq!(request, (POLICY.read_request)(FIRMWARE).unwrap());
-    request
+    hex::decode("4b800c").unwrap()
 }
 
 fn firmware(text: &str, declared: u8) -> MockExchange {
@@ -258,10 +273,8 @@ fn firmware(text: &str, declared: u8) -> MockExchange {
     reply.push(declared);
     reply.extend_from_slice(text.as_bytes());
     reply.resize(64, 0);
-    assert_eq!(
-        (POLICY.decode_read)(FIRMWARE, &reply),
-        Some(Value::FirmwareVersion(text.to_owned()))
-    );
+    assert!(FirmwareVersion::parse(text).is_ok());
+    assert_eq!(&reply[..4], [0x4b, 0x80, 0x0c, declared]);
     MockExchange::Query {
         request,
         replies: vec![reply],
@@ -532,7 +545,7 @@ fn verify_snapshot_and_firmware(
         Err(CapabilityError::UnsupportedFirmware)
     );
     let malformed = report("4b800c03302e58"); // "0.X" is not a version.
-    assert_eq!((POLICY.decode_read)(FIRMWARE, &malformed), None);
+    assert!(FirmwareVersion::parse("0.X").is_err());
     let bad_version = || MockExchange::Query {
         request: firmware_request(),
         replies: vec![malformed.clone()],
@@ -632,10 +645,25 @@ pub(super) fn exercise_candidate(data: &Path) {
     assert_eq!(original.manifest().plugin_id, ID);
     assert_eq!(original.manifest().schema_version, 3);
     let declared = original.manifest();
-    assert!((POLICY.matches_collection)(
+    assert_eq!(
         declared.matches.usb(),
-        declared.hid.into()
-    ));
+        UsbId {
+            vid: 0x3302,
+            pid: 0x4322,
+        }
+    );
+    assert_eq!(
+        HidCollection::from(declared.hid),
+        HidCollection {
+            interface_number: 0,
+            usage_page: 0x000c,
+            usage: 1,
+            input_report_bytes: 64,
+            output_report_bytes: 64,
+            input_report_id: 0x4b,
+            output_report_id: 0x4b,
+        }
+    );
     assert!(matches!(
         preview_import(&candidate),
         Err(ManagementError::Package(LoadError::ReservedPluginId))

@@ -1,12 +1,10 @@
 //! Blocking plugin management APIs. Discovery and import only parse inert data.
 use super::plugin_sources::{SourceIdentity, SourceKind};
 use super::{
-    CATALOG, Platform, PlatformError, Registry, Windows, controls, external, grant_root,
-    host_error, is_bundled_plugin, plugin_dir, registry::Entry,
+    CATALOG, PlatformError, Registry, controls, external, grant_root, host_error,
+    is_bundled_plugin, plugin_dir,
 };
-use rigpanel_plugin_api::{
-    CapabilityError, CapabilityId, Connection, DeviceCategory, GrantClass, PowerSource,
-};
+use rigpanel_plugin_api::{CapabilityError, CapabilityId, Connection, DeviceCategory, PowerSource};
 use rigpanel_plugin_host::{self as host, HostError};
 use rigpanel_plugin_luau::loader::{self, Package, PackageFormat, Scan};
 use serde::{Deserialize, Serialize};
@@ -238,8 +236,6 @@ pub struct ManagedPlugin {
     pub file: PluginFile,
     pub info: PluginInfo,
     pub distribution_source: Option<SourceKind>,
-    pub permissions: PluginPermissions,
-    pub available: PluginPermissions,
     pub direct_permissions: PluginPermissions,
     pub direct_available: PluginPermissions,
     pub direct_settings: Vec<super::DirectSetting>,
@@ -315,8 +311,6 @@ impl ImportPreview {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PermissionChange {
-    Allow,
-    RevokeSettings,
     RevokeAll,
 }
 
@@ -516,18 +510,6 @@ impl Manager {
             let Some(path) = package.path() else {
                 continue;
             };
-            let entry = Entry::External(package);
-            let inspect = external::installed(&self.grants, package);
-            let can_inspect = external::can_inspect(package);
-            let permissions = external::revision(&self.grants, &package.manifest().plugin_id)
-                .map_err(|_| CapabilityError::GrantUnavailable)
-                .and_then(|_| {
-                    Ok(PluginPermissions {
-                        inspect: inspect && can_inspect,
-                        settings: controls::permissions(&self.grants, entry, inspect)?.1,
-                        background_battery: false,
-                    })
-                });
             let support = super::direct_grants::support(package);
             let direct = super::direct_grants::current(&self.grants, package);
             let direct_permissions = direct.as_ref().map(|(_, p)| *p).unwrap_or_default();
@@ -538,23 +520,11 @@ impl Manager {
                 },
                 info: PluginInfo::from_package(package),
                 distribution_source: super::plugin_sources::installed_source(&self.grants, package),
-                permissions: permissions.unwrap_or_default(),
-                available: PluginPermissions {
-                    inspect: can_inspect,
-                    settings: super::ControlPermissions {
-                        read: controls::supports_scope(entry, GrantClass::Inspect),
-                        adjust: controls::supports_scope(entry, GrantClass::Adjust),
-                        onboard: controls::supports_scope(entry, GrantClass::Onboard),
-                    },
-                    background_battery: false,
-                },
                 direct_permissions,
                 direct_available: support.operations,
                 direct_settings: support.settings,
                 direct_custom_settings: support.custom_settings,
-                authorization_error: permissions
-                    .err()
-                    .or_else(|| direct.err().map(|_| CapabilityError::GrantUnavailable)),
+                authorization_error: direct.err().map(|_| CapabilityError::GrantUnavailable),
             });
         }
         list.rejected = scan
@@ -777,30 +747,12 @@ impl Manager {
         let package = self.exact_package(&scan, plugin)?;
         let id = &package.manifest().plugin_id;
         match change {
-            PermissionChange::Allow => {
-                let entry = Entry::External(package);
-                let platform = Platform::new(self.grants.clone(), Windows);
-                if entry.controls_available() {
-                    controls::set_device_control_permission_locked(
-                        &self.grants,
-                        entry,
-                        true,
-                        || platform.ensure_unique_target(entry),
-                    )?;
-                } else if external::can_inspect(package) {
-                    platform.ensure_unique_target(entry)?;
-                    external::install(&self.grants, package)?;
-                } else {
-                    return Err(CapabilityError::UnsupportedCapability.into());
-                }
-            }
-            PermissionChange::RevokeSettings => external::revoke_control(&self.grants, id)?,
             PermissionChange::RevokeAll => external::revoke(&self.grants, id)?,
         }
         Ok(())
     }
 
-    fn preview_direct_grant(
+    pub(super) fn preview_direct_grant(
         &self,
         id: &str,
         sha256: &str,
@@ -825,7 +777,7 @@ impl Manager {
         })
     }
 
-    fn set_direct_permissions(
+    pub(super) fn set_direct_permissions(
         &self,
         preview: &DirectGrantPreview,
         permissions: PluginPermissions,
@@ -1001,6 +953,41 @@ fn disposition(package: &Package, previous: Option<&Package>) -> ImportDispositi
             previous_sha256: previous.content_sha256().into(),
         },
         None => ImportDisposition::New,
+    }
+}
+
+#[cfg(feature = "test-fixtures")]
+impl PluginFile {
+    pub fn fixture(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            identity: None,
+        }
+    }
+}
+
+#[cfg(feature = "test-fixtures")]
+impl DirectGrantPreview {
+    pub fn fixture(
+        plugin: PluginInfo,
+        available: PluginPermissions,
+        selected: PluginPermissions,
+        settings: Vec<super::DirectSetting>,
+        custom_settings: Vec<super::DirectCustomSetting>,
+    ) -> Self {
+        Self {
+            target: (
+                plugin.plugin_id.clone(),
+                plugin.content_sha256.clone(),
+                PathBuf::new(),
+            ),
+            plugin,
+            settings,
+            custom_settings,
+            available,
+            selected,
+            generation: super::direct_grants::Generation::default(),
+        }
     }
 }
 

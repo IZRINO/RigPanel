@@ -457,17 +457,36 @@ fn offline_import_and_cross_source_or_older_replacement_require_independent_cons
     assert!(!temp.path().join("plugins").exists());
     assert_eq!(sources.confirm(&preview).unwrap(), ImportDisposition::New);
     let grants = temp.path().join("grants");
+    let grant_inspect = |package: &rigpanel_plugin_luau::loader::Package| {
+        let (generation, _) = crate::direct_grants::current(&grants, package).unwrap();
+        crate::direct_grants::save(
+            &grants,
+            package,
+            generation,
+            crate::plugin_management::PluginPermissions {
+                inspect: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    };
+    let is_inspect_granted = |package: &rigpanel_plugin_luau::loader::Package| {
+        crate::direct_grants::current(&grants, package)
+            .unwrap()
+            .1
+            .inspect
+    };
     let registry = crate::Registry::scan(&crate::plugin_dir(&grants));
     let id = &snapshot.entry().plugin_id;
     let first_package = installed_package(&registry, id);
-    assert!(!crate::external::installed(&grants, first_package));
+    assert!(!is_inspect_granted(first_package));
     assert_eq!(
         installed_source(&grants, first_package),
         Some(SourceKind::Snapshot)
     );
     // Same local grant primitive as the manager, no device checks or I/O.
-    crate::external::enable_inspection(&grants, first_package).unwrap();
-    assert!(crate::external::installed(&grants, first_package));
+    grant_inspect(first_package);
+    assert!(is_inspect_granted(first_package));
 
     let third = add(&sources, "https://community.example/index.json");
     let mut variant = old.clone();
@@ -504,7 +523,7 @@ fn offline_import_and_cross_source_or_older_replacement_require_independent_cons
         sources.confirm(&same).unwrap(),
         ImportDisposition::AlreadyImported
     );
-    assert!(crate::external::installed(&grants, first_package));
+    assert!(is_inspect_granted(first_package));
     assert_eq!(
         installed_source(&grants, first_package),
         Some(SourceKind::Snapshot)
@@ -529,7 +548,7 @@ fn offline_import_and_cross_source_or_older_replacement_require_independent_cons
     ));
     let registry_after = crate::Registry::scan(&crate::plugin_dir(&grants));
     let second_package = installed_package(&registry_after, id);
-    assert!(!crate::external::installed(&grants, second_package));
+    assert!(!is_inspect_granted(second_package));
     assert_eq!(
         installed_source(&grants, second_package),
         Some(SourceKind::OfficialMirror)
@@ -538,10 +557,10 @@ fn offline_import_and_cross_source_or_older_replacement_require_independent_cons
 
     // Simulate updating just the app-owned directory. Leave the user directory
     // alone; it must retain the exact installed bytes and any current consent.
-    crate::external::enable_inspection(&grants, second_package).unwrap();
+    grant_inspect(second_package);
     stage_snapshot(&app, 1, &old, &first);
     let sources = open_with(&temp, Some(&app), https.clone(), t, fixture::keys());
-    assert!(crate::external::installed(&grants, second_package));
+    assert!(is_inspect_granted(second_package));
     assert_eq!(source(&sources, OFFICIAL).status, SourceStatus::Disabled);
     let snapshot = select(&sources, SNAPSHOT, "1.0.0");
     let back = sources.preview(&snapshot.selection).unwrap();
@@ -549,7 +568,7 @@ fn offline_import_and_cross_source_or_older_replacement_require_independent_cons
         sources.confirm(&back),
         Ok(ImportDisposition::Replace { .. })
     ));
-    assert!(!crate::external::installed(&grants, first_package));
+    assert!(!is_inspect_granted(first_package));
 }
 
 #[test]

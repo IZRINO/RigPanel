@@ -34,7 +34,6 @@ pub fn check_eq_band_encoding(id: &str, band: &EqBand) -> Result<(), CapabilityE
 pub struct SessionBinding {
     plugin_id: String,
     content_sha256: Option<String>,
-    grant_revision: Option<u64>,
     target: [u64; 8],
     contexts: Vec<(SettingKey, u64)>,
     direct: Option<scoped::DirectBinding>,
@@ -42,25 +41,26 @@ pub struct SessionBinding {
 }
 
 impl SessionBinding {
-    pub fn trust_path(&self, capability: CapabilityId) -> TrustPath {
-        if self.direct.as_ref().is_some_and(|d| d.contains(capability)) {
+    pub fn trust_path(&self, _capability: CapabilityId) -> TrustPath {
+        if self.content_sha256.is_some() {
             TrustPath::DirectHid
         } else {
-            TrustPath::Verified
+            TrustPath::Bundled
         }
     }
 
     /// Reconcile an open device page with current discovery and consent metadata.
     pub fn matches_model(&self, row: &ModelRow) -> bool {
         self.matches_physical_model(row)
-            && self.grant_revision.is_none_or(|revision| {
-                row.control_permissions.read
-                    && row.verified_authorization == Some(VerifiedAuthorizationEpoch(revision))
-            })
-            && self.direct.as_ref().is_none_or(|direct| {
-                row.direct_permissions.settings.read
-                    && row.direct_authorization == Some(DirectAuthorizationEpoch(direct.generation))
-            })
+            && if self.content_sha256.is_some() {
+                self.direct.as_ref().is_some_and(|direct| {
+                    row.direct_permissions.settings.read
+                        && row.direct_authorization
+                            == Some(DirectAuthorizationEpoch(direct.generation))
+                })
+            } else {
+                row.installed && row.control_permissions.read
+            }
     }
 
     fn matches_physical_model(&self, row: &ModelRow) -> bool {
@@ -75,27 +75,20 @@ impl SessionBinding {
                 .is_some_and(|epoch| epoch.0.matches_hid_target(self.target))
     }
 
-    /// Prove a desktop observation against the requesting snapshot. Checking
-    /// only its route lets a mixed read retain the other independently authorized
-    /// results. This does not renew the binding or grant write authority.
+    /// Prove a desktop observation against the requesting snapshot.
+    /// This does not renew the binding or grant write authority.
     pub fn matches_external_read(&self, row: &ModelRow, path: TrustPath) -> bool {
         self.matches_physical_model(row)
+            && path == TrustPath::DirectHid
             && row.content_sha256.is_some()
             && row
                 .hid_topology
                 .as_ref()
                 .is_some_and(|topology| topology.contains_target(self.target))
-            && match path {
-                TrustPath::Verified => self.grant_revision.is_some_and(|revision| {
-                    row.control_permissions.read
-                        && row.verified_authorization == Some(VerifiedAuthorizationEpoch(revision))
-                }),
-                TrustPath::DirectHid => self.direct.as_ref().is_some_and(|direct| {
-                    row.direct_permissions.settings.read
-                        && row.direct_authorization
-                            == Some(DirectAuthorizationEpoch(direct.generation))
-                }),
-            }
+            && self.direct.as_ref().is_some_and(|direct| {
+                row.direct_permissions.settings.read
+                    && row.direct_authorization == Some(DirectAuthorizationEpoch(direct.generation))
+            })
     }
 
     fn read_context(&self, capability: CapabilityId) -> Option<u64> {
@@ -228,7 +221,6 @@ impl Controls {
             binding: SessionBinding {
                 plugin_id: String::new(),
                 content_sha256: None,
-                grant_revision: None,
                 target: [0; 8],
                 contexts: Vec::new(),
                 direct: None,
@@ -253,6 +245,9 @@ impl Controls {
         permissions: ControlPermissions,
         capabilities: &[CapabilityId],
     ) -> Self {
+        self.binding
+            .content_sha256
+            .get_or_insert_with(|| "0".repeat(64));
         self.direct_permissions = permissions;
         self.binding.direct = Some(scoped::DirectBinding::fixture(capabilities));
         self
@@ -403,10 +398,7 @@ impl CombinedGrant {
     fn path(root: &Path, entry: Entry<'_>) -> Result<PathBuf, CapabilityError> {
         match entry {
             Entry::Bundled((_, plugin)) => bundled_permission_path(root, plugin, "all"),
-            Entry::External(package) => {
-                external::combined_path(root, &package.manifest().plugin_id)
-                    .map_err(|_| CapabilityError::GrantUnavailable)
-            }
+            Entry::External(_) => Err(CapabilityError::UnsupportedCapability),
         }
     }
 
@@ -416,7 +408,7 @@ impl CombinedGrant {
                 .controls
                 .map(|control| control.grant_version)
                 .ok_or(CapabilityError::UnsupportedCapability),
-            Entry::External(package) => Ok(package.manifest().grant_version),
+            Entry::External(_) => Err(CapabilityError::UnsupportedCapability),
         }
     }
 
@@ -428,15 +420,14 @@ impl CombinedGrant {
             Err(_) => None,
         };
         let grant_version = Self::grant_version(entry)?;
-        let revision = grant_revision(root, entry)?.map_or(0, |revision| revision.settings);
         // An existing but invalid record must not re-enable legacy grants.
         let permissions = grant
             .filter(|grant| {
                 grant.version == Self::VERSION
                     && grant.plugin_id == entry.manifest().plugin_id()
                     && grant.grant_version == grant_version
-                    && grant.content_sha256.as_deref() == entry.fingerprint()
-                    && grant.revision == revision
+                    && grant.content_sha256.is_none()
+                    && grant.revision == 0
             })
             .map_or_else(ControlPermissions::default, |grant| grant.permissions);
         Ok(Some(permissions))
@@ -451,8 +442,8 @@ impl CombinedGrant {
             version: Self::VERSION,
             plugin_id: entry.manifest().plugin_id().into(),
             grant_version: Self::grant_version(entry)?,
-            content_sha256: entry.fingerprint().map(str::to_owned),
-            revision: grant_revision(root, entry)?.map_or(0, |revision| revision.settings),
+            content_sha256: None,
+            revision: 0,
             permissions,
         };
         let contents = serde_json::to_vec(&grant).map_err(|_| CapabilityError::GrantUnavailable)?;
@@ -462,18 +453,6 @@ impl CombinedGrant {
 
     fn remove(root: &Path, entry: Entry<'_>) -> Result<(), CapabilityError> {
         remove_permission(Self::path(root, entry)?)
-    }
-}
-
-fn grant_revision(
-    root: &Path,
-    entry: Entry<'_>,
-) -> Result<Option<external::Revision>, CapabilityError> {
-    match entry {
-        Entry::Bundled(_) => Ok(None),
-        Entry::External(package) => external::revision(root, &package.manifest().plugin_id)
-            .map(Some)
-            .map_err(|_| CapabilityError::GrantUnavailable),
     }
 }
 
@@ -491,11 +470,10 @@ pub(super) fn permissions(
         combined.onboard &= supports_scope(entry, GrantClass::Onboard);
         return Ok((supported, combined));
     }
-    let permits = |class| match entry {
-        Entry::Bundled((_, plugin)) => is_permitted(root, plugin, class),
-        Entry::External(package) => Ok(supports_scope(entry, class)
-            && external::is_permitted(root, package, scope_suffix(class)?)),
+    let Entry::Bundled((_, plugin)) = entry else {
+        return Ok((false, ControlPermissions::default()));
     };
+    let permits = |class| is_permitted(root, plugin, class);
     Ok((
         supported,
         ControlPermissions {
@@ -620,7 +598,7 @@ pub(super) fn revoke_all(root: &Path, entry: Entry<'_>) -> Result<(), PlatformEr
             revoke_legacy(root, entry).map_err(|_| PlatformError::RemoveGrant)?;
             CombinedGrant::remove(root, entry).map_err(|_| PlatformError::RemoveGrant)
         }
-        Entry::External(package) => external::revoke_control(root, &package.manifest().plugin_id),
+        Entry::External(package) => external::revoke(root, &package.manifest().plugin_id),
     }
 }
 
@@ -643,10 +621,7 @@ fn revoke_legacy(root: &Path, entry: Entry<'_>) -> Result<(), CapabilityError> {
             }
             result
         }
-        Entry::External(package) => {
-            external::revoke_legacy_control(root, &package.manifest().plugin_id)
-                .map_err(|_| CapabilityError::GrantUnavailable)
-        }
+        Entry::External(_) => Err(CapabilityError::UnsupportedOperation),
     }
 }
 
@@ -693,6 +668,9 @@ pub fn set_control_permission_version(
     let root = root()?;
     let registry = Registry::for_id(&plugin_dir(&root), id);
     let entry = control_entry(&root, &registry, id, expected)?;
+    if matches!(entry, Entry::External(_)) {
+        return Err(CapabilityError::UnsupportedOperation);
+    }
     if !entry.controls_available() {
         return Err(CapabilityError::UnsupportedCapability);
     }
@@ -705,16 +683,12 @@ fn set_permission(
     class: GrantClass,
     allow: bool,
 ) -> Result<(), CapabilityError> {
-    let suffix = scope_suffix(class)?;
+    let Entry::Bundled((_, plugin)) = entry else {
+        return Err(CapabilityError::UnsupportedOperation);
+    };
+    scope_suffix(class)?;
     let _host = lock_permissions(root, entry, false)?;
     let _worker = lock_permissions(root, entry, true)?;
-    if let Entry::External(package) = entry {
-        external::recheck(root, package)?;
-        if !allow {
-            external::invalidate_session(root, &package.manifest().plugin_id)
-                .map_err(|_| CapabilityError::GrantUnavailable)?;
-        }
-    }
     if allow {
         require_installed(root, entry)?;
     }
@@ -725,16 +699,6 @@ fn set_permission(
         combined.set(class, allow)?;
         return CombinedGrant::save(root, entry, combined);
     }
-    if let Entry::External(package) = entry {
-        if allow && !supports_scope(entry, class) {
-            return Err(CapabilityError::UnsupportedOperation);
-        }
-        return external::set_permission(root, package, suffix, allow)
-            .map_err(|_| CapabilityError::GrantUnavailable);
-    }
-    let Entry::Bundled((_, plugin)) = entry else {
-        unreachable!();
-    };
     let path = permission_path(root, plugin, class)?;
     if !allow {
         return remove_permission(path);
@@ -765,14 +729,14 @@ pub(super) fn set_device_control_permission(
     allow: bool,
     ensure_unique_target: impl FnOnce() -> Result<(), CapabilityError>,
 ) -> Result<(), CapabilityError> {
+    if matches!(entry, Entry::External(_)) {
+        return Err(CapabilityError::UnsupportedOperation);
+    }
     if !entry.controls_available() {
         return Err(CapabilityError::UnsupportedCapability);
     }
     let _host = lock_permissions(root, entry, false)?;
     let _worker = lock_permissions(root, entry, true)?;
-    if let Entry::External(package) = entry {
-        external::recheck(root, package)?;
-    }
     set_device_control_permission_locked(root, entry, allow, ensure_unique_target)
 }
 
@@ -782,11 +746,10 @@ pub(super) fn set_device_control_permission_locked(
     allow: bool,
     ensure_unique_target: impl FnOnce() -> Result<(), CapabilityError>,
 ) -> Result<(), CapabilityError> {
+    let Entry::Bundled((_, plugin)) = entry else {
+        return Err(CapabilityError::UnsupportedOperation);
+    };
     if !allow {
-        if let Entry::External(package) = entry {
-            return external::revoke_control(root, &package.manifest().plugin_id)
-                .map_err(|_| CapabilityError::GrantUnavailable);
-        }
         // Deny every scope first; failure during legacy cleanup must not
         // leave a partial device grant active.
         CombinedGrant::save(root, entry, ControlPermissions::default())?;
@@ -816,11 +779,8 @@ pub(super) fn set_device_control_permission_locked(
     if !installed {
         // Publish the separate inspection grant last so a failed first
         // activation cannot leave any usable settings authority.
-        match entry {
-            Entry::Bundled((_, plugin)) => save_bundled_install(root, &plugin.manifest),
-            Entry::External(package) => external::enable_inspection(root, package),
-        }
-        .map_err(|_| CapabilityError::GrantUnavailable)?;
+        save_bundled_install(root, &plugin.manifest)
+            .map_err(|_| CapabilityError::GrantUnavailable)?;
     }
     Ok(())
 }
@@ -829,7 +789,7 @@ fn is_installed(root: &Path, entry: Entry<'_>) -> Result<bool, CapabilityError> 
     match entry {
         Entry::Bundled((_, plugin)) => granted(&grant_path(root, &plugin.manifest))
             .map_err(|_| CapabilityError::GrantUnavailable),
-        Entry::External(package) => Ok(external::installed(root, package)),
+        Entry::External(_) => Ok(false),
     }
 }
 
@@ -880,14 +840,7 @@ fn write_scope(entry: Entry<'_>, capability: CapabilityId) -> Result<GrantClass,
                 return Err(CapabilityError::InvalidDescriptor);
             }
         }
-        Entry::External(package)
-            if !can_read_firmware(entry)
-                || registry::external_route(package, capability)
-                    != Ok((TrustPath::Verified, true)) =>
-        {
-            return Err(CapabilityError::UnsupportedOperation);
-        }
-        Entry::External(_) => {}
+        Entry::External(_) => return Err(CapabilityError::UnsupportedOperation),
     }
     Ok(class)
 }
@@ -966,12 +919,10 @@ pub fn controls_version(
 /// Reads one connected, uniquely identified battery device in the control worker.
 /// The discovery generation must still identify the returned HID target.
 pub fn read_device_battery(row: &ModelRow) -> Result<BatteryReading, CapabilityError> {
-    if !row.supports_battery() {
-        return Err(CapabilityError::UnsupportedCapability);
-    }
-    if !(row.battery_available && row.installed && row.control_permissions.read)
-        && row.direct_battery_available()
-    {
+    if row.content_sha256.is_some() {
+        if !row.direct_battery_available() {
+            return Err(CapabilityError::UnsupportedCapability);
+        }
         return scoped::read_battery_direct(row);
     }
     if !row.battery_available {
@@ -992,14 +943,9 @@ pub fn read_device_battery(row: &ModelRow) -> Result<BatteryReading, CapabilityE
         .ok_or(CapabilityError::TargetInvalid)?;
     let root = root()?;
     let registry = Registry::for_id(&plugin_dir(&root), &row.plugin_id);
-    let entry = control_entry(
-        &root,
-        &registry,
-        &row.plugin_id,
-        row.content_sha256.as_deref(),
-    )?;
-    if row.content_sha256.as_deref() != entry.fingerprint() {
-        return Err(CapabilityError::PermissionDenied);
+    let entry = control_entry(&root, &registry, &row.plugin_id, None)?;
+    if matches!(entry, Entry::External(_)) {
+        return Err(CapabilityError::UnsupportedOperation);
     }
     battery_in(&root, entry, &epoch.0, |body| {
         call_worker(&root, entry, body, host_error)
@@ -1012,6 +958,9 @@ fn battery_in(
     epoch: &DiscoveryEvidence,
     call: impl FnOnce(&str) -> Result<String, CapabilityError>,
 ) -> Result<BatteryReading, CapabilityError> {
+    if matches!(entry, Entry::External(_)) {
+        return Err(CapabilityError::UnsupportedOperation);
+    }
     if !entry.battery_available() {
         return Err(CapabilityError::UnsupportedCapability);
     }
@@ -1039,6 +988,9 @@ fn controls_in(
     entry: Entry<'_>,
     call: impl FnOnce(&str) -> Result<String, CapabilityError>,
 ) -> Result<Controls, CapabilityError> {
+    if matches!(entry, Entry::External(_)) {
+        return Err(CapabilityError::UnsupportedOperation);
+    }
     authorize(root, entry, GrantClass::Inspect)?;
     let _lock = lock(root, entry, false)?;
     authorize(root, entry, GrantClass::Inspect)?;
@@ -1089,7 +1041,6 @@ fn controls_from_batch(
         binding: SessionBinding {
             plugin_id: entry.manifest().plugin_id().into(),
             content_sha256: entry.fingerprint().map(str::to_owned),
-            grant_revision: grant_revision(root, entry)?.map(|revision| revision.session),
             target: batch.target,
             contexts,
             direct: None,
@@ -1148,11 +1099,11 @@ fn apply_setting_in(
         &binding.plugin_id,
         binding.content_sha256.as_deref(),
     )?;
-    if binding.trust_path(desired.capability()) == TrustPath::DirectHid {
+    if binding.content_sha256.is_some() || matches!(entry, Entry::External(_)) {
+        if binding.direct.is_none() {
+            return Err(CapabilityError::PermissionDenied);
+        }
         return scoped::apply(root, entry, binding, expected, desired);
-    }
-    if matches!(entry, Entry::External(_)) {
-        require_installed(root, entry)?;
     }
     let capability = desired.capability();
     validate_setting(entry, capability, &expected, Operation::Read)?;
@@ -1161,10 +1112,6 @@ fn apply_setting_in(
     authorize(root, entry, scope)?;
     let _lock = lock(root, entry, false)?;
     binding.check_active()?;
-    if binding.grant_revision != grant_revision(root, entry)?.map(|revision| revision.session) {
-        binding.invalidate();
-        return Err(CapabilityError::PermissionDenied);
-    }
     authorize(root, entry, scope)?;
     let result = read(root, entry, binding.target, capability).and_then(|fresh| {
         if fresh.context != binding.read_context(capability) {
@@ -1238,45 +1185,7 @@ pub(super) fn worker_external(
     if text.starts_with("{\"scoped\"") {
         return scoped::worker(root, plugins, target, text);
     }
-    worker_external_with(root, plugins, target, text, |entry, target, deadline| {
-        entry.open(target, deadline)
-    })
-}
-
-fn worker_external_with(
-    root: &Path,
-    plugins: &Path,
-    target: host::ExternalTarget<'_>,
-    text: &str,
-    open: impl FnOnce(
-        Entry<'_>,
-        Option<[u64; 8]>,
-        Instant,
-    ) -> Result<Box<dyn DeviceControl>, CapabilityError>,
-) -> Result<String, CapabilityError> {
-    let deadline = Instant::now() + DEVICE_BUDGET;
-    let handle_request = || {
-        let registry = Registry::scan(plugins);
-        let entry = Entry::External(registry.verify(target)?);
-        authorize(root, entry, GrantClass::Inspect)?;
-        let request = decode(text)?;
-        handle(
-            root,
-            entry,
-            request,
-            |target| open(entry, target, deadline),
-            |class| {
-                let live_registry = Registry::scan(plugins);
-                let entry = Entry::External(live_registry.verify(target)?);
-                authorize(root, entry, class)?;
-                if Instant::now() >= deadline {
-                    return Err(CapabilityError::TimedOut);
-                }
-                Ok(())
-            },
-        )
-    };
-    encode(&handle_request())
+    encode(&Err::<Reply, _>(CapabilityError::UnsupportedOperation))
 }
 
 fn handle<'a>(
@@ -1319,10 +1228,7 @@ fn handle<'a>(
             Ok(Reply::Battery(BatteryReadback { target, reading }))
         }
         Request::Read { target, capability } => {
-            let class = write_scope(entry, capability)?;
-            if matches!(entry, Entry::External(_)) {
-                authorize(root, entry, class)?;
-            }
+            let _class = write_scope(entry, capability)?;
             let mut device = open(Some(target))?;
             let value = device.read(capability)?;
             readback(entry, capability, &mut *device, value, |device, value| {
@@ -1372,10 +1278,7 @@ fn read_all(
         readings.push((capability, reply));
     }
     // Let value reads use the session budget before probing write support.
-    let needs_support = matches!(entry, Entry::Bundled(_))
-        || readings
-            .iter()
-            .any(|(_, r)| r.as_ref().is_ok_and(|r| r.writable));
+    let needs_support = matches!(entry, Entry::Bundled(_));
     match if needs_support {
         device.check_write_support()
     } else {

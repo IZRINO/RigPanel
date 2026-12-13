@@ -1,7 +1,7 @@
 //! The evidence that permits displaying a confirmed read after a passive scan.
 use rigpanel_platform::{
     ConnectionEpoch, DirectAuthorizationEpoch, FirmwareVersion, HidTopologyEpoch, ModelRow,
-    TrustPath, VerifiedAuthorizationEpoch,
+    TrustPath,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -11,7 +11,7 @@ pub(super) enum Scope {
 }
 
 pub(super) fn can_inspect_now(row: &ModelRow) -> bool {
-    if row.direct_permissions.inspect {
+    if row.content_sha256.is_some() {
         ReadEvidence::capture(row, Scope::Inspect(TrustPath::DirectHid)).is_some()
     } else {
         row.connected && row.installed && row.inspect_available
@@ -21,7 +21,6 @@ pub(super) fn can_inspect_now(row: &ModelRow) -> bool {
 #[derive(Clone, PartialEq, Eq)]
 enum Authorization {
     Bundled,
-    Verified(VerifiedAuthorizationEpoch),
     Direct(DirectAuthorizationEpoch),
 }
 
@@ -56,19 +55,13 @@ impl ReadEvidence {
             {
                 Authorization::Direct(row.direct_read_authorization?)
             }
-            Scope::Inspect(TrustPath::Verified) if row.installed && row.inspect_available => {
-                if external {
-                    Authorization::Verified(row.verified_inspect_authorization?)
-                } else {
-                    Authorization::Bundled
-                }
+            Scope::Inspect(TrustPath::Bundled)
+                if !external && row.installed && row.inspect_available =>
+            {
+                Authorization::Bundled
             }
-            Scope::Read(TrustPath::Verified) if row.control_permissions.read => {
-                if external {
-                    Authorization::Verified(row.verified_authorization?)
-                } else {
-                    Authorization::Bundled
-                }
+            Scope::Read(TrustPath::Bundled) if !external && row.control_permissions.read => {
+                Authorization::Bundled
             }
             _ => return None,
         };

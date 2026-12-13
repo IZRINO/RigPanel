@@ -256,19 +256,6 @@ pub struct BundledControl {
     pub scopes: &'static [(CapabilityId, GrantClass)],
     pub eq_sample_rate_hz: Option<u32>,
     pub open: OpenDevice,
-    pub external_hid: Option<ExternalHidPolicy>,
-}
-
-/// Protocol checks supplied by reviewed native code, never by the package.
-#[derive(Clone, Copy)]
-pub struct ExternalHidPolicy {
-    pub matches_collection: fn(UsbId, rigpanel_devices::HidCollection) -> bool,
-    pub read_request: fn(CapabilityId) -> Option<Vec<u8>>,
-    pub matches_report: fn(&[u8], &[u8]) -> bool,
-    pub decode_read: fn(CapabilityId, &[u8]) -> Option<Value>,
-    pub supports_write: fn(CapabilityId) -> bool,
-    pub supported_firmware: fn(&FirmwareVersion) -> bool,
-    pub permits_write: fn(&Setting, &[Vec<u8>]) -> bool,
 }
 
 impl BundledPlugin {

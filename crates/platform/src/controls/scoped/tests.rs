@@ -128,8 +128,6 @@ fn pure_custom_package_reads_once_with_only_direct_read_grant() {
     let (_dir, root, registry) = custom_package(CUSTOM_SOURCE);
     let plugins = plugin_dir(&root);
     let package = custom_package_entry(&registry);
-    assert!(!external::can_inspect(package));
-    assert!(!external::installed(&root, package));
     let generation = enable_custom(
         &root,
         package,
@@ -139,7 +137,7 @@ fn pure_custom_package_reads_once_with_only_direct_read_grant() {
         },
     );
     let request = encode(&Body::new(
-        TrustPath::DirectHid,
+        DirectTrust::DirectHid,
         vec![],
         Command::ReadAll {
             epoch: None,
@@ -445,7 +443,7 @@ fn host_binds_custom_reply_to_ordered_keys_grants_and_manifest_values() {
     ];
     let reply = || {
         Body::new(
-            TrustPath::DirectHid,
+            DirectTrust::DirectHid,
             keys.clone(),
             Ok::<_, CapabilityError>(Outcome::Settings(ScopedBatch {
                 target: BINDING,
@@ -664,7 +662,7 @@ fn direct_adjust_and_onboard_grants_do_not_cross_at_the_host_or_worker() {
             },
         ] {
             let request = encode(&Body::new(
-                TrustPath::DirectHid,
+                DirectTrust::DirectHid,
                 vec![Key::Custom(denied.into())],
                 command,
                 Some(Stamp::DirectHid(generation)),
@@ -897,7 +895,7 @@ fn new_model_needs_exact_direct_authority_before_worker_opens() {
         target: None,
     };
     let mut request = Body::new(
-        TrustPath::DirectHid,
+        DirectTrust::DirectHid,
         vec![Key::Standard(cap)],
         command,
         None,
@@ -925,7 +923,16 @@ fn new_model_needs_exact_direct_authority_before_worker_opens() {
             .body()
             .outcome
     };
-    external::enable_inspection(&root, package).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join(format!("{PLUGIN_ID}.external.inspect.grant")),
+        format!(
+            "RigPanel-Luau-Grant-1\n{PLUGIN_ID}\n{}\n{}\ninspect\n",
+            package.manifest().grant_version,
+            package.content_sha256()
+        ),
+    )
+    .unwrap();
     assert!(matches!(
         run(&request, vec![]),
         Err(CapabilityError::PermissionDenied)
@@ -951,10 +958,22 @@ fn new_model_needs_exact_direct_authority_before_worker_opens() {
         .body_mut()
         .keys
         .push(Key::Standard(CapabilityId::AudioOutputGain));
-    request.body_mut().trust = TrustPath::Verified;
-    assert!(run(&request, vec![]).is_err());
+    let verified_wire = encode(&request)
+        .unwrap()
+        .replace(r#""trust":"direct_hid""#, r#""trust":"verified""#);
+    let verified_reply = worker_using(&root, &plugins, target, &verified_wire, |p, _, deadline| {
+        opened.set(true);
+        LuauControl::new_direct_simulated(p, MockHidTransport::new(BINDING, vec![]), deadline)
+    })
+    .unwrap();
+    assert!(matches!(
+        decode::<Body<Result<Outcome, CapabilityError>>>(&verified_reply)
+            .unwrap()
+            .body()
+            .outcome,
+        Err(CapabilityError::UnsupportedOperation)
+    ));
     assert!(!opened.get(), "a different route must not reuse the grant");
-    request.body_mut().trust = TrustPath::DirectHid;
     let mut volume = vec![0; 64];
     let mut gain = vec![0; 64];
     volume[..5].copy_from_slice(&[0x4b, 0x80, 0x85, 2, 45]);
@@ -1226,7 +1245,7 @@ fn pureaural_peq_uses_timed_settings_and_confirms_before_dac_without_replay() {
     let before = Setting::from_value(peq, &test.before).unwrap();
     let desired = Setting::from_value(peq, &test.write.unwrap()).unwrap();
     let body = Body::new(
-        TrustPath::DirectHid,
+        DirectTrust::DirectHid,
         vec![Key::Standard(peq)],
         Command::Commit {
             target: BINDING,
@@ -1290,7 +1309,7 @@ fn pureaural_peq_uses_timed_settings_and_confirms_before_dac_without_replay() {
 
     // Same curve uses just a snapshot plus compatibility, with zero settings.
     let same = Body::new(
-        TrustPath::DirectHid,
+        DirectTrust::DirectHid,
         vec![Key::Standard(peq)],
         Command::Commit {
             target: BINDING,
@@ -1398,7 +1417,6 @@ fn uncertain_snapshot_or_commit_ipc_clears_every_clone_and_does_not_replay() {
         let binding = SessionBinding {
             plugin_id: CUSTOM_PLUGIN_ID.into(),
             content_sha256: Some(package.content_sha256().into()),
-            grant_revision: None,
             target: BINDING,
             contexts: vec![(SettingKey::Custom(key.clone()), 7001)],
             direct: Some(DirectBinding {
@@ -1429,7 +1447,7 @@ fn uncertain_snapshot_or_commit_ipc_clears_every_clone_and_does_not_replay() {
                     _ => return Err(failure),
                 };
                 encode(&Body::new(
-                    TrustPath::DirectHid,
+                    DirectTrust::DirectHid,
                     vec![Key::Custom(key.id.clone())],
                     response,
                     Some(Stamp::DirectHid(generation)),
@@ -1479,7 +1497,7 @@ fn live_scoped_error_contains_no_script_report_or_device_identifier() {
     .unwrap();
     let (generation, _) = direct_grants::current(&root, package).unwrap();
     let body = Body::new(
-        TrustPath::DirectHid,
+        DirectTrust::DirectHid,
         vec![
             Key::Standard(CapabilityId::AudioDeviceVolume),
             Key::Standard(CapabilityId::AudioOutputGain),
@@ -1519,4 +1537,308 @@ fn live_scoped_error_contains_no_script_report_or_device_identifier() {
         .unwrap()
         .body();
     assert!(matches!(reply.outcome, Err(CapabilityError::Unconfirmed)));
+}
+
+#[test]
+fn issue_23_scoped_worker_rejects_verified_trust_and_legacy_grants_before_opening_hid() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("grants");
+    let plugins = plugin_dir(&root);
+    fs::create_dir_all(&plugins).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    fs::write(plugins.join("demo.rgp.luau"), SOURCE).unwrap();
+
+    let registry = Registry::scan(&plugins);
+    let Entry::External(package) = registry.find(PLUGIN_ID).unwrap() else {
+        panic!("expected external package");
+    };
+    let hash = package.content_sha256();
+    let grant_version = package.manifest().grant_version;
+    for scope in ["inspect", "read", "adjust", "onboard", "control"] {
+        fs::write(
+            root.join(format!("{PLUGIN_ID}.external.{scope}.grant")),
+            format!("RigPanel-Luau-Grant-1\n{PLUGIN_ID}\n{grant_version}\n{hash}\n{scope}\n"),
+        )
+        .unwrap();
+    }
+    let generation = enable_custom(
+        &root,
+        package,
+        ControlPermissions {
+            read: true,
+            adjust: true,
+            onboard: false,
+        },
+    );
+    let target = target_for(package).unwrap();
+    let gen_json = serde_json::to_string(&Stamp::DirectHid(generation)).unwrap();
+
+    let verified_trust = format!(
+        r#"{{"scoped":{{"version":1,"trust":"verified","keys":[{{"standard":"audio.device.volume"}},{{"standard":"audio.output.gain"}}],"generation":{gen_json},"outcome":{{"read_all":{{"epoch":null,"target":null}}}}}}}}"#
+    );
+    let verified_stamp = r#"{"scoped":{"version":1,"trust":"verified","keys":[{"standard":"audio.device.volume"}],"generation":{"verified":1},"outcome":{"read_all":{"epoch":null,"target":null}}}}"#.to_owned();
+    let read_after_verified = format!(
+        r#"{{"scoped":{{"version":1,"trust":"direct_hid","keys":[{{"standard":"audio.device.volume"}},{{"standard":"audio.output.gain"}}],"generation":{gen_json},"outcome":{{"read_after_verified":{{"epoch":{{"power":[0,0],"arrivals":[]}},"target":[0,0,0,0,0,0,0,0]}}}}}}}}"#
+    );
+
+    for raw in [verified_trust, verified_stamp, read_after_verified] {
+        let opened = Cell::new(false);
+        let wire = worker_using(&root, &plugins, target, &raw, |p, _, deadline| {
+            opened.set(true);
+            LuauControl::new_direct_simulated(p, MockHidTransport::new(BINDING, vec![]), deadline)
+        })
+        .unwrap();
+        assert!(
+            !opened.get(),
+            "legacy Verified scoped JSON opened HID: {raw}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(
+            parsed["scoped"]["outcome"]["Err"],
+            serde_json::json!("unsupported_operation"),
+            "raw request: {raw}, reply: {wire}"
+        );
+    }
+
+    assert!(matches!(
+        controls_in(&root, Entry::External(package), |_| {
+            panic!("legacy Verified controls_in must not open worker");
+        }),
+        Err(CapabilityError::UnsupportedOperation)
+    ));
+}
+
+#[test]
+fn issue_23_independent_direct_hid_denial_paths_cover_inspect_read_adjust_and_onboard() {
+    let source = CUSTOM_SOURCE
+        .replace(
+            "[[settings]]",
+            "[[capabilities]]\nid = \"device.firmware_version\"\ntype = \"firmware_version\"\naccess = \"read\"\nreadback = \"exact\"\n\n[[settings]]",
+        )
+        .replace("[match]", &format!("{MORE_SETTINGS}[match]"))
+        .replace("if key ~= \"setting.beacon\" then\n        rigpanel.err(\"unsupported_capability\")\n    end\n", "")
+        .replace(
+            "return { read = read }",
+            "return { inspect = function() return '0.5' end, read = read, encode = function() return { buffer.fromstring(string.char(0x4b, 1)) } end }",
+        );
+    let (_dir, root, registry) = custom_package(&source);
+    fs::create_dir_all(&root).unwrap();
+    let plugins = plugin_dir(&root);
+    let package = custom_package_entry(&registry);
+    let target = target_for(package).unwrap();
+    let hash = package.content_sha256();
+    let grant_version = package.manifest().grant_version;
+
+    // Seed legacy Verified grants for all scopes; none may grant any DirectHid scope.
+    for scope in ["inspect", "read", "adjust", "onboard", "control"] {
+        fs::write(
+            root.join(format!("{CUSTOM_PLUGIN_ID}.external.{scope}.grant")),
+            format!(
+                "RigPanel-Luau-Grant-1\n{CUSTOM_PLUGIN_ID}\n{grant_version}\n{hash}\n{scope}\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    let grant = |perms| {
+        let (current, _) = direct_grants::current(&root, package).unwrap();
+        direct_grants::save(&root, package, current, perms).unwrap();
+        direct_grants::current(&root, package).unwrap().0
+    };
+
+    // 1. Deny inspect when only read + adjust + onboard granted.
+    let no_inspect = grant(PluginPermissions {
+        inspect: false,
+        settings: ControlPermissions {
+            read: true,
+            adjust: true,
+            onboard: true,
+        },
+        background_battery: false,
+    });
+    assert_eq!(
+        inspect_direct_with(&root, package, |_| panic!("inspect host open denied")),
+        Err(CapabilityError::PermissionDenied)
+    );
+    let inspect_req = encode(&Body::new(
+        DirectTrust::DirectHid,
+        vec![Key::Standard(FIRMWARE)],
+        Command::Inspect,
+        Some(Stamp::DirectHid(no_inspect)),
+    ))
+    .unwrap();
+    let wire =
+        worker_using::<MockHidTransport>(&root, &plugins, target, &inspect_req, |_, _, _| {
+            panic!("inspect worker open denied")
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&wire).unwrap()["scoped"]["outcome"]["Err"],
+        serde_json::json!("permission_denied")
+    );
+
+    // 2. Deny read when only inspect granted.
+    let only_inspect = grant(PluginPermissions {
+        inspect: true,
+        settings: ControlPermissions::default(),
+        background_battery: false,
+    });
+    assert!(matches!(
+        read_direct_with(&root, package, None, None, |_| panic!(
+            "read host open denied"
+        )),
+        Err(CapabilityError::PermissionDenied)
+    ));
+    let read_req = encode(&Body::new(
+        DirectTrust::DirectHid,
+        vec![Key::Custom("beacon".into())],
+        Command::ReadAll {
+            epoch: None,
+            target: None,
+        },
+        Some(Stamp::DirectHid(only_inspect)),
+    ))
+    .unwrap();
+    let wire = worker_using::<MockHidTransport>(&root, &plugins, target, &read_req, |_, _, _| {
+        panic!("read worker open denied")
+    })
+    .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&wire).unwrap()["scoped"]["outcome"]["Err"],
+        serde_json::json!("permission_denied")
+    );
+
+    // 3. Deny adjust (gain_steps) when inspect + read + onboard granted, and
+    // 4. Deny onboard (mode) when inspect + read + adjust granted.
+    let key = |id: &str| CustomSettingKey {
+        plugin_id: CUSTOM_PLUGIN_ID.into(),
+        id: id.into(),
+    };
+    let mut row = Platform::new(root.clone(), Windows)
+        .dashboard(Discovery {
+            version: DISCOVERY_VERSION,
+            models: Vec::new(),
+            connected_models: Vec::new(),
+            external: vec![(
+                0x7777,
+                0x4444,
+                ConnectedModel {
+                    count: 1,
+                    epoch: Some(DiscoveryEvidence {
+                        power: [BINDING[6], BINDING[7]],
+                        arrivals: vec![(BINDING[0] as u32, BINDING[1])],
+                    }),
+                },
+            )],
+        })
+        .unwrap()
+        .devices
+        .into_iter()
+        .find(|r| r.plugin_id == CUSTOM_PLUGIN_ID)
+        .unwrap();
+    row.hid_topology = Some(HidTopologyEpoch::fixture(BINDING));
+    let mut no_direct_row = row.clone();
+    no_direct_row.installed = true;
+    no_direct_row.control_permissions.read = true;
+    no_direct_row.direct_permissions.settings.read = false;
+    assert_eq!(
+        controls_for_settings(&no_direct_row).err(),
+        Some(SettingsReadError {
+            path: TrustPath::DirectHid,
+            error: CapabilityError::PermissionDenied,
+        })
+    );
+    let mut battery_bypass_row = row.clone();
+    battery_bypass_row.power_source = PowerSource::Battery;
+    battery_bypass_row.battery_available = true;
+    battery_bypass_row.installed = true;
+    battery_bypass_row.control_permissions.read = true;
+    battery_bypass_row.direct_available.background_battery = false;
+    assert_eq!(
+        read_device_battery(&battery_bypass_row),
+        Err(CapabilityError::UnsupportedCapability)
+    );
+
+    assert!(!row.installed && !row.control_permissions.read);
+    assert_eq!(
+        row.direct_permissions,
+        PluginPermissions {
+            inspect: true,
+            settings: ControlPermissions::default(),
+            background_battery: false,
+        }
+    );
+
+    for (allowed_adjust, denied_id, denied_before, denied_desired) in [
+        (
+            false,
+            "gain_steps",
+            CustomValue::Integer(-2),
+            CustomValue::Integer(1),
+        ),
+        (
+            true,
+            "mode",
+            CustomValue::Choice("normal".into()),
+            CustomValue::Choice("reduced".into()),
+        ),
+    ] {
+        let perms = PluginPermissions {
+            inspect: true,
+            settings: ControlPermissions {
+                read: true,
+                adjust: allowed_adjust,
+                onboard: !allowed_adjust,
+            },
+            background_battery: false,
+        };
+        let write_gen = grant(perms);
+        let binding = SessionBinding {
+            plugin_id: CUSTOM_PLUGIN_ID.into(),
+            content_sha256: Some(hash.into()),
+            target: BINDING,
+            contexts: Vec::new(),
+            direct: Some(DirectBinding {
+                generation: write_gen,
+                settings: vec![Key::Custom(denied_id.into())],
+            }),
+            active: Arc::new(AtomicBool::new(true)),
+        };
+        let setting = |value| SettingValue::Custom {
+            key: key(denied_id),
+            value,
+        };
+        assert_eq!(
+            apply_direct_with(
+                &root,
+                package,
+                &binding,
+                setting(denied_before.clone()),
+                setting(denied_desired.clone()),
+                |_| panic!("host write scope denial must not dispatch")
+            ),
+            Err(CapabilityError::PermissionDenied)
+        );
+        let commit_req = encode(&Body::new(
+            DirectTrust::DirectHid,
+            vec![Key::Custom(denied_id.into())],
+            Command::Commit {
+                target: BINDING,
+                before: WireValue::Custom(denied_before),
+                desired: WireValue::Custom(denied_desired),
+                context: None,
+            },
+            Some(Stamp::DirectHid(write_gen)),
+        ))
+        .unwrap();
+        let wire =
+            worker_using::<MockHidTransport>(&root, &plugins, target, &commit_req, |_, _, _| {
+                panic!("worker write scope denial must not open HID")
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&wire).unwrap()["scoped"]["outcome"]["Err"],
+            serde_json::json!("permission_denied")
+        );
+    }
 }

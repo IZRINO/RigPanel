@@ -6,7 +6,7 @@ use gpui_kit::{
     *,
 };
 use rigpanel_platform::{
-    CapabilityId, GrantClass,
+    CapabilityId, DirectCustomSetting, DirectSetting, GrantClass,
     plugin_management::{DirectGrantPreview, PluginPermissions},
 };
 use rigpanel_presentation as text;
@@ -174,7 +174,7 @@ pub(super) fn open(
                             .flex_col()
                             .gap_1()
                             .child(
-                                value("direct-consent-settings-heading", "适用的直通设置")
+                                value("direct-consent-settings-heading", "适用的直通范围")
                                     .font_weight(FontWeight::SEMIBOLD),
                             )
                             .child(settings(&preview)),
@@ -296,48 +296,69 @@ pub(super) fn open(
     });
 }
 
-fn settings(preview: &DirectGrantPreview) -> impl IntoElement {
+pub(super) fn scope_items(
+    available: PluginPermissions,
+    settings: &[DirectSetting],
+    custom_settings: &[DirectCustomSetting],
+    battery_suffix: &'static str,
+) -> Vec<String> {
     let access = |write| match write {
         Some(GrantClass::Adjust) => "读取、调节",
         Some(GrantClass::Onboard) => "读取、板载保存",
         _ => "只读",
     };
-    let settings = preview
-        .settings
-        .iter()
-        .map(|setting| {
+    available
+        .inspect
+        .then(|| {
+            format!(
+                "{} ({}) · 状态检查",
+                text::capability(CapabilityId::DeviceFirmwareVersion),
+                CapabilityId::DeviceFirmwareVersion.as_str(),
+            )
+        })
+        .into_iter()
+        .chain(settings.iter().map(|setting| {
             format!(
                 "{} ({}) · {}",
                 text::capability(setting.capability),
                 setting.capability.as_str(),
                 access(setting.write),
             )
-        })
-        .chain(preview.custom_settings.iter().map(|setting| {
+        }))
+        .chain(custom_settings.iter().map(|setting| {
             format!(
                 "{} (setting.{}) · {}",
                 setting.label,
                 setting.key.id,
-                access(setting.write)
+                access(setting.write),
             )
         }))
-        .chain(preview.available.background_battery.then(|| {
+        .chain(available.background_battery.then(|| {
             format!(
-                "{} ({}) · 后台只读（需单独勾选）",
+                "{} ({}) · {battery_suffix}",
                 text::capability(CapabilityId::PowerBattery),
                 CapabilityId::PowerBattery.as_str(),
             )
         }))
-        .collect::<Vec<_>>()
-        .join("\n");
-    value(
-        "direct-consent-settings",
-        if settings.is_empty() {
-            "此插件的社区直通仅适用于状态检查。".to_owned()
-        } else {
-            settings
-        },
-    )
+        .collect()
+}
+
+fn direct_scope_text(preview: &DirectGrantPreview) -> String {
+    let items = scope_items(
+        preview.available,
+        &preview.settings,
+        &preview.custom_settings,
+        "后台只读（需单独勾选）",
+    );
+    if items.is_empty() {
+        "此插件没有可授权的实机直通操作。".to_owned()
+    } else {
+        items.join("\n")
+    }
+}
+
+fn settings(preview: &DirectGrantPreview) -> impl IntoElement {
+    value("direct-consent-settings", direct_scope_text(preview))
 }
 
 fn wrap_ascii(value: &str) -> String {
@@ -360,4 +381,109 @@ fn value(id: &'static str, text: impl Into<SharedString>) -> Stateful<Div> {
         .whitespace_normal()
         .line_height(px(19.))
         .child(div().min_w_0().w_full().whitespace_normal().child(text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::direct_scope_text;
+    use rigpanel_platform::{
+        CapabilityId, Connection, ControlPermissions, CustomSettingKey, DirectCustomSetting,
+        DirectSetting, GrantClass, HidCollectionSpec,
+        plugin_management::{DirectGrantPreview, PluginInfo, PluginPermissions},
+    };
+
+    fn info() -> PluginInfo {
+        PluginInfo {
+            name: "Synthetic".into(),
+            plugin_id: "fixture.direct".into(),
+            distribution_version: "0.1.0".into(),
+            vendor_id: 0xf102,
+            product_id: 0xaa77,
+            connection: Connection::UsbTypeC,
+            hid: HidCollectionSpec {
+                interface: 0,
+                usage_page: 0xff01,
+                usage: 1,
+                input_bytes: 64,
+                output_bytes: 64,
+                input_report_id: 1,
+                output_report_id: 1,
+            },
+            capabilities: vec![CapabilityId::DeviceFirmwareVersion],
+            custom_setting_labels: Vec::new(),
+            content_sha256: "a".repeat(64),
+        }
+    }
+
+    #[test]
+    fn direct_scope_text_formats_inspect_settings_custom_and_battery() {
+        let inspect_only = DirectGrantPreview::fixture(
+            info(),
+            PluginPermissions {
+                inspect: true,
+                settings: ControlPermissions::default(),
+                background_battery: false,
+            },
+            PluginPermissions::default(),
+            Vec::new(),
+            Vec::new(),
+        );
+        assert_eq!(
+            direct_scope_text(&inspect_only),
+            "固件版本 (device.firmware_version) · 状态检查"
+        );
+
+        let peq_onboard = DirectGrantPreview::fixture(
+            info(),
+            PluginPermissions {
+                inspect: false,
+                settings: ControlPermissions {
+                    read: true,
+                    adjust: false,
+                    onboard: true,
+                },
+                background_battery: false,
+            },
+            PluginPermissions::default(),
+            vec![DirectSetting {
+                capability: CapabilityId::AudioPeq,
+                write: Some(GrantClass::Onboard),
+            }],
+            Vec::new(),
+        );
+        assert_eq!(
+            direct_scope_text(&peq_onboard),
+            "均衡器 (audio.eq.peq) · 读取、板载保存"
+        );
+
+        let mixed = DirectGrantPreview::fixture(
+            info(),
+            PluginPermissions {
+                inspect: true,
+                settings: ControlPermissions {
+                    read: true,
+                    adjust: true,
+                    onboard: true,
+                },
+                background_battery: true,
+            },
+            PluginPermissions::default(),
+            vec![DirectSetting {
+                capability: CapabilityId::AudioPeq,
+                write: Some(GrantClass::Onboard),
+            }],
+            vec![DirectCustomSetting {
+                key: CustomSettingKey {
+                    plugin_id: "fixture.direct".into(),
+                    id: "led_mode".into(),
+                },
+                label: "灯光模式".into(),
+                write: Some(GrantClass::Adjust),
+            }],
+        );
+        assert_eq!(
+            direct_scope_text(&mixed),
+            "固件版本 (device.firmware_version) · 状态检查\n均衡器 (audio.eq.peq) · 读取、板载保存\n灯光模式 (setting.led_mode) · 读取、调节\n设备电量 (power.battery) · 后台只读（需单独勾选）"
+        );
+    }
 }

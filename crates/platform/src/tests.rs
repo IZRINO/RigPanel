@@ -59,15 +59,6 @@ impl Backend for Fake {
             )]),
         )
     }
-
-    fn inspect_external(
-        &self,
-        _: host::DeviceWorkerKey<'_>,
-        _: host::ExternalTarget<'_>,
-    ) -> Result<String, CapabilityError> {
-        self.inspections.set(self.inspections.get() + 1);
-        Err(CapabilityError::TargetInvalid)
-    }
 }
 
 impl Fake {
@@ -216,9 +207,10 @@ fn new_control_permission_requires_one_matching_device_at_confirmation() {
 }
 
 #[test]
-fn shareable_device_permission_is_limited_to_the_displayed_package_and_live_scopes() {
+fn external_package_direct_permission_is_limited_to_the_displayed_package() {
     let temp = tempfile::tempdir().unwrap();
-    let panel = Platform::new(temp.path().join("grants"), Fake::default());
+    let grants = temp.path().join("grants");
+    let panel = Platform::new(grants.clone(), Fake::default());
     panel.backend.pureaural_count.set(1);
     fs::create_dir(&panel.plugins).unwrap();
     let path = panel.plugins.join("test.rgp.luau");
@@ -233,45 +225,42 @@ fn shareable_device_permission_is_limited_to_the_displayed_package_and_live_scop
             .unwrap()
     };
     let hash = row().content_sha256.unwrap();
-    let denied = Err(CapabilityError::PermissionDenied);
-    assert_eq!(
-        panel.set_device_control_permission(EXTERNAL_ID, None, true),
-        denied
-    );
-    panel
-        .set_device_control_permission(EXTERNAL_ID, Some(&hash), true)
+    let manager = plugin_management::Manager::new(grants);
+    let preview = manager.preview_direct_grant(EXTERNAL_ID, &hash).unwrap();
+    assert!(preview.available.inspect && preview.available.settings.read);
+    manager
+        .set_direct_permissions(&preview, preview.available)
         .unwrap();
     let allowed = row();
-    assert!(allowed.installed);
-    assert!(allowed.adjust_available && !allowed.onboard_available);
-    assert_eq!(
-        allowed.control_permissions,
-        ControlPermissions {
-            read: true,
-            adjust: true,
-            onboard: false,
-        }
-    );
+    assert!(!allowed.installed);
+    assert!(!allowed.controls_available);
+    assert!(allowed.direct_permissions.inspect);
+    assert!(allowed.direct_permissions.settings.covers(true, false));
 
     fs::write(&path, format!("{EXTERNAL_SOURCE}-- edit\n")).unwrap();
     let changed = row();
-    assert!(!changed.installed);
-    assert_eq!(changed.control_permissions, ControlPermissions::default());
     assert_eq!(
-        panel.set_device_control_permission(EXTERNAL_ID, Some(&hash), true),
-        denied
+        changed.direct_permissions,
+        plugin_management::PluginPermissions::default()
+    );
+    assert!(
+        manager
+            .set_direct_permissions(&preview, preview.available)
+            .is_err()
     );
     let changed_hash = changed.content_sha256.unwrap();
-    panel
-        .set_device_control_permission(EXTERNAL_ID, Some(&changed_hash), true)
+    let next_preview = manager
+        .preview_direct_grant(EXTERNAL_ID, &changed_hash)
         .unwrap();
-    assert!(row().control_permissions.covers(true, false));
-    panel
-        .set_device_control_permission(EXTERNAL_ID, Some(&changed_hash), false)
+    manager
+        .set_direct_permissions(&next_preview, next_preview.available)
         .unwrap();
-    let revoked = row();
-    assert!(revoked.installed);
-    assert_eq!(revoked.control_permissions, ControlPermissions::default());
+    assert!(row().direct_permissions.settings.covers(true, false));
+    panel.set_installed(EXTERNAL_ID, false).unwrap();
+    assert_eq!(
+        row().direct_permissions,
+        plugin_management::PluginPermissions::default()
+    );
 }
 
 #[test]
@@ -288,10 +277,17 @@ fn discovery_reads_external_manifest_without_starting_the_adapter() {
         .devices
         .iter()
         .find(|r| r.plugin_id == EXTERNAL_ID);
-    assert!(candidate.is_some_and(|r| r.connected && !r.installed && r.controls_available));
+    assert!(candidate.is_some_and(|r| {
+        r.connected
+            && !r.installed
+            && !r.inspect_available
+            && !r.controls_available
+            && r.direct_available.inspect
+            && r.direct_available.settings.read
+    }));
     assert_eq!(
         panel.inspect(EXTERNAL_ID),
-        Err(CapabilityError::PermissionDenied)
+        Err(CapabilityError::UnsupportedOperation)
     );
     assert_eq!(panel.backend.inspections.get(), 0);
     assert!(!grants.exists());
@@ -428,89 +424,10 @@ fn discovery_cannot_report_a_count_for_an_unreadable_package_directory() {
 }
 
 #[test]
-fn edited_external_package_denies_inspection_on_both_sides() {
-    let temp = tempfile::tempdir().unwrap();
-    let panel = Platform::new(temp.path().join("grants"), Fake::default());
-    panel.backend.pureaural_count.set(1);
-    fs::create_dir(&panel.plugins).unwrap();
-    let path = panel.plugins.join("offline.rgp.luau");
-    fs::write(&path, EXTERNAL_SOURCE).unwrap();
-    let original = Registry::scan(&panel.plugins);
-    let hash = original.find(EXTERNAL_ID).unwrap().fingerprint().unwrap();
-    panel
-        .set_installed_version(EXTERNAL_ID, true, Some(hash))
-        .unwrap();
-    // The installed package actually reaches the backend; this fake makes no HID calls.
-    assert_eq!(
-        panel.inspect(EXTERNAL_ID),
-        Err(CapabilityError::TargetInvalid)
-    );
-    assert_eq!(panel.backend.inspections.get(), 1);
-
-    fs::write(&path, EXTERNAL_SOURCE.replace("while true", "while truf")).unwrap();
-    let changed = Registry::scan(&panel.plugins);
-    let changed_hash = changed.find(EXTERNAL_ID).unwrap().fingerprint().unwrap();
-    assert_ne!(hash, changed_hash);
-    let denied = Err(CapabilityError::PermissionDenied);
-    assert_eq!(panel.inspect(EXTERNAL_ID), denied);
-    assert_eq!(panel.backend.inspections.get(), 1);
-    assert_eq!(
-        panel.set_installed_version(EXTERNAL_ID, true, Some(hash)),
-        Err(PlatformError::Worker(CapabilityError::PermissionDenied))
-    );
-    for fingerprint in [hash, changed_hash] {
-        let target = host::ExternalTarget::new(EXTERNAL_ID, fingerprint).unwrap();
-        assert_eq!(
-            external::inspect_in_worker(&panel.grants, &panel.plugins, target),
-            denied
-        );
-    }
-}
-
-#[test]
-fn absent_or_invalid_external_package_cannot_use_an_existing_grant() {
-    let temp = tempfile::tempdir().unwrap();
-    let panel = Platform::new(temp.path().join("grants"), Fake::default());
-    panel.backend.pureaural_count.set(1);
-    fs::create_dir(&panel.plugins).unwrap();
-    let path = panel.plugins.join("test.rgp.luau");
-    fs::write(&path, EXTERNAL_SOURCE).unwrap();
-    let registry = Registry::scan(&panel.plugins);
-    let hash = registry.find(EXTERNAL_ID).unwrap().fingerprint().unwrap();
-    panel
-        .set_installed_version(EXTERNAL_ID, true, Some(hash))
-        .unwrap();
-
-    let grant = panel
-        .grants
-        .join(format!("{EXTERNAL_ID}.external.inspect.grant"));
-    let original = fs::read_to_string(&grant).unwrap();
-    fs::write(&grant, original.replacen("\n7\n", "\n6\n", 1)).unwrap();
-    let target = host::ExternalTarget::new(EXTERNAL_ID, hash).unwrap();
-    let denied = Err(CapabilityError::PermissionDenied);
-    assert_eq!(panel.inspect(EXTERNAL_ID), denied);
-    assert_eq!(
-        external::inspect_in_worker(&panel.grants, &panel.plugins, target),
-        denied
-    );
-    assert_eq!(panel.backend.inspections.get(), 0);
-
-    fs::write(&grant, original).unwrap();
-    for source in [
-        Some(EXTERNAL_SOURCE.replacen("schema_version = 1", "schema_version = 2", 1)),
-        None,
-    ] {
-        match source {
-            Some(source) => fs::write(&path, source).unwrap(),
-            None => fs::remove_file(&path).unwrap(),
-        }
-        assert_eq!(panel.inspect(EXTERNAL_ID), denied);
-        assert_eq!(
-            external::inspect_in_worker(&panel.grants, &panel.plugins, target),
-            denied
-        );
-    }
-    assert_eq!(panel.backend.inspections.get(), 0);
+fn external_inspect_worker_wire_route_is_unconditionally_rejected() {
+    let wire = reject_external_inspect_wire().unwrap();
+    let decoded: Result<serde_json::Value, CapabilityError> = serde_json::from_str(&wire).unwrap();
+    assert_eq!(decoded, Err(CapabilityError::UnsupportedOperation));
 }
 
 #[test]
@@ -992,4 +909,87 @@ fn only_catalog_ids_can_be_installed_inspected_or_removed() {
     }
     assert_eq!(fs::read(unrelated).unwrap(), b"keep");
     assert!(!panel.grants.exists());
+}
+
+#[test]
+fn issue_23_external_legacy_grants_never_authorize_or_open_devices() {
+    let temp = tempfile::tempdir().unwrap();
+    let panel = Platform::new(temp.path().join("grants"), Fake::default());
+    panel.backend.pureaural_count.set(1);
+    fs::create_dir_all(&panel.plugins).unwrap();
+    fs::create_dir_all(&panel.grants).unwrap();
+    fs::write(panel.plugins.join("test.rgp.luau"), EXTERNAL_SOURCE).unwrap();
+
+    let registry = Registry::scan(&panel.plugins);
+    let entry = registry.find(EXTERNAL_ID).unwrap();
+    let hash = entry.fingerprint().unwrap().to_owned();
+    let grant_version = entry.manifest().grant_version();
+
+    assert!(!entry.controls_available());
+    assert!(!entry.battery_available());
+    assert!(entry.setting_ids().next().is_none());
+    assert!(
+        entry
+            .open(None, std::time::Instant::now() + controls::DEVICE_BUDGET)
+            .is_err()
+    );
+
+    let legacy_files: Vec<(PathBuf, String)> = ["inspect", "read", "adjust", "onboard", "control"]
+        .into_iter()
+        .map(|scope| {
+            let path = panel
+                .grants
+                .join(format!("{EXTERNAL_ID}.external.{scope}.grant"));
+            let body =
+                format!("RigPanel-Luau-Grant-1\n{EXTERNAL_ID}\n{grant_version}\n{hash}\n{scope}\n");
+            fs::write(&path, &body).unwrap();
+            (path, body)
+        })
+        .collect();
+
+    let row = panel
+        .refresh()
+        .unwrap()
+        .devices
+        .into_iter()
+        .find(|row| row.plugin_id == EXTERNAL_ID)
+        .unwrap();
+    assert!(!row.installed);
+    assert!(!row.inspect_available);
+    assert!(!row.controls_available);
+    assert!(!row.adjust_available);
+    assert!(!row.onboard_available);
+    assert!(!row.battery_available);
+    assert_eq!(row.control_permissions, ControlPermissions::default());
+
+    assert_eq!(
+        panel.inspect_version(EXTERNAL_ID, Some(&hash)),
+        Err(CapabilityError::UnsupportedOperation)
+    );
+    assert_eq!(panel.backend.inspections.get(), 0);
+    assert_eq!(
+        panel.set_installed_version(EXTERNAL_ID, true, Some(&hash)),
+        Err(PlatformError::Worker(CapabilityError::UnsupportedOperation))
+    );
+    assert_eq!(
+        panel.set_device_control_permission(EXTERNAL_ID, Some(&hash), true),
+        Err(CapabilityError::UnsupportedOperation)
+    );
+
+    let target = host::ExternalTarget::new(EXTERNAL_ID, &hash).unwrap();
+    for legacy_body in [r#""bind""#, r#""read_all""#] {
+        let wire =
+            controls::worker_external(&panel.grants, &panel.plugins, target, legacy_body).unwrap();
+        let reply: Result<serde_json::Value, CapabilityError> =
+            serde_json::from_str(&wire).unwrap();
+        assert_eq!(reply, Err(CapabilityError::UnsupportedOperation));
+    }
+
+    for (path, expected_body) in &legacy_files {
+        assert_eq!(fs::read_to_string(path).unwrap(), *expected_body);
+    }
+    panel.set_installed(EXTERNAL_ID, false).unwrap();
+    for (path, _) in &legacy_files {
+        assert!(!path.exists());
+    }
 }

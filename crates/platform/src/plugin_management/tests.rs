@@ -22,13 +22,17 @@ fn managed(manager: &Manager) -> ManagedPlugin {
     manager.list().unwrap().external.pop().unwrap()
 }
 
-fn allow_test_settings(manager: &Manager) -> ManagedPlugin {
-    let registry = super::super::Registry::scan(&manager.plugins);
-    let entry = registry.find(ID).unwrap();
-    controls::set_device_control_permission(&manager.grants, entry, true, || Ok(())).unwrap();
+fn allow_test_direct_settings(manager: &Manager) -> ManagedPlugin {
     let plugin = managed(manager);
-    assert!(plugin.permissions.inspect);
-    assert!(plugin.permissions.settings.covers(true, false));
+    let preview = manager
+        .preview_direct_grant(ID, &plugin.info.content_sha256)
+        .unwrap();
+    manager
+        .set_direct_permissions(&preview, preview.available)
+        .unwrap();
+    let plugin = managed(manager);
+    assert!(plugin.direct_permissions.inspect);
+    assert!(plugin.direct_permissions.settings.covers(true, false));
     plugin
 }
 
@@ -109,7 +113,7 @@ fn a_preview_only_installs_the_bytes_the_user_saw() {
 }
 
 #[test]
-fn historical_package_grants_keep_their_original_scope_until_the_package_is_upgraded() {
+fn historical_verified_grants_are_ignored_across_package_versions() {
     let demo = std::str::from_utf8(DEMO).unwrap().replace("\r\n", "\n");
     let v2 = demo.replacen(
         "schema_version = 1",
@@ -158,15 +162,11 @@ readback = "exact"
         }
         let legacy = managed(&manager);
         assert_eq!(legacy.info.content_sha256, fingerprint);
-        assert!(legacy.permissions.inspect);
-        assert!(legacy.permissions.settings.covers(true, false));
-        assert!(!legacy.permissions.settings.onboard);
         assert_eq!(legacy.direct_permissions, PluginPermissions::default());
 
         fs::write(&package, &v3).unwrap();
         let upgrade = managed(&manager);
         assert_ne!(upgrade.info.content_sha256, fingerprint);
-        assert_eq!(upgrade.permissions, PluginPermissions::default());
         assert_eq!(upgrade.direct_permissions, PluginPermissions::default());
         assert_eq!(upgrade.direct_custom_settings[0].key.id, "active");
         assert!(upgrade.direct_available.settings.read);
@@ -179,8 +179,8 @@ fn stale_or_dropped_replacement_leaves_the_live_package_and_grant() {
     let manager = Manager::new(scratch.path().join("grants"));
     let initial = pick(&manager, DEMO, "original.rgp.luau");
     manager.commit_import(&initial).unwrap();
-    let original = allow_test_settings(&manager);
-    let revision = external::revision(&manager.grants, ID).unwrap().session;
+    let original = allow_test_direct_settings(&manager);
+    let revision = external::revision(&manager.grants, ID).unwrap();
 
     let second_bytes = change_source("second");
     let second = pick(&manager, &second_bytes, "second.rgp.luau");
@@ -192,18 +192,21 @@ fn stale_or_dropped_replacement_leaves_the_live_package_and_grant() {
     );
     let canceled = pick(&manager, &change_source("cancel"), "canceled.rgp.luau");
     drop(canceled);
-    assert_eq!(managed(&manager).permissions, original.permissions);
+    assert_eq!(
+        managed(&manager).direct_permissions,
+        original.direct_permissions
+    );
     assert_eq!(fs::read(&original.file.path).unwrap(), DEMO);
     assert_eq!(
         external::revision(&manager.grants, ID).unwrap().session,
-        revision
+        revision.session
     );
 
     let other = pick(&manager, &change_source("other"), "other.rgp.luau");
     manager.commit_import(&second).unwrap();
     assert_eq!(manager.commit_import(&other), Err(ManagementError::Changed));
     let new = managed(&manager);
-    assert_eq!(new.permissions, PluginPermissions::default());
+    assert_eq!(new.direct_permissions, PluginPermissions::default());
     assert_eq!(new.info.content_sha256, second.summary().content_sha256);
     assert_eq!(fs::read(&new.file.path).unwrap(), second_bytes);
     assert_eq!(
@@ -221,8 +224,11 @@ fn stale_or_dropped_replacement_leaves_the_live_package_and_grant() {
         managed(&manager).info.content_sha256,
         original.info.content_sha256
     );
-    assert_eq!(managed(&manager).permissions, PluginPermissions::default());
-    assert!(external::revision(&manager.grants, ID).unwrap().session > revision);
+    assert_eq!(
+        managed(&manager).direct_permissions,
+        PluginPermissions::default()
+    );
+    assert!(external::revision(&manager.grants, ID).unwrap().session > revision.session);
 }
 
 #[test]
@@ -232,7 +238,7 @@ fn cross_format_replacement_keeps_one_active_path_and_the_exact_new_bytes() {
     manager
         .commit_import(&pick(&manager, DEMO, "initial.rgp.luau"))
         .unwrap();
-    let initial = allow_test_settings(&manager);
+    let initial = allow_test_direct_settings(&manager);
     let zip = stored_demo_zip();
     let replacement = pick(&manager, &zip, "updated.rgp");
     assert!(matches!(
@@ -242,7 +248,7 @@ fn cross_format_replacement_keeps_one_active_path_and_the_exact_new_bytes() {
     manager.commit_import(&replacement).unwrap();
     let current = managed(&manager);
     assert_eq!(current.file.path, initial.file.path);
-    assert_eq!(current.permissions, PluginPermissions::default());
+    assert_eq!(current.direct_permissions, PluginPermissions::default());
     assert_eq!(manager.list().unwrap().rejected.len(), 0);
     assert_eq!(fs::read(&current.file.path).unwrap(), zip);
     assert_eq!(
@@ -269,7 +275,7 @@ fn failed_atomic_replacement_preserves_original_bytes_and_permissions() {
     manager
         .commit_import(&pick(&manager, DEMO, "initial.rgp.luau"))
         .unwrap();
-    let initial = allow_test_settings(&manager);
+    let initial = allow_test_direct_settings(&manager);
     let revision = external::revision(&manager.grants, ID).unwrap().session;
     let replacement = pick(&manager, &change_source("blocked"), "blocked.rgp.luau");
     // FILE_SHARE_READ lets discovery read the package, but refuses its rename.
@@ -284,23 +290,29 @@ fn failed_atomic_replacement_preserves_original_bytes_and_permissions() {
     );
     drop(lease);
     assert_eq!(fs::read(&initial.file.path).unwrap(), DEMO);
-    assert_eq!(managed(&manager).permissions, initial.permissions);
+    assert_eq!(
+        managed(&manager).direct_permissions,
+        initial.direct_permissions
+    );
     assert_eq!(
         external::revision(&manager.grants, ID).unwrap().session,
         revision
     );
     manager.commit_import(&replacement).unwrap();
-    assert_eq!(managed(&manager).permissions, PluginPermissions::default());
+    assert_eq!(
+        managed(&manager).direct_permissions,
+        PluginPermissions::default()
+    );
 }
 
 #[test]
-fn permissions_and_delete_serialize_with_in_use_packages_and_revoke_the_expected_scopes() {
+fn permissions_and_delete_serialize_with_in_use_packages_and_revoke_all_scopes() {
     let scratch = tempfile::tempdir().unwrap();
     let manager = Manager::new(scratch.path().join("grants"));
     manager
         .commit_import(&pick(&manager, DEMO, "initial.rgp.luau"))
         .unwrap();
-    let plugin = allow_test_settings(&manager);
+    let plugin = allow_test_direct_settings(&manager);
     let replacement = pick(&manager, &change_source("wait"), "waiting.rgp.luau");
     let lease = controls::lock_external_grants(&manager.grants, ID, true).unwrap();
     assert_eq!(
@@ -315,16 +327,13 @@ fn permissions_and_delete_serialize_with_in_use_packages_and_revoke_the_expected
     drop(lease);
 
     manager
-        .set_permissions(&plugin, PermissionChange::RevokeSettings)
-        .unwrap();
-    let state = managed(&manager).permissions;
-    assert!(state.inspect);
-    assert_eq!(state.settings, super::super::ControlPermissions::default());
-    manager
         .set_permissions(&plugin, PermissionChange::RevokeAll)
         .unwrap();
-    assert_eq!(managed(&manager).permissions, PluginPermissions::default());
-    allow_test_settings(&manager);
+    assert_eq!(
+        managed(&manager).direct_permissions,
+        PluginPermissions::default()
+    );
+    allow_test_direct_settings(&manager);
     manager.delete(&plugin.file).unwrap();
     assert!(manager.list().unwrap().external.is_empty());
     assert!(!plugin.file.path.exists());
@@ -457,7 +466,14 @@ fn template_prefills_requested_fields_and_supplies_types() {
     assert_eq!(manifest.matches.pid, request.product_id);
     assert_eq!(manifest.category, request.category);
     assert_eq!(manifest.power_source, request.power_source);
-    assert!(!external::can_inspect(&package));
+    assert_eq!(
+        super::super::direct_grants::support(&package).operations,
+        PluginPermissions {
+            inspect: true,
+            settings: ControlPermissions::default(),
+            background_battery: false,
+        }
+    );
     assert_eq!(
         fs::read(first.with_file_name("rigpanel.d.luau")).unwrap(),
         include_bytes!("../../../../docs/rigpanel.d.luau")
@@ -480,9 +496,6 @@ fn direct_grants_are_independent_atomic_and_advance_even_for_same_fingerprint() 
     let preview = manager.preview_direct_grant(id, sha).unwrap();
     assert!(preview.available.inspect && preview.available.settings.read);
     assert!(!preview.selected.settings.read && !preview.selected.inspect);
-    let verified = manager.scan().unwrap();
-    let package = &verified.packages[0];
-    external::enable_inspection(&root, package).unwrap();
     let partial = PluginPermissions {
         inspect: true,
         settings: ControlPermissions {
@@ -499,7 +512,6 @@ fn direct_grants_are_independent_atomic_and_advance_even_for_same_fingerprint() 
         .unwrap();
     let allowed = manager.preview_direct_grant(id, sha).unwrap();
     assert_eq!(allowed.selected, allowed.available);
-    assert!(external::installed(&root, package));
     manager
         .set_direct_permissions(
             &allowed,
@@ -516,14 +528,6 @@ fn direct_grants_are_independent_atomic_and_advance_even_for_same_fingerprint() 
     );
     let revoked = manager.preview_direct_grant(id, sha).unwrap();
     assert!(revoked.selected.inspect && !revoked.selected.settings.adjust);
-    external::revoke_control(&root, id).unwrap();
-    assert!(
-        manager
-            .preview_direct_grant(id, sha)
-            .unwrap()
-            .selected
-            .inspect
-    );
     external::revoke(&root, id).unwrap();
     assert_eq!(
         manager.preview_direct_grant(id, sha).unwrap().selected,
@@ -572,4 +576,28 @@ fn missing_direct_record_cannot_reuse_a_live_binding_generation() {
             .set_direct_permissions(&first, first.available)
             .is_err()
     );
+}
+
+#[test]
+fn issue_23_legacy_verified_grants_never_authorize_managed_external_plugin() {
+    let scratch = tempfile::tempdir().unwrap();
+    let manager = Manager::new(scratch.path().join("grants"));
+    let preview = pick(&manager, DEMO, "demo.rgp.luau");
+    let sha = preview.summary().content_sha256.clone();
+    manager.commit_import(&preview).unwrap();
+    fs::create_dir_all(&manager.grants).unwrap();
+    for scope in ["inspect", "read", "adjust", "onboard", "control"] {
+        fs::write(
+            manager.grants.join(format!("{ID}.external.{scope}.grant")),
+            format!("RigPanel-Luau-Grant-1\n{ID}\n1\n{sha}\n{scope}\n"),
+        )
+        .unwrap();
+    }
+    let plugin = managed(&manager);
+    assert_eq!(plugin.direct_permissions, PluginPermissions::default());
+    assert!(plugin.direct_available.inspect && plugin.direct_available.settings.read);
+    manager
+        .set_permissions(&plugin, PermissionChange::RevokeAll)
+        .unwrap();
+    assert!(!external::has_grant_record(&manager.grants, ID));
 }

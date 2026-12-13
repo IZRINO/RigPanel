@@ -13,7 +13,6 @@ use std::time::Duration;
 
 mod control;
 pub use control::open_control;
-pub mod shareable;
 pub const EQ_SAMPLE_RATE_HZ: u32 = ttgk::SAMPLE_RATE_HZ;
 
 const VERSION: CapabilityId = CapabilityId::DeviceFirmwareVersion;
@@ -150,7 +149,6 @@ pub const PLUGIN: BundledPlugin = BundledPlugin::new(
     scopes: V2_SCOPES,
     eq_sample_rate_hz: Some(EQ_SAMPLE_RATE_HZ),
     open: |target, timeout| Ok(Box::new(open_control(target, timeout)?)),
-    external_hid: Some(shareable::POLICY),
 });
 
 fn inspect_firmware_version() -> Result<Inspection, CapabilityError> {
