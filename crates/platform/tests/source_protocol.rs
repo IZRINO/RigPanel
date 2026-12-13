@@ -630,3 +630,81 @@ fn v1_structured_fields_require_objects_not_positional_arrays() {
         );
     }
 }
+
+#[test]
+fn official_cutover_entry_enforces_0_2_0_host_gate_for_old_and_prerelease_hosts() {
+    let url = IndexUrl::parse("https://izrino.github.io/RigPanel-Plugins/index.json").unwrap();
+    let cutover = json!({
+        "plugin_id": "nicehck.pureaural",
+        "version": "1.1.0",
+        "device": "NICEHCK PureAural",
+        "short_name": "PureAural",
+        "category": "dac_amp",
+        "match": {"vid": 0x3302, "pid": 0x4322, "connection": "usb_type_c"},
+        "format": ".rgp",
+        "download_url": format!("artifacts/{COMMIT}/{DIGEST}/nicehck-pureaural.rgp"),
+        "size_bytes": 18663,
+        "content_sha256": DIGEST,
+        "raw_sha256": DIGEST,
+        "schema_version": 3,
+        "min_rigpanel_version": "0.2.0",
+        "verification_status": "offline_checked",
+    });
+    let payload = serde_json::to_vec(&json!({
+        "payload": {
+            "index_schema_version": 1,
+            "source_id": "rigpanel",
+            "sequence": 2,
+            "plugins": [cutover],
+        }
+    }))
+    .unwrap();
+    let index = parse_index(&payload, &url, None).unwrap();
+    let entry = &index.entries[0];
+    assert_eq!(entry.plugin_id, "nicehck.pureaural");
+    assert_eq!(entry.version, Version::parse("1.1.0").unwrap());
+    assert_eq!(entry.schema_version, 3);
+    assert_eq!(entry.min_rigpanel_version, Version::parse("0.2.0").unwrap());
+
+    for rejected in [
+        "0.1.0",
+        "0.1.9",
+        "0.2.0-alpha.1",
+        "0.2.0-rc.1",
+        "0.2.0-rc.1+windows",
+        "not-a-version",
+    ] {
+        assert_eq!(
+            entry.host_compatibility(rejected),
+            Err(Incompatibility::RequiresNewerHost),
+            "{rejected}"
+        );
+    }
+    for allowed in [
+        "0.2.0",
+        "0.2.0+windows",
+        "0.2.0+build-1",
+        "0.2.1-alpha.1",
+        "0.2.1",
+        "1.0.0",
+    ] {
+        assert_eq!(entry.host_compatibility(allowed), Ok(()), "{allowed}");
+    }
+
+    let mut legacy_manifest = cutover.clone();
+    legacy_manifest["version"] = json!("1.0.9");
+    legacy_manifest["schema_version"] = json!(1);
+    let mut future_manifest = cutover;
+    future_manifest["version"] = json!("1.2.0");
+    future_manifest["schema_version"] = json!(99);
+    let incompat =
+        parse_index(&index_json(&[legacy_manifest, future_manifest]), &url, None).unwrap();
+    assert_eq!(
+        incompat.entries[0].host_compatibility("0.2.0"),
+        Err(Incompatibility::MissingManifestVersion)
+    );
+    assert_eq!(
+        incompat.entries[1].host_compatibility("0.2.0"),
+        Err(Incompatibility::UnsupportedManifest)
+    );
+}

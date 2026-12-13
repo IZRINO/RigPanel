@@ -28,6 +28,7 @@ RELEASE_PATH = re.compile(r"(?:/[A-Za-z0-9_.~-]+)*/index\.json\Z")
 RELEASE_ARTIFACT = re.compile(
     r"artifacts/[0-9a-f]{40}/[0-9a-f]{64}/[A-Za-z0-9_-]+\.rgp(?:\.luau)?\Z"
 )
+PLUGIN_ID = re.compile(r"[a-z0-9][a-z0-9._-]*\Z")
 
 
 def run(args, *, quiet=False):
@@ -148,11 +149,12 @@ def verify_package(cli, tree, entry):
     return package
 
 
-def check_final_package(cli, package, fixture):
+def check_final_package(cli, package, fixture, *, candidate=False):
+    extra = ["--candidate"] if candidate else []
     print(f"plugin check: {package.name}", flush=True)
-    run([cli, "plugin", "check", package])
+    run([cli, "plugin", "check", package, *extra])
     print(f"plugin test: {package.name}", flush=True)
-    run([cli, "plugin", "test", package, "--fixture", fixture])
+    run([cli, "plugin", "test", package, "--fixture", fixture, *extra])
 
 
 def release_origin(raw):
@@ -229,16 +231,27 @@ def sign_published(args):
                 if known.setdefault(identity, entry) != entry:
                     raise ValueError("history disagrees about a previously published plugin version")
 
+        retired = set(args.retire)
+        if retired - {f"{plugin_id}@{version}" for plugin_id, version in known}:
+            raise ValueError("--retire must name an exact previously published plugin_id@version")
+        remote_entries = {
+            identity: entry
+            for identity, entry in known.items()
+            if RELEASE_ARTIFACT.fullmatch(entry["download_url"])
+        }
         for entry in payload["plugins"]:
             identity = (entry["plugin_id"], entry["version"])
+            if "@".join(identity) in retired:
+                raise ValueError("candidate index still contains a retired plugin version")
             if identity in known and known[identity] != entry:
                 raise ValueError("published plugin versions and artifact addresses are immutable")
             if not RELEASE_ARTIFACT.fullmatch(entry["download_url"]):
                 raise ValueError("sign-published requires built relative artifact paths")
             verify_package(args.cli, args.tree, entry)
+            remote_entries[identity] = entry
         tls = ssl.create_default_context()
-        for entry in payload["plugins"]:
-            verify_remote(origin, tls, entry)
+        for identity in sorted(remote_entries):
+            verify_remote(origin, tls, remote_entries[identity])
 
         payload.update(source_id="rigpanel", sequence=args.sequence)
         payload_path = scratch / "payload.json"
@@ -251,7 +264,7 @@ def sign_published(args):
         # A same-volume hard link publishes a complete file and cannot replace
         # work written by another release task, even if it races this process.
         os.link(candidate, out)
-    print(f"Verified {len(payload['plugins'])} published artifacts; wrote signed index to {out}")
+    print(f"Verified {len(remote_entries)} published artifacts; wrote signed index to {out}")
 
 
 def validate_row(row):
@@ -269,11 +282,16 @@ def validate_row(row):
 def build(args):
     commit = Commit(args.repo, args.commit)
     rows = catalog(commit, args.config)
+    candidate_ids = set(args.candidate_id)
+    if any(not PLUGIN_ID.fullmatch(plugin_id) for plugin_id in candidate_ids):
+        raise ValueError("--candidate-id must name a valid plugin ID")
     official = args.sequence is not None
     if official != (args.key_id is not None) or official != (args.signing_key is not None):
         raise ValueError("--sequence, --key-id and --signing-key must be supplied together")
-    if bool(args.key_args) != official:
+    if official and not args.key_args:
         raise ValueError("official output requires --official or explicit --verify-key")
+    if not official and args.key_args and not args.history:
+        raise ValueError("--official or --verify-key without signing requires --history")
     requested = args.out.absolute()
     out = requested.parent.resolve(strict=True) / requested.name
     if out.exists() or out.is_symlink():
@@ -286,9 +304,21 @@ def build(args):
         tree = scratch / "tree"
         tree.mkdir()
         max_sequence = 0
+        releases = {}
         for historical in args.history:
-            payload = inspect_index(args.cli, historical / "index.json", args.index_url, args.key_args)
-            max_sequence = max(max_sequence, payload.get("sequence", 0))
+            if args.key_args:
+                payload, stamp = inspect_index(
+                    args.cli, historical / "index.json", args.index_url, args.key_args,
+                    with_stamp=True,
+                )
+                sequence = stamp["sequence"]
+                digest = stamp["message_sha256"]
+                if releases.setdefault(sequence, digest) != digest:
+                    raise ValueError("history has conflicting official payloads at the same sequence")
+                max_sequence = max(max_sequence, sequence)
+            else:
+                payload = inspect_index(args.cli, historical / "index.json", args.index_url)
+                max_sequence = max(max_sequence, payload.get("sequence", 0))
             for entry in payload["plugins"]:
                 identity = (entry["plugin_id"], entry["version"])
                 if identity in known and known[identity][0] != entry:
@@ -332,7 +362,10 @@ def build(args):
                     if identity not in entries:
                         raise ValueError("an active source row cannot also be retired")
                     destination = tree.joinpath(*previous["download_url"].split("/"))
-                    check_final_package(args.cli, destination, fixture)
+                    check_final_package(
+                        args.cli, destination, fixture,
+                        candidate=entry["plugin_id"] in candidate_ids,
+                    )
                     package.unlink()
                     continue
                 raise ValueError("published plugin versions are immutable; bump the version")
@@ -341,7 +374,10 @@ def build(args):
             destination = tree.joinpath(*relative.split("/"))
             destination.parent.mkdir(parents=True, exist_ok=True)
             package.rename(destination)
-            check_final_package(args.cli, destination, fixture)
+            check_final_package(
+                args.cli, destination, fixture,
+                candidate=entry["plugin_id"] in candidate_ids,
+            )
             entries[identity] = entry
             if len(entries) > ENTRY_LIMIT:
                 raise ValueError("the new index including history exceeds 512 entries")
@@ -358,7 +394,7 @@ def build(args):
             ]))
         else:
             index.write_bytes(json_bytes({"payload": payload}) + b"\n")
-        inspect_index(args.cli, index, args.index_url, args.key_args)
+        inspect_index(args.cli, index, args.index_url, args.key_args if official else ())
         for plugin in payload["plugins"]:
             verify_package(args.cli, tree, plugin)
         if out.exists() or out.is_symlink():
@@ -377,6 +413,7 @@ def main():
     compile_.add_argument("--out", type=Path, required=True)
     compile_.add_argument("--history", type=Path, action="append", default=[])
     compile_.add_argument("--retire", metavar="PLUGIN_ID@VERSION", action="append", default=[])
+    compile_.add_argument("--candidate-id", metavar="PLUGIN_ID", action="append", default=[])
     compile_.add_argument("--sequence", type=int)
     compile_.add_argument("--signing-key", type=Path)
     compile_.add_argument("--key-id")
@@ -389,6 +426,7 @@ def main():
     publish.add_argument("--key-id", required=True)
     publish.add_argument("--signing-key", type=Path, required=True)
     publish.add_argument("--history", type=Path, action="append", default=[], metavar="INDEX_JSON")
+    publish.add_argument("--retire", metavar="PLUGIN_ID@VERSION", action="append", default=[])
     publish.add_argument("--initial-release", action="store_true")
     for command in (compile_, verify, publish):
         command.add_argument("--cli", type=Path, required=True)
