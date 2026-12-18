@@ -1,5 +1,8 @@
 # 4B 后核心收敛与测试底座加固
 
+> [!NOTE]
+> 本文所列的 `H1`–`H6` 工程债收敛项已通过 PR `#37` 合入，并已整体并入 [架构 2.0 重构蓝图](architecture-v2-blueprint.md)（其中 `H1`–`H3` 归入 Phase A1，`H4`–`H5` 归入 Phase A4 / D2，`H6-B` 批量读回归入 Phase A2 `read_batch`，`H6-A` 真机留证辅助归入 Phase E1）。后续实施排期与任务追踪以 `architecture-v2-blueprint.md` 为唯一总纲。
+
 本文定义里程碑 4B（`0.2.0`）软件层切换完成后、进入二期输入外设接入与全局配置文件（Profile）/ 应用联动开发前的结构收敛与测试加固方案。所有任务服务于单轨外部插件架构的长期可维护性与自动化回归闭环，软件改造按层 1 门槛验收，不替代任何独立实物验收门禁。[4B 路线与矩阵](milestone4-plugin-registry-and-decoupling.md) · [功能大纲与演进路线](feature-roadmap.md) · [测试指南](testing.md)
 
 ## 背景与既有任务边界

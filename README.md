@@ -33,7 +33,7 @@
 </p>
 
 > [!NOTE]
-> 当前公开版本为 `v0.1.0` 预览版。`0.2.0` 开发分支已退役随附设备入口与永久槽 `1`/`2`（转向外部 `.rgp` / `.rgp.luau` 单轨受限 HID 直通）并退役厂商在线预设服务；桌面详情页与均衡器打磨、安装器官方快照校验门禁及 `0.2.0` 实物切换验收仍在进行中，进度跟踪见 [Issue #8](https://github.com/IZRINO/RigPanel/issues/8)。
+> 当前公开版本为 `v0.1.0` 预览版。`main` 已完成 `0.2.0` 随附插件与厂商在线预设退役，现正全面推进 **架构 2.0 全量重构**（Phase A 100× 性能底座 → Phase B 原生 Win11 任务栏多设备电量 → Phase C 建模渲染预览图与原生 D3D11 交互 3D 视口 → Phase D 耳机/鼠标/键盘全外设通用插件平台），蓝图见 [架构 2.0 重构蓝图](docs/architecture-v2-blueprint.md)。
 
 ## 为什么做 RigPanel
 
@@ -156,7 +156,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-installe
 
 | 主题 | 文档 |
 | --- | --- |
-| **架构与决策** | [架构与职责分工](docs/architecture.md) · [功能路线图](docs/feature-roadmap.md) · [术语表](GLOSSARY.md) · [ADR 决策记录](docs/adr) |
+| **架构与决策** | [架构 2.0 重构蓝图](docs/architecture-v2-blueprint.md) · [架构与职责分工](docs/architecture.md) · [功能路线图](docs/feature-roadmap.md) · [4B 后收敛与测试底座](docs/post-4b-architecture-and-testing.md) · [术语表](GLOSSARY.md) · [ADR 决策记录](docs/adr) |
 | **插件与分发** | [插件开发 Wiki](https://github.com/IZRINO/RigPanel/wiki) · [插件开发说明](docs/plugin-development.md) · [插件管理设计](docs/plugin-management-design.md) · [插件调试设计](docs/plugin-debugging-design.md) · [源仓发布指南](docs/plugin-source-publishing.md) |
 | **测试与设备证据** | [测试与实机验收](docs/testing.md) · [PureAural 开发记录](docs/pureaural-development.md) · [PureAural 调研](docs/research/nicehck-pureaural.md) · [H6 Air 一期表](docs/phase-one.md) · [H6 Air 证据](docs/research/h6-air.md) · [GPUI Kit 选型](docs/research/gpui.md) |
 

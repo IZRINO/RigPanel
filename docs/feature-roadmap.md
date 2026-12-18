@@ -1,16 +1,20 @@
 # 功能大纲与演进路线
 
-当前开发面向 NICEHCK PureAural。H6 Air 的开发与验收暂停；`0.1.0` 曾提供其 USB 音频盒只读端点检查，`0.2.0` 已退役该随附入口和永久槽 `1`。[PureAural 开发记录](pureaural-development.md) · [H6 Air 原验收表](phase-one.md)
+> **架构 2.0 全量重构主线**：在 `0.2.0`（4B 随附插件退役与外部单轨切换基础）之上，项目全面转向 **架构 2.0** 演进路线（Phase A 100× 性能引擎底座 → Phase B 原生 Win11 任务栏多设备电量 → Phase C 建模预览图与原生 D3D11 交互 3D 视口 → Phase D 全外设通用插件平台 → Phase E 硬件综合验收）。原 4B 零散收口票与 `H1`–`H6` 收敛规划已统一整合至 [架构 2.0 重构蓝图](architecture-v2-blueprint.md) 与 [ADR 0012–0015](adr/)。
 
-## NICEHCK PureAural 开发顺序
+## 架构 2.0 分阶段演进
 
-`0.1.0` 桌面曾接入七项设备设置、八套官方预设和高级均衡器。固件 `0.5` 的单机内置验收覆盖六项标量写入与恢复、十段 PEQ 与独立 DAC 全局增益的断电保留，以及完整退出前后播放和采集连续性（均保留为 `0.1.0` 历史证据）。其他固件的兼容性待验证。[内置实机验收](pureaural-development.md#2026-12-02-实机验收) · [网页与协议证据](research/nicehck-pureaural.md)
+| 阶段 | 核心目标 | 关键架构决策 |
+| :--- | :--- | :--- |
+| **Phase A（性能底座）** | 拆分微型 `rigpanel-worker` + 持久 Job 沙箱 + `RGP3` 二进制管道 + `CompareAndCommit` 单事务 + OS 内核事件总线（零轮询）+ 代码/资产摘要分离 + 显式 `DataDir` + Release LTO/资产裁剪 + EQ 预览缓存 + `--fault-inject` | [ADR 0012](adr/0012-dedicated-persistent-worker-and-event-bus.md) |
+| **Phase B（任务栏电量）** | 原生 Win32 Layered Direct2D 任务栏多设备电量浮窗（锚定 `TrayNotifyWnd` 左侧、明暗/DPI/Explorer 自愈、全屏游戏自动隐藏、< 512 KiB Private RAM） | [ADR 0013](adr/0013-native-win11-taskbar-battery-widget.md) |
+| **Phase C（建模与 3D 视口）** | Blender 单源导出透明 `preview.webp` 与实时 LOD `model.glb`；主页替换简陋线稿为高质感建模预览大卡片；设置页嵌入原生 Direct3D 11 4× MSAA PBR 交互 3D 视口（旋转/缩放/视角/热点拾取/静止 0% GPU） | [ADR 0014](adr/0014-3d-product-preview-and-d3d11-viewport.md) |
+| **Phase D（全外设平台）** | Manifest v4（64 能力/64 专属设置、三模统一身份、1 拖 N 无线接收器、`on_report` 主动推送、`CoreAudio`/`BleGatt`）；Schema 驱动模块化工作台（耳机/鼠标/磁轴键盘/灯光/宏）；全局 Profile、前景进程零轮询联动与安装器快照门禁 | [ADR 0015](adr/0015-universal-peripheral-plugin-platform.md) |
+| **Phase E（真机综合验收）** | 独立临时 `LOCALAPPDATA` 下的 PureAural `0.5`、首批实机鼠标/键盘/无线电量、双机隔离、休眠隔离及基础音频连续性脱敏留证 | [测试指南](testing.md) |
 
-外部 Luau 插件使用静态发现、指纹绑定授权和受监督的 worker。3A 社区直通与 3B 清单 v3 专属设置已实现，PureAural `0.5` 单机试点通过了外部十段 PEQ 与独立 DAC 全局增益的提交、断电保留和恢复，并核对了只读预设编号。此前未内置支持的新外设免编译接入、同型号双机隔离、休眠唤醒隔离和可写专属项仍待实物验收。[单机试点](pureaural-development.md#2026-12-06-里程碑-3-单机试点) · [Windows 真机复验](testing.md#luau-外部插件-windows-真机复验)
+## NICEHCK PureAural 历史基线（0.1.0–0.2.0）
 
-4A 静态 HTTPS 插件源与离线分发已实现，官方源 `IZRINO/RigPanel-Plugins` 已首发签名索引。[实施顺序与验收](plugin-management-design.md) · [正式源首发与安装门禁](testing.md#正式源首发与安装门禁)
-
-4B 正在按 `0.2.0` 推进：已退役随附设备插件、永久槽 `1` / `2` 和厂商在线预设拉取路径（`#24`、`#25`，遗留 `official.json` 忽略且原样留盘），外部 `nicehck.pureaural` 候选包已通过离线编解码、随包合成预设和同 ID 本机自定义预设的层 1 验收；桌面详情与均衡器打磨、安装器官方快照门禁及 `0.2.0` 正式包实物切换验收仍在推进中。[4B 路线与矩阵](milestone4-plugin-registry-and-decoupling.md) · [外部插件能力拉齐](external-plugin-parity-design.md) · [桌面 UI 规范](desktop-ui-refinement.md)
+`0.1.0` 桌面曾接入七项设备设置、八套官方预设和高级均衡器。固件 `0.5` 的单机内置验收覆盖六项标量写入与恢复、十段 PEQ 与独立 DAC 全局增益的断电保留，以及完整退出前后播放和采集连续性（均保留为 `0.1.0` 历史证据）。外部 Luau 试点（3A/3B）与 4A 官方签名源已交付，`0.2.0` 已退役随附槽 `1`/`2` 及厂商在线预设拉取；剩余详情页打磨、安装器快照门禁与实物切换验收均已并入架构 2.0 对应阶段。[PureAural 开发记录](pureaural-development.md) · [H6 Air 原验收表](phase-one.md) · [4B 历史路线](milestone4-plugin-registry-and-decoupling.md)
 
 4B 软件层收口后、进入二期输入外设接入与全局配置文件（Profile）/ 应用联动开发前，集中完成一轮核心收敛与测试底座加固：显式化平台数据目录上下文以消除进程内环境变量改写、折叠单轨外部插件状态模型并归档退役随附代码、标准化工作进程测试运行器与 CI 显式门禁、抽离桌面设置与均衡器纯状态机纳入无头 PR CI 并统一烟测假 HID 通路、为 RGP0 补充定点属性测试与自动故障注入，以及提供隔离环境真机验收白名单报告辅助与 RGP2 同绑定有界批量事务预研。[4B 后核心收敛与测试底座加固](post-4b-architecture-and-testing.md)
 

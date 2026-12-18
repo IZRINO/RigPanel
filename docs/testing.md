@@ -1,5 +1,14 @@
 # 测试与兼容性
 
+## 架构 2.0 性能、3D 与任务栏验收门禁
+
+架构 2.0 重构在沿用下列全部自动化与安全隔离测试的基础上，新增四类硬指标验证（详见 [架构 2.0 重构蓝图](architecture-v2-blueprint.md#四统一量化验收门禁)）：
+
+1. **性能与故障注入门禁（Phase A）**：`cargo bench` / `criterion` 核对 16 插件（~30 MiB 媒体资产）目录下，假 HID 单事务 `CompareAndCommit` 软件开销 `< 0.3 ms`、未变更目录验证 `< 0.1 ms`、EQ 频响重算 `< 0.02 ms`（静帧 `0 ms`）；`rigpanel-cli plugin test <包> --fixture <夹具> --fault-inject` 在官方候选包与示例包零非幂等重发通过。
+2. **系统空闲态追踪（Phase A / B）**：使用 Windows Performance Recorder (WPR/ETW) 或 Process Monitor 连续观测 10 分钟空闲态（开启任务栏电量），断言 `CreateProcess = 0`、`FlushFileBuffers = 0`、平均 CPU `< 0.05%`、缩进托盘后台 Private Bytes `< 15 MB`。
+3. **Win11 任务栏电量组件验收（Phase B）**：在 100% / 125% / 150% DPI、浅色/深色任务栏、自动隐藏任务栏、Explorer 重启、多设备在线及 DX11/无边框全屏游戏场景下验证定位、避让、自动隐藏与内存增量（`< 512 KiB`）。
+4. **原生 D3D11 3D 视口与资产门禁（Phase C）**：通过 D3D11 Timestamp Query 验证交互帧时（独显 `< 0.5 ms`、核显 `< 1.5 ms`）与静止 `0%` GPU 占用；验证畸形或超限 `.glb` 优雅降级为静态预览图且不阻塞设备控制；复跑 `scripts/smoke-desktop.ps1` 验证弹窗/菜单零 Airspace 遮挡与明暗主题对比度。
+
 ## 自动化
 
 在 Windows 的仓库根目录运行：

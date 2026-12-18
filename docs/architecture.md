@@ -2,9 +2,17 @@
 
 RigPanel 提供控制面。**游戏播放和语音应用采集直接经 Windows 音频路径连接设备**。退出面板、撤销授权或工作进程崩溃时，基础音频须继续可用。H6 Air 一期验收已暂停，当前设备开发聚焦 PureAural。[标准能力架构决策](adr/0003-canonical-capabilities-and-protocol-adapters.md) · [H6 Air 一期验收](phase-one.md) · [PureAural 开发记录](pureaural-development.md)
 
-## 0.2.0 架构与 4B 切换状态
+## 0.2.0 现状基线与架构 2.0 演进目标
 
-`0.2.0` 已退役全部随附设备插件及永久槽 `1` / `2`，并移除厂商在线预设拉取入口；同一套本地包接口承载外部设备能力声明和静态资源。桌面、CLI 和 worker 按包 ID、内容指纹、操作授权和会话物理绑定判断可执行的能力。`RGP1` 保留通用发现，实机 Luau 固定检查和设置走 `RGP2` 的受限 HID 直通，离线开发仍走 `RGP0`。宿主监督资源、授权、物理绑定及写前写后顺序，设备协议语义由 Luau 解释。安装器官方快照强校验门禁、桌面详情页与均衡器打磨及正式包实物切换仍在 4B 后续任务中推进。[ADR 0009](adr/0009-external-only-device-plugins.md) · [ADR 0010](adr/0010-single-scoped-direct-hid.md) · [ADR 0011](adr/0011-grouped-plugin-presets.md) · [4B 能力契约](external-plugin-parity-design.md) · [里程碑 4](milestone4-plugin-registry-and-decoupling.md#4b-pureaural-等内置设备的迁移)
+> **架构 2.0 全量重构主线已启动**：在保持普通用户权限、音频零侵入（[ADR 0001](adr/0001-keep-control-off-the-audio-path.md)）、纯外部插件（[ADR 0009](adr/0009-external-only-device-plugins.md)）与受限直通安全契约的前提下，后续工作按 [架构 2.0 重构蓝图](architecture-v2-blueprint.md) 分阶段演进：
+> - **Phase A（100× 性能底座）**：拆分微型 `rigpanel-worker` + 持久 Job 沙箱池 + `RGP3` 二进制命名管道 + 单事务 `CompareAndCommit` + OS 内核事件总线（零轮询）+ 代码/资产摘要分离（[ADR 0012](adr/0012-dedicated-persistent-worker-and-event-bus.md)）。
+> - **Phase B（任务栏电量）**：原生 Win32 Layered Direct2D 多设备任务栏电量浮窗与全屏游戏自动隐藏（[ADR 0013](adr/0013-native-win11-taskbar-battery-widget.md)）。
+> - **Phase C（建模预览与 3D 视口）**：主页透明建模预览图 + 设置页原生 Direct3D 11 PBR 交互 3D 视口与语义热点联动（[ADR 0014](adr/0014-3d-product-preview-and-d3d11-viewport.md)）。
+> - **Phase D（全外设平台）**：Manifest v4（64 能力/64 专属设置、三模/1 拖 N、多传输、`on_report` 推送）与鼠标/键盘/耳机/灯光/宏全品类 Schema 工作台（[ADR 0015](adr/0015-universal-peripheral-plugin-platform.md)）。
+
+以下章节描述当前 `main` 上已实现的 `0.2.0` 控制面基线（随 Phase A–D 合入逐步替换为架构 2.0 契约）：
+
+`0.2.0` 已退役全部随附设备插件及永久槽 `1` / `2`，并移除厂商在线预设拉取入口；同一套本地包接口承载外部设备能力声明和静态资源。桌面、CLI 和 worker 按包 ID、内容指纹、操作授权和会话物理绑定判断可执行的能力。`RGP1` 保留通用发现，实机 Luau 固定检查和设置走 `RGP2` 的受限 HID 直通，离线开发仍走 `RGP0`。宿主监督资源、授权、物理绑定及写前写后顺序，设备协议语义由 Luau 解释。[ADR 0009](adr/0009-external-only-device-plugins.md) · [ADR 0010](adr/0010-single-scoped-direct-hid.md) · [ADR 0011](adr/0011-grouped-plugin-presets.md) · [4B 能力契约](external-plugin-parity-design.md) · [里程碑 4](milestone4-plugin-registry-and-decoupling.md#4b-pureaural-等内置设备的迁移)
 
 ## 四层控制面
 
