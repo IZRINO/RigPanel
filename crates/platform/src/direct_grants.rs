@@ -147,7 +147,7 @@ pub(super) fn standard_setting(
     package: &Package,
     capability: CapabilityId,
 ) -> Result<DirectSetting, CapabilityError> {
-    let manifest = package.manifest().view();
+    let manifest = package.manifest();
     if !capability.is_device_setting()
         || manifest.required_grant(capability, Operation::Read) != Ok(GrantClass::Inspect)
     {
@@ -161,7 +161,7 @@ pub(super) fn standard_setting(
 }
 
 pub(super) fn support(package: &Package) -> Support {
-    let manifest = package.manifest().view();
+    let manifest = package.manifest();
     let settings: Vec<_> = manifest
         .descriptors()
         .filter_map(|descriptor| standard_setting(package, descriptor.id).ok())

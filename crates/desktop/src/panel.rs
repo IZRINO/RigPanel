@@ -10,7 +10,6 @@ use gpui_kit::component::{Disableable, Icon, IconName, Sizable, Theme, ThemeMode
 use gpui_kit::{prelude::*, *};
 use rigpanel_platform::{
     CapabilityError, Dashboard, EqPreset, Inspection, ModelRow, Observation, PlatformError, Reason,
-    TrustPath,
     plugin_management::{self as plugins, DirectGrantPreview, PluginPermissions},
 };
 use rigpanel_presentation as text;
@@ -1081,8 +1080,7 @@ impl Panel {
                     .as_ref()
                     .ok()
                     .and_then(|dashboard| model(dashboard, &row.plugin_id));
-                let scope = Scope::Inspect(TrustPath::DirectHid);
-                let evidence = ReadEvidence::capture(&row, scope).filter(|evidence| {
+                let evidence = ReadEvidence::capture(&row, Scope::Inspect).filter(|evidence| {
                     !recovering && current.is_some_and(|row| evidence.matches(row))
                 });
                 if let Some(ticket) = inspection {
@@ -1591,7 +1589,7 @@ mod tests {
     use rigpanel_platform::{
         CapabilityId, ConnectionEpoch, Dashboard, DeviceCategory, DirectAuthorizationEpoch,
         FirmwareVersion, HidTopologyEpoch, Inspection, Observation, ObservedState, PowerSource,
-        Setting, TrustPath,
+        Setting,
     };
 
     use super::{
@@ -1610,7 +1608,7 @@ mod tests {
     }
 
     #[test]
-    fn a_passive_refresh_keeps_a_confirmed_direct_read_without_verified_read() {
+    fn a_passive_refresh_keeps_a_confirmed_direct_read() {
         let mut row = model(
             "a",
             "Synthetic",
@@ -1625,7 +1623,7 @@ mod tests {
         row.hid_topology = Some(HidTopologyEpoch::fixture([1, 1, 2, 1, 3, 1, 0, 0]));
         let mut telemetry = CardTelemetry::default();
         telemetry.record_settings(
-            ReadEvidence::capture(&row, Scope::Read(TrustPath::DirectHid)).unwrap(),
+            ReadEvidence::capture(&row, Scope::Read).unwrap(),
             [&Setting::DeviceVolume(30)],
             None,
         );
@@ -1686,8 +1684,7 @@ mod tests {
                         result: Observation::Known(version.clone().into()),
                     }],
                 },
-                ReadEvidence::capture(&before.devices[0], Scope::Inspect(TrustPath::DirectHid))
-                    .unwrap(),
+                ReadEvidence::capture(&before.devices[0], Scope::Inspect).unwrap(),
             );
             item
         };
@@ -1771,25 +1768,25 @@ mod tests {
 
         let mut ext_cache = CardTelemetry::default();
         ext_cache.record_settings(
-            ReadEvidence::capture(&ext, Scope::Read(TrustPath::DirectHid)).unwrap(),
+            ReadEvidence::capture(&ext, Scope::Read).unwrap(),
             [&Setting::Peq(curve.clone())],
             None,
         );
         let mut no_eq_cache = CardTelemetry::default();
         no_eq_cache.record_settings(
-            ReadEvidence::capture(&no_eq, Scope::Read(TrustPath::DirectHid)).unwrap(),
+            ReadEvidence::capture(&no_eq, Scope::Read).unwrap(),
             [&Setting::DeviceVolume(42)],
             None,
         );
         let mut rec_cache = CardTelemetry::default();
         rec_cache.record_settings(
-            ReadEvidence::capture(&recovering_row, Scope::Read(TrustPath::DirectHid)).unwrap(),
+            ReadEvidence::capture(&recovering_row, Scope::Read).unwrap(),
             [&Setting::Peq(curve.clone())],
             None,
         );
         let mut fix_cache = CardTelemetry::default();
         fix_cache.record_settings(
-            ReadEvidence::capture(&fixture_row, Scope::Read(TrustPath::DirectHid)).unwrap(),
+            ReadEvidence::capture(&fixture_row, Scope::Read).unwrap(),
             [&Setting::Peq(curve.clone())],
             None,
         );

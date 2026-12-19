@@ -92,10 +92,9 @@ fn custom_package(source: &str) -> (tempfile::TempDir, PathBuf, Registry) {
 }
 
 fn custom_package_entry(registry: &Registry) -> &Package {
-    let Entry::External(package) = registry
+    registry
         .find(CUSTOM_PLUGIN_ID)
-        .expect("a pure v3 package loads without standard capabilities");
-    package
+        .expect("a pure v3 package loads without standard capabilities")
 }
 
 fn enable_custom(root: &Path, package: &Package, settings: ControlPermissions) -> Generation {
@@ -883,7 +882,7 @@ fn new_model_needs_exact_direct_authority_before_worker_opens() {
     let path = plugins.join("test.rgp.luau");
     fs::write(&path, SOURCE.replace("0x3302", "0x7777")).unwrap();
     let registry = Registry::scan(&plugins);
-    let Entry::External(package) = registry.find(PLUGIN_ID).unwrap();
+    let package = registry.find(PLUGIN_ID).unwrap();
     let cap = CapabilityId::AudioDeviceVolume;
     let command = Command::ReadAll {
         epoch: None,
@@ -1071,7 +1070,7 @@ fn pureaural_direct_write_shares_legacy_model_locks_across_plugin_ids() {
     )
     .unwrap();
     let registry = Registry::scan(&plugins);
-    let Entry::External(package) = registry.find(PLUGIN_ID).unwrap();
+    let package = registry.find(PLUGIN_ID).unwrap();
     let other = registry.find(OTHER_ID).unwrap();
     enable_custom(
         &root,
@@ -1471,7 +1470,7 @@ fn live_scoped_error_contains_no_script_report_or_device_identifier() {
     );
     fs::write(plugins.join(format!("{MARKER}.rgp.luau")), source).unwrap();
     let registry = Registry::scan(&plugins);
-    let Entry::External(package) = registry.find(PLUGIN_ID).unwrap();
+    let package = registry.find(PLUGIN_ID).unwrap();
     let (generation, _) = direct_grants::current(&root, package).unwrap();
     direct_grants::save(
         &root,
@@ -1540,7 +1539,7 @@ fn issue_23_scoped_worker_rejects_verified_trust_and_legacy_grants_before_openin
     fs::write(plugins.join("demo.rgp.luau"), SOURCE).unwrap();
 
     let registry = Registry::scan(&plugins);
-    let Entry::External(package) = registry.find(PLUGIN_ID).unwrap();
+    let package = registry.find(PLUGIN_ID).unwrap();
     let hash = package.content_sha256();
     let grant_version = package.manifest().grant_version;
     for scope in ["inspect", "read", "adjust", "onboard", "control"] {
@@ -1720,28 +1719,19 @@ fn issue_23_independent_direct_hid_denial_paths_cover_inspect_read_adjust_and_on
         .unwrap();
     row.hid_topology = Some(HidTopologyEpoch::fixture(BINDING));
     let mut no_direct_row = row.clone();
-    no_direct_row.installed = true;
-    no_direct_row.control_permissions.read = true;
     no_direct_row.direct_permissions.settings.read = false;
     assert_eq!(
         controls_for_settings(&no_direct_row).err(),
-        Some(SettingsReadError {
-            path: TrustPath::DirectHid,
-            error: CapabilityError::PermissionDenied,
-        })
+        Some(CapabilityError::PermissionDenied)
     );
     let mut battery_bypass_row = row.clone();
     battery_bypass_row.power_source = PowerSource::Battery;
-    battery_bypass_row.battery_available = true;
-    battery_bypass_row.installed = true;
-    battery_bypass_row.control_permissions.read = true;
     battery_bypass_row.direct_available.background_battery = false;
     assert_eq!(
         read_device_battery(&battery_bypass_row),
         Err(CapabilityError::UnsupportedCapability)
     );
 
-    assert!(!row.installed && !row.control_permissions.read);
     assert_eq!(
         row.direct_permissions,
         PluginPermissions {

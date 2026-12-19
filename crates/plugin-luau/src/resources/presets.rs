@@ -239,7 +239,6 @@ fn validate_presets<'a>(
         return Err(InvalidPresetCount);
     }
     let descriptor = manifest
-        .view()
         .descriptor(CapabilityId::AudioPeq)
         .map_err(|_| UnsupportedPeq)?;
     if !matches!(descriptor.value, ValueSpecView::Peq) {

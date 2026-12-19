@@ -195,7 +195,6 @@ pub struct SourceRow {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CandidateProblem {
     Compatibility(Incompatibility),
-    Reserved,
     ReusedVersion,
 }
 
@@ -203,7 +202,6 @@ impl fmt::Display for CandidateProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Compatibility(reason) => write!(f, "{reason}"),
-            Self::Reserved => f.write_str("插件 ID 由随附插件保留"),
             Self::ReusedVersion => f.write_str("同源同版制品的指纹已变化"),
         }
     }
@@ -623,9 +621,6 @@ fn candidate_problem(
 ) -> Option<CandidateProblem> {
     if let Err(reason) = host_compatibility(entry, host_version) {
         return Some(CandidateProblem::Compatibility(reason));
-    }
-    if crate::is_bundled_plugin(&entry.plugin_id) {
-        return Some(CandidateProblem::Reserved);
     }
     let same = installed.for_source(&entry.plugin_id, identity)?;
     (same.version == entry.version && same.content_sha256 != entry.content_sha256)

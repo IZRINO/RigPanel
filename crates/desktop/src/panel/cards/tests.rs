@@ -12,7 +12,6 @@ fn row(category: DeviceCategory, power_source: PowerSource) -> ModelRow {
         connection: Connection::Usb,
         category,
         power_source,
-        image_asset: None,
         package_image_declared: false,
         package_presets_declared: false,
         connected_count: 1,
@@ -26,17 +25,10 @@ fn row(category: DeviceCategory, power_source: PowerSource) -> ModelRow {
         } else {
             CapabilityId::DeviceFirmwareVersion
         },
-        inspect_available: false,
-        battery_available: false,
         content_sha256: Some("a".repeat(64)),
         declared_capabilities: Vec::new(),
         custom_settings: Vec::new(),
-        installed: false,
         connected: true,
-        controls_available: false,
-        adjust_available: false,
-        onboard_available: false,
-        control_permissions: ControlPermissions::default(),
         direct_permissions: rigpanel_platform::plugin_management::PluginPermissions {
             inspect: true,
             settings: ControlPermissions {
@@ -86,10 +78,10 @@ fn fixture(device: &ModelRow) -> CardTelemetry {
         curve,
     }];
     let mut telemetry = CardTelemetry::default();
-    if let Some(evidence) = ReadEvidence::capture(device, Scope::Read(TrustPath::DirectHid)) {
+    if let Some(evidence) = ReadEvidence::capture(device, Scope::Read) {
         telemetry.record_settings(evidence, &settings, Some(&presets));
     }
-    if let Some(evidence) = ReadEvidence::capture(device, Scope::Inspect(TrustPath::DirectHid)) {
+    if let Some(evidence) = ReadEvidence::capture(device, Scope::Inspect) {
         telemetry.record_inspection(
             &endpoints([Observation::Known(
                 EndpointCounts {
@@ -245,7 +237,7 @@ fn summaries_are_hidden_when_disabled_offline_or_not_authorized() {
 fn endpoint_totals_require_unique_evidence_for_the_current_online_device() {
     let known = |playback, capture| Observation::Known(EndpointCounts { playback, capture }.into());
     let mut device = row(DeviceCategory::AudioBox, PowerSource::WiredOnly);
-    let evidence = ReadEvidence::capture(&device, Scope::Inspect(TrustPath::DirectHid)).unwrap();
+    let evidence = ReadEvidence::capture(&device, Scope::Inspect).unwrap();
     let mut telemetry = CardTelemetry::default();
 
     telemetry.record_inspection(&endpoints([known(1, 3)]), evidence.clone());
@@ -289,8 +281,7 @@ fn direct_settings_prefer_exact_preset_matches_and_fall_back_to_inspected_firmwa
     let mut device = row(DeviceCategory::DacAmp, PowerSource::WiredOnly);
     let mut telemetry = CardTelemetry::default();
     let version = FirmwareVersion::parse("0.10").unwrap();
-    let inspect_evidence =
-        ReadEvidence::capture(&device, Scope::Inspect(TrustPath::DirectHid)).unwrap();
+    let inspect_evidence = ReadEvidence::capture(&device, Scope::Inspect).unwrap();
     telemetry.record_firmware(version, inspect_evidence);
 
     device.direct_permissions.settings.read = false;
@@ -317,7 +308,7 @@ fn direct_settings_prefer_exact_preset_matches_and_fall_back_to_inspected_firmwa
         source: PresetSource::LocalCustom,
         curve: original.clone(),
     }];
-    let read_evidence = ReadEvidence::capture(&device, Scope::Read(TrustPath::DirectHid)).unwrap();
+    let read_evidence = ReadEvidence::capture(&device, Scope::Read).unwrap();
     telemetry.record_settings(
         read_evidence.clone(),
         &[Setting::Peq(original.clone())],
@@ -387,9 +378,6 @@ fn direct_hid_home_card_matches_exact_unique_bundled_or_custom_preset_and_isolat
     };
 
     let mut device = row(DeviceCategory::DacAmp, PowerSource::WiredOnly);
-    device.installed = false;
-    device.controls_available = false;
-    device.control_permissions = ControlPermissions::default();
     device.content_sha256 = Some("d".repeat(64));
     device.eq_sample_rate_hz = Some(96_000);
     device.connection_epoch = Some(ConnectionEpoch::fixture(1));
@@ -408,11 +396,10 @@ fn direct_hid_home_card_matches_exact_unique_bundled_or_custom_preset_and_isolat
     }];
 
     let direct_controls = |readings: Vec<Setting>, preset_index: Option<i32>| {
-        let mut controls = Controls::fixture(ControlPermissions::default(), readings, None)
-            .with_fixture_direct(
-                device.direct_permissions.settings,
-                &[CapabilityId::AudioPeq],
-            );
+        let mut controls = Controls::fixture(readings, None).with_fixture_direct(
+            device.direct_permissions.settings,
+            &[CapabilityId::AudioPeq],
+        );
         if let Some(index) = preset_index {
             controls.custom_readings.push((
                 CustomSettingKey {
@@ -557,7 +544,6 @@ fn compatibility_probe_is_not_a_fixed_firmware_inspection() {
 
     let device = row(DeviceCategory::DacAmp, PowerSource::WiredOnly);
     let controls = Controls::fixture(
-        ControlPermissions::default(),
         vec![Setting::DeviceVolume(42)],
         Some(FirmwareVersion::parse("0.5").unwrap()),
     )
@@ -579,9 +565,6 @@ fn direct_battery_only_card_shares_confirmed_readout_and_hides_when_cleared_or_w
     use rigpanel_platform::DirectAuthorizationEpoch;
 
     let mut device = row(DeviceCategory::Mouse, PowerSource::Battery);
-    device.installed = false;
-    device.battery_available = false;
-    device.control_permissions = ControlPermissions::default();
     device.content_sha256 = Some("a".repeat(64));
     device.direct_available.settings.read = true;
     device.direct_available.background_battery = true;

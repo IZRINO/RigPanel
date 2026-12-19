@@ -34,10 +34,10 @@ fn readings(row: &ModelRow) -> CardTelemetry {
     let mut cache = CardTelemetry::default();
     cache.record_firmware(
         firmware_version(),
-        ReadEvidence::capture(row, Scope::Inspect(TrustPath::DirectHid)).unwrap(),
+        ReadEvidence::capture(row, Scope::Inspect).unwrap(),
     );
     cache.record_settings(
-        ReadEvidence::capture(row, Scope::Read(TrustPath::DirectHid)).unwrap(),
+        ReadEvidence::capture(row, Scope::Read).unwrap(),
         &[Setting::DeviceVolume(42)],
         None,
     );
@@ -144,10 +144,8 @@ fn passive_refresh_preserves_confirmed_direct_settings_and_firmware() {
 }
 
 #[test]
-fn revoking_one_scope_clears_its_readings_even_if_the_legacy_route_is_authorized() {
-    let mut row = direct_model("fixture.direct");
-    row.installed = true;
-    row.control_permissions.read = true;
+fn revoking_one_scope_clears_only_its_readings() {
+    let row = direct_model("fixture.direct");
 
     let mut inspect_revoked = row.clone();
     inspect_revoked.direct_permissions.inspect = false;
@@ -240,23 +238,20 @@ fn losing_a_unique_proven_physical_connection_clears_both_readings() {
 }
 
 #[test]
-fn external_packages_ignore_stale_legacy_flags_and_require_direct_evidence() {
+fn direct_read_evidence_requires_grant_and_package_fingerprint() {
     let mut row = direct_model("fixture.external-direct-required");
-    row.installed = true;
-    row.inspect_available = true;
-    row.control_permissions.read = true;
 
-    assert!(ReadEvidence::capture(&row, Scope::Inspect(TrustPath::DirectHid)).is_some());
-    assert!(ReadEvidence::capture(&row, Scope::Read(TrustPath::DirectHid)).is_some());
+    assert!(ReadEvidence::capture(&row, Scope::Inspect).is_some());
+    assert!(ReadEvidence::capture(&row, Scope::Read).is_some());
     assert!(super::can_inspect_now(&row));
 
     row.direct_permissions.inspect = false;
     assert!(!super::can_inspect_now(&row));
-    assert!(ReadEvidence::capture(&row, Scope::Inspect(TrustPath::DirectHid)).is_none());
+    assert!(ReadEvidence::capture(&row, Scope::Inspect).is_none());
 
     row.direct_permissions.inspect = true;
     row.content_sha256 = None;
     assert!(!super::can_inspect_now(&row));
-    assert!(ReadEvidence::capture(&row, Scope::Inspect(TrustPath::DirectHid)).is_none());
-    assert!(ReadEvidence::capture(&row, Scope::Read(TrustPath::DirectHid)).is_none());
+    assert!(ReadEvidence::capture(&row, Scope::Inspect).is_none());
+    assert!(ReadEvidence::capture(&row, Scope::Read).is_none());
 }

@@ -69,7 +69,6 @@ pub enum LoadError {
     InvalidResourcePath,
     MissingResource,
     DuplicatePluginId,
-    ReservedPluginId,
 }
 
 impl std::fmt::Display for LoadError {
@@ -93,7 +92,6 @@ impl std::fmt::Display for LoadError {
                 "a resource declared in the manifest is missing from the archive"
             }
             Self::DuplicatePluginId => "more than one plugin declares this ID",
-            Self::ReservedPluginId => "this plugin ID belongs to a bundled plugin",
         })
     }
 }
@@ -317,7 +315,7 @@ pub fn load(path: &Path) -> Result<Package, LoadError> {
 
 /// Scan direct children of a fixed directory and reject all copies of a
 /// repeated ID. Broken individual packages do not hide independent ones.
-pub fn scan(dir: &Path, reserved_ids: &[&str]) -> Result<Scan, LoadError> {
+pub fn scan(dir: &Path) -> Result<Scan, LoadError> {
     match fs::symlink_metadata(dir) {
         Ok(meta) if meta.is_dir() && !is_redirected(&meta) => {}
         Ok(_) => return Err(LoadError::UnsafeFile),
@@ -369,9 +367,7 @@ pub fn scan(dir: &Path, reserved_ids: &[&str]) -> Result<Scan, LoadError> {
             return Err(LoadError::PackageTooLarge);
         }
         let id = &package.manifest.plugin_id;
-        let error = if reserved_ids.contains(&id.as_str()) {
-            LoadError::ReservedPluginId
-        } else if duplicates.contains(id) {
+        let error = if duplicates.contains(id) {
             LoadError::DuplicatePluginId
         } else if let Some((previous, other, other_sha256)) = accepted.remove(id) {
             scan.rejected.push(RejectedPackage::conflicting(

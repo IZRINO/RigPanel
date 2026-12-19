@@ -1,7 +1,6 @@
 use rigpanel_platform::{
     AmplifierMode, CapabilityId, Controls, DeviceCategory, EndpointCounts, EqCurve, EqPreset,
     FirmwareVersion, Inspection, ModelRow, Observation, OutputGain, PowerSource, Setting,
-    TrustPath,
 };
 use rigpanel_presentation as text;
 
@@ -187,10 +186,10 @@ impl CardTelemetry {
         presets: Option<&[EqPreset]>,
     ) {
         match evidence.scope() {
-            Scope::Read(TrustPath::DirectHid) => {
+            Scope::Read => {
                 self.direct_settings = Some((evidence, SettingsTelemetry::from_values(values)));
             }
-            Scope::Inspect(_) => unreachable!("settings need read evidence"),
+            Scope::Inspect => unreachable!("settings need read evidence"),
         }
         if let Some(presets) = presets
             && self
@@ -208,14 +207,12 @@ impl CardTelemetry {
         presets: Option<&[EqPreset]>,
     ) -> Self {
         let mut telemetry = Self::default();
-        let path = TrustPath::DirectHid;
-        if let Some(evidence) = ReadEvidence::capture(row, Scope::Read(path)) {
+        if let Some(evidence) = ReadEvidence::capture(row, Scope::Read) {
             telemetry.record_settings(
                 evidence,
                 confirmed
                     .readings
                     .iter()
-                    .filter(|(id, _)| confirmed.binding.trust_path(*id) == path)
                     .filter_map(|(_, reading)| reading.as_ref().ok()),
                 presets,
             );

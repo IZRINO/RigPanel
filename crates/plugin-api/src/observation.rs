@@ -1,5 +1,5 @@
 use crate::{
-    CapabilityError, CapabilityId, CapabilityManifest, ManifestView, Selector, Unit, Value,
+    CapabilityError, CapabilityId, DescriptorView, ExternalManifest, Selector, Unit, Value,
     ValueSpec,
 };
 use serde::{Deserialize, Serialize};
@@ -127,18 +127,20 @@ impl TryFrom<&Value> for BatteryReading {
 impl Inspection {
     pub fn validate(
         &self,
-        manifest: &CapabilityManifest,
+        manifest: &ExternalManifest,
         expected: CapabilityId,
     ) -> Result<(), CapabilityError> {
-        self.validate_view(manifest.view(), expected)
+        self.validate_descriptor(manifest.descriptor(expected)?, expected)
     }
 
-    pub fn validate_view(
+    pub fn validate_descriptor(
         &self,
-        manifest: ManifestView<'_>,
+        descriptor: DescriptorView<'_>,
         expected: CapabilityId,
     ) -> Result<(), CapabilityError> {
-        let d = manifest.descriptor(expected)?;
+        if descriptor.id != expected {
+            return Err(CapabilityError::InvalidDescriptor);
+        }
         if self.total == 0 || self.observations.len() != self.total.min(MAX_DISPLAY_DEVICES) {
             return Err(CapabilityError::InvalidResponse);
         }
@@ -147,7 +149,7 @@ impl Inspection {
                 return Err(CapabilityError::InvalidResponse);
             }
             match (expected, &state.result) {
-                (_, Observation::Known(value)) => d.value.validate(value)?,
+                (_, Observation::Known(value)) => descriptor.value.validate(value)?,
                 (
                     CapabilityId::AudioEndpointInventory,
                     Observation::Unknown(Reason::IncompleteInventory),

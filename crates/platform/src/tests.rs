@@ -113,8 +113,6 @@ fn external_package_direct_permission_is_limited_to_the_displayed_package() {
         .set_direct_permissions(&preview, preview.available)
         .unwrap();
     let allowed = row();
-    assert!(!allowed.installed);
-    assert!(!allowed.controls_available);
     assert!(allowed.direct_permissions.inspect);
     assert!(allowed.direct_permissions.settings.covers(true, false));
 
@@ -159,12 +157,7 @@ fn discovery_reads_external_manifest_without_starting_the_adapter() {
         .iter()
         .find(|r| r.plugin_id == EXTERNAL_ID);
     assert!(candidate.is_some_and(|r| {
-        r.connected
-            && !r.installed
-            && !r.inspect_available
-            && !r.controls_available
-            && r.direct_available.inspect
-            && r.direct_available.settings.read
+        r.connected && r.direct_available.inspect && r.direct_available.settings.read
     }));
     assert_eq!(
         panel.set_installed(EXTERNAL_ID, true),
@@ -202,7 +195,6 @@ fn discovery_counts_physical_matches_across_imported_packages_before_authorizati
                 .find(|row| row.plugin_id == id)
                 .unwrap();
             assert_eq!(row.connected_count, physical_count);
-            assert!(!row.installed);
         }
         assert_eq!(dashboard.connected_device_count(), physical_count);
     }
@@ -386,8 +378,6 @@ fn retired_bundled_plugins_have_no_catalog_and_legacy_grants_never_activate_exte
     let panel = Platform::new(temp.path().join("grants"), Fake::default());
     panel.backend.pureaural_count.set(1);
 
-    assert!(!is_bundled_plugin("sony.inzone-h6-air"));
-    assert!(!is_bundled_plugin("nicehck.pureaural"));
     assert!(panel.refresh().unwrap().devices.is_empty());
 
     fs::create_dir_all(&panel.plugins).unwrap();
@@ -418,13 +408,6 @@ fn retired_bundled_plugins_have_no_catalog_and_legacy_grants_never_activate_exte
     assert_eq!(dashboard.devices.len(), 1);
     let row = &dashboard.devices[0];
     assert_eq!(row.plugin_id, "nicehck.pureaural");
-    assert!(!row.installed);
-    assert!(!row.inspect_available);
-    assert!(!row.controls_available);
-    assert!(!row.adjust_available);
-    assert!(!row.onboard_available);
-    assert!(!row.battery_available);
-    assert_eq!(row.control_permissions, ControlPermissions::default());
     assert_eq!(
         row.direct_permissions,
         plugin_management::PluginPermissions::default()
@@ -433,10 +416,7 @@ fn retired_bundled_plugins_have_no_catalog_and_legacy_grants_never_activate_exte
     assert!(row.direct_available.settings.covers(true, true));
     assert_eq!(
         controls_for_settings(row).err(),
-        Some(SettingsReadError {
-            path: TrustPath::DirectHid,
-            error: CapabilityError::PermissionDenied,
-        })
+        Some(CapabilityError::PermissionDenied)
     );
     assert_eq!(
         panel.set_installed("nicehck.pureaural", true),
@@ -461,7 +441,7 @@ fn issue_23_external_legacy_grants_never_authorize_or_open_devices() {
     fs::write(panel.plugins.join("test.rgp.luau"), EXTERNAL_SOURCE).unwrap();
 
     let registry = Registry::scan(&panel.plugins);
-    let Entry::External(package) = registry.find(EXTERNAL_ID).unwrap();
+    let package = registry.find(EXTERNAL_ID).unwrap();
     let hash = package.content_sha256().to_owned();
     let grant_version = package.manifest().grant_version;
 
@@ -485,13 +465,6 @@ fn issue_23_external_legacy_grants_never_authorize_or_open_devices() {
         .into_iter()
         .find(|row| row.plugin_id == EXTERNAL_ID)
         .unwrap();
-    assert!(!row.installed);
-    assert!(!row.inspect_available);
-    assert!(!row.controls_available);
-    assert!(!row.adjust_available);
-    assert!(!row.onboard_available);
-    assert!(!row.battery_available);
-    assert_eq!(row.control_permissions, ControlPermissions::default());
     assert_eq!(
         row.direct_permissions,
         plugin_management::PluginPermissions::default()

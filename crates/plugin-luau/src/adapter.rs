@@ -109,9 +109,7 @@ impl<T: HidTransport> LuauControl<T> {
     }
 
     pub fn inspect(&mut self) -> Result<Inspection, CapabilityError> {
-        self.manifest
-            .view()
-            .required_grant(FIRMWARE, Operation::Read)?;
+        self.manifest.required_grant(FIRMWARE, Operation::Read)?;
         let value = if let Some(inspect) = &self.runtime.inspect {
             self.prepared = None;
             self.check_target()?;
@@ -240,7 +238,6 @@ impl<T: HidTransport> LuauControl<T> {
     ) -> Result<ValueSpecView<'a>, CapabilityError> {
         match key {
             SettingKey::Standard(capability) => {
-                let manifest = manifest.view();
                 manifest.required_grant(*capability, Operation::Read)?;
                 Ok(manifest.descriptor(*capability)?.value)
             }
@@ -296,7 +293,7 @@ impl<T: HidTransport> LuauControl<T> {
         let value = setting.to_value();
         match setting {
             SettingValue::Standard(setting) => {
-                self.manifest.view().validate_patch(&CanonicalPatch {
+                self.manifest.validate_patch(&CanonicalPatch {
                     capability: setting.capability(),
                     selector: None,
                     value: value.clone(),
@@ -471,9 +468,7 @@ impl<T: HidTransport> LuauControl<T> {
 
     fn check_compatibility(&mut self, key: &SettingKey) -> Result<(), CapabilityError> {
         if let Some(check) = &self.runtime.write_support {
-            self.manifest
-                .view()
-                .required_grant(FIRMWARE, Operation::Read)?;
+            self.manifest.required_grant(FIRMWARE, Operation::Read)?;
             let read_key = if self.transport.is_direct() {
                 key
             } else {

@@ -139,11 +139,6 @@ pub enum PowerSource {
     Battery,
 }
 
-pub struct MatchRule {
-    pub usb: UsbId,
-    pub connection: Connection,
-}
-
 pub struct CapabilityDescriptor {
     pub id: CapabilityId,
     pub scope: TargetRole,
@@ -152,55 +147,6 @@ pub struct CapabilityDescriptor {
     pub atomic_unit: AtomicUnit,
     pub readback: ReadbackRule,
     pub evidence: EvidenceRef,
-}
-
-pub struct CapabilityManifest {
-    pub plugin_id: &'static str,
-    pub device: &'static str,
-    pub short_name: &'static str,
-    pub category: DeviceCategory,
-    pub power_source: PowerSource,
-    /// Optional bundled PNG/WebP filename within the plugin ID's asset directory.
-    pub image_asset: Option<&'static str>,
-    pub matches: MatchRule,
-    pub schema_version: u16,
-    /// Increment when capabilities expand; an old grant must not authorize them.
-    pub grant_version: u16,
-    pub capabilities: &'static [CapabilityDescriptor],
-}
-
-impl CapabilityManifest {
-    pub const fn view(&self) -> ManifestView<'_> {
-        ManifestView::Bundled(self)
-    }
-
-    pub fn descriptor(&self, id: CapabilityId) -> Result<&CapabilityDescriptor, CapabilityError> {
-        if self.schema_version != 1 {
-            return Err(CapabilityError::InvalidDescriptor);
-        }
-        let mut matches = self.capabilities.iter().filter(|d| d.id == id);
-        let d = matches
-            .next()
-            .ok_or(CapabilityError::UnsupportedCapability)?;
-        if matches.next().is_some() {
-            return Err(CapabilityError::InvalidDescriptor);
-        }
-        d.value.validate_descriptor()?;
-        Ok(d)
-    }
-
-    pub fn required_grant(
-        &self,
-        id: CapabilityId,
-        op: Operation,
-    ) -> Result<GrantClass, CapabilityError> {
-        self.view().required_grant(id, op)
-    }
-
-    /// Data validation only; success is neither authorization nor an I/O path.
-    pub fn validate_patch(&self, patch: &CanonicalPatch) -> Result<(), CapabilityError> {
-        self.view().validate_patch(patch)
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -237,52 +183,4 @@ pub struct CanonicalCommand {
     pub capability: CapabilityId,
     pub action: ActionId,
     pub args: CommandArgs,
-}
-
-pub struct BundledPlugin {
-    pub manifest: CapabilityManifest,
-    pub inspect_capability: CapabilityId,
-    pub controls: Option<BundledControl>,
-    inspect: fn() -> Result<Inspection, CapabilityError>,
-}
-
-pub type OpenDevice =
-    fn(Option<[u64; 8]>, std::time::Duration) -> Result<Box<dyn DeviceControl>, CapabilityError>;
-
-#[derive(Clone, Copy)]
-pub struct BundledControl {
-    pub grant_version: u16,
-    /// Fixed settings and write scopes covered by this version's consent.
-    pub scopes: &'static [(CapabilityId, GrantClass)],
-    pub eq_sample_rate_hz: Option<u32>,
-    pub open: OpenDevice,
-}
-
-impl BundledPlugin {
-    pub const fn new(
-        manifest: CapabilityManifest,
-        inspect_capability: CapabilityId,
-        inspect: fn() -> Result<Inspection, CapabilityError>,
-    ) -> Self {
-        Self {
-            manifest,
-            inspect_capability,
-            controls: None,
-            inspect,
-        }
-    }
-
-    pub const fn with_controls(mut self, controls: BundledControl) -> Self {
-        self.controls = Some(controls);
-        self
-    }
-
-    /// Invoked in the explicitly authorized inspection worker.
-    pub fn inspect(&self) -> Result<Inspection, CapabilityError> {
-        self.manifest
-            .required_grant(self.inspect_capability, Operation::Read)?;
-        let report = (self.inspect)()?;
-        report.validate(&self.manifest, self.inspect_capability)?;
-        Ok(report)
-    }
 }

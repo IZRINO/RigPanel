@@ -425,10 +425,6 @@ pub(super) fn candidate_badges(
                 tone: BadgeTone::Warning,
             }
         }
-        Some(CandidateProblem::Reserved) => StatusBadge {
-            text: "ID 为随附保留".into(),
-            tone: BadgeTone::Warning,
-        },
         Some(CandidateProblem::ReusedVersion) => StatusBadge {
             text: "同源版本冲突".into(),
             tone: BadgeTone::Danger,

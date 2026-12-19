@@ -473,8 +473,6 @@ mod tests {
                 false,
             );
             row.content_sha256 = Some("b".repeat(64));
-            row.controls_available = false;
-            row.inspect_available = false;
             row.declared_capabilities.clear();
             row.direct_settings.clear();
             row.package_presets_declared = false;

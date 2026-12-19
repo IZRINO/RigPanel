@@ -1,10 +1,10 @@
-//! Data-only external manifests and a shared view of both declaration formats.
+//! Data-only external plugin manifests and capability views.
 
 use crate::{
-    AtomicUnit, CanonicalPatch, CapabilityDescriptor, CapabilityError, CapabilityId,
-    CapabilityManifest, Connection, CustomSettingKey, DeviceCategory, EvidenceRef, ExternalSetting,
-    GrantClass, MAX_CUSTOM_SETTING_GROUPS, MAX_CUSTOM_SETTINGS, Operation, OwnedValueSpec,
-    PowerSource, ReadbackRule, Setting, TargetRole, Unit, UsbId, Value, ValueSpec, ValueSpecView,
+    AtomicUnit, CanonicalPatch, CapabilityDescriptor, CapabilityError, CapabilityId, Connection,
+    CustomSettingKey, DeviceCategory, EvidenceRef, ExternalSetting, GrantClass,
+    MAX_CUSTOM_SETTING_GROUPS, MAX_CUSTOM_SETTINGS, Operation, OwnedValueSpec, PowerSource,
+    ReadbackRule, Setting, TargetRole, Unit, UsbId, Value, ValueSpec, ValueSpecView,
 };
 use rigpanel_devices::HidCollection;
 use serde::Deserialize;
@@ -164,10 +164,6 @@ impl TryFrom<ManifestFields> for ExternalManifest {
 }
 
 impl ExternalManifest {
-    pub const fn view(&self) -> ManifestView<'_> {
-        ManifestView::External(self)
-    }
-
     /// Validate all declarations even if a given capability will not be used
     /// during this call. Capabilities must retain their canonical meaning.
     pub fn validate(&self) -> Result<(), CapabilityError> {
@@ -254,6 +250,51 @@ impl ExternalManifest {
                 .settings
                 .iter()
                 .any(|setting| setting.write_grant().is_some())
+    }
+
+    pub fn descriptors(&self) -> impl Iterator<Item = DescriptorView<'_>> {
+        self.capabilities.iter().map(ExternalCapability::descriptor)
+    }
+
+    pub fn descriptor(&self, id: CapabilityId) -> Result<DescriptorView<'_>, CapabilityError> {
+        self.validate()?;
+        self.capabilities
+            .iter()
+            .find(|capability| capability.id == id)
+            .map(ExternalCapability::descriptor)
+            .ok_or(CapabilityError::UnsupportedCapability)
+    }
+
+    pub fn required_grant(
+        &self,
+        id: CapabilityId,
+        op: Operation,
+    ) -> Result<GrantClass, CapabilityError> {
+        let d = self.descriptor(id)?;
+        let mut rules = d.access.iter().filter(|(operation, _)| *operation == op);
+        let &(_, class) = rules.next().ok_or(CapabilityError::UnsupportedOperation)?;
+        if (op == Operation::Write && d.readback == ReadbackRule::Unavailable)
+            || rules.next().is_some()
+            || !matches!(
+                (op, class),
+                (Operation::Read, GrantClass::Inspect)
+                    | (Operation::Write, GrantClass::Adjust | GrantClass::Onboard)
+                    | (Operation::Invoke, GrantClass::SampleMic)
+            )
+        {
+            return Err(CapabilityError::InvalidDescriptor);
+        }
+        Ok(class)
+    }
+
+    pub fn validate_patch(&self, patch: &CanonicalPatch) -> Result<(), CapabilityError> {
+        self.required_grant(patch.capability, Operation::Write)?;
+        if patch.selector.is_some() {
+            return Err(CapabilityError::ConstraintViolation);
+        }
+        self.descriptor(patch.capability)?
+            .value
+            .validate(&patch.value)
     }
 }
 
@@ -414,140 +455,6 @@ impl ExternalCapability {
             return Err(CapabilityError::InvalidDescriptor);
         }
         Ok(())
-    }
-}
-
-#[derive(Clone, Copy)]
-pub enum ManifestView<'a> {
-    Bundled(&'a CapabilityManifest),
-    External(&'a ExternalManifest),
-}
-
-impl<'a> From<&'a CapabilityManifest> for ManifestView<'a> {
-    fn from(manifest: &'a CapabilityManifest) -> Self {
-        manifest.view()
-    }
-}
-
-impl<'a> From<&'a ExternalManifest> for ManifestView<'a> {
-    fn from(manifest: &'a ExternalManifest) -> Self {
-        manifest.view()
-    }
-}
-
-impl<'a> ManifestView<'a> {
-    pub fn plugin_id(self) -> &'a str {
-        match self {
-            Self::Bundled(manifest) => manifest.plugin_id,
-            Self::External(manifest) => &manifest.plugin_id,
-        }
-    }
-
-    pub fn device(self) -> &'a str {
-        match self {
-            Self::Bundled(manifest) => manifest.device,
-            Self::External(manifest) => &manifest.device,
-        }
-    }
-
-    pub fn short_name(self) -> &'a str {
-        match self {
-            Self::Bundled(manifest) => manifest.short_name,
-            Self::External(manifest) => &manifest.short_name,
-        }
-    }
-
-    pub fn category(self) -> DeviceCategory {
-        match self {
-            Self::Bundled(manifest) => manifest.category,
-            Self::External(manifest) => manifest.category,
-        }
-    }
-
-    pub fn power_source(self) -> PowerSource {
-        match self {
-            Self::Bundled(manifest) => manifest.power_source,
-            Self::External(manifest) => manifest.power_source,
-        }
-    }
-
-    pub fn usb(self) -> UsbId {
-        match self {
-            Self::Bundled(manifest) => manifest.matches.usb,
-            Self::External(manifest) => manifest.matches.usb(),
-        }
-    }
-
-    pub fn connection(self) -> Connection {
-        match self {
-            Self::Bundled(manifest) => manifest.matches.connection,
-            Self::External(manifest) => manifest.matches.connection,
-        }
-    }
-
-    pub fn grant_version(self) -> u16 {
-        match self {
-            Self::Bundled(manifest) => manifest.grant_version,
-            Self::External(manifest) => manifest.grant_version,
-        }
-    }
-
-    pub fn descriptors(self) -> impl Iterator<Item = DescriptorView<'a>> {
-        let (bundled, external) = match self {
-            Self::Bundled(manifest) => (manifest.capabilities, &[][..]),
-            Self::External(manifest) => (&[][..], manifest.capabilities.as_slice()),
-        };
-        bundled
-            .iter()
-            .map(DescriptorView::from)
-            .chain(external.iter().map(ExternalCapability::descriptor))
-    }
-
-    pub fn descriptor(self, id: CapabilityId) -> Result<DescriptorView<'a>, CapabilityError> {
-        match self {
-            Self::Bundled(manifest) => Ok(manifest.descriptor(id)?.into()),
-            Self::External(manifest) => {
-                manifest.validate()?;
-                manifest
-                    .capabilities
-                    .iter()
-                    .find(|capability| capability.id == id)
-                    .map(ExternalCapability::descriptor)
-                    .ok_or(CapabilityError::UnsupportedCapability)
-            }
-        }
-    }
-
-    pub fn required_grant(
-        self,
-        id: CapabilityId,
-        op: Operation,
-    ) -> Result<GrantClass, CapabilityError> {
-        let d = self.descriptor(id)?;
-        let mut rules = d.access.iter().filter(|(operation, _)| *operation == op);
-        let &(_, class) = rules.next().ok_or(CapabilityError::UnsupportedOperation)?;
-        if (op == Operation::Write && d.readback == ReadbackRule::Unavailable)
-            || rules.next().is_some()
-            || !matches!(
-                (op, class),
-                (Operation::Read, GrantClass::Inspect)
-                    | (Operation::Write, GrantClass::Adjust | GrantClass::Onboard)
-                    | (Operation::Invoke, GrantClass::SampleMic)
-            )
-        {
-            return Err(CapabilityError::InvalidDescriptor);
-        }
-        Ok(class)
-    }
-
-    pub fn validate_patch(self, patch: &CanonicalPatch) -> Result<(), CapabilityError> {
-        self.required_grant(patch.capability, Operation::Write)?;
-        if patch.selector.is_some() {
-            return Err(CapabilityError::ConstraintViolation);
-        }
-        self.descriptor(patch.capability)?
-            .value
-            .validate(&patch.value)
     }
 }
 

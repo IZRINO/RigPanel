@@ -1476,11 +1476,10 @@ impl SettingsPanel {
     }
 
     pub(super) fn peq_write_available(&self) -> bool {
-        self.row.onboard_available
-            || self.row.direct_settings.iter().any(|setting| {
-                setting.capability == CapabilityId::AudioPeq
-                    && setting.write == Some(rigpanel_platform::GrantClass::Onboard)
-            })
+        self.row.direct_settings.iter().any(|setting| {
+            setting.capability == CapabilityId::AudioPeq
+                && setting.write == Some(rigpanel_platform::GrantClass::Onboard)
+        })
     }
 
     fn eq_status(&self) -> Option<&'static str> {

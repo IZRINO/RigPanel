@@ -347,7 +347,6 @@ fn evaluate(
         content_sha256: package.content_sha256().into(),
         capabilities: package
             .manifest()
-            .view()
             .descriptors()
             .map(|descriptor| descriptor.id)
             .collect(),
@@ -730,13 +729,10 @@ fn case_descriptor<'a>(
     key: &SettingKey,
 ) -> Result<(ValueSpecView<'a>, bool), CapabilityError> {
     match key {
-        SettingKey::Standard(id) => {
-            let view = manifest.view();
-            Ok((
-                view.descriptor(*id)?.value,
-                view.required_grant(*id, Operation::Write).is_ok(),
-            ))
-        }
+        SettingKey::Standard(id) => Ok((
+            manifest.descriptor(*id)?.value,
+            manifest.required_grant(*id, Operation::Write).is_ok(),
+        )),
         SettingKey::Custom(key) => {
             let setting = manifest.custom_setting(key)?;
             Ok((setting.value_spec(), setting.write_grant().is_some()))
@@ -763,7 +759,6 @@ fn run_fixture(
 ) -> Result<Vec<OfflineCaseResult>, OfflineFailure> {
     let manifest = package.manifest();
     let keys = manifest
-        .view()
         .descriptors()
         .map(|descriptor| SettingKey::Standard(descriptor.id))
         .chain(custom_keys(manifest).map(SettingKey::Custom));

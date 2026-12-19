@@ -53,7 +53,6 @@ pub(super) fn model(
         },
         category,
         power_source,
-        image_asset: None,
         package_image_declared: false,
         package_presets_declared: false,
         connected_count,
@@ -66,17 +65,10 @@ pub(super) fn model(
             DeviceCategory::AudioBox => CapabilityId::AudioEndpointInventory,
             _ => CapabilityId::DeviceFirmwareVersion,
         },
-        inspect_available: false,
-        battery_available: false,
         content_sha256: None,
         declared_capabilities: Vec::new(),
         custom_settings: Vec::new(),
-        installed: false,
         connected: connected_count != 0,
-        controls_available: false,
-        adjust_available: false,
-        onboard_available: false,
-        control_permissions: ControlPermissions::default(),
         direct_permissions: Default::default(),
         direct_authorization: None,
         direct_inspect_authorization: None,
@@ -671,10 +663,7 @@ impl Panel {
                 ) {
                     super::controls::record_direct_operation("custom-inspect");
                 }
-                let evidence = super::ReadEvidence::capture(
-                    &row,
-                    super::Scope::Inspect(rigpanel_platform::TrustPath::DirectHid),
-                );
+                let evidence = super::ReadEvidence::capture(&row, super::Scope::Inspect);
                 let result = row
                     .connected
                     .then(|| inspection(&row))

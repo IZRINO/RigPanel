@@ -5,7 +5,7 @@ use rigpanel_platform::{FirmwareVersion, Observation, ObservedState};
 
 use super::{
     CapabilityError, CapabilityId, Controls, ModelRow, Notice, ReadFailure, SettingsPanel,
-    TargetStateUnknown, TrustPath, Update, refresh_device,
+    TargetStateUnknown, Update, refresh_device,
 };
 use crate::panel::readbacks::{FirmwareReadback, ReadEvidence, Scope};
 
@@ -44,7 +44,8 @@ pub(super) fn read_device(row: &ModelRow, refresh_target: bool) -> Update {
             fresh: Some(Ok(Box::new(requested))),
         };
     }
-    let result = rigpanel_platform::controls_for_settings(&requested).map_err(ReadFailure::from);
+    let result =
+        rigpanel_platform::controls_for_settings(&requested).map_err(ReadFailure::dispatched);
     match refresh_device(&row.plugin_id) {
         Ok(current) => Update::Read {
             result: Box::new(result.and_then(|controls| {
@@ -60,7 +61,10 @@ pub(super) fn read_device(row: &ModelRow, refresh_target: bool) -> Update {
 }
 
 fn read_failure(error: CapabilityError) -> ReadFailure {
-    ReadFailure { path: None, error }
+    ReadFailure {
+        dispatched: false,
+        error,
+    }
 }
 
 fn confirm_settings(
@@ -68,13 +72,12 @@ fn confirm_settings(
     requested: &ModelRow,
     current: &ModelRow,
 ) -> Result<Controls, CapabilityError> {
-    let path = TrustPath::DirectHid;
-    let valid = controls.binding.matches_external_read(requested, path)
-        && matches_read(requested, current, path);
+    let valid =
+        controls.binding.matches_external_read(requested) && matches_read(requested, current);
     if !valid {
-        discard_route(&mut controls, path);
-    } else if !controls.binding.matches_external_read(current, path) {
-        discard_write_authority(&mut controls, path);
+        discard_route(&mut controls);
+    } else if !controls.binding.matches_external_read(current) {
+        discard_write_authority(&mut controls);
     }
     if !controls.direct_permissions.read {
         if current.content_sha256 != requested.content_sha256 {
@@ -94,14 +97,13 @@ fn confirm_settings(
     Ok(controls)
 }
 
-fn matches_read(before: &ModelRow, after: &ModelRow, path: TrustPath) -> bool {
-    ReadEvidence::capture(before, Scope::Read(path)).is_some_and(|proof| proof.matches(after))
+fn matches_read(before: &ModelRow, after: &ModelRow) -> bool {
+    ReadEvidence::capture(before, Scope::Read).is_some_and(|proof| proof.matches(after))
 }
 
 pub(super) fn check_write_readback(
     requested: &ModelRow,
     current: Result<&ModelRow, CapabilityError>,
-    path: TrustPath,
 ) -> Result<(), CapabilityError> {
     let current = current?;
     if current.plugin_id != requested.plugin_id
@@ -118,7 +120,7 @@ pub(super) fn check_write_readback(
     {
         return Err(CapabilityError::TargetInvalid);
     }
-    if !matches_read(requested, current, path) {
+    if !matches_read(requested, current) {
         return Err(CapabilityError::PermissionDenied);
     }
     Ok(())
@@ -172,29 +174,22 @@ fn invalidated_target(
         })
 }
 
-pub(super) fn discard_route(controls: &mut Controls, path: TrustPath) {
-    discard_write_authority(controls, path);
-    let keep = |id| controls.binding.trust_path(id) != path;
-    controls.readings.retain(|(id, _)| keep(*id));
-    controls
-        .descriptors
-        .retain(|descriptor| keep(descriptor.id));
-    let TrustPath::DirectHid = path;
+pub(super) fn discard_route(controls: &mut Controls) {
+    discard_write_authority(controls);
+    controls.readings.clear();
+    controls.descriptors.clear();
     controls.direct_permissions = Default::default();
     controls.custom_readings.clear();
     controls.custom_descriptors.clear();
 }
 
-pub(super) fn discard_write_authority(controls: &mut Controls, path: TrustPath) {
-    controls
-        .writable
-        .retain(|id| controls.binding.trust_path(*id) != path);
-    let TrustPath::DirectHid = path;
+pub(super) fn discard_write_authority(controls: &mut Controls) {
+    controls.writable.clear();
     controls.custom_writable.clear();
 }
 
 pub(super) fn fixed_inspection(row: &ModelRow) -> Update {
-    let result = ReadEvidence::capture(row, Scope::Inspect(TrustPath::DirectHid))
+    let result = ReadEvidence::capture(row, Scope::Inspect)
         .ok_or(CapabilityError::PermissionDenied)
         .and_then(|proof| {
             let report = rigpanel_platform::inspect_direct_for_model(row)?;
@@ -256,7 +251,7 @@ impl SettingsPanel {
                 if let Some(task) = view.readback_watch.take() {
                     task.detach();
                 }
-                if view.reconcile_readbacks(current, window, cx) {
+                if view.reconcile_readbacks(current, cx) {
                     view.focus.focus(window, cx);
                     view.device_status.notice = Some(Notice::error(
                         "设备值已清除",
@@ -277,7 +272,6 @@ impl SettingsPanel {
     pub(super) fn reconcile_readbacks(
         &mut self,
         current: Result<ModelRow, CapabilityError>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         if let Some(target) = invalidated_target(&self.row, current.as_ref().map_err(|&err| err)) {
@@ -299,13 +293,12 @@ impl SettingsPanel {
             self.inspected_firmware = None;
         }
         let mut lost_settings = false;
-        let path = TrustPath::DirectHid;
         let loaded = self
             .controls
             .as_ref()
             .is_some_and(|controls| controls.direct_permissions.read);
-        if loaded && !matches_read(&self.row, &current, path) {
-            self.invalidate_path(path, window, cx);
+        if loaded && !matches_read(&self.row, &current) {
+            self.invalidate_readings();
             lost_settings = true;
         } else if loaded && let Some(controls) = &mut self.controls {
             let skip = {
@@ -318,8 +311,8 @@ impl SettingsPanel {
                     false
                 }
             };
-            if !skip && !controls.binding.matches_external_read(&current, path) {
-                discard_write_authority(controls, path);
+            if !skip && !controls.binding.matches_external_read(&current) {
+                discard_write_authority(controls);
             }
         }
         let display_state_changed = self.connected != current.connected
@@ -336,8 +329,7 @@ impl SettingsPanel {
 #[cfg(test)]
 mod tests {
     use super::{
-        CapabilityError, TrustPath, check_write_readback, invalidated_target,
-        lost_shared_connection,
+        CapabilityError, check_write_readback, invalidated_target, lost_shared_connection,
     };
     use crate::panel::smoke::model;
     use rigpanel_platform::{
@@ -393,7 +385,7 @@ mod tests {
         requested.hid_topology = Some(HidTopologyEpoch::fixture([1, 1, 2, 1, 3, 1, 0, 0]));
         requested.direct_permissions.settings.read = true;
         requested.direct_read_authorization = Some(DirectAuthorizationEpoch::fixture(1));
-        let check = |current| check_write_readback(&requested, current, TrustPath::DirectHid);
+        let check = |current| check_write_readback(&requested, current);
         assert_eq!(check(Ok(&requested)), Ok(()));
 
         let mut reconnected = requested.clone();

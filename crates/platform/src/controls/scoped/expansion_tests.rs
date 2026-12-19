@@ -26,7 +26,7 @@ fn installed_fixture(
 #[test]
 fn an_explicit_direct_inspection_grant_enables_the_existing_model_and_only_inspection() {
     let (_local_app_data, root, plugins, registry) = installed_fixture("demo.rgp.luau", DEMO);
-    let Some(Entry::External(package)) = registry.find(DEMO_ID) else {
+    let Some(package) = registry.find(DEMO_ID) else {
         panic!("expected the existing external sample");
     };
     let (initial, selected) = direct_details(&root, package).unwrap();
@@ -71,7 +71,7 @@ fn an_explicit_direct_inspection_grant_enables_the_existing_model_and_only_inspe
 #[test]
 fn a_fixed_inspection_for_a_device_page_rejects_a_changed_physical_target() {
     let (_local_app_data, root, plugins, registry) = installed_fixture("demo.rgp.luau", DEMO);
-    let Some(Entry::External(package)) = registry.find(DEMO_ID) else {
+    let Some(package) = registry.find(DEMO_ID) else {
         panic!("expected the existing external sample");
     };
     let (initial, _) = direct_details(&root, package).unwrap();
@@ -123,7 +123,7 @@ fn a_fixed_inspection_for_a_device_page_rejects_a_changed_physical_target() {
 #[test]
 fn foreground_inspection_rejects_an_old_grant_even_when_inspect_is_allowed_again() {
     let (_local_app_data, root, _, registry) = installed_fixture("demo.rgp.luau", DEMO);
-    let Some(Entry::External(package)) = registry.find(DEMO_ID) else {
+    let Some(package) = registry.find(DEMO_ID) else {
         panic!("expected the existing external sample");
     };
     let allow = PluginPermissions {
@@ -148,7 +148,7 @@ fn foreground_inspection_rejects_an_old_grant_even_when_inspect_is_allowed_again
 #[test]
 fn foreground_firmware_inspection_requires_the_observed_hid_collection() {
     let (_local_app_data, root, plugins, registry) = installed_fixture("demo.rgp.luau", DEMO);
-    let Some(Entry::External(package)) = registry.find(DEMO_ID) else {
+    let Some(package) = registry.find(DEMO_ID) else {
         panic!("expected the existing external sample");
     };
     let (initial, _) = direct_details(&root, package).unwrap();
@@ -264,7 +264,7 @@ fn demo_model_row(root: &Path) -> ModelRow {
 #[test]
 fn old_pilot_setting_read_grant_never_authorizes_exported_firmware_inspection() {
     let (_local_app_data, root, plugins, registry) = installed_fixture("pilot.rgp", PILOT);
-    let Some(Entry::External(package)) = registry.find(PILOT_ID) else {
+    let Some(package) = registry.find(PILOT_ID) else {
         panic!("expected the published pilot package");
     };
     // Fixed check through the legacy Verified route is gone; even stale markers on disk confer nothing.
@@ -322,7 +322,7 @@ fn old_pilot_setting_read_grant_never_authorizes_exported_firmware_inspection() 
 #[test]
 fn a_bound_direct_batch_can_read_the_same_keys_as_an_initial_batch() {
     let (_local_app_data, root, plugins, registry) = installed_fixture("demo.rgp.luau", DEMO);
-    let Some(Entry::External(package)) = registry.find(DEMO_ID) else {
+    let Some(package) = registry.find(DEMO_ID) else {
         panic!("expected the existing external sample");
     };
     let (initial, _) = direct_details(&root, package).unwrap();
@@ -408,7 +408,7 @@ readback = "exact"
         );
     let (_local_app_data, root, plugins, registry) =
         installed_fixture("demo.rgp.luau", source.as_bytes());
-    let Some(Entry::External(package)) = registry.find(DEMO_ID) else {
+    let Some(package) = registry.find(DEMO_ID) else {
         panic!("expected the external sample with one custom key");
     };
     fs::create_dir_all(&root).unwrap();
@@ -460,7 +460,6 @@ readback = "exact"
         .into_iter()
         .find(|row| row.plugin_id == DEMO_ID)
         .unwrap();
-    assert!(!row.installed && !row.control_permissions.read);
     let query = |code, length, value| {
         let mut reply = vec![0; 64];
         reply[..5].copy_from_slice(&[0x4b, 0x80, code, length, value]);
@@ -507,14 +506,6 @@ readback = "exact"
             Ok(Setting::OutputGain(OutputGain::High))
         )
     );
-    assert_eq!(
-        controls.binding.trust_path(CapabilityId::AudioDeviceVolume),
-        TrustPath::DirectHid
-    );
-    assert_eq!(
-        controls.binding.trust_path(CapabilityId::AudioOutputGain),
-        TrustPath::DirectHid
-    );
     assert!(controls.writable.is_empty());
     assert!(controls.custom_writable.is_empty());
     assert_eq!(controls.custom_readings.len(), 1);
@@ -525,7 +516,7 @@ readback = "exact"
 #[test]
 fn direct_adjustment_enforces_luau_firmware_compatibility_before_first_write_report() {
     let (_local_app_data, root, plugins, registry) = installed_fixture("demo.rgp.luau", DEMO);
-    let Some(Entry::External(package)) = registry.find(DEMO_ID) else {
+    let Some(package) = registry.find(DEMO_ID) else {
         panic!("expected the external sample");
     };
     let (initial, _) = direct_details(&root, package).unwrap();
@@ -700,7 +691,7 @@ fn direct_battery_enforces_consent_generation_binding_and_worker_validation() {
     let (_local_app_data, root, plugins, registry) =
         installed_fixture("battery-only.rgp.luau", BATTERY_ONLY_SOURCE.as_bytes());
     let id = "example.direct-battery-only";
-    let Some(Entry::External(package)) = registry.find(id) else {
+    let Some(package) = registry.find(id) else {
         panic!("expected battery-only package");
     };
 

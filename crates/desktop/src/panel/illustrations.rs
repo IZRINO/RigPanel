@@ -11,8 +11,6 @@ use rigpanel_platform::{
 
 use super::Panel;
 
-include!(concat!(env!("OUT_DIR"), "/hardware_assets.rs"));
-
 const DAC: &str = "rigpanel/illustrations/dac-amp.svg";
 const BOX: &str = "rigpanel/illustrations/audio-box.svg";
 const MOUSE: &str = "rigpanel/illustrations/mouse.svg";
@@ -40,7 +38,7 @@ pub(super) struct DeviceAssets;
 
 impl AssetSource for DeviceAssets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
-        if let Some(data) = asset(DRAWINGS, path).or_else(|| asset(HARDWARE_ASSETS, path)) {
+        if let Some(data) = asset(DRAWINGS, path) {
             return Ok(Some(Cow::Borrowed(data)));
         }
         if matches!(
@@ -61,7 +59,6 @@ impl AssetSource for DeviceAssets {
         paths.extend(
             DRAWINGS
                 .iter()
-                .chain(HARDWARE_ASSETS)
                 .filter_map(|(key, _)| key.starts_with(path).then_some((*key).into())),
         );
         Ok(paths)
@@ -73,11 +70,6 @@ fn asset(assets: &[(&str, &'static [u8])], path: &str) -> Option<&'static [u8]> 
         .iter()
         .find(|(key, _)| *key == path)
         .map(|(_, data)| *data)
-}
-
-fn declared_image(row: &ModelRow) -> Option<String> {
-    let key = format!("hardware/{}/{}", row.plugin_id, row.image_asset?);
-    asset(HARDWARE_ASSETS, &key).map(|_| key)
 }
 
 fn line_art(category: DeviceCategory, ink: Hsla) -> AnyElement {
@@ -187,8 +179,6 @@ pub(super) fn stage(
     let category = row.category;
     let image_label = if image.is_some() {
         "插件设备图"
-    } else if declared_image(row).is_some() {
-        "设备图"
     } else {
         "设备线稿"
     };
@@ -200,17 +190,7 @@ pub(super) fn stage(
             .object_fit(ObjectFit::Contain)
             .into_any_element()
     } else {
-        match declared_image(row) {
-            Some(key) => img(key)
-                .w(px(224.))
-                .max_w_full()
-                .h(px(104.))
-                .object_fit(ObjectFit::Contain)
-                .with_loading(move || line_art(category, ink))
-                .with_fallback(move || line_art(category, ink))
-                .into_any_element(),
-            None => line_art(category, ink),
-        }
+        line_art(category, ink)
     };
     div()
         .id("device-figure")

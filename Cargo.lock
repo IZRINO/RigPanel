@@ -5720,24 +5720,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rigpanel-inzone-h6-air"
-version = "0.2.0"
-dependencies = [
- "rigpanel-devices",
- "rigpanel-plugin-api",
-]
-
-[[package]]
-name = "rigpanel-nicehck-pureaural"
-version = "0.2.0"
-dependencies = [
- "hex",
- "rigpanel-devices",
- "rigpanel-plugin-api",
- "serde_json",
-]
-
-[[package]]
 name = "rigpanel-platform"
 version = "0.2.0"
 dependencies = [

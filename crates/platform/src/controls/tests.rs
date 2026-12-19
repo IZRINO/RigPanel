@@ -14,10 +14,6 @@ fn an_invalidated_binding_is_unusable_in_all_its_clones() {
     assert!(binding.check_active().is_ok());
     binding.invalidate();
     assert_eq!(clone.check_active(), Err(CapabilityError::TargetInvalid));
-    assert_eq!(
-        binding.trust_path(CapabilityId::AudioPeq),
-        TrustPath::DirectHid
-    );
 }
 
 #[test]
@@ -32,7 +28,7 @@ fn external_legacy_worker_and_control_apis_reject_without_opening_devices() {
     let path = plugins.join("demo.rgp.luau");
     fs::write(&path, EXTERNAL_SOURCE).unwrap();
     let registry = Registry::scan(&plugins);
-    let Entry::External(package) = registry.find(EXTERNAL_ID).unwrap();
+    let package = registry.find(EXTERNAL_ID).unwrap();
     let hash = package.content_sha256().to_owned();
     let target = host::ExternalTarget::new(EXTERNAL_ID, &hash).unwrap();
 
@@ -107,7 +103,7 @@ fn external_legacy_worker_and_control_apis_reject_without_opening_devices() {
     .unwrap();
     let changed = Registry::scan(&plugins);
     assert!(matches!(
-        control_entry(&root, &changed, EXTERNAL_ID, Some(&hash)),
+        control_package(&root, &changed, EXTERNAL_ID, Some(&hash)),
         Err(CapabilityError::PermissionDenied)
     ));
 }

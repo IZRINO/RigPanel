@@ -159,10 +159,7 @@ fn pureaural_candidate_checks_the_complete_device_and_runs_both_fixtures_offline
     assert_eq!(manifest.device, "NICEHCK PureAural");
     let usb = manifest.matches.usb();
     assert_eq!((usb.vid, usb.pid), (0x3302, 0x4322));
-    let mic = manifest
-        .view()
-        .descriptor(CapabilityId::AudioMicGain)
-        .unwrap();
+    let mic = manifest.descriptor(CapabilityId::AudioMicGain).unwrap();
     assert!(matches!(
         mic.value,
         ValueSpecView::Integer {
@@ -174,9 +171,7 @@ fn pureaural_candidate_checks_the_complete_device_and_runs_both_fixtures_offline
     ));
     assert_eq!(manifest.eq_sample_rate_hz, Some(96_000));
     assert_eq!(
-        manifest
-            .view()
-            .required_grant(CapabilityId::AudioPeq, Operation::Write),
+        manifest.required_grant(CapabilityId::AudioPeq, Operation::Write),
         Ok(GrantClass::Onboard)
     );
     let [index] = manifest.settings.as_slice() else {
@@ -1705,5 +1700,26 @@ fn retired_bundled_cli_commands_are_rejected() {
             .unwrap();
         assert!(!out.status.success(), "{args:?} unexpectedly succeeded");
         assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
+fn restore_fixture_returns_each_changed_setting_to_its_original_value() {
+    let change = candidate_fixture();
+    let restore: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(pureaural_candidate("fixture-restore.json")).unwrap(),
+    )
+    .unwrap();
+    let cases = restore["cases"].as_array().unwrap();
+    for forward in change["cases"].as_array().unwrap() {
+        let target = &forward["target"];
+        let inverse = cases.iter().find(|case| &case["target"] == target).unwrap();
+        if let Some(wanted) = forward.get("write") {
+            assert_eq!(&inverse["before"], wanted, "{target}");
+            assert_eq!(inverse["write"], forward["before"], "{target}");
+        } else {
+            assert_eq!(inverse["before"], forward["before"], "{target}");
+            assert_eq!(inverse.get("write"), None, "{target}");
+        }
     }
 }

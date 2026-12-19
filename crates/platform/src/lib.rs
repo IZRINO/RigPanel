@@ -20,9 +20,9 @@ mod registry;
 #[cfg(all(windows, feature = "test-fixtures"))]
 pub use controls::PureAuralCandidateFixture;
 pub use controls::{
-    ApplyResult, ControlPermissions, Controls, SessionBinding, SettingsReadError,
-    apply_custom_setting, apply_setting, check_eq_band_encoding, controls_direct,
-    controls_for_settings, inspect_direct, inspect_direct_for_model, read_device_battery,
+    ApplyResult, ControlPermissions, Controls, SessionBinding, apply_custom_setting, apply_setting,
+    check_eq_band_encoding, controls_direct, controls_for_settings, inspect_direct,
+    inspect_direct_for_model, read_device_battery,
 };
 pub use direct_grants::{DirectCustomSetting, DirectSetting};
 pub use package_resources::{
@@ -34,8 +34,7 @@ pub use presets::{
     EqPreset, PresetGroup, PresetSource, delete_user_preset, load_presets, save_user_preset,
     unique_matching_preset,
 };
-pub use registry::TrustPath;
-use registry::{DirectTrust, Entry, Registry};
+use registry::{DirectTrust, Registry};
 use rigpanel_devices::{DiscoveryError, HidTopologyRequest, UsbId, UsbPresence};
 pub use rigpanel_plugin_api::{
     AmplifierMode, BatteryReading, CapabilityDescriptor, CapabilityError, CapabilityId, Connection,
@@ -81,7 +80,6 @@ pub struct ModelRow {
     pub connection: Connection,
     pub category: DeviceCategory,
     pub power_source: PowerSource,
-    pub image_asset: Option<&'static str>,
     pub package_image_declared: bool,
     pub package_presets_declared: bool,
     pub connected_count: usize,
@@ -94,20 +92,11 @@ pub struct ModelRow {
     pub plugin_id: String,
     pub short_name: String,
     pub inspect_capability: CapabilityId,
-    pub inspect_available: bool,
-    /// A battery adapter and any required trusted report policy are available.
-    pub battery_available: bool,
     /// The exact package the user was offered, if this is a shareable plugin.
     pub content_sha256: Option<String>,
     pub declared_capabilities: Vec<CapabilityId>,
     pub custom_settings: Vec<ExternalSetting>,
-    pub installed: bool,
     pub connected: bool,
-    /// Control permissions are currently authorized.
-    pub controls_available: bool,
-    pub adjust_available: bool,
-    pub onboard_available: bool,
-    pub control_permissions: ControlPermissions,
     pub direct_permissions: plugin_management::PluginPermissions,
     /// Full generation for scoped workers and writes.
     pub direct_authorization: Option<DirectAuthorizationEpoch>,
@@ -122,15 +111,9 @@ pub struct ModelRow {
 impl ModelRow {
     /// Settings include local EQ previews and offline curves offered by the package.
     pub fn settings_available(&self) -> bool {
-        self.controls_available
-            || self.package_presets_declared
+        self.package_presets_declared
             || self.declared_capabilities.contains(&CapabilityId::AudioPeq)
             || self.direct_available.settings.read
-    }
-
-    /// Predicts the foreground route until a read supplies a session binding.
-    pub fn setting_trust_path(&self, _capability: CapabilityId) -> TrustPath {
-        TrustPath::DirectHid
     }
 
     /// Declares canonical `power.battery` on a battery-powered external package.
@@ -348,8 +331,7 @@ fn collect_hid_topologies(
 ) -> HidTopologies {
     let interfaces = registry
         .entries()
-        .map(|entry| {
-            let Entry::External(package) = entry;
+        .map(|package| {
             (
                 package.manifest().matches.usb(),
                 package.manifest().hid.interface,
@@ -534,10 +516,6 @@ fn persist_small_grant(root: &Path, path: PathBuf, contents: &[u8]) -> Result<()
     Ok(())
 }
 
-pub fn is_bundled_plugin(_id: &str) -> bool {
-    false
-}
-
 struct Platform<B> {
     grants: PathBuf,
     plugins: PathBuf,
@@ -574,13 +552,13 @@ impl<B: Backend> Platform<B> {
         hid_topologies: &HidTopologies,
     ) -> Result<Dashboard, PlatformError> {
         let mut devices = Vec::new();
-        for Entry::External(package) in registry.entries() {
-            let entry = Entry::External(package);
-            let m = entry.manifest();
+        for package in registry.entries() {
+            let m = package.manifest();
+            let usb = m.matches.usb();
             let presence = connected
                 .external
                 .iter()
-                .find(|(vid, pid, _)| (*vid, *pid) == (m.usb().vid, m.usb().pid))
+                .find(|(vid, pid, _)| (*vid, *pid) == (usb.vid, usb.pid))
                 .map(|(_, _, model)| model.clone());
             let ConnectedModel { count, epoch } = presence.unwrap_or(ConnectedModel {
                 count: 0,
@@ -588,37 +566,29 @@ impl<B: Backend> Platform<B> {
             });
             let direct = direct_grants::support(package);
             let direct_authorization = direct_grants::authorization(&self.grants, package).ok();
-            let hid_interface = Some(package.manifest().hid.interface);
-            let hid_topology = hid_interface
-                .and_then(|interface| hid_topologies.get(&(m.usb(), interface)).cloned());
+            let hid_interface = Some(m.hid.interface);
+            let hid_topology =
+                hid_interface.and_then(|interface| hid_topologies.get(&(usb, interface)).cloned());
             devices.push(ModelRow {
-                name: m.device().into(),
-                vendor_id: m.usb().vid,
-                product_id: m.usb().pid,
-                connection: m.connection(),
-                category: m.category(),
-                power_source: m.power_source(),
-                image_asset: None,
-                package_image_declared: package.manifest().device_image.is_some(),
-                package_presets_declared: package.manifest().eq_presets.is_some(),
+                name: m.device.clone(),
+                vendor_id: usb.vid,
+                product_id: usb.pid,
+                connection: m.matches.connection,
+                category: m.category,
+                power_source: m.power_source,
+                package_image_declared: m.device_image.is_some(),
+                package_presets_declared: m.eq_presets.is_some(),
                 connected_count: count,
                 connection_epoch: epoch.map(ConnectionEpoch),
                 hid_interface,
                 hid_topology,
-                plugin_id: m.plugin_id().into(),
-                short_name: m.short_name().into(),
+                plugin_id: m.plugin_id.clone(),
+                short_name: m.short_name.clone(),
                 inspect_capability: CapabilityId::DeviceFirmwareVersion,
-                inspect_available: false,
-                battery_available: false,
-                content_sha256: entry.fingerprint().map(str::to_owned),
+                content_sha256: Some(package.content_sha256().to_owned()),
                 declared_capabilities: m.descriptors().map(|d| d.id).collect(),
-                custom_settings: package.manifest().settings.clone(),
-                installed: false,
+                custom_settings: m.settings.clone(),
                 connected: count != 0,
-                controls_available: false,
-                adjust_available: false,
-                onboard_available: false,
-                control_permissions: ControlPermissions::default(),
                 direct_permissions: direct_authorization
                     .map(|authorization| authorization.permissions)
                     .unwrap_or_default(),
@@ -630,7 +600,7 @@ impl<B: Backend> Platform<B> {
                     .and_then(direct_grants::Authorization::read_epoch),
                 direct_available: direct.operations,
                 direct_settings: direct.settings,
-                eq_sample_rate_hz: entry.eq_sample_rate(),
+                eq_sample_rate_hz: m.eq_sample_rate_hz,
             });
         }
         let mut connected_models = connected.connected_models;

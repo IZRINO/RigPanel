@@ -6,7 +6,7 @@ use gpui_kit::{
 use rigpanel_platform::{
     ApplyResult, CapabilityError, CapabilityId, ControlPermissions, Controls, CustomSettingKey,
     CustomValue, EqCurve, GrantClass, LoadedPluginPresets, ModelRow, Operation, SessionBinding,
-    Setting, SettingsReadError, TrustPath,
+    Setting,
     plugin_management::{self as plugins, DirectGrantPreview, ManagementError, PluginPermissions},
 };
 use rigpanel_presentation as text;
@@ -141,13 +141,11 @@ impl ReadRecovery {
         match update {
             Update::Read { result, .. } => match result.as_ref() {
                 Err(ReadFailure {
-                    path: Some(TrustPath::DirectHid),
+                    dispatched: true,
                     error,
                 }) if unclear(*error) => {
                     for setting in &read_row.direct_settings {
-                        if read_row.setting_trust_path(setting.capability) == TrustPath::DirectHid {
-                            require(RecoveryRequirement::Standard(setting.capability));
-                        }
+                        require(RecoveryRequirement::Standard(setting.capability));
                     }
                     for setting in &read_row.custom_settings {
                         require(RecoveryRequirement::Custom(CustomSettingKey {
@@ -192,12 +190,9 @@ impl RecoveryRequirement {
     fn confirmed(&self, row: &ModelRow, controls: &Controls) -> bool {
         match self {
             Self::Standard(capability) => {
-                let path = row.setting_trust_path(*capability);
-                let TrustPath::DirectHid = path;
                 let authorized =
                     row.direct_permissions.settings.read && controls.direct_permissions.read;
                 authorized
-                    && controls.binding.trust_path(*capability) == path
                     && controls.readings.iter().any(|(id, reading)| {
                         id == capability
                             && reading
@@ -323,12 +318,10 @@ impl Command {
                 expected,
                 desired,
             } => {
-                let path = binding.trust_path(desired.capability());
                 let result = platform::apply_setting(&binding, expected, desired.clone());
                 Update::Applied {
                     setting: desired,
-                    path,
-                    write: WriteReadback::observe(row, path, result),
+                    write: WriteReadback::observe(row, result),
                 }
             }
             Self::ApplyCustom {
@@ -339,7 +332,6 @@ impl Command {
             } => Update::CustomApplied {
                 write: WriteReadback::observe(
                     row,
-                    TrustPath::DirectHid,
                     platform::apply_custom_setting(&binding, &key, &expected, desired.clone()),
                 ),
                 key,
@@ -440,15 +432,15 @@ enum PresetChange {
 
 #[derive(Clone, Copy)]
 struct ReadFailure {
-    path: Option<TrustPath>,
+    dispatched: bool,
     error: CapabilityError,
 }
 
-impl From<SettingsReadError> for ReadFailure {
-    fn from(err: SettingsReadError) -> Self {
+impl ReadFailure {
+    fn dispatched(error: CapabilityError) -> Self {
         Self {
-            path: Some(err.path),
-            error: err.error,
+            dispatched: true,
+            error,
         }
     }
 }
@@ -469,7 +461,6 @@ enum Update {
     },
     Applied {
         setting: Setting,
-        path: TrustPath,
         write: WriteReadback,
     },
     CustomApplied {
@@ -516,7 +507,7 @@ impl Update {
         match self {
             Self::Read { result, .. } => match result.as_ref() {
                 Err(ReadFailure {
-                    path: Some(_),
+                    dispatched: true,
                     error,
                 }) => unclear(*error),
                 Ok(controls) => read_errors(controls).any(unclear),
@@ -589,18 +580,14 @@ impl WriteReadback {
         }
     }
 
-    fn observe(
-        row: &ModelRow,
-        path: TrustPath,
-        result: Result<ApplyResult, CapabilityError>,
-    ) -> Self {
+    fn observe(row: &ModelRow, result: Result<ApplyResult, CapabilityError>) -> Self {
         if row.content_sha256.is_none() {
             return Self::without_snapshot(result);
         }
         let current = refresh_device(&row.plugin_id).map(Box::new);
         let stale = match result {
             Ok(ApplyResult::Applied | ApplyResult::AlreadySet) => {
-                readbacks::check_write_readback(row, current.as_deref().map_err(|&e| e), path).err()
+                readbacks::check_write_readback(row, current.as_deref().map_err(|&e| e)).err()
             }
             Ok(ApplyResult::Unconfirmed) | Err(_) => None,
         };
@@ -690,21 +677,6 @@ fn can_read_settings(row: &ModelRow) -> bool {
 
 fn has_live_settings(row: &ModelRow) -> bool {
     row.direct_available.settings.read && has_readable_direct_settings(row)
-}
-
-#[cfg(test)]
-fn setting_path(
-    row: &ModelRow,
-    controls: Option<&Controls>,
-    capability: CapabilityId,
-) -> TrustPath {
-    if let Some(controls) = controls
-        && controls.readings.iter().any(|(id, _)| *id == capability)
-    {
-        controls.binding.trust_path(capability)
-    } else {
-        row.setting_trust_path(capability)
-    }
 }
 
 // A release or completed input can supersede an earlier value for the same
@@ -876,7 +848,7 @@ impl SettingsPanel {
     fn can_inspect(&self) -> bool {
         self.single_target
             && !self.recovery.required(&self.row)
-            && ReadEvidence::capture(&self.row, Scope::Inspect(TrustPath::DirectHid)).is_some()
+            && ReadEvidence::capture(&self.row, Scope::Inspect).is_some()
     }
 
     fn has_live_settings(&self) -> bool {
@@ -1025,7 +997,7 @@ impl SettingsPanel {
         match update {
             Update::Read { result, fresh } => {
                 if let Some(current) = fresh {
-                    self.reconcile_readbacks(current.map(|row| *row), window, cx);
+                    self.reconcile_readbacks(current.map(|row| *row), cx);
                 }
                 self.receive_readings(*result, window, cx);
                 if std::mem::take(&mut self.inspect_on_entry) && self.can_inspect() {
@@ -1041,7 +1013,7 @@ impl SettingsPanel {
                     .then_some(reading)
                     .ok_or(CapabilityError::TargetInvalid)
                 });
-                self.reconcile_readbacks(current.map(|row| *row), window, cx);
+                self.reconcile_readbacks(current.map(|row| *row), cx);
                 self.inspected_firmware = None;
                 match result {
                     Ok(reading) => self.inspected_firmware = Some(reading),
@@ -1057,7 +1029,7 @@ impl SettingsPanel {
             },
             Update::DirectPermission { result, current } => {
                 let refreshed = current.as_ref().ok().cloned();
-                self.reconcile_readbacks(current.map(|row| *row), window, cx);
+                self.reconcile_readbacks(current.map(|row| *row), cx);
                 cx.emit(ControlReadPermissionChanged { current: refreshed });
                 match result {
                     Ok(()) => {
@@ -1079,20 +1051,14 @@ impl SettingsPanel {
                     self.focus.focus(window, cx);
                 }
             }
-            Update::Applied {
-                setting,
-                path,
-                write,
-            } => {
-                if let Some(result) = self.receive_write_readback(write, path, window, cx) {
-                    self.receive_write(setting, path, result, window, cx);
+            Update::Applied { setting, write } => {
+                if let Some(result) = self.receive_write_readback(write, window, cx) {
+                    self.receive_write(setting, result, window, cx);
                 }
             }
             Update::CustomApplied { key, value, write } => {
                 self.pending_custom = None;
-                if let Some(result) =
-                    self.receive_write_readback(write, TrustPath::DirectHid, window, cx)
-                {
+                if let Some(result) = self.receive_write_readback(write, window, cx) {
                     self.receive_custom_write(key, value, result, window, cx);
                 }
             }
@@ -1134,13 +1100,12 @@ impl SettingsPanel {
     fn receive_write_readback(
         &mut self,
         write: WriteReadback,
-        path: TrustPath,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Result<ApplyResult, CapabilityError>> {
         let has_current_permissions = matches!(&write.current, Some(Ok(_)));
         if let Some(current) = write.current {
-            self.reconcile_readbacks(current.map(|row| *row), window, cx);
+            self.reconcile_readbacks(current.map(|row| *row), cx);
         }
         if let Some(error) = write.stale {
             self.discard_staged();
@@ -1151,7 +1116,7 @@ impl SettingsPanel {
             // The current static snapshot is authoritative for the separate read grant.
             self.discard_staged();
             if let Some(controls) = &mut self.controls {
-                readbacks::discard_write_authority(controls, path);
+                readbacks::discard_write_authority(controls);
             }
             self.scalars.reset_unapplied(window, cx);
             self.rebuild_custom_inputs(window, cx);
@@ -1164,13 +1129,12 @@ impl SettingsPanel {
     fn receive_write(
         &mut self,
         setting: Setting,
-        path: TrustPath,
         result: Result<ApplyResult, CapabilityError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(failure) = apply_failure(result) {
-            self.handle_write_failure(failure, path, result, window, cx);
+            self.handle_write_failure(failure, result, window, cx);
             return;
         }
 
@@ -1187,16 +1151,14 @@ impl SettingsPanel {
     fn handle_write_failure(
         &mut self,
         failure: ApplyFailure,
-        path: TrustPath,
         result: Result<ApplyResult, CapabilityError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.discard_staged();
         if result == Err(CapabilityError::PermissionDenied) {
-            let TrustPath::DirectHid = path;
             self.row.direct_permissions.settings = ControlPermissions::default();
-            self.invalidate_path(path, window, cx);
+            self.invalidate_readings();
         } else if failure.invalidates_readings {
             self.invalidate_readings();
             self.inspected_firmware = None;
@@ -1283,19 +1245,6 @@ impl SettingsPanel {
         self.controls = Some(controls);
         self.needs_read = false;
         self.rebuild_custom_inputs(window, cx);
-    }
-
-    fn invalidate_path(&mut self, path: TrustPath, window: &mut Window, cx: &mut Context<Self>) {
-        self.discard_staged();
-        let Some(mut controls) = self.controls.take() else {
-            return;
-        };
-        readbacks::discard_route(&mut controls, path);
-        if controls.readings.is_empty() && controls.custom_readings.is_empty() {
-            self.invalidate_readings();
-        } else {
-            self.replace_readings(controls, window, cx);
-        }
     }
 
     fn invalidate_readings(&mut self) {
@@ -1980,8 +1929,8 @@ impl Render for SettingsPanel {
 mod tests {
     use super::{
         ApplyResult, CapabilityError, CapabilityId, Command, Duration, Instant, LiveFailure,
-        LiveOutcome, OperationStatus, ReadFailure, ReadRecovery, Setting, StagedEdits, TrustPath,
-        Update, WriteReadback, apply_failure, setting_path,
+        LiveOutcome, OperationStatus, ReadFailure, ReadRecovery, Setting, StagedEdits, Update,
+        WriteReadback, apply_failure,
     };
     use crate::panel::smoke::model;
     use rigpanel_platform::{
@@ -1993,7 +1942,6 @@ mod tests {
         let apply = |result| {
             Update::Applied {
                 setting: Setting::DeviceVolume(21),
-                path: TrustPath::DirectHid,
                 write: WriteReadback::without_snapshot(result),
             }
             .live_result()
@@ -2012,11 +1960,7 @@ mod tests {
 
     #[test]
     fn live_summary_reports_permission_denied_even_with_successful_read_response() {
-        let controls = Controls::fixture(
-            ControlPermissions::default(),
-            vec![Setting::DeviceVolume(21)],
-            None,
-        );
+        let controls = Controls::fixture(vec![Setting::DeviceVolume(21)], None);
         assert_eq!(
             Update::read(Ok(controls)).live_result(),
             Some(LiveOutcome::Failed(LiveFailure::Capability(
@@ -2026,7 +1970,7 @@ mod tests {
     }
 
     #[test]
-    fn external_package_settings_always_route_through_direct_hid_even_with_stale_control_flags() {
+    fn settings_visibility_and_read_authority_follow_direct_permissions() {
         let peq = CapabilityId::AudioPeq;
         let mut row = model(
             "fixture.external-direct",
@@ -2037,12 +1981,6 @@ mod tests {
             true,
         );
         row.content_sha256 = Some("a".repeat(64));
-        row.controls_available = false;
-        row.control_permissions = ControlPermissions {
-            read: true,
-            adjust: true,
-            onboard: true,
-        };
         row.direct_available.settings = ControlPermissions {
             read: true,
             adjust: false,
@@ -2053,8 +1991,6 @@ mod tests {
             write: Some(rigpanel_platform::GrantClass::Onboard),
         }];
 
-        assert_eq!(row.setting_trust_path(peq), TrustPath::DirectHid);
-        assert_eq!(setting_path(&row, None, peq), TrustPath::DirectHid);
         assert!(super::has_live_settings(&row));
         assert!(!super::can_read_settings(&row));
 
@@ -2075,7 +2011,6 @@ mod tests {
             false,
         );
         row.content_sha256 = Some("a".repeat(64));
-        row.controls_available = false;
         row.direct_available.settings.read = true;
         row.direct_permissions.settings.read = true;
         row.direct_settings = vec![DirectSetting {
@@ -2084,10 +2019,7 @@ mod tests {
         }];
 
         let failure = Update::Read {
-            result: Box::new(Err(ReadFailure {
-                path: Some(TrustPath::DirectHid),
-                error: CapabilityError::Unconfirmed,
-            })),
+            result: Box::new(Err(ReadFailure::dispatched(CapabilityError::Unconfirmed))),
             fresh: Some(Ok(Box::new(row.clone()))),
         };
         let recovery = ReadRecovery::default();
@@ -2105,8 +2037,8 @@ mod tests {
         let read = |authorized: bool, known: bool| {
             let mut perms = row.direct_permissions.settings;
             perms.read = authorized;
-            let mut controls = Controls::fixture(Default::default(), vec![curve.clone()], None)
-                .with_fixture_direct(perms, &[peq]);
+            let mut controls =
+                Controls::fixture(vec![curve.clone()], None).with_fixture_direct(perms, &[peq]);
             controls.readings[0] = if known {
                 (peq, Ok(curve.clone()))
             } else {
@@ -2140,46 +2072,34 @@ mod tests {
             false,
         );
         row.content_sha256 = Some("b".repeat(64));
-        row.controls_available = false;
         row.direct_available.settings.read = true;
         row.direct_permissions.settings.read = true;
         row.direct_settings = vec![DirectSetting {
             capability: CapabilityId::AudioDeviceVolume,
             write: Some(rigpanel_platform::GrantClass::Adjust),
         }];
-        assert_eq!(
-            setting_path(&row, None, CapabilityId::AudioDeviceVolume),
-            TrustPath::DirectHid
-        );
         let recovery = ReadRecovery::default();
-        let failed = Update::read(Err(ReadFailure {
-            path: Some(TrustPath::DirectHid),
-            error: CapabilityError::CleanupPending,
-        }));
+        let failed = Update::read(Err(ReadFailure::dispatched(
+            CapabilityError::CleanupPending,
+        )));
         recovery.observe(&row, &failed, false);
         assert!(recovery.required(&row));
 
-        let passive_read = Update::read(Ok(Controls::fixture(
-            ControlPermissions::default(),
-            vec![Setting::DeviceVolume(21)],
-            None,
-        )
-        .with_fixture_direct(
-            row.direct_permissions.settings,
-            &[CapabilityId::AudioDeviceVolume],
-        )));
+        let passive_read =
+            Update::read(Ok(Controls::fixture(vec![Setting::DeviceVolume(21)], None)
+                .with_fixture_direct(
+                    row.direct_permissions.settings,
+                    &[CapabilityId::AudioDeviceVolume],
+                )));
         recovery.observe(&row, &passive_read, false);
         assert!(recovery.required(&row));
 
-        let manual_read = Update::read(Ok(Controls::fixture(
-            ControlPermissions::default(),
-            vec![Setting::DeviceVolume(21)],
-            None,
-        )
-        .with_fixture_direct(
-            row.direct_permissions.settings,
-            &[CapabilityId::AudioDeviceVolume],
-        )));
+        let manual_read =
+            Update::read(Ok(Controls::fixture(vec![Setting::DeviceVolume(21)], None)
+                .with_fixture_direct(
+                    row.direct_permissions.settings,
+                    &[CapabilityId::AudioDeviceVolume],
+                )));
         recovery.observe(&row, &manual_read, true);
         assert!(!recovery.required(&row));
     }
@@ -2313,7 +2233,6 @@ mod tests {
                 false,
             );
             row.content_sha256 = Some("a".repeat(64));
-            row.controls_available = false;
             row.eq_sample_rate_hz = None;
             row.declared_capabilities.clear();
             row.direct_settings.clear();
@@ -2405,10 +2324,6 @@ mod tests {
             1,
             false,
         );
-        row.installed = false;
-        row.controls_available = false;
-        row.battery_available = false;
-        row.control_permissions = ControlPermissions::default();
         row.content_sha256 = Some("a".repeat(64));
         row.direct_available.settings.read = true;
         row.direct_available.background_battery = true;

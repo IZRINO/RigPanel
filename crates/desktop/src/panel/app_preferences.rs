@@ -860,8 +860,6 @@ mod tests {
             false,
         );
         row.content_sha256 = Some("a".repeat(64));
-        row.battery_available = false;
-        row.control_permissions.read = false;
         row.connection_epoch = Some(ConnectionEpoch::fixture(1));
         row.hid_topology = Some(HidTopologyEpoch::fixture([1, 1, 2, 1, 3, 1, 0, 0]));
         row.direct_available.settings.read = true;

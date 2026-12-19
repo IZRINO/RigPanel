@@ -678,8 +678,6 @@ mod tests {
             1,
             false,
         );
-        row.battery_available = false;
-        row.control_permissions.read = false;
         row.content_sha256 = Some("a".repeat(64));
         row.hid_interface = Some(0);
         row.hid_topology = Some(HidTopologyEpoch::fixture([1, 1, 2, 1, 3, 1, 0, 0]));
@@ -978,11 +976,8 @@ mod tests {
     }
 
     #[test]
-    fn external_battery_package_never_uses_bundled_consent_path() {
+    fn battery_package_requires_direct_consent_and_authorization() {
         let mut row = direct_battery_row();
-        row.battery_available = true;
-        row.installed = true;
-        row.control_permissions.read = true;
         row.direct_permissions = Default::default();
         row.direct_authorization = None;
 

@@ -536,7 +536,7 @@ fn static_scan_lists_plugins_with_broken_source_and_infinite_loops() {
     )
     .unwrap();
 
-    let discovery = scan(directory.path(), &[]).unwrap();
+    let discovery = scan(directory.path()).unwrap();
 
     assert!(discovery.rejected.is_empty());
     let ids = discovery
@@ -561,7 +561,7 @@ fn installed_scan_accepts_replacement_bytes_without_renaming_the_existing_file()
     fs::write(&path, &archive).unwrap();
 
     assert!(rigpanel_plugin_luau::loader::load(&path).is_err());
-    let discovery = scan(directory.path(), &[]).unwrap();
+    let discovery = scan(directory.path()).unwrap();
     assert!(discovery.rejected.is_empty(), "{:?}", discovery.rejected);
     assert_eq!(
         discovery.packages[0].content_sha256(),
@@ -1236,7 +1236,7 @@ fn v3_custom_counts_and_resource_limits_are_enforced() {
 }
 
 #[test]
-fn scan_rejects_all_duplicate_ids_and_reserved_ids_without_hiding_peers() {
+fn scan_rejects_all_duplicate_ids_without_hiding_peers() {
     let directory = tempfile::tempdir().unwrap();
     fs::write(
         directory.path().join("first.rgp.luau"),
@@ -1255,7 +1255,6 @@ fn scan_rejects_all_duplicate_ids_and_reserved_ids_without_hiding_peers() {
     )
     .unwrap();
     for (file, id) in [
-        ("reserved.rgp.luau", "nicehck.pureaural"),
         ("valid.rgp.luau", "test.other"),
         ("unsafe.rgp.luau", "../not-an-id"),
         ("device-name.rgp.luau", "con.dev"),
@@ -1266,7 +1265,7 @@ fn scan_rejects_all_duplicate_ids_and_reserved_ids_without_hiding_peers() {
         )
         .unwrap();
     }
-    let scan = scan(directory.path(), &["nicehck.pureaural"]).unwrap();
+    let scan = scan(directory.path()).unwrap();
     let ids: Vec<_> = scan
         .packages
         .iter()
@@ -1283,10 +1282,7 @@ fn scan_rejects_all_duplicate_ids_and_reserved_ids_without_hiding_peers() {
             reject.raw_sha256.as_deref(),
             Some(rigpanel_plugin_luau::loader::raw_sha256(&raw).as_str())
         );
-        if matches!(
-            reject.error,
-            LoadError::DuplicatePluginId | LoadError::ReservedPluginId
-        ) {
+        if reject.error == LoadError::DuplicatePluginId {
             let format = PackageFormat::from_path(&reject.path).unwrap();
             let parsed = parse(format, &raw).unwrap();
             assert_eq!(reject.fingerprint.as_deref(), Some(parsed.content_sha256()));
@@ -1308,7 +1304,6 @@ fn scan_rejects_all_duplicate_ids_and_reserved_ids_without_hiding_peers() {
             LoadError::InvalidManifest,
             LoadError::DuplicatePluginId,
             LoadError::DuplicatePluginId,
-            LoadError::ReservedPluginId,
             LoadError::InvalidManifest,
         ]
     );
@@ -1326,7 +1321,7 @@ fn scan_detects_directory_capacity_before_an_addition_or_replacement() {
         )
         .unwrap();
     }
-    let result = scan(directory.path(), &[]).unwrap();
+    let result = scan(directory.path()).unwrap();
     let incoming = parse(PackageFormat::SingleFile, source.as_bytes()).unwrap();
     assert_eq!(result.packages.len(), 1);
     assert_eq!(result.rejected.len(), 63);
@@ -1380,7 +1375,7 @@ fn external_mic_gain_reads_half_decibel_ticks_and_writes_on_the_declared_grid() 
         let bytes = single_file(&format!("{header}{HALF_DB_MIC_GAIN}"), "return {}");
         let package = parse(PackageFormat::SingleFile, bytes.as_bytes()).unwrap();
         let capability = CapabilityId::AudioMicGain;
-        let view = package.manifest().view();
+        let view = package.manifest();
         let spec = view.descriptor(capability).unwrap().value;
         assert!(matches!(
             spec,
@@ -1460,7 +1455,7 @@ fn manifest_view_preserves_canonical_types_steps_and_scope() {
         single_file(&manifest, "return {}").as_bytes(),
     )
     .unwrap();
-    let view = package.manifest().view();
+    let view = package.manifest();
     let volume = CapabilityId::AudioDeviceVolume;
     let mute = CapabilityId::AudioDeviceMute;
     let gain = CapabilityId::AudioOutputGain;
@@ -1520,7 +1515,7 @@ fn validating_from_an_owned_view_checks_edited_manifest() {
     let mut owned = package.manifest().clone();
     owned.capabilities[1].id = CapabilityId::AudioMicGain;
     assert_eq!(
-        owned.view().validate_patch(&CanonicalPatch {
+        owned.validate_patch(&CanonicalPatch {
             capability: CapabilityId::AudioMicGain,
             selector: None,
             value: Value::Integer(80),
@@ -1544,7 +1539,7 @@ fn scan_limits_total_retained_package_size() {
         .unwrap();
     }
     assert!(matches!(
-        scan(directory.path(), &[]),
+        scan(directory.path()),
         Err(LoadError::PackageTooLarge)
     ));
 }

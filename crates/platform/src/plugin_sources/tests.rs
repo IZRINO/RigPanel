@@ -132,8 +132,7 @@ fn installed_package<'a>(
     registry: &'a crate::Registry,
     id: &str,
 ) -> &'a rigpanel_plugin_luau::loader::Package {
-    let crate::registry::Entry::External(package) = registry.find(id).unwrap();
-    package
+    registry.find(id).unwrap()
 }
 
 fn clock() -> Arc<AtomicU64> {

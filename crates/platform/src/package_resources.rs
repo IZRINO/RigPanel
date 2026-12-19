@@ -54,13 +54,12 @@ pub fn load_plugin_device_images(requests: &[(String, String)]) -> Vec<PluginDev
 
 fn manifest_supports_peq(manifest: &ExternalManifest) -> bool {
     manifest
-        .view()
         .descriptor(CapabilityId::AudioPeq)
         .is_ok_and(|descriptor| matches!(descriptor.value, ValueSpecView::Peq))
 }
 
 fn manifest_accepts_curve(manifest: &ExternalManifest, curve: &EqCurve) -> bool {
-    let Ok(descriptor) = manifest.view().descriptor(CapabilityId::AudioPeq) else {
+    let Ok(descriptor) = manifest.descriptor(CapabilityId::AudioPeq) else {
         return false;
     };
     if !matches!(descriptor.value, ValueSpecView::Peq) {

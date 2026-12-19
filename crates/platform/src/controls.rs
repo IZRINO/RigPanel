@@ -14,8 +14,8 @@ pub use scoped::PureAuralCandidateFixture;
 #[cfg(all(windows, feature = "test-fixtures"))]
 pub(crate) use scoped::worker_direct_fixture;
 pub use scoped::{
-    SettingsReadError, apply_custom_setting, controls_direct, controls_for_settings,
-    inspect_direct, inspect_direct_for_model,
+    apply_custom_setting, controls_direct, controls_for_settings, inspect_direct,
+    inspect_direct_for_model,
 };
 
 pub(super) use rigpanel_plugin_luau::DEVICE_BUDGET;
@@ -37,10 +37,6 @@ pub struct SessionBinding {
 }
 
 impl SessionBinding {
-    pub fn trust_path(&self, _capability: CapabilityId) -> TrustPath {
-        TrustPath::DirectHid
-    }
-
     /// Reconcile an open device page with current discovery and consent metadata.
     pub fn matches_model(&self, row: &ModelRow) -> bool {
         self.matches_physical_model(row)
@@ -65,9 +61,8 @@ impl SessionBinding {
 
     /// Prove a desktop observation against the requesting snapshot.
     /// This does not renew the binding or grant write authority.
-    pub fn matches_external_read(&self, row: &ModelRow, path: TrustPath) -> bool {
+    pub fn matches_external_read(&self, row: &ModelRow) -> bool {
         self.matches_physical_model(row)
-            && path == TrustPath::DirectHid
             && row.content_sha256.is_some()
             && row
                 .hid_topology
@@ -126,7 +121,6 @@ pub struct Controls {
     pub binding: SessionBinding,
     pub readings: Vec<(CapabilityId, Result<Setting, CapabilityError>)>,
     pub firmware: Option<FirmwareVersion>,
-    pub permissions: ControlPermissions,
     pub direct_permissions: ControlPermissions,
     pub descriptors: Vec<OwnedCapabilityDescriptor>,
     pub writable: Vec<CapabilityId>,
@@ -275,11 +269,7 @@ const FIXTURE_DESCRIPTORS: &[CapabilityDescriptor] = &[
 impl Controls {
     /// Generates readings for native UI tests without I/O. Its binding cannot be dispatched.
     #[doc(hidden)]
-    pub fn fixture(
-        permissions: ControlPermissions,
-        values: Vec<Setting>,
-        firmware: Option<FirmwareVersion>,
-    ) -> Self {
+    pub fn fixture(values: Vec<Setting>, firmware: Option<FirmwareVersion>) -> Self {
         let readings = values
             .into_iter()
             .map(|value| (value.capability(), Ok(value)))
@@ -306,7 +296,6 @@ impl Controls {
             },
             readings,
             firmware,
-            permissions,
             direct_permissions: ControlPermissions::default(),
             descriptors,
             writable,
@@ -431,11 +420,12 @@ fn model_lock_name(usb: rigpanel_devices::UsbId) -> Option<&'static str> {
 
 pub(super) fn lock(
     root: &Path,
-    entry: Entry<'_>,
+    package: &rigpanel_plugin_luau::loader::Package,
     from_worker: bool,
 ) -> Result<(File, Option<File>), CapabilityError> {
-    let id = entry.manifest().plugin_id();
-    let usb = entry.manifest().usb();
+    let manifest = package.manifest();
+    let id = &manifest.plugin_id;
+    let usb = manifest.matches.usb();
     let grant_lock = Some(lock_external_grants(root, id, from_worker)?);
     // All adapters for this USB model share the same physical-operation lock.
     // Use the legacy model lock name when one exists for that VID:PID.
@@ -456,7 +446,7 @@ fn root() -> Result<PathBuf, CapabilityError> {
 }
 
 fn validate_setting(
-    entry: Entry<'_>,
+    package: &rigpanel_plugin_luau::loader::Package,
     capability: CapabilityId,
     setting: &Setting,
     operation: Operation,
@@ -464,7 +454,7 @@ fn validate_setting(
     if setting.capability() != capability {
         return Err(CapabilityError::InvalidResponse);
     }
-    let spec = entry.manifest().descriptor(capability)?.value;
+    let spec = package.manifest().descriptor(capability)?.value;
     if operation == Operation::Read {
         spec.validate_reading(&setting.to_value())
     } else {
@@ -472,13 +462,13 @@ fn validate_setting(
     }
 }
 
-pub(super) fn control_entry<'a>(
+pub(super) fn control_package<'a>(
     root: &Path,
     registry: &'a Registry,
     id: &str,
     expected: Option<&str>,
-) -> Result<Entry<'a>, CapabilityError> {
-    let Some(entry) = registry.find(id) else {
+) -> Result<&'a rigpanel_plugin_luau::loader::Package, CapabilityError> {
+    let Some(package) = registry.find(id) else {
         return Err(
             if expected.is_some() || external::has_grant_record(root, id) {
                 CapabilityError::PermissionDenied
@@ -487,19 +477,18 @@ pub(super) fn control_entry<'a>(
             },
         );
     };
-    entry.expected(expected)
+    registry::expect_fingerprint(package, expected)
 }
 
 fn call_worker(
     root: &Path,
-    entry: Entry<'_>,
+    package: &rigpanel_plugin_luau::loader::Package,
     body: &str,
     map_error: fn(HostError) -> CapabilityError,
 ) -> Result<String, CapabilityError> {
     let directory = lock_directory(root)?;
-    let usb = entry.manifest().usb();
+    let usb = package.manifest().matches.usb();
     let worker = host::DeviceWorkerKey::new(usb.vid, usb.pid, &directory);
-    let Entry::External(package) = entry;
     let target = host::ExternalTarget::new(&package.manifest().plugin_id, package.content_sha256())
         .map_err(host_error)?;
     worker
@@ -536,7 +525,7 @@ fn apply_setting_in(
     desired: Setting,
 ) -> Result<ApplyResult, CapabilityError> {
     let registry = Registry::for_id(plugins, &binding.plugin_id);
-    let entry = control_entry(
+    let package = control_package(
         root,
         &registry,
         &binding.plugin_id,
@@ -545,7 +534,7 @@ fn apply_setting_in(
     if binding.direct.is_none() {
         return Err(CapabilityError::PermissionDenied);
     }
-    scoped::apply(root, entry, binding, expected, desired)
+    scoped::apply(root, package, binding, expected, desired)
 }
 
 pub(super) fn worker_external(

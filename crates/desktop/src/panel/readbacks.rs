@@ -1,17 +1,16 @@
 //! The evidence that permits displaying a confirmed read after a passive scan.
 use rigpanel_platform::{
     ConnectionEpoch, DirectAuthorizationEpoch, FirmwareVersion, HidTopologyEpoch, ModelRow,
-    TrustPath,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Scope {
-    Inspect(TrustPath),
-    Read(TrustPath),
+    Inspect,
+    Read,
 }
 
 pub(super) fn can_inspect_now(row: &ModelRow) -> bool {
-    ReadEvidence::capture(row, Scope::Inspect(TrustPath::DirectHid)).is_some()
+    ReadEvidence::capture(row, Scope::Inspect).is_some()
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -32,14 +31,10 @@ impl ReadEvidence {
             return None;
         }
         let authorization = match scope {
-            Scope::Inspect(TrustPath::DirectHid)
-                if row.direct_available.inspect && row.direct_permissions.inspect =>
-            {
+            Scope::Inspect if row.direct_available.inspect && row.direct_permissions.inspect => {
                 row.direct_inspect_authorization?
             }
-            Scope::Read(TrustPath::DirectHid) if row.direct_permissions.settings.read => {
-                row.direct_read_authorization?
-            }
+            Scope::Read if row.direct_permissions.settings.read => row.direct_read_authorization?,
             _ => return None,
         };
         Some(Self {

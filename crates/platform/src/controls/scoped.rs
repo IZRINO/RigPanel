@@ -265,35 +265,22 @@ fn direct_package<'a>(
 ) -> Result<&'a Package, CapabilityError> {
     let target =
         host::ExternalTarget::new(id, sha).map_err(|_| CapabilityError::PermissionDenied)?;
-    let Entry::External(package) = control_entry(
+    control_package(
         root,
         registry,
         target.plugin_id(),
         Some(target.expected_sha256()),
-    )?;
-    Ok(package)
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SettingsReadError {
-    pub path: TrustPath,
-    pub error: CapabilityError,
+    )
 }
 
 /// Only authorized DirectHid packages may be read on the device page.
-pub fn controls_for_settings(row: &ModelRow) -> Result<Controls, SettingsReadError> {
+pub fn controls_for_settings(row: &ModelRow) -> Result<Controls, CapabilityError> {
     if row.content_sha256.is_none() || !row.direct_permissions.settings.read {
-        return Err(SettingsReadError {
-            path: TrustPath::DirectHid,
-            error: CapabilityError::PermissionDenied,
-        });
+        return Err(CapabilityError::PermissionDenied);
     }
-    let root = root().map_err(|error| SettingsReadError {
-        path: TrustPath::DirectHid,
-        error,
-    })?;
+    let root = root()?;
     read_foreground_direct(&root, row, |package, body| {
-        call_worker(&root, Entry::External(package), body, direct_host_error)
+        call_worker(&root, package, body, direct_host_error)
     })
 }
 
@@ -301,19 +288,15 @@ fn read_foreground_direct(
     root: &Path,
     row: &ModelRow,
     call: impl Fn(&Package, &str) -> Result<String, CapabilityError>,
-) -> Result<Controls, SettingsReadError> {
-    let direct_error = |error| SettingsReadError {
-        path: TrustPath::DirectHid,
-        error,
-    };
+) -> Result<Controls, CapabilityError> {
     if row.connected_count > 1 {
-        return Err(direct_error(CapabilityError::TargetAmbiguous));
+        return Err(CapabilityError::TargetAmbiguous);
     }
     let epoch = row
         .connection_epoch
         .as_ref()
         .filter(|epoch| row.connected_count == 1 && epoch.0.valid_for(1))
-        .ok_or_else(|| direct_error(CapabilityError::TargetInvalid))?;
+        .ok_or(CapabilityError::TargetInvalid)?;
     let registry = Registry::for_id(&plugin_dir(root), &row.plugin_id);
     let package = direct_package(
         root,
@@ -321,34 +304,31 @@ fn read_foreground_direct(
         &row.plugin_id,
         row.content_sha256
             .as_deref()
-            .ok_or_else(|| direct_error(CapabilityError::PermissionDenied))?,
-    )
-    .map_err(direct_error)?;
+            .ok_or(CapabilityError::PermissionDenied)?,
+    )?;
     if package.manifest().matches.usb().vid != row.vendor_id
         || package.manifest().matches.usb().pid != row.product_id
     {
-        return Err(direct_error(CapabilityError::TargetInvalid));
+        return Err(CapabilityError::TargetInvalid);
     }
-    let entry = Entry::External(package);
-    let _lock = lock(root, entry, false).map_err(direct_error)?;
-    external::recheck(root, package).map_err(direct_error)?;
-    let (generation, grants) = direct_details(root, package).map_err(direct_error)?;
+    let _lock = lock(root, package, false)?;
+    external::recheck(root, package)?;
+    let (generation, grants) = direct_details(root, package)?;
     if !grants.settings.read
         || row.direct_authorization != Some(DirectAuthorizationEpoch(generation))
     {
-        return Err(direct_error(CapabilityError::PermissionDenied));
+        return Err(CapabilityError::PermissionDenied);
     }
     read_direct_with(root, package, Some(epoch.0.clone()), None, |body| {
         call(package, body)
     })
-    .map_err(direct_error)
 }
 
 pub fn controls_direct(id: &str, sha256: &str) -> Result<Controls, CapabilityError> {
     let root = root()?;
     let registry = Registry::for_id(&plugin_dir(&root), id);
     let package = direct_package(&root, &registry, id, sha256)?;
-    let _lock = lock(&root, Entry::External(package), false)?;
+    let _lock = lock(&root, package, false)?;
     external::recheck(&root, package)?;
     read_direct(&root, package, None, None)
 }
@@ -360,7 +340,7 @@ fn read_direct(
     target: Option<[u64; 8]>,
 ) -> Result<Controls, CapabilityError> {
     read_direct_with(root, package, epoch, target, |body| {
-        call_worker(root, Entry::External(package), body, direct_host_error)
+        call_worker(root, package, body, direct_host_error)
     })
 }
 
@@ -395,7 +375,6 @@ fn read_direct_batch_with(
     command: Command,
     call: impl FnOnce(&str) -> Result<String, CapabilityError>,
 ) -> Result<Controls, CapabilityError> {
-    let entry = Entry::External(package);
     let (generation, grants) = direct_details(root, package)?;
     if !grants.settings.read {
         return Err(CapabilityError::PermissionDenied);
@@ -439,7 +418,7 @@ fn read_direct_batch_with(
             {
                 match key {
                     SettingKey::Standard(id) => {
-                        descriptors.push(entry.manifest().descriptor(id)?.into());
+                        descriptors.push(package.manifest().descriptor(id)?.into());
                         readings.push((id, Err(error)));
                     }
                     SettingKey::Custom(key) => {
@@ -464,7 +443,7 @@ fn read_direct_batch_with(
         match value {
             SettingValue::Standard(value) => {
                 let id = value.capability();
-                descriptors.push(entry.manifest().descriptor(id)?.into());
+                descriptors.push(package.manifest().descriptor(id)?.into());
                 if reply.writable {
                     writable.push(id);
                 }
@@ -493,21 +472,20 @@ fn read_direct_batch_with(
         },
         readings,
         firmware: None,
-        permissions: ControlPermissions::default(),
         direct_permissions: grants.settings,
         descriptors,
         writable,
         custom_descriptors,
         custom_readings,
         custom_writable,
-        eq_sample_rate_hz: entry.eq_sample_rate(),
+        eq_sample_rate_hz: package.manifest().eq_sample_rate_hz,
     })
 }
 
 pub(super) fn read_battery_direct(row: &ModelRow) -> Result<BatteryReading, CapabilityError> {
     let root = root()?;
     read_battery_direct_with(&root, row, |package, body| {
-        call_worker(&root, Entry::External(package), body, direct_host_error)
+        call_worker(&root, package, body, direct_host_error)
     })
 }
 
@@ -564,7 +542,7 @@ fn read_battery_direct_with(
     {
         return Err(CapabilityError::UnsupportedCapability);
     }
-    let _lock = lock(root, Entry::External(package), false)?;
+    let _lock = lock(root, package, false)?;
     external::recheck(root, package)?;
     let (generation, grants) = direct_details(root, package)?;
     if !grants.settings.read
@@ -604,7 +582,7 @@ pub fn inspect_direct(id: &str, sha256: &str) -> Result<Inspection, CapabilityEr
     let registry = Registry::for_id(&plugin_dir(&root), id);
     let package = direct_package(&root, &registry, id, sha256)?;
     inspect_direct_with(&root, package, |body| {
-        call_worker(&root, Entry::External(package), body, direct_host_error)
+        call_worker(&root, package, body, direct_host_error)
     })
 }
 
@@ -613,7 +591,7 @@ pub fn inspect_direct(id: &str, sha256: &str) -> Result<Inspection, CapabilityEr
 pub fn inspect_direct_for_model(row: &ModelRow) -> Result<Inspection, CapabilityError> {
     let root = root()?;
     inspect_foreground_direct(&root, row, |package, body| {
-        call_worker(&root, Entry::External(package), body, direct_host_error)
+        call_worker(&root, package, body, direct_host_error)
     })
 }
 
@@ -648,7 +626,7 @@ fn inspect_foreground_direct(
     if (usb.vid, usb.pid) != (row.vendor_id, row.product_id) {
         return Err(CapabilityError::TargetInvalid);
     }
-    let _lock = lock(root, Entry::External(package), false)?;
+    let _lock = lock(root, package, false)?;
     external::recheck(root, package)?;
     let authorization = direct_grants::authorization(root, package)
         .map_err(|_| CapabilityError::GrantUnavailable)?;
@@ -691,7 +669,7 @@ fn inspect_direct_rechecked(
     recheck: impl FnOnce() -> Result<(), CapabilityError>,
     call: impl FnOnce(&str) -> Result<String, CapabilityError>,
 ) -> Result<Inspection, CapabilityError> {
-    let _lock = lock(root, Entry::External(package), false)?;
+    let _lock = lock(root, package, false)?;
     recheck()?;
     let (generation, grants) = direct_details(root, package)?;
     if !grants.inspect {
@@ -714,17 +692,16 @@ fn validate_inspection(package: &Package, inspection: &Inspection) -> Result<(),
     if inspection.total != 1 {
         return Err(CapabilityError::InvalidResponse);
     }
-    inspection.validate_view(package.manifest().view(), FIRMWARE)
+    inspection.validate(package.manifest(), FIRMWARE)
 }
 
 pub(super) fn apply(
     root: &Path,
-    entry: Entry<'_>,
+    package: &Package,
     binding: &SessionBinding,
     expected: Setting,
     desired: Setting,
 ) -> Result<ApplyResult, CapabilityError> {
-    let Entry::External(package) = entry;
     apply_direct(
         root,
         package,
@@ -779,7 +756,7 @@ fn apply_direct(
     desired: SettingValue,
 ) -> Result<ApplyResult, CapabilityError> {
     apply_direct_with(root, package, binding, expected, desired, |body| {
-        call_worker(root, Entry::External(package), body, direct_host_error)
+        call_worker(root, package, body, direct_host_error)
     })
 }
 
@@ -811,7 +788,6 @@ fn apply_direct_rechecked(
     recheck: impl FnOnce() -> Result<(), CapabilityError>,
     call: impl Fn(&str) -> Result<String, CapabilityError>,
 ) -> Result<ApplyResult, CapabilityError> {
-    let entry = Entry::External(package);
     let key = desired.key();
     let wire_key = match &key {
         SettingKey::Standard(id) => Key::Standard(*id),
@@ -821,7 +797,7 @@ fn apply_direct_rechecked(
         return Err(CapabilityError::InvalidResponse);
     }
     let result = (|| {
-        let _lock = lock(root, entry, false)?;
+        let _lock = lock(root, package, false)?;
         binding.check_active()?;
         recheck()?;
         let (generation, grants) = direct_details(root, package)?;
@@ -892,12 +868,9 @@ fn validate_typed_value(
     operation: Operation,
 ) -> Result<(), CapabilityError> {
     match value {
-        SettingValue::Standard(value) => validate_setting(
-            Entry::External(package),
-            value.capability(),
-            value,
-            operation,
-        ),
+        SettingValue::Standard(value) => {
+            validate_setting(package, value.capability(), value, operation)
+        }
         SettingValue::Custom { key, value } => {
             let descriptor = package.manifest().custom_setting(key)?;
             if operation == Operation::Write && descriptor.write_grant().is_none() {
@@ -1010,8 +983,7 @@ fn worker_using_store<T: HidTransport, Store>(
         }
         let registry = scan();
         let package = verify(&registry)?;
-        let entry = Entry::External(package);
-        let _lock = lock(root, entry, true)?;
+        let _lock = lock(root, package, true)?;
         let guard = || {
             if Instant::now() >= deadline {
                 return Err(CapabilityError::TimedOut);

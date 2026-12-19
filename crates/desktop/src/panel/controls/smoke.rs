@@ -12,8 +12,7 @@ use std::{
 use gpui_kit::{Context, Window};
 use rigpanel_platform::{
     AmplifierMode, CapabilityId, DigitalFilter, DirectAuthorizationEpoch, EqBand, EqPreset,
-    GrantClass, OutputGain, PresetGroup, PresetSource, TrustPath,
-    plugin_management::PluginPermissions,
+    GrantClass, OutputGain, PresetGroup, PresetSource, plugin_management::PluginPermissions,
 };
 
 use super::{
@@ -174,9 +173,8 @@ impl Fixture {
             Command::ReadForeground { .. } => {
                 Update::read(if state.direct_permissions.settings.read {
                     let perms = state.direct_permissions.settings;
-                    let mut controls =
-                        Controls::fixture(Default::default(), state.values.clone(), None)
-                            .with_fixture_direct(perms, &standard_caps);
+                    let mut controls = Controls::fixture(state.values.clone(), None)
+                        .with_fixture_direct(perms, &standard_caps);
                     controls.writable.retain(|id| {
                         if *id == CapabilityId::AudioPeq {
                             perms.onboard
@@ -186,16 +184,12 @@ impl Fixture {
                     });
                     Ok(controls)
                 } else {
-                    Err(ReadFailure {
-                        path: Some(TrustPath::DirectHid),
-                        error: CapabilityError::PermissionDenied,
-                    })
+                    Err(ReadFailure::dispatched(CapabilityError::PermissionDenied))
                 })
             }
             Command::Apply {
                 expected, desired, ..
             } => Update::Applied {
-                path: TrustPath::DirectHid,
                 write: super::WriteReadback::without_snapshot(state.apply(&expected, &desired)),
                 setting: desired,
             },
@@ -277,7 +271,7 @@ impl Fixture {
             Command::Inspect => {
                 let result = crate::panel::readbacks::ReadEvidence::capture(
                     row,
-                    crate::panel::readbacks::Scope::Inspect(TrustPath::DirectHid),
+                    crate::panel::readbacks::Scope::Inspect,
                 )
                 .ok_or(CapabilityError::PermissionDenied)
                 .map(|proof| {
@@ -312,8 +306,8 @@ fn execute_microphone_gain(command: Command, row: &ModelRow) -> Update {
         )
     };
     let fixture = |value: Setting| {
-        let mut controls = Controls::fixture(Default::default(), vec![value.clone()], None)
-            .with_fixture_direct(permissions, &[id]);
+        let mut controls =
+            Controls::fixture(vec![value.clone()], None).with_fixture_direct(permissions, &[id]);
         if !permissions.adjust
             || controls.descriptors[0]
                 .value
@@ -329,10 +323,9 @@ fn execute_microphone_gain(command: Command, row: &ModelRow) -> Update {
             record_direct_operation("mic-read");
             Update::read(Ok(fixture(current())))
         }
-        Command::ReadForeground { .. } => Update::read(Err(ReadFailure {
-            path: Some(TrustPath::DirectHid),
-            error: CapabilityError::PermissionDenied,
-        })),
+        Command::ReadForeground { .. } => Update::read(Err(ReadFailure::dispatched(
+            CapabilityError::PermissionDenied,
+        ))),
         Command::Apply {
             expected, desired, ..
         } => {
@@ -364,7 +357,6 @@ fn execute_microphone_gain(command: Command, row: &ModelRow) -> Update {
             })();
             Update::Applied {
                 setting: desired,
-                path: TrustPath::DirectHid,
                 write: super::WriteReadback::without_snapshot(result),
             }
         }
@@ -392,12 +384,8 @@ impl State {
                 });
                 let standard_ids = mixed.then_some(CapabilityId::AudioDeviceVolume);
                 let standard_values = mixed.then_some(Setting::DeviceVolume(42));
-                let mut controls = Controls::fixture(
-                    Default::default(),
-                    standard_values.into_iter().collect(),
-                    None,
-                )
-                .with_fixture_direct(permissions, standard_ids.as_slice());
+                let mut controls = Controls::fixture(standard_values.into_iter().collect(), None)
+                    .with_fixture_direct(permissions, standard_ids.as_slice());
                 controls.writable.clear();
                 controls.custom_descriptors.clone_from(&row.custom_settings);
                 for descriptor in &row.custom_settings {
@@ -469,10 +457,9 @@ impl State {
             }
             Command::ReadForeground { .. } => {
                 record_direct_operation("custom-unexpected-read");
-                Update::read(Err(ReadFailure {
-                    path: Some(TrustPath::DirectHid),
-                    error: CapabilityError::PermissionDenied,
-                }))
+                Update::read(Err(ReadFailure::dispatched(
+                    CapabilityError::PermissionDenied,
+                )))
             }
             _ => unreachable!("the custom fixtures offer settings only"),
         }
@@ -483,10 +470,9 @@ impl State {
             Command::ReadForeground { .. } => {
                 let permissions = row.direct_permissions.settings;
                 if !permissions.read {
-                    return Update::read(Err(ReadFailure {
-                        path: Some(TrustPath::DirectHid),
-                        error: CapabilityError::PermissionDenied,
-                    }));
+                    return Update::read(Err(ReadFailure::dispatched(
+                        CapabilityError::PermissionDenied,
+                    )));
                 }
                 record_direct_operation("read");
                 let readings = self
@@ -495,7 +481,7 @@ impl State {
                     .filter(|setting| setting.capability() == CapabilityId::AudioPeq)
                     .cloned()
                     .collect();
-                let mut controls = Controls::fixture(Default::default(), readings, None)
+                let mut controls = Controls::fixture(readings, None)
                     .with_fixture_direct(permissions, &[CapabilityId::AudioPeq]);
                 if !permissions.onboard {
                     controls.writable.clear();
@@ -519,7 +505,6 @@ impl State {
                 };
                 Update::Applied {
                     setting: desired,
-                    path: TrustPath::DirectHid,
                     write: super::WriteReadback::without_snapshot(result),
                 }
             }
@@ -617,7 +602,7 @@ pub(in crate::panel) fn record_direct_operation(operation: &str) {
 #[test]
 fn fixture_binding_does_not_name_a_real_device() {
     let values = vec![Setting::DeviceVolume(42)];
-    let controls = Controls::fixture(ControlPermissions::default(), values.clone(), None);
+    let controls = Controls::fixture(values.clone(), None);
     assert_eq!(
         rigpanel_platform::apply_setting(
             &controls.binding,
@@ -626,11 +611,10 @@ fn fixture_binding_does_not_name_a_real_device() {
         ),
         Err(CapabilityError::UnsupportedOperation)
     );
-    let direct_controls = Controls::fixture(ControlPermissions::default(), values, None)
-        .with_fixture_direct(
-            ControlPermissions::default(),
-            &[CapabilityId::AudioDeviceVolume],
-        );
+    let direct_controls = Controls::fixture(values, None).with_fixture_direct(
+        ControlPermissions::default(),
+        &[CapabilityId::AudioDeviceVolume],
+    );
     assert_eq!(
         rigpanel_platform::apply_setting(
             &direct_controls.binding,

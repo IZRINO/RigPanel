@@ -13,9 +13,7 @@ use rigpanel_platform::{
     CustomSettingKey, CustomValue, ExternalSetting, GrantClass, ModelRow, ValueSpecView,
 };
 
-use super::{
-    ApplyResult, CapabilityError, Command, LiveOperation, SettingsPanel, TrustPath, apply_failure,
-};
+use super::{ApplyResult, CapabilityError, Command, LiveOperation, SettingsPanel, apply_failure};
 use crate::panel::selection::{Arrows, Choice, ChoiceGroup};
 use crate::theme::controls::{Button, Field, Switch};
 use crate::theme::{BODY, CAPTION, Palette, RADIUS_MD, SECTION_TITLE, mono_font};
@@ -50,7 +48,6 @@ impl SettingsPanel {
             // The displayed descriptors belong to the package that opened the page.
             self.single_target = false;
             self.connection_unverified = true;
-            self.row.control_permissions = Default::default();
             self.row.direct_permissions = Default::default();
             self.row.direct_available = Default::default();
         }
@@ -189,7 +186,7 @@ impl SettingsPanel {
             other => other,
         };
         if let Some(failure) = apply_failure(ui_result) {
-            self.handle_write_failure(failure, TrustPath::DirectHid, ui_result, window, cx);
+            self.handle_write_failure(failure, ui_result, window, cx);
             self.rebuild_custom_inputs(window, cx);
             self.focus.focus(window, cx);
             return;

@@ -5,8 +5,7 @@ use rigpanel_plugin_luau::{MockHidTransport, loader};
 const PUREAURAL_ID: &str = "nicehck.pureaural";
 
 fn candidate(root: &Path) -> Result<Package, CapabilityError> {
-    let scan =
-        loader::scan(&plugin_dir(root), &[]).map_err(|_| CapabilityError::PermissionDenied)?;
+    let scan = loader::scan(&plugin_dir(root)).map_err(|_| CapabilityError::PermissionDenied)?;
     scan.packages
         .into_iter()
         .find(|package| package.manifest().plugin_id == PUREAURAL_ID)
@@ -39,12 +38,7 @@ impl PureAuralCandidateFixture {
     }
 
     fn call(&self, body: &str) -> Result<String, CapabilityError> {
-        call_worker(
-            &self.root,
-            Entry::External(&self.package),
-            body,
-            direct_host_error,
-        )
+        call_worker(&self.root, &self.package, body, direct_host_error)
     }
 
     pub fn grant(&self, permissions: PluginPermissions) -> Result<(), CapabilityError> {
@@ -66,7 +60,7 @@ impl PureAuralCandidateFixture {
     }
 
     pub fn read(&self) -> Result<Controls, CapabilityError> {
-        let _lock = lock(&self.root, Entry::External(&self.package), false)?;
+        let _lock = lock(&self.root, &self.package, false)?;
         self.recheck()?;
         read_direct_with(&self.root, &self.package, None, None, |body| {
             self.call(body)

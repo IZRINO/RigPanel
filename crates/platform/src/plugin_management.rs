@@ -144,7 +144,6 @@ pub fn load_error_message(error: LoadError) -> &'static str {
         LoadError::MissingManifest => "缺少插件清单",
         LoadError::MissingSource => "缺少插件脚本",
         LoadError::DuplicatePluginId => "目录内有多个包声明同一插件 ID",
-        LoadError::ReservedPluginId => "插件 ID 与随附插件冲突",
         LoadError::InvalidResourcePath => "清单声明的资源路径无效",
         LoadError::MissingResource => "找不到清单声明的包内资源",
     }
@@ -175,7 +174,6 @@ impl PluginInfo {
             connection: manifest.matches.connection,
             hid: manifest.hid,
             capabilities: manifest
-                .view()
                 .descriptors()
                 .map(|descriptor| descriptor.id)
                 .collect(),

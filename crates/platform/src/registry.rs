@@ -1,17 +1,7 @@
 //! Merges inert external packages. No adapter is opened here.
 use super::*;
-use rigpanel_plugin_api::{AtomicUnit, BATTERY_STATUS, ManifestView, ReadbackRule, TargetRole};
+use rigpanel_plugin_api::{AtomicUnit, BATTERY_STATUS, ExternalManifest, ReadbackRule, TargetRole};
 use rigpanel_plugin_luau::loader::{self, Package};
-
-#[derive(Clone, Copy)]
-pub(super) enum Entry<'a> {
-    External(&'a Package),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TrustPath {
-    DirectHid,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,11 +30,11 @@ impl Registry {
     }
 
     pub(super) fn detailed_scan(plugins: &Path) -> Result<loader::Scan, loader::LoadError> {
-        loader::scan(plugins, &[])
+        loader::scan(plugins)
     }
 
-    pub(super) fn entries(&self) -> impl Iterator<Item = Entry<'_>> {
-        self.packages.iter().map(Entry::External)
+    pub(super) fn entries(&self) -> impl Iterator<Item = &Package> {
+        self.packages.iter()
     }
 
     pub(super) fn external_models(&self) -> Vec<rigpanel_devices::UsbId> {
@@ -58,9 +48,10 @@ impl Registry {
         models
     }
 
-    pub(super) fn find(&self, id: &str) -> Option<Entry<'_>> {
-        self.entries()
-            .find(|entry| entry.manifest().plugin_id() == id)
+    pub(super) fn find(&self, id: &str) -> Option<&Package> {
+        self.packages
+            .iter()
+            .find(|package| package.manifest().plugin_id == id)
     }
 
     pub(super) fn verify(
@@ -68,21 +59,17 @@ impl Registry {
         target: host::ExternalTarget<'_>,
     ) -> Result<&Package, CapabilityError> {
         match self.find(target.plugin_id()) {
-            Some(Entry::External(package))
-                if package.content_sha256() == target.expected_sha256() =>
-            {
-                Ok(package)
-            }
+            Some(package) if package.content_sha256() == target.expected_sha256() => Ok(package),
             _ => Err(CapabilityError::PermissionDenied),
         }
     }
 }
 
-pub(super) fn declares_canonical_battery(manifest: ManifestView<'_>) -> bool {
+pub(super) fn declares_canonical_battery(manifest: &ExternalManifest) -> bool {
     let Ok(descriptor) = manifest.descriptor(CapabilityId::PowerBattery) else {
         return false;
     };
-    manifest.power_source() == PowerSource::Battery
+    manifest.power_source == PowerSource::Battery
         && descriptor.scope == TargetRole::PhysicalDevice
         && descriptor.atomic_unit == AtomicUnit::PhysicalDevice
         && descriptor.access == [(Operation::Read, GrantClass::Inspect)]
@@ -93,28 +80,14 @@ pub(super) fn declares_canonical_battery(manifest: ManifestView<'_>) -> bool {
         )
 }
 
-impl<'a> Entry<'a> {
-    pub(super) fn manifest(self) -> ManifestView<'a> {
-        let Self::External(p) = self;
-        p.manifest().view()
+pub(super) fn expect_fingerprint<'a>(
+    package: &'a Package,
+    expected: Option<&str>,
+) -> Result<&'a Package, CapabilityError> {
+    if expected.is_some() && Some(package.content_sha256()) != expected {
+        return Err(CapabilityError::PermissionDenied);
     }
-
-    pub(super) fn eq_sample_rate(self) -> Option<u32> {
-        let Self::External(p) = self;
-        p.manifest().eq_sample_rate_hz
-    }
-
-    pub(super) fn fingerprint(self) -> Option<&'a str> {
-        let Self::External(p) = self;
-        Some(p.content_sha256())
-    }
-
-    pub(super) fn expected(self, expected: Option<&str>) -> Result<Self, CapabilityError> {
-        if expected.is_some() && self.fingerprint() != expected {
-            return Err(CapabilityError::PermissionDenied);
-        }
-        Ok(self)
-    }
+    Ok(package)
 }
 
 #[cfg(test)]
@@ -128,11 +101,9 @@ mod tests {
             include_bytes!("../../../plugins/examples/pureaural-demo.rgp.luau"),
         )
         .unwrap();
-        let entry = Entry::External(&archive);
-        assert_eq!(entry.fingerprint(), Some(archive.content_sha256()));
-        assert!(entry.expected(Some(archive.content_sha256())).is_ok());
+        assert!(expect_fingerprint(&archive, Some(archive.content_sha256())).is_ok());
         assert_eq!(
-            entry.expected(Some(&"0".repeat(64))).err(),
+            expect_fingerprint(&archive, Some(&"0".repeat(64))).err(),
             Some(CapabilityError::PermissionDenied)
         );
 

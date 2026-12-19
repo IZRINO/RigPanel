@@ -459,7 +459,7 @@ fn setting_value(setting: &Setting) -> String {
 #[cfg(test)]
 mod tests {
     use gpui_kit::component::slider::{SliderEvent, SliderValue};
-    use rigpanel_platform::{ControlPermissions, Controls, Unit, ValueSpecView};
+    use rigpanel_platform::{Controls, Unit, ValueSpecView};
 
     use super::{
         CapabilityId, Setting, released_slider_setting, scalar_slider_state, slider_setting,
@@ -468,15 +468,7 @@ mod tests {
     #[test]
     fn slider_stages_only_on_release_of_a_value_within_the_declared_step() {
         let id = CapabilityId::AudioDeviceVolume;
-        let controls = Controls::fixture(
-            ControlPermissions {
-                read: true,
-                adjust: true,
-                onboard: false,
-            },
-            vec![Setting::DeviceVolume(42)],
-            None,
-        );
+        let controls = Controls::fixture(vec![Setting::DeviceVolume(42)], None);
         let descriptor = controls
             .descriptors
             .iter()
