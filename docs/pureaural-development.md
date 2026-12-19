@@ -2,7 +2,7 @@
 
 当前开发对象为 Windows 11 x64 上通过 USB 连接的 NICEHCK PureAural（`3302:4322`）。样机固件在原厂网页和 RigPanel 原生查询中均读到 `0.5`。研究记录包含型号配置、预设参数出处和 HID 报告证据。[网页与协议证据](research/nicehck-pureaural.md)
 
-本文的实现和实测记录适用于 `0.1.0` 及其开发构建。`0.2.0` 已退役随附设备入口与厂商在线预设拉取（遗留 `official.json` 原样留盘并忽略），由 `nicehck.pureaural` 外部包延续设备控制，首个候选包只交付合成示例预设。下面的八套厂商曲线、在线拉取和内置入口保留为 `0.1.0` 历史证据。完整外部能力仍需对候选宿主与正式包原字节独立验收。 [4B 发布切换](milestone4-plugin-registry-and-decoupling.md#准入和发布切换) · [外部能力范围](external-plugin-parity-design.md)
+本文的实现和实测记录适用于 `0.1.0` 及其开发构建。`0.2.0` 已退役随附设备入口与厂商在线预设拉取（遗留 `official.json` 原样留盘并忽略），由 `nicehck.pureaural` 外部包延续设备控制，首个候选包只交付合成示例预设。下面的八套厂商曲线、在线拉取和内置入口保留为 `0.1.0` 历史证据。完整外部能力仍需对候选宿主与正式包原字节独立验收。[ADR 0009](adr/0009-external-only-device-plugins.md) · [ADR 0010](adr/0010-single-scoped-direct-hid.md) · [ADR 0011](adr/0011-grouped-plugin-presets.md)
 
 ## 首个开发切片
 
@@ -12,7 +12,7 @@
 | 核认控制集合 | 在检查 worker 内核对物理 USB 父链、`MI_00`、HID 顶级集合、报告方向、ID 和长度。发查询前及接收有效报告后复核父链和连接代次，私有路径限于本次检查。 | 样机定位到唯一集合。离线夹具分别覆盖双设备归属、集合含混及拔插中断。 |
 | 显式授权后读取版本 | `nicehck.pureaural.v1.enabled` 授予固件检查的 `Read + Inspect`。宿主与 worker 分别校验，worker 从同一已验证句柄送出一次查询并接收回应。 | 实机用例覆盖未授权、安装、读回 `0.5`、撤销和撤销后拒绝。离线测试覆盖错能力、截断、无效版本和超时回收。桌面后台「读取状态」和 CLI `inspect` 共用呈现。 |
 
-`device.firmware_version` 将版本保持为最多 32 字节的点分 ASCII 数字段，例如 `0.10`。固件字段取自 HID 响应，型号配置的 revision 与 USB 描述符的设备版本各自独立。向 HID 发送的是固件查询，授权按设备操作语义核对。[固件版本值](../crates/plugin-api/src/schema.rs) · [PureAural 适配器](../plugins/nicehck-pureaural/src/lib.rs)
+`device.firmware_version` 将版本保持为最多 32 字节的点分 ASCII 数字段，例如 `0.10`。固件字段取自 HID 响应，型号配置的 revision 与 USB 描述符的设备版本各自独立。向 HID 发送的是固件查询，授权按设备操作语义核对。[固件版本值](../crates/plugin-api/src/schema.rs) · [PureAural 候选包](../plugins/nicehck-pureaural/candidate/)
 
 内置插件的单能力、逐设备观察沿用 `RGP1 Inspect(slot)`。目前成功正文上限为 32 KiB，最多展示 16 台并保留发现总数，工作进程期限为 4 秒。H6 Air 端点清单与 PureAural 固件检查各有固定授权范围。[平台派发与授权](../crates/platform/src/lib.rs) · [观察结构](../crates/plugin-api/src/observation.rs) · [工作进程协议](../crates/plugin-host/README.md)
 
@@ -28,7 +28,7 @@
 | 音乐、游戏及自定义预设 | 先读本机缓存，再后台取回音乐、游戏各 4 套预设，校验型号、采样率、分组及完整频段。获取失败时保留缓存和自定义预设。切换组不写；选择可用预设才提交曲线。 | 读回和应用完整曲线。设备协议携带的预设编号不用于 RigPanel 的预设库。 |
 | 高级均衡器 | 十段频率、增益、Q 值及全局增益。提供表格、滑块、频响预览和标准化。滑块松手或有效输入停顿 250 ms、按 Enter 后提交。另存、改名、编辑说明和删除自定义预设只影响本机。 | 解析十段及独立全局增益，校验可重新编码的当前曲线。预编码五个 Q2.30 系数及完整提交序列。 |
 
-均衡器提交会写入整条曲线并发出 Flash 请求，须有板载权限。提交前复核设备当前预设编号，沿用该编号，曲线已一致时跳过发送。无法用稳定的 Q2.30 系数表示的参数组合会在发送前被拒绝。调节成功表示同一设备的当前读回匹配。实机确认条件见下节。[桌面设置入口](../crates/desktop/src/panel/controls.rs) · [预设库](../crates/platform/src/presets.rs) · [HID 适配器](../plugins/nicehck-pureaural/src/control.rs)
+均衡器提交会写入整条曲线并发出 Flash 请求，须有板载权限。提交前复核设备当前预设编号，沿用该编号，曲线已一致时跳过发送。无法用稳定的 Q2.30 系数表示的参数组合会在发送前被拒绝。调节成功表示同一设备的当前读回匹配。实机确认条件见下节。[桌面设置入口](../crates/desktop/src/panel/controls.rs) · [预设库](../crates/platform/src/presets.rs) · [PureAural 候选脚本](../plugins/nicehck-pureaural/candidate/plugin.luau)
 
 新设置走 `RGP2`，宿主和 worker 分别核验操作授权。设置页一次派发便可绑定唯一能确认的设备，在同一 HID 会话读取七项设置并查询一次固件。提交前比较界面起始值、写前快照及同一工作进程再次读取的值。绑定失效、回包缺失或不一致时停止；写入结果不明时废弃当前绑定，并要求先读回。TTGK 没有可归因的设置回执，当前实现不会自动重发设置或回滚覆盖。[写操作生命周期](architecture.md#写操作生命周期)
 
@@ -153,4 +153,4 @@ Windows 11 x64 `26300.9974`，普通用户，单台 NICEHCK PureAural `3302:4322
 
 操作者在低声源电平下分别确认播放及输入采集在 RigPanel 完整退出前后连续。检查确认验收桌面进程已退出，随后独立完整读取用时 `246 ms`，设备设置仍与恢复基线一致。
 
-PureAural `0.5` 在本机完成 3A 单机与 3B 只读编号试点。此前未内置支持的新实物免编译接入、同型号双机隔离、休眠唤醒隔离和可写的插件专属项仍未实物验收。[验收矩阵](milestone3-direct-hid-and-custom-settings.md#验收矩阵)
+PureAural `0.5` 在本机完成 3A 单机与 3B 只读编号试点。此前未内置支持的新实物免编译接入、同型号双机隔离、休眠唤醒隔离和可写的插件专属项仍未实物验收。[测试指南](testing.md#4b-切换验收)

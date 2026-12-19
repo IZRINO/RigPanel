@@ -8,4 +8,4 @@ PureAural 首个正式外部包只提供明确标注的合成示例。切换版�
 
 预设 JSON v2 允许 `music`、`game` 及包作者声明的分组。每包最多四组，标签最多 32 字符，按声明顺序展现。分组只组织列表。插件附带和本机自定义是独立的来源。旧 v1 预设保留原包指纹，以「插件附带」显示。本机自定义曲线按插件 ID 保存，换装同 ID 的包仍可找回原曲线。浏览、换组和本机保存只处理本地数据，应用预设须经设备的板载授权和读回。
 
-本决定补充 [ADR 0008](0008-static-plugin-sources-and-local-consent.md) 的离线分发约定，配合 [ADR 0009](0009-external-only-device-plugins.md) 的切换回退规则。字段、校验和读数匹配见[外部插件能力拉齐](../external-plugin-parity-design.md)。
+本决定补充 [ADR 0008](0008-static-plugin-sources-and-local-consent.md) 的离线分发约定，配合 [ADR 0009](0009-external-only-device-plugins.md) 的切换回退规则。字段、校验和读数匹配见[包内资源](../plugin-development.md#包内资源)。

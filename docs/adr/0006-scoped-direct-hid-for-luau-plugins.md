@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: superseded
 ---
 
 # 外部 Luau 插件的受限 HID 直通
@@ -15,4 +15,4 @@ status: accepted
 
 宿主按精确 VID:PID、接口、UsagePage/Usage 和双向报告 ID 及长度绑定唯一控制集合，逐帧检查 ID、长度和调用预算，并按 `ValueSpec` 检查插件解释后的值。`hid.send` 限预检后的写入阶段。`hid.query` 也会发送输出报告，帧边界与次数限制约束的是传输，命令的实际副作用和响应的含义取决于插件。这项风险由目标范围隔离、内容指纹与用户明确同意共同约束。写入仍须通过快照、`SessionBinding` 复核和同句柄读回。结果不明时停写并使绑定失效，软件禁止自动重放。
 
-本决定扩展 [ADR 0004](0004-shareable-luau-device-plugins.md) 的实机准入方式。先用 PureAural `0.5` 的外部完整 PEQ 验证直通，再用此前未内置支持的新实物验收免编译接入。[试点与验收](../plugin-management-design.md#免编译实机试点与验收)
+本决定扩展 [ADR 0004](0004-shareable-luau-device-plugins.md) 的实机准入方式。先用 PureAural `0.5` 的外部完整 PEQ 验证直通，再用此前未内置支持的新实物验收免编译接入。[单机直通试点记录](../pureaural-development.md#2026-12-06-里程碑-3-单机试点)

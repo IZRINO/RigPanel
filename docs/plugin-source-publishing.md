@@ -1,6 +1,6 @@
 # 插件源仓库与离线快照
 
-使用经审查的源码提交、固定版本的 Windows `rigpanel-cli`、Git 和 Python 3.11+。构建和本地校验离线处理源码、夹具和制品，发布工具使用 HTTPS GET 读回已部署制品。[里程碑 4A 协议](milestone4-plugin-registry-and-decoupling.md#4a-插件源与分发) · [4B 正式切换发布](#4b-正式切换发布)
+使用经审查的源码提交、固定版本的 Windows `rigpanel-cli`、Git 和 Python 3.11+。构建和本地校验离线处理源码、夹具和制品，发布工具使用 HTTPS GET 读回已部署制品。[静态插件源决策](adr/0008-static-plugin-sources-and-local-consent.md) · [4B 正式切换发布](#4b-正式切换发布)
 
 ## 构建和核对
 
@@ -62,7 +62,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-installe
 
 ## 4B 正式切换发布
 
-以下为 `0.2.0` 切换版的发布设计，待实现与验收。[4B 路线与矩阵](milestone4-plugin-registry-and-decoupling.md) · [切换验收入口](testing.md#4b-切换验收)
+以下为 `0.2.0` 切换版的发布设计，待实现与验收。[外部插件统一决策](adr/0009-external-only-device-plugins.md) · [切换验收入口](testing.md#4b-切换验收)
 
 1. 固定待发布的 `0.2.0` 宿主构建和 `nicehck.pureaural` 包原字节，在受审目录项设定 `min_rigpanel_version = "0.2.0"`。记录源码提交、包原始 SHA-256 和完整内容指纹。按 4B 矩阵完成候选组合验收。正式发布工作流再使用验收所用版本的 Windows CLI 对拟发布的原字节复跑 `plugin check` 和 `plugin test --fixture`。包内示例预设使用合成数据。
 2. 在受保护的独立源工作流中加入经审核的精确 `--retire example.pureaural-peq-direct@1.0.0`，切换及后续批次都传入该退役项与全部已签历史。当前工作流只传 `--history`，移除 `source.toml` 中的试点声明会保留活跃索引中的历史候选。先部署历史制品及新制品的不可变原字节，复核后签名发布新序号索引。同一索引加入 `nicehck.pureaural` 并移除试点候选。保存历史签名和制品原字节，玩家已装试点继续由本机插件管理处理。

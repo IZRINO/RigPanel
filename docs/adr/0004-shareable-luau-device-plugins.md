@@ -1,3 +1,7 @@
+---
+status: superseded
+---
+
 # 可分享 Luau 设备插件
 
 `0.2.0` 的分派和实机准入分别由 [ADR 0009](0009-external-only-device-plugins.md) 与 [ADR 0010](0010-single-scoped-direct-hid.md) 取代。以下记录外部包与沙箱的初始决定。

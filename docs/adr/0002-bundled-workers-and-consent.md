@@ -1,3 +1,7 @@
+---
+status: superseded
+---
+
 # 随附第一方插件、显式授权、进程隔离
 
 `0.2.0` 的设备分派由 [ADR 0009](0009-external-only-device-plugins.md) 取代。显式授权和 worker 隔离沿用 [ADR 0004](0004-shareable-luau-device-plugins.md) 与 [ADR 0010](0010-single-scoped-direct-hid.md)。

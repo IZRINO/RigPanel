@@ -1,18 +1,18 @@
 # 架构与扩展
 
-RigPanel 提供控制面。**游戏播放和语音应用采集直接经 Windows 音频路径连接设备**。退出面板、撤销授权或工作进程崩溃时，基础音频须继续可用。H6 Air 一期验收已暂停，当前设备开发聚焦 PureAural。[标准能力架构决策](adr/0003-canonical-capabilities-and-protocol-adapters.md) · [H6 Air 一期验收](phase-one.md) · [PureAural 开发记录](pureaural-development.md)
+RigPanel 提供控制面。**游戏播放和语音应用采集直接经 Windows 音频路径连接设备**。退出面板、撤销授权或工作进程崩溃时，基础音频须继续可用。[标准能力架构决策](adr/0003-canonical-capabilities-and-protocol-adapters.md) · [PureAural 开发记录](pureaural-development.md)
 
 ## 0.2.0 现状基线与架构 2.0 演进目标
 
-> **架构 2.0 全量重构主线已启动**：在保持普通用户权限、音频零侵入（[ADR 0001](adr/0001-keep-control-off-the-audio-path.md)）、纯外部插件（[ADR 0009](adr/0009-external-only-device-plugins.md)）与受限直通安全契约的前提下，后续工作按 [架构 2.0 重构蓝图](architecture-v2-blueprint.md) 分阶段演进：
-> - **Phase A（100× 性能底座）**：拆分微型 `rigpanel-worker` + 持久 Job 沙箱池 + `RGP3` 二进制命名管道 + 单事务 `CompareAndCommit` + OS 内核事件总线（零轮询）+ 代码/资产摘要分离（[ADR 0012](adr/0012-dedicated-persistent-worker-and-event-bus.md)）。
-> - **Phase B（任务栏电量）**：原生 Win32 Layered Direct2D 多设备任务栏电量浮窗与全屏游戏自动隐藏（[ADR 0013](adr/0013-native-win11-taskbar-battery-widget.md)）。
-> - **Phase C（建模预览与 3D 视口）**：主页透明建模预览图 + 设置页原生 Direct3D 11 PBR 交互 3D 视口与语义热点联动（[ADR 0014](adr/0014-3d-product-preview-and-d3d11-viewport.md)）。
-> - **Phase D（全外设平台）**：Manifest v4（64 能力/64 专属设置、三模/1 拖 N、多传输、`on_report` 推送）与鼠标/键盘/耳机/灯光/宏全品类 Schema 工作台（[ADR 0015](adr/0015-universal-peripheral-plugin-platform.md)）。
+> **架构 2.0 演进主线（稳定核心 + 可替换执行后端 + 增量实机验证）**：在保持普通用户权限、音频零侵入（[ADR 0001](adr/0001-keep-control-off-the-audio-path.md)）、纯外部插件（[ADR 0009](adr/0009-external-only-device-plugins.md)）与受限直通安全契约的前提下，后续工作按 [架构 2.0 演进蓝图](architecture-v2-blueprint.md) 分阶段演进（`P0`–`P6` + 持续实机验收）：
+> - **`P0` / `P1`（基准与底座 + 预览图并行）**：`criterion` 微基准与 `--fault-inject`、显式 `DataDir`、拆分静态 `plugin-package` 与运行时 `plugin-luau`、Release 裁剪，以及基于既有 Manifest v3 立即交付透明 Blender 建模预览大卡片（[ADR 0014](adr/0014-3d-product-preview-and-d3d11-viewport.md)）。
+> - **`P2` / `P3`（性能引擎与核心收口）**：三摘要内容索引缓存（消除 12× 扫盘）、OS 内核事件总线与零分配原子代次 HID、独立微型 `rigpanel-worker` + 可替换执行后端（`RGP0`/`RGP2`/`RGP3` 按需持久池 + 单事务状态重置 + 预派发围栏）（[ADR 0012](adr/0012-dedicated-persistent-worker-and-event-bus.md)），以及桌面设置/均衡器纯无头状态机抽离与 UI 收口。
+> - **`P4` / `P5`（证据驱动全外设与任务栏电量）**：以首批真实鼠标/磁轴键盘协议证据反向约束 Manifest v4（64 能力/专属设置、五维设备身份、1 拖 N 接收器、多集合 `on_report`、`CoreAudio` 与可选 `BleGatt`）（[ADR 0015](adr/0015-universal-peripheral-plugin-platform.md)），交付原生 Win32 Layered Direct2D 预乘 BGRA 多设备任务栏电量浮窗（[ADR 0013](adr/0013-native-win11-taskbar-battery-widget.md)）。
+> - **`P6`（分阶段 3D 视口、Schema 工作台与自动化）**：先做原生 D3D11 非预乘 BGRA `RenderImage` 最小桥接原型验收，再落地完整 PBR/热点 3D 视口、Schema 模块化工作台、全局 Profile、零轮询前景联动、Macro IR 与安装器签名快照门禁。
 
-以下章节描述当前 `main` 上已实现的 `0.2.0` 控制面基线（随 Phase A–D 合入逐步替换为架构 2.0 契约）：
+以下章节描述当前 `main` 上已实现的 `0.2.0` 控制面基线（随 `P0`–`P6` 合入逐步替换为架构 2.0 契约）：
 
-`0.2.0` 已退役全部随附设备插件及永久槽 `1` / `2`，并移除厂商在线预设拉取入口；同一套本地包接口承载外部设备能力声明和静态资源。桌面、CLI 和 worker 按包 ID、内容指纹、操作授权和会话物理绑定判断可执行的能力。`RGP1` 保留通用发现，实机 Luau 固定检查和设置走 `RGP2` 的受限 HID 直通，离线开发仍走 `RGP0`。宿主监督资源、授权、物理绑定及写前写后顺序，设备协议语义由 Luau 解释。[ADR 0009](adr/0009-external-only-device-plugins.md) · [ADR 0010](adr/0010-single-scoped-direct-hid.md) · [ADR 0011](adr/0011-grouped-plugin-presets.md) · [4B 能力契约](external-plugin-parity-design.md) · [里程碑 4](milestone4-plugin-registry-and-decoupling.md#4b-pureaural-等内置设备的迁移)
+`0.2.0` 已退役全部随附设备插件及永久槽 `1` / `2`，并移除厂商在线预设拉取入口；同一套本地包接口承载外部设备能力声明和静态资源。桌面、CLI 和 worker 按包 ID、内容指纹、操作授权和会话物理绑定判断可执行的能力。`RGP1` 保留通用发现，实机 Luau 固定检查和设置走 `RGP2` 的受限 HID 直通，离线开发仍走 `RGP0`。宿主监督资源、授权、物理绑定及写前写后顺序，设备协议语义由 Luau 解释。[ADR 0009](adr/0009-external-only-device-plugins.md) · [ADR 0010](adr/0010-single-scoped-direct-hid.md) · [ADR 0011](adr/0011-grouped-plugin-presets.md)
 
 ## 四层控制面
 
@@ -57,7 +57,7 @@ PureAural 桌面调节走单项设置的路径。未来的应用联动与 CLI �
 
 会话引用由核心创建，物理设备身份由传输层证明。CLI 在同一次调用内选择目标、发起操作并核验。写入需要传输层在短命 worker 之间验证同一连接代次。
 
-`0.2.0` 仅支持单轨受限 HID 直通（`DirectHid`）：外部 Luau 插件通过显式授权访问唯一已绑定的 HID 集合，宿主检查授权、帧边界、调用预算和解码后值域，协议语义及读回解码由 Luau 插件负责。`hid.query` 会先发输出报告，因此直通确认包含读取可能改变目标设备状态的风险。宿主按 VID:PID 确认旧 worker 已退出，才允许继续访问同型号设备（`0.1.0` 随附插件、永久槽 `1`/`2` 与 `Verified` 策略已在 `0.2.0` 退役）。[ADR 0006](adr/0006-scoped-direct-hid-for-luau-plugins.md) · [3A 规格](milestone3-direct-hid-and-custom-settings.md#3a-社区直通) · [ADR 0010](adr/0010-single-scoped-direct-hid.md)
+`0.2.0` 仅支持单轨受限 HID 直通（`DirectHid`）：外部 Luau 插件通过显式授权访问唯一已绑定的 HID 集合，宿主检查授权、帧边界、调用预算和解码后值域，协议语义及读回解码由 Luau 插件负责。`hid.query` 会先发输出报告，因此直通确认包含读取可能改变目标设备状态的风险。宿主按 VID:PID 确认旧 worker 已退出，才允许继续访问同型号设备（`0.1.0` 随附插件、永久槽 `1`/`2` 与 `Verified` 策略已在 `0.2.0` 退役）。[ADR 0006](adr/0006-scoped-direct-hid-for-luau-plugins.md) · [ADR 0010](adr/0010-single-scoped-direct-hid.md)
 
 ## 应用设置与托盘
 
@@ -91,4 +91,4 @@ PureAural 桌面调节走单项设置的路径。未来的应用联动与 CLI �
 | 平台双端核验检查和设置权限。外部授权绑定内容指纹。型号行展示在线数量，设置只绑定一台。[控制引擎](../crates/platform/src/controls.rs) | 物理双机选择、连接隔离和断电验收。 |
 | 桌面经读回确认后更新显示，并提供包内预设预览与本机自定义预设管理（`custom.json`）。CLI 提供发现、直通授权、检查、设置读取和离线插件验证。[桌面](../crates/desktop/src/panel/controls.rs) · [CLI](../crates/cli/src/main.rs) | 独立验证 `0.2.0` 正式包实物写入与恢复、桌面详情与均衡器打磨、安装器快照门禁、联动、宏和通用 CLI 写入。 |
 
-新增设备、写入能力和开发阶段的约定见[插件开发说明](plugin-development.md)与[功能路线图](feature-roadmap.md)。
+新增设备、写入能力和架构演进路线见[插件开发说明](plugin-development.md)与[架构 2.0 演进蓝图](architecture-v2-blueprint.md)。

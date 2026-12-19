@@ -151,7 +151,7 @@ RigPanel 是面向 Windows 11 桌面玩家的硬件控制面（Operate 模式）
 - **拒绝“电竞光污染”与“AI 默认灰屏”。** 不用霓虹发光边框、玻璃拟态、无意义的眉标（Eyebrow）或装饰性渐变。颜色只承担明确的状态或选中语义。
 - **签名视觉。** 等宽数字读数（Tabular Numerals）、统一描边（1.5px）的几何硬件简图和实时频响曲线预览图。
 
-本文件记录已确认的 4B 桌面设计。页面交互、边界状态及验收见[桌面界面规格](docs/desktop-ui-refinement.md)。
+本文件记录桌面端视觉令牌、版式与组件规范；演进路线与验收门禁见[架构 2.0 演进蓝图](docs/architecture-v2-blueprint.md)与[测试指南](docs/testing.md)。
 
 ## Colors
 

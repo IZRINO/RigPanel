@@ -4,14 +4,16 @@ status: accepted
 
 # 原生 Windows 11 任务栏多设备电量浮窗
 
-玩家需要像主流外设驱动套件一样在 Windows 11 任务栏通知区旁直接看到无线外设的设备图标与精确电量百分比，而不是仅靠 32×32 系统托盘小图标或悬停提示。竞品基于 Electron 的实现会为几十像素的任务栏电量窗常驻数百兆内存的浏览器进程，违背 RigPanel 的轻量化约束。
+玩家希望在 Windows 11 任务栏通知区左侧直观看到多台无线外设的迷你图标与精确电量百分比，而非仅依赖 32×32 系统托盘小图标或悬停提示。基于 Electron/WebView2 的竞品方案会为小型任务栏浮窗常驻完整浏览器进程，违背 RigPanel 的轻量化约束。
 
-决定：在桌面端实现原生 Win32 分层顶层窗口（`WS_POPUP | WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`），复用已链接的 Direct2D 与 DirectWrite 离屏绘制预乘 Alpha 位图并通过 `UpdateLayeredWindow` 提交，零浏览器引擎依赖。
+决定：在桌面端使用已随 `gpui 0.3.0` 锁定在 `Cargo.lock` 中的 `windows = "0.62"`（零版本分裂）实现原生 Win32 分层顶层窗口（`WS_POPUP | WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`），复用 Direct2D / DirectWrite 离屏绘制并经 `UpdateLayeredWindow` 原子提交，零浏览器依赖、零 `explorer.exe` DLL 注入。
 
-- **定位与多设备**：锚定于 `Shell_TrayWnd` 内 `TrayNotifyWnd` 左侧，左边界避让 `ReBarWindow32` 任务区；支持多台已授权无线外设（鼠标、耳机、键盘等）并排或紧凑摘要呈现，点击展开轻量浮窗查看全部设备状态与快速切换入口。
-- **事件驱动与游戏无打扰**：通过 `SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE)`、`WM_DPICHANGED`、`WM_DISPLAYCHANGE`、`WM_SETTINGCHANGE`（浅/深色任务栏）与 `TaskbarCreated`（Explorer 重启自愈）零轮询维护位置与外观；通过 `SHQueryUserNotificationState` 与前景全屏检测在全屏游戏期间自动隐藏，不抢焦点、不遮画面。
-- **授权与数据边界**：沿用 `power.battery` 显式后台电量许可，数据来自持久 Worker 的 `on_report` 推送或自适应低频查询；授权撤销、断连或读数失效时立即撤下旧值。
+- **Alpha 通道契约（与 GPUI 3D 视口明确区分）**：`UpdateLayeredWindow` 要求输入 **预乘（Premultiplied）BGRA**（`AC_SRC_ALPHA`），与 [ADR 0014](0014-3d-product-preview-and-d3d11-viewport.md) 中 GPUI `RenderImage` 要求的非预乘 BGRA 严格区分，禁止混用缓冲区格式。
+- **定位、多设备与自愈**：锚定 `Shell_TrayWnd` 内 `TrayNotifyWnd` 左侧并避让 `ReBarWindow32` 任务区；复用既有 `TaskbarCreated`（[tray.rs](../../crates/desktop/src/lifecycle/tray.rs)）自愈机制，通过 `SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE)`、`WM_DPICHANGED`、`WM_DISPLAYCHANGE`、`WM_SETTINGCHANGE`（浅/深色任务栏）维护几何与配色；支持多台已授权无线外设并排或紧凑摘要呈现，点击展开轻量浮窗且不抢焦点。
+- **全屏游戏零干扰**：结合前景全屏检测与 `SHQueryUserNotificationState` 在独占/无边框全屏游戏期间自动隐藏，退出即恢复。
+- **数据来源与回退查询边界**：沿用显式 `background_battery` 许可与“默认关闭任务栏电量”偏好。优先消费 [ADR 0015](0015-universal-peripheral-plugin-platform.md) 定义的持久 Worker `on_report` 主动推送（本能力显式依赖 Manifest v4 / `on_report` 交付）；对已授权但硬件不支持主动推送的无线设备，**显式采用低频自适应回退查询**（常规 60s / 低电或充电态 30s / 锁屏或休眠暂停），稳态下零 `CreateProcess`、零 `FlushFileBuffers`；授权撤销、断连或读数失效时立即撤下旧值。
+- **资源度量口径**：不以“竞品整套内存 ÷ 新增浮窗增量”的错配倍率作为承诺；实际内存增量（目标 `< 1 MiB`，挑战目标 `< 512 KiB`）与 10 分钟空闲 CPU 必须通过 WPR/ETW 与 Process Monitor 实测核验。
 
-代价是需处理 Windows 11 XAML 任务栏、多显示器 DPI 与自动隐藏任务栏的 Win32 边界状态；换取的是增量私有内存控制在 512 KiB 以内、空闲 CPU 接近 0%。
+代价是需维护 Windows 11 XAML 任务栏几何适配、多显示器 DPI 与自动隐藏任务栏的边界状态；换取的是零浏览器进程依赖、极低空闲资源占用与清晰可控的授权边界。
 
-本决定扩展桌面托盘能力，配合 [ADR 0012](0012-dedicated-persistent-worker-and-event-bus.md) 的持久事件推送与 [架构 2.0 重构蓝图](../architecture-v2-blueprint.md#模块四原生-windows-11-任务栏设备电量组件)。
+本决定扩展桌面托盘能力，配合 [ADR 0012](0012-dedicated-persistent-worker-and-event-bus.md) 的按需持久 Worker 与 [ADR 0015](0015-universal-peripheral-plugin-platform.md) 的 `on_report` 主动上报通道。

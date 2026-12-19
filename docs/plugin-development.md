@@ -1,6 +1,6 @@
 # 插件开发说明
 
-本文说明 RigPanel `0.2.0` 的外部 Luau 设备插件接口和用法。`0.2.0` 已退役 `0.1.0` 的随附设备适配器、永久槽 `1`/`2`、`Verified` 分路及厂商在线预设拉取；所有设备控制均由 `.rgp` / `.rgp.luau` 外部包经单轨受限 HID 直通（`DirectHid`）承载，包内 `eq_presets` 与本机 `custom.json` 离线运行。其余设备域、Profile 和联动仍在规划。[架构](architecture.md) · [PureAural 开发记录](pureaural-development.md) · [H6 Air 原验收表](phase-one.md) · [H6 Air 硬件证据](research/h6-air.md) · [4B 能力契约](external-plugin-parity-design.md) · [4B 切换计划](milestone4-plugin-registry-and-decoupling.md#4b-pureaural-等内置设备的迁移)
+本文说明 RigPanel `0.2.0` 的外部 Luau 设备插件接口和用法。`0.2.0` 已退役 `0.1.0` 的随附设备适配器、永久槽 `1`/`2`、`Verified` 分路及厂商在线预设拉取；所有设备控制均由 `.rgp` / `.rgp.luau` 外部包经单轨受限 HID 直通（`DirectHid`）承载，包内 `eq_presets` 与本机 `custom.json` 离线运行。其余设备域、Profile 和联动仍在规划。[架构](architecture.md) · [架构 2.0 演进蓝图](architecture-v2-blueprint.md) · [PureAural 开发记录](pureaural-development.md)
 
 ## 三条原则
 
@@ -41,7 +41,7 @@ enum Observation { Known(Value), Unknown(Reason), Unavailable(Reason) }
 
 ### 当前检查与设置接口
 
-- [`CapabilityManifest`](../crates/plugin-api/src/lib.rs) 与 `ExternalManifest` 共用能力描述。[共用校验器](../crates/plugin-api/src/schema.rs)先查描述，再按原值检查布尔、整数步进、枚举、有界列表和完整记录；不做类型转换或修正。`validate_patch` 对未声明的能力、未声明的写操作直接拒绝；即使通过数据校验也不产生授权。`CanonicalCommand` 目前没有执行入口。
+- [`ExternalManifest`](../crates/plugin-api/src/manifest.rs) 承载全部外部包能力描述。[共用校验器](../crates/plugin-api/src/schema.rs)先查描述，再按原值检查布尔、整数步进、枚举、有界列表和完整记录；不做类型转换或修正。`validate_patch` 对未声明的能力、未声明的写操作直接拒绝；即使通过数据校验也不产生授权。`CanonicalCommand` 目前没有执行入口。
 - `0.2.0` 仅通过外部包加载设备检查与设置能力；历史 `0.1.0` H6 Air `audio.endpoint_inventory` 与 PureAural 随附入口已随槽 `1`/`2` 退役。[PureAural 开发记录](pureaural-development.md)
 - `0.2.0` 使用 `RGP1` 操作 `1` 执行平台发现，固定检查与设置控制统一经 `RGP2` 外部操作 `6` 执行；`RGP1` 操作 `2`、`3`、`5` 及 `RGP2` 操作 `4` 已退役并拒绝。`RGP1` 检查正文编解码仅用于同一可执行文件的宿主与 worker。编码为 `{"version":1,"report":{"total":…,"observations":[…]}}`，标准值带类型标签、记录键有确定顺序。两端检查能力和值，接收时先验 **32 KiB** 上限。仅接受本编码器产生的紧凑表示（允许 JSON 外层空白），未知字段、重复键、错能力、无效值或非规范结构均拒绝。最多列前 16 只且保留总数。[检查正文](../crates/platform/src/inspect_wire.rs) · [worker 协议](../crates/plugin-host/README.md)
 - 设置控制使用 `RGP2` 外部操作 `6`。`SessionBinding` 由平台明确建立，只在当前宿主内存保留。适配器可提供比较标记，例如 PureAural 用设备的 PEQ 预设编号核对预检、提交和读回，同时可将该编号作为只读专属设置呈现；主程序预设库仅读取包内 `eq_presets` 与本机 `custom.json`。
@@ -66,7 +66,7 @@ enum Observation { Known(Value), Unknown(Reason), Unavailable(Reason) }
 
 ### 约束怎样变成控件
 
-以下 JSON 是同一份**虚构的离线夹具**中的描述、输入和回读，不是完整清单或线上帧。步进 `100` 仅为测试整步校验，不是 H6 Air 的能力参数。
+以下 JSON 是同一份**虚构的离线夹具**中的描述、输入和回读，不是完整清单或线上帧。步进 `100` 仅为测试整步校验，不代表任何具体设备的硬件参数。
 
 ```json
 {
@@ -123,7 +123,7 @@ GPUI 对布尔值画开关，对 `choice` 的稳定枚举 ID 画选项，对定�
 1. 输入上述标准补丁。核心验证目标角色是播放端点、操作授权和清单约束；选择的是盒 A 时，确认端点由盒 A 的接口提供，方向正确。即使两个盒名称相同也不借用盒 B。`600` 是夹具值，非推荐音量。
 2. 以受控会话中**已证实归属的端点 ID** 调用 Core Audio 的 `IMMDeviceEnumerator::GetDevice`，在该设备上 `IMMDevice::Activate(IAudioEndpointVolume)`；解析不出同一目标即停止，不调用 `GetDefaultAudioEndpoint`。读出原 `GetMasterVolumeLevelScalar`，转为可无损恢复或在已验证精度内恢复的标准快照，交回核心。
 3. 写 worker 再验授权、绑定和前置值。在夹具映射中将千分比 `600` 换算为归一化标量 `0.6`，在同一端点调用 `SetMasterVolumeLevelScalar`。此量不是 dB，也不是与听感或声压线性对应的百分比。静音是独立能力，不能用写零音量代替。
-4. 从同一目标读回标量、解码成标准值，按事前声明且实测的精度比较；差异按[失败流程](architecture.md#写操作生命周期)处理。这里只说明系统接口的转换，**不构成 H6 Air 写入或无索尼软件验证**。系统接口出处及样机条件见[研究记录](research/h6-air.md)。
+4. 从同一目标读回标量、解码成标准值，按事前声明且实测的精度比较；差异按[失败流程](architecture.md#写操作生命周期)处理。这里只说明系统接口的转换，**不构成任何具体型号的实机写入验证**。
 
 ### 例二：类雷蛇 / ATK HID 鼠标的一档 DPI
 
@@ -147,7 +147,7 @@ GPUI 对布尔值画开关，对 `choice` 的稳定枚举 ID 画选项，对定�
 3. **编写外部插件包。** `0.2.0` 不再内置设备适配器（历史 `CATALOG` 与永久槽 `1`/`2` 已退役）。所有设备适配均使用可分享 `.rgp` / `.rgp.luau` 包，并在独立文件夹或夹具中附带离线测试；候选匹配不产生任何操作授权。[可分享 Luau 插件](#可分享-luau-插件)
 4. **显式升级授权。** 新能力、由读变写、增加采集/板载副作用、扩大目标、约束或操作权限，只要使旧同意覆盖更广，都要提高 `grant_version` 并重新让用户选择操作。旧授权不继承新范围；纯文案修改不扩大授权。撤销即禁止下一次调用、补偿也不能越权。
 5. **先失败测试，后实现。** 从核心公开操作经假传输记录“对哪个目标写了几次”，不要只比 UI 文案。根据下表加离线夹具，再实现最小适配，运行[测试指南](testing.md)的离线验证。
-6. **另做 `#[ignore]` 真机用例。** 标明所需 SKU、固件、连接模式、独立测试机、显式授权和恢复步骤，人工选择单个用例；默认 CI 不触碰设备。H6 Air 写测试在 #1 通过后才进入干净机，区分播放/采集、另一默认端点、双盒、拔插与睡眠；有其他默认端点是环境前提，不在脚本里改路由。新外设须同时证明另一台未被更改。按许可做读回、恢复及实效测量，不改在用游戏机驱动/音量、不自动开麦克风。按型号公开脱敏结果；离线通过不等于真机通过。
+6. **另做 `#[ignore]` 真机用例。** 标明所需 SKU、固件、连接模式、独立测试机、显式授权和恢复步骤，人工选择单个用例；默认 CI 不触碰设备。音频端点与外设写入测试须在独立干净环境区分播放/采集、另一默认端点、双机、拔插与睡眠；有其他默认端点是环境前提，不在脚本里改路由。新外设须同时证明另一台未被更改。按许可做读回、恢复及实效测量，不改在用主机驱动/音量、不自动开麦克风。按型号公开脱敏结果；离线通过不等于真机通过。
 
 | 必备离线夹具 | 应观察到的结果 |
 | --- | --- |
@@ -160,8 +160,6 @@ GPUI 对布尔值画开关，对 `choice` 的稳定枚举 ID 画选项，对定�
 | 读回不符、复合配置中途失败、外部修改、回滚再失败 | 停止后续项；只对可归因的已改项逆序补偿并核验。不可确认就列出未恢复项，不报告“已恢复”。 |
 
 ## 可分享 Luau 插件
-
-桌面插件管理、包内资源及免编译实机接入的实施计划见[桌面插件管理与免编译实机接入](plugin-management-design.md)。
 
 在桌面的「插件管理」中导入 `.rgp.luau` 或 `.rgp`，也可将包直接放到 `%LOCALAPPDATA%\RigPanel\plugins\` 后刷新。发现阶段只解析静态清单，按 VID/PID 匹配并显示插件 ID、内容指纹和能力。CLI 通过 `scan` 查看指纹，用 `grant-direct <插件 ID> --sha256 <内容指纹> --allow <类别,类别>` 授予外部插件权限（`0.1.0` 的 `install` 与 `grant-read` 已退役）。每个插件的各项权限须明确授予。重复声明同一 `plugin_id` 的包都会被拒绝。
 
@@ -182,7 +180,7 @@ v2 和 v3 的 `.rgp` 清单可在顶层声明 `device_image = "assets/device.web
 预设 JSON 最多 128 KiB，版本独立于包清单的 `schema_version` 和 `grant_version`。两版顶层都包含 `version`（`1` 或 `2`）、`sample_rate_hz` 和 `presets`。`sample_rate_hz` 要与清单的 `eq_sample_rate_hz` 一致，清单须声明 `audio.eq.peq`。列表接受 1–64 条曲线。每条包含 `name`、可选的 `description` 和 `curve`。名称最多 48 字符，忽略大小写后在全库唯一，描述最多 240 字符。`curve` 包含十个 `bands`（每段为 `frequency_hz`、`gain_cdb`、`q_centi`）和整数 `preamp_db`。曲线须符合标准 PEQ 描述，并且每段频率严格低于采样率的一半。
 
 - v1 无 `groups` 或 `group`，继续按原包字节和原指纹加载，依原顺序显示在「插件附带」。
-- v2 顶层增加 `groups`，每条预设增加 `group`，引用一个已声明的组 ID。按声明顺序显示 1–4 个非空组，同组保持曲线原顺序。「自定义」是宿主组，不占四个名额。`music`、`game` 只填 `id`，由宿主显示为「音乐」「游戏」。作者命名组须填 1–32 字符的单行 `label`。v2 的组标签及预设名使用 Unicode 大小写折叠比较；ID、标签、保留名及未知字段的完整约束见[预设 JSON v2](external-plugin-parity-design.md#预设-json-v2)。
+- v2 顶层增加 `groups`，每条预设增加 `group`，引用一个已声明的组 ID。按声明顺序显示 1–4 个非空组，同组保持曲线原顺序。「自定义」是宿主组，不占四个名额。`music`、`game` 只填 `id`，由宿主显示为「音乐」「游戏」。作者命名组须填 1–32 字符的单行 `label`。v2 的组标签及预设名使用 Unicode 大小写折叠比较；详见 [ADR 0011](adr/0011-grouped-plugin-presets.md)。
 
 桌面独立标注预设来源。即使位于「音乐」或「游戏」组，插件包曲线仍标为「插件附带」；玩家另存或改名的本机自定义预设保存在 `%LOCALAPPDATA%\RigPanel\presets\<plugin_id>\custom.json` 中并标为「本机自定义」。切组、预览以及本机保存/改名/删除只处理本地数据，不发送设置报告；设备应用仍须明确操作、板载授权及读回。宿主持有同 `plugin_id` 的旧 `official.json` 缓存时一律忽略且原样留盘。采用 v2 的插件源条目应声明最低宿主版本至少为 `0.2.0`。
 
@@ -202,13 +200,13 @@ v2 和 v3 的 `.rgp` 清单可在顶层声明 `device_image = "assets/device.web
 
 模块初始化和各回调均可用 `rigpanel.log("debug", "当前处理分支")` 记录离线诊断。等级须为小写的 `trace`、`debug`、`info`、`warn` 或 `error`，消息须为 Luau 字符串。实机不采集这些文本，仍校验参数。全局 `print` 不可用。
 
-`0.2.0` 已移除 `0.1.0` 的 `Verified` 分路（仅用于历史回溯）；所有外部包均通过受限 HID 直通（`DirectHid`）运行。先用离线夹具证明查询、写入序列与读回语义，再由用户确认包指纹、目标集合和操作风险。支持的 HID 拓扑可用同一份宿主构建接入，本地编辑产生的新指纹须重新确认。`hid.query` 与 `hid.try_query` 都会发送输出报告，命令语义和回包解释由插件负责，宿主核验传输和结果值约束。[直通授权与开发流程](plugin-management-design.md#受限-hid-直通授权)
+`0.2.0` 已移除 `0.1.0` 的 `Verified` 分路（仅用于历史回溯）；所有外部包均通过受限 HID 直通（`DirectHid`）运行。先用离线夹具证明查询、写入序列与读回语义，再由用户确认包指纹、目标集合和操作风险。支持的 HID 拓扑可用同一份宿主构建接入，本地编辑产生的新指纹须重新确认。`hid.query` 与 `hid.try_query` 都会发送输出报告，命令语义和回包解释由插件负责，宿主核验传输和结果值约束。[ADR 0010](adr/0010-single-scoped-direct-hid.md)
 
 ### 标准麦克风增益
 
 `audio.mic.gain` 可声明 `type = "integer"`、`unit = "half_decibel"`。`min`、`max`、`step` 及 Luau `read`、`encode`、`write` 的值均使用整数刻度，每刻度为 `0.5 dB`。量程须在 `-24..=24` 刻度以内。`-3` 刻度显示为 `-1.5 dB`，`0` 显示为 `0 dB`。离线夹具用 `{"half_decibel": -3}` 表示该整数刻度。原有 `unit = "decibel"` 声明仍使用整数 dB 和 `{"integer": -3}` 形式。
 
-读数在声明量程内可以离格。写入目标须从 `min` 按 `step` 递增，并且每次写入前都要能用同一协议及当前读回上下文复编码原值。离格原值或协议无法复编码的原值仍可查看，不能据此提交写入。成功要求精确读回目标刻度。只有标准 `audio.mic.gain` 接受 `half_decibel`。采用该单位的插件源条目须声明最低宿主版本至少为 `0.2.0`。[4B 半分贝契约](external-plugin-parity-design.md#标准麦克风增益的半分贝刻度)
+读数在声明量程内可以离格。写入目标须从 `min` 按 `step` 递增，并且每次写入前都要能用同一协议及当前读回上下文复编码原值。离格原值或协议无法复编码的原值仍可查看，不能据此提交写入。成功要求精确读回目标刻度。只有标准 `audio.mic.gain` 接受 `half_decibel`。采用该单位的插件源条目须声明最低宿主版本至少为 `0.2.0`。[半分贝验证](testing.md#标准麦克风增益半分贝)
 
 ### 清单 v3 插件专属设置
 

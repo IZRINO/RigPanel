@@ -13,7 +13,7 @@
     <a href="https://github.com/IZRINO/RigPanel/releases"><img alt="Release" src="https://img.shields.io/github/v/release/IZRINO/RigPanel?include_prereleases&style=flat-square&color=2f7cf6" /></a>
     <a href="https://github.com/IZRINO/RigPanel/actions/workflows/windows.yml"><img alt="Windows CI" src="https://github.com/IZRINO/RigPanel/actions/workflows/windows.yml/badge.svg" /></a>
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2011%20x64-181b20?style=flat-square" />
-    <img alt="Rust" src="https://img.shields.io/badge/rust-1.99.1-181b20?style=flat-square" />
+    <img alt="Rust" src="https://img.shields.io/badge/rust-1.100.1-181b20?style=flat-square" />
     <a href="LICENSE"><img alt="License: MPL-2.0" src="https://img.shields.io/badge/license-MPL--2.0-22b573?style=flat-square" /></a>
   </p>
 
@@ -33,7 +33,7 @@
 </p>
 
 > [!NOTE]
-> 当前公开版本为 `v0.1.0` 预览版。`main` 已完成 `0.2.0` 随附插件与厂商在线预设退役，现正全面推进 **架构 2.0 全量重构**（Phase A 100× 性能底座 → Phase B 原生 Win11 任务栏多设备电量 → Phase C 建模渲染预览图与原生 D3D11 交互 3D 视口 → Phase D 耳机/鼠标/键盘全外设通用插件平台），蓝图见 [架构 2.0 重构蓝图](docs/architecture-v2-blueprint.md)。
+> 当前公开版本为 `v0.1.0` 预览版。`main` 已完成 `0.2.0` 随附插件与厂商在线预设退役并升级至 `gpui-kit 1.0.0`，现按 **架构 2.0 演进路线**（`P0` 基准与故障注入 → `P1` 工程底座与 Manifest v3 透明建模预览图 → `P2` 内容索引缓存、独立轻量按需 Worker 与内核事件总线 → `P3` 状态机抽离与音频页收口 → `P4` 证据驱动 Manifest v4 与多传输 → `P5` Win11 任务栏多设备电量 → `P6` 分阶段 D3D11 3D 视口、Schema 工作台与 Profile/宏，配合分阶段真机验证）推进，蓝图见 [架构 2.0 演进蓝图](docs/architecture-v2-blueprint.md)。
 
 ## 为什么做 RigPanel
 
@@ -61,8 +61,7 @@ RigPanel 只声明具备实机验证证据的功能。
 | 设备 | 目标固件 / 接口 | 当前状态 | 已验证能力 |
 | --- | --- | --- | --- |
 | **NICEHCK PureAural** | USB-C · 固件 `0.5` | `0.2.0` 外部包层 1 离线验证通过 | `0.1.0` 实物验收覆盖音量、输出增益、功放模式、数字滤波、麦克风增益（`1.5 dB` 步进 / `0.5 dB` 读回）、左右平衡、10 段 PEQ 与独立 DAC 全局增益（[历史内置验收](docs/pureaural-development.md#2026-12-02-实机验收) · [直通试点](docs/pureaural-development.md#2026-12-06-里程碑-3-单机试点)）；`0.2.0` 候选外部包已通过离线编解码、随包合成预设与本地自建曲线验收，正式包实物切换验收待完成 |
-| **Sony INZONE H6 Air** | USB 音频盒 | 已暂停 | `0.2.0` 已退役槽 `1` 随附端点入口；脱离索尼软件与 APO 的原定一期规划暂缓（[一期验收表](docs/phase-one.md)） |
-| 华硕天选磁轴键盘 / ATK 鼠标 | HID | 规划中 | 待 `0.2.0` 外部插件流程完成切换验收后按型号证据接入 |
+| 华硕天选磁轴键盘 / ATK 鼠标 | HID | 规划中 | 按 `P4` 证据驱动准入流程补齐协议证据后以 `.rgp` 外部插件接入 |
 
 > 待补齐的实机验证项：同型号双机隔离、休眠唤醒隔离、新外设免编译接入及可写专属设置。完整记录见 [PureAural 开发记录](docs/pureaural-development.md)。
 
@@ -107,7 +106,7 @@ flowchart TB
 
 ### 2. 从源码构建与运行
 
-环境要求：Windows 11 x64、Rust MSVC 工具链（已验证 `1.99.1`）、Visual Studio「使用 C++ 的桌面开发」工作负载及 Windows SDK。无需管理员权限：
+环境要求：Windows 11 x64、Rust MSVC 工具链（已验证 `1.100.1`）、Visual Studio「使用 C++ 的桌面开发」工作负载及 Windows SDK。无需管理员权限：
 
 ```powershell
 # 启动桌面客户端
@@ -125,7 +124,7 @@ cargo run --locked -p rigpanel-cli -- settings <插件 ID> --direct-hid --sha256
 cargo run --locked -p rigpanel-cli -- remove <插件 ID>
 ```
 
-`0.2.0` 已退役随附插件与 `install` / `grant-read` 命令：先将 `.rgp` 或 `.rgp.luau` 包导入 `%LOCALAPPDATA%\RigPanel\plugins\`（或通过桌面端导入），`scan` 查看匹配状态与完整 `content_sha256`，`grant-direct` 按逗号分隔权限（`inspect`、`read`、`adjust`、`onboard`、`background_battery`）授予 `DirectHid` 权限；在桌面端或 CLI 撤销权限时可保留或一并撤回既有许可。
+`0.2.0` 已退役随附插件与 `install` / `grant-read` 命令：先将 `.rgp` 或 `.rgp.luau` 包导入 `%LOCALAPPDATA%\RigPanel\plugins\`（或通过桌面端导入），`scan` 查看匹配状态与完整 `content_sha256`，CLI `grant-direct` 按逗号分隔权限（`inspect`、`read`、`adjust`、`onboard`）授予 `DirectHid` 权限（`background_battery` 后台电量许可由桌面端确认框独立授予）；在桌面端或 CLI 撤销权限时可保留或一并撤回既有许可。
 
 </details>
 
@@ -156,9 +155,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-installe
 
 | 主题 | 文档 |
 | --- | --- |
-| **架构与决策** | [架构 2.0 重构蓝图](docs/architecture-v2-blueprint.md) · [架构与职责分工](docs/architecture.md) · [功能路线图](docs/feature-roadmap.md) · [4B 后收敛与测试底座](docs/post-4b-architecture-and-testing.md) · [术语表](GLOSSARY.md) · [ADR 决策记录](docs/adr) |
-| **插件与分发** | [插件开发 Wiki](https://github.com/IZRINO/RigPanel/wiki) · [插件开发说明](docs/plugin-development.md) · [插件管理设计](docs/plugin-management-design.md) · [插件调试设计](docs/plugin-debugging-design.md) · [源仓发布指南](docs/plugin-source-publishing.md) |
-| **测试与设备证据** | [测试与实机验收](docs/testing.md) · [PureAural 开发记录](docs/pureaural-development.md) · [PureAural 调研](docs/research/nicehck-pureaural.md) · [H6 Air 一期表](docs/phase-one.md) · [H6 Air 证据](docs/research/h6-air.md) · [GPUI Kit 选型](docs/research/gpui.md) |
+| **架构与决策** | [架构 2.0 演进蓝图](docs/architecture-v2-blueprint.md) · [架构与职责分工](docs/architecture.md) · [视觉与设计规范](DESIGN.md) · [术语表](GLOSSARY.md) · [ADR 决策记录](docs/adr) |
+| **插件与分发** | [插件开发 Wiki](https://github.com/IZRINO/RigPanel/wiki) · [插件开发说明](docs/plugin-development.md) · [源仓发布指南](docs/plugin-source-publishing.md) |
+| **测试与设备证据** | [测试与实机验收](docs/testing.md) · [PureAural 开发记录](docs/pureaural-development.md) · [PureAural 调研](docs/research/nicehck-pureaural.md) |
 
 ## 免责声明与许可
 

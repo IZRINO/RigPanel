@@ -8,4 +8,4 @@ RigPanel `0.2.0` 起只从当前用户的本地插件包加载设备适配器。
 
 保留 H6 Air 只读入口能继续查看端点数量，但需要维护一条独立的设备分派和授权流程。统一后，断网首次使用 PureAural 须从同一安装器选装正式包，因此切换安装器必须带已验签的离线快照和通过验收的确切包字节。包回退在当前宿主内显式替换同 ID 的兼容包，并重新授权和绑定。手动安装旧宿主属于其自身的版本行为。
 
-本决定取代 [ADR 0002](0002-bundled-workers-and-consent.md) 的随附分派，沿用 [ADR 0004](0004-shareable-luau-device-plugins.md) 的外部包隔离和 [ADR 0008](0008-static-plugin-sources-and-local-consent.md) 的分发机制。实机授权切换见 [ADR 0010](0010-single-scoped-direct-hid.md)，预设见 [ADR 0011](0011-grouped-plugin-presets.md)。[4B 发布切换](../milestone4-plugin-registry-and-decoupling.md#准入和发布切换) · [H6 Air 历史验收](../phase-one.md)
+本决定取代 [ADR 0002](0002-bundled-workers-and-consent.md) 的随附分派，沿用 [ADR 0004](0004-shareable-luau-device-plugins.md) 的外部包隔离和 [ADR 0008](0008-static-plugin-sources-and-local-consent.md) 的分发机制。实机授权切换见 [ADR 0010](0010-single-scoped-direct-hid.md)，预设见 [ADR 0011](0011-grouped-plugin-presets.md)。[4B 正式切换发布](../plugin-source-publishing.md#4b-正式切换发布)

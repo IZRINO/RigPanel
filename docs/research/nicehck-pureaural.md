@@ -88,7 +88,7 @@
 
 2026-12-01 使用 Playwright 接入已授权的 Helium 标签，在固件 `0.5` 上复核设备页的七项控件、三个菜单、三个标量滑块和高级 EQ 的十段表格及滑块。本轮实机交互限于查看界面和切换编辑布局。页面加载的脚本、型号配置的 SHA-256 均与上方记录一致。REA 的全量脚本分析触及资源上限，交互差异依据功能函数的局部静态分析和原脚本字节定位。[原厂设备页](https://app.nicehck.cn/device) · [前端脚本][bundle] · [型号配置][configuration]
 
-RigPanel 覆盖上表七项设备能力。内置麦克风增益滑块按 `1.5 dB` 档位调节并保留半分贝精度，实测值见下节。十段频率、段增益、Q 值、全局增益和 `96 kHz` 的名义规格一致。两端的八套官方预设来自同一个型号配置，80 段均符合原生的编码范围及精度。[设备能力](../../plugins/nicehck-pureaural/src/lib.rs) · [PEQ 参数](../../crates/plugin-api/src/settings.rs) · [预设库](../../crates/platform/src/presets.rs)
+RigPanel 覆盖上表七项设备能力。内置麦克风增益滑块按 `1.5 dB` 档位调节并保留半分贝精度，实测值见下节。十段频率、段增益、Q 值、全局增益和 `96 kHz` 的名义规格一致。两端的八套官方预设来自同一个型号配置，80 段均符合原生的编码范围及精度。[候选清单](../../plugins/nicehck-pureaural/candidate/manifest.toml) · [PEQ 参数](../../crates/plugin-api/src/settings.rs) · [预设库](../../crates/platform/src/presets.rs)
 
 | 行为 | 原厂网页 | RigPanel |
 | --- | --- | --- |

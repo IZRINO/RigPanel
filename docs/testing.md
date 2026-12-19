@@ -2,12 +2,13 @@
 
 ## 架构 2.0 性能、3D 与任务栏验收门禁
 
-架构 2.0 重构在沿用下列全部自动化与安全隔离测试的基础上，新增四类硬指标验证（详见 [架构 2.0 重构蓝图](architecture-v2-blueprint.md#四统一量化验收门禁)）：
+架构 2.0 演进在沿用下列全部自动化与安全隔离测试的基础上，新增五类硬指标验证（详见 [架构 2.0 演进蓝图](architecture-v2-blueprint.md#四统一量化验收门禁)）：
 
-1. **性能与故障注入门禁（Phase A）**：`cargo bench` / `criterion` 核对 16 插件（~30 MiB 媒体资产）目录下，假 HID 单事务 `CompareAndCommit` 软件开销 `< 0.3 ms`、未变更目录验证 `< 0.1 ms`、EQ 频响重算 `< 0.02 ms`（静帧 `0 ms`）；`rigpanel-cli plugin test <包> --fixture <夹具> --fault-inject` 在官方候选包与示例包零非幂等重发通过。
-2. **系统空闲态追踪（Phase A / B）**：使用 Windows Performance Recorder (WPR/ETW) 或 Process Monitor 连续观测 10 分钟空闲态（开启任务栏电量），断言 `CreateProcess = 0`、`FlushFileBuffers = 0`、平均 CPU `< 0.05%`、缩进托盘后台 Private Bytes `< 15 MB`。
-3. **Win11 任务栏电量组件验收（Phase B）**：在 100% / 125% / 150% DPI、浅色/深色任务栏、自动隐藏任务栏、Explorer 重启、多设备在线及 DX11/无边框全屏游戏场景下验证定位、避让、自动隐藏与内存增量（`< 512 KiB`）。
-4. **原生 D3D11 3D 视口与资产门禁（Phase C）**：通过 D3D11 Timestamp Query 验证交互帧时（独显 `< 0.5 ms`、核显 `< 1.5 ms`）与静止 `0%` GPU 占用；验证畸形或超限 `.glb` 优雅降级为静态预览图且不阻塞设备控制；复跑 `scripts/smoke-desktop.ps1` 验证弹窗/菜单零 Airspace 遮挡与明暗主题对比度。
+1. **微基准与故障注入门禁（`P0` / `P2`）**：`cargo bench --workspace --no-run --locked` 纳入 CI；本地 `criterion` 核对 16 插件合成目录下未变更索引验证 `< 0.1 ms`、假 HID 单事务 `CompareAndCommit` 软件控制面耗时 `< 0.5 ms`（`P2-A` + `P2-B` 联调目标 `< 0.3 ms`）、EQ 406 点 × 10 段批量频响重算 `< 0.02 ms`（静帧 0 次重算）；`rigpanel-cli plugin test <包> --fixture <夹具> --fault-inject` 在官方候选包与示例包零非幂等重发通过。
+2. **分协议真机延迟与持续隔离门禁（`P2` 起分阶段验证）**：软件控制面耗时与协议计划间隔分开统计；PureAural `0.5` 单帧标量（音量/增益/功放/滤波）目标 `< 10 ms`，20 ms 间隔双帧标量（麦克风增益/声道平衡）目标 `< 30 ms`，14 帧 260 ms 计划间隔 PEQ 单独记录分步耗时；新增外设须先具备真实硬件协议证据与分阶段实机留证。
+3. **系统空闲态 ETW 实测（`P2` / `P5`）**：使用 Windows Performance Recorder (WPR/ETW) 与 Process Monitor 在开启任务栏电量且连接真实/合成无线设备的条件下连续观测 10 分钟空闲态，断言 `CreateProcess = 0`、稳态 `FlushFileBuffers = 0`，并记录真实 CPU 占用、托盘后台总 Private Bytes 与浮窗增量内存（严禁用管道 RTT×频率推算 CPU）。
+4. **Win11 任务栏电量组件验收（`P5`）**：在 100% / 125% / 150% / 200% DPI、浅色/深色任务栏、自动隐藏任务栏、`explorer.exe` 重启、多设备在线及独占/无边框全屏游戏场景下验证预乘 BGRA 渲染清晰度、定位避让、自动隐藏与内存增量（目标 `< 1 MiB`，挑战 `< 512 KiB`）。
+5. **原生 D3D11 3D 视口原型与降级门禁（`P6-A`）**：阶段 1 桥接原型先验证非预乘 BGRA `RenderImage` 透明边缘无黑边/二次乘 Alpha、GPU 渲染 + Staging 回读 + CPU 拷贝 + GPUI 上传分段耗时（对比 120 FPS 的 8.33 ms 全帧预算）、连续换帧与切页 50 次无显存泄漏、静止 `0%` GPU 与缩进托盘资源归零；阶段 2 验证畸形、含外部 URI、含未支持扩展（如 Draco）或超限 `.glb` 优雅降级为 `preview.webp` 且零崩溃。
 
 ## 自动化
 
@@ -58,7 +59,7 @@ cargo run --locked -p rigpanel-cli -- plugin test plugins/examples/pureaural-peq
 
 平台与 CLI 测试核对信任分路、权限依赖、版本和指纹、撤权重授的旧绑定失效，以及无内置策略的合成设备准入。设备、Luau 与监督测试核对唯一性、输入和输出额度、物理变化、超时后的回收门禁。假时钟验证 PEQ 的 13 个 `20 ms` 间隔、Flash 后就绪查询早于 DAC 写入，以及补询和读回不一致时停发。功放和麦克风各有写后补询与失败停发用例。实机路由的诊断测试注入标记，验证脚本、报告和设备标识留在白名单输出之外。
 
-试点的版本化包与 JSON v2 夹具可用 `python plugins/examples/pureaural-peq-direct/build-fixture.py` 从仓库内的合成预设和 Luau 源码重新生成。桌面烟测验证两处风险确认入口、取消与实际勾选、进入设置页自动读取、结果不明后手动重读、独立撤权和剪贴板摘要。PureAural `0.5` 单机已实测断电保留、人工恢复、独立播放及采集。未内置支持的新实物、同型号双机及休眠唤醒隔离各待单独验收。[单机实测](pureaural-development.md#2026-12-06-里程碑-3-单机试点) · [批次 3A 矩阵](milestone3-direct-hid-and-custom-settings.md#批次-3a) · [三种桌面烟测](#windows-桌面合成烟测)
+试点的版本化包与 JSON v2 夹具可用 `python plugins/examples/pureaural-peq-direct/build-fixture.py` 从仓库内的合成预设和 Luau 源码重新生成。桌面烟测验证两处风险确认入口、取消与实际勾选、进入设置页自动读取、结果不明后手动重读、独立撤权和剪贴板摘要。PureAural `0.5` 单机已实测断电保留、人工恢复、独立播放及采集。未内置支持的新实物、同型号双机及休眠唤醒隔离各待单独验收。[单机实测](pureaural-development.md#2026-12-06-里程碑-3-单机试点) · [三种桌面烟测](#windows-桌面合成烟测)
 
 ## 3B 插件专属设置
 
@@ -71,7 +72,7 @@ cargo run --locked -p rigpanel-cli -- plugin check plugins/examples/pureaural-pe
 cargo run --locked -p rigpanel-cli -- plugin test plugins/examples/pureaural-peq-direct.rgp --fixture plugins/examples/pureaural-peq-direct.fixture.json --trace
 ```
 
-清单测试核对 v1/v2 原包指纹、授权和字段规则，以及 v3 纯专属包、混合包和约束。平台测试在假 HID 上检查 `scoped` v1 的键、专属值、权限、比较标记、序列和失效。CLI 测试继续使用 v1 夹具覆盖标准能力，使用 v2 夹具执行三类专属值的读写与读回，并核对 Trace 中的键、阶段、报文顺序和越界拒绝。PureAural v3 试点另测十段回报编号一致、最后一段缺失及最后一段不一致。所有夹具均为合成数据。[批次 3B 矩阵](milestone3-direct-hid-and-custom-settings.md#批次-3b)
+清单测试核对 v1/v2 原包指纹、授权和字段规则，以及 v3 纯专属包、混合包和约束。平台测试在假 HID 上检查 `scoped` v1 的键、专属值、权限、比较标记、序列和失效。CLI 测试继续使用 v1 夹具覆盖标准能力，使用 v2 夹具执行三类专属值的读写与读回，并核对 Trace 中的键、阶段、报文顺序和越界拒绝。PureAural v3 试点另测十段回报编号一致、最后一段缺失及最后一段不一致。所有夹具均为合成数据。[ADR 0005](adr/0005-plugin-specific-device-settings.md)
 
 PureAural `0.5` 实物已验证同 ID v3 替换后从待授权开始。用户授予直通读取后，桌面设置页自动显示只读预设编号。同一连接代次下，编号与内置适配器独立完整读回一致，公开记录只保留一致性结论。可写的插件专属项仍需独立实物证据。[实测记录](pureaural-development.md#2026-12-06-里程碑-3-单机试点)
 
@@ -118,7 +119,7 @@ cargo test --locked -p rigpanel-platform --features test-fixtures --test scoped_
 
 `scoped_worker` 在临时 `LOCALAPPDATA` 通过 Windows Job Object 与 RGP2 启动 worker，按会话核对合成 HID 输出。工作区测试包含该入口。平台测试另覆盖旧试点仅读时拒绝固定检查、历史记录字节保留、旧授权和绑定失效、同型号旧宿主及 worker 锁竞争、写前快照与写后读回。设置页同时持有两种读取授权时，已核验的设置沿用对应路径，其余设置走直通。
 
-跨版本竞争沿用型号锁。新版的单独直通改权由新版宿主执行，`0.1.0` 仍按其原授权解释历史记录。全撤或同 ID 替换推进共享的包代次，使两版宿主拒绝原记录。包回退的验收范围见 [4B 切换](milestone4-plugin-registry-and-decoupling.md#4b-pureaural-等内置设备的迁移)。
+跨版本竞争沿用型号锁。新版的单独直通改权由新版宿主执行，`0.1.0` 仍按其原授权解释历史记录。全撤或同 ID 替换推进共享的包代次，使两版宿主拒绝原记录。包回退规则见 [ADR 0009](adr/0009-external-only-device-plugins.md)。
 
 ### 物理计数与确认读数
 
@@ -162,28 +163,27 @@ CLI 和受监督的 worker 使用合成 HID 与独立临时 `LOCALAPPDATA`，结
 ```powershell
 cargo test --locked -p rigpanel-cli --test plugin pureaural_candidate_
 cargo test --locked -p rigpanel-platform --features test-fixtures --test scoped_worker
-cargo test --locked -p rigpanel-nicehck-pureaural candidate_fixtures_match_bundled_codec_byte_for_byte
 python plugins/nicehck-pureaural/candidate/build-package.py --check
 python plugins/nicehck-pureaural/candidate/test-package.py
 ```
 
 `build-package.py` 以二进制读取 `manifest.toml`、`plugin.luau` 和 `presets/`、`assets/` 下的静态文件。入口须为普通文件，可选资源根须为目录，遇到链接或 Windows 重解析点即报错。ZIP 条目按相对路径（`/`）排序，采用 STORE、`1980-01-01 00:00:00`、Unix 普通文件 `100644`。夹具留在包外。`--check` 在内存中重建并逐字节核对已提交的 ZIP。打包回归还使用嵌套资源、混合换行、二进制数据和修改过的文件时间复验这一规则。
 
-CLI 用例在独立临时 `LOCALAPPDATA` 运行 `plugin check <制品> --candidate`，再把同一个 `.rgp` 交给 `plugin test <制品> --candidate --fixture <夹具>`。`fixture.json`（改值）和 `fixture-restore.json`（恢复）各通过 9/9，覆盖固件、六项标量、PEQ 及设备编号。夹具使用固定的合成报文，独立的随附 Rust 编解码器逐帧核对 Luau 所用的请求、响应及 14 帧计划。正常导入仍按槽 `2` 拒绝保留 ID。
+CLI 用例在独立临时 `LOCALAPPDATA` 运行 `plugin check <制品> --candidate`，再把同一个 `.rgp` 交给 `plugin test <制品> --candidate --fixture <夹具>`。`fixture.json`（改值）和 `fixture-restore.json`（恢复）各通过 9/9，覆盖固件、六项标量、PEQ 及设备编号，夹具使用固定的合成报文并校验改值与恢复的对称关系。`0.2.0` 已退役槽 `1`/`2`，允许正常导入外部 `nicehck.pureaural` 包，拒绝的是遗留 RGP1/RGP2 槽位 `1`/`2` 的 IPC 请求。
 
 标量只在批读时允许有界补询；写后仅功放、麦克风允许。写前不补询。声道平衡在右声道发生干净超时后，先按直通契约补相同查询，再完整读两路两次并比较。收到完整匹配的固件帧但版本字段无效时，保留已确认的标量为只读；传输超时等不明结果仍由宿主停写并要求重新确认。
 
-受监督的 Windows worker 在隔离目录用同一制品和假 HID 读取、改值和恢复。PEQ 的比较标记来自十段一致的编号。同一批次若还读取只读编号，须与曲线快照的编号一致。提交预检十段峰值滤波器的 Q2.30 系数，按当前编号发送 14 帧，含 13 个 `20 ms` 间隔。Flash 后先查独立 DAC，设备恢复应答才继续。首问和唯一补询都超时时，时间线在第二次查询终止。写后在同一句柄核对十段、独立 DAC 增益和编号，另做完整读取比对六项标量。首询干净超时只允许补相同请求一次，PEQ 快照还需复读整组并比较。读回不明时停写并废弃绑定。固件检查、同句柄 `0.5` 兼容门禁、同值跳过及麦克风 `0 → -3 → 0` 半分贝刻度继续走相同的 worker 接口。[试点时序与预算](milestone3-direct-hid-and-custom-settings.md#pureaural-完整-peq-试点)
+受监督的 Windows worker 在隔离目录用同一制品和假 HID 读取、改值和恢复。PEQ 的比较标记来自十段一致的编号。同一批次若还读取只读编号，须与曲线快照的编号一致。提交预检十段峰值滤波器的 Q2.30 系数，按当前编号发送 14 帧，含 13 个 `20 ms` 间隔。Flash 后先查独立 DAC，设备恢复应答才继续。首问和唯一补询都超时时，时间线在第二次查询终止。写后在同一句柄核对十段、独立 DAC 增益和编号，另做完整读取比对六项标量。首询干净超时只允许补相同请求一次，PEQ 快照还需复读整组并比较。读回不明时停写并废弃绑定。固件检查、同句柄 `0.5` 兼容门禁、同值跳过及麦克风 `0 → -3 → 0` 半分贝刻度继续走相同的 worker 接口。
 
-以上为本机层 1 软件验收。Windows PR 工作流对提交的制品运行工作区测试及打包复现。单机实物验收须在切换宿主上重新记录这份包的断电保留、恢复、拔插及基础播放和采集，再以相同双摘要核对不可变制品。[实物验收 #28](https://github.com/IZRINO/RigPanel/issues/28) · [制品发布 #29](https://github.com/IZRINO/RigPanel/issues/29)
+以上为本机层 1 软件验收。Windows PR 工作流对提交的制品运行工作区测试及打包复现。单机实物验收须在切换宿主上重新记录这份包的断电保留、恢复、拔插及基础播放和采集，再以相同双摘要核对不可变制品。[持续真机门禁 #50](https://github.com/IZRINO/RigPanel/issues/50) · [制品发布 #29](https://github.com/IZRINO/RigPanel/issues/29)
 
 ### 正式切换门禁
 
-4B 随附插件与槽位退役（`#24`）、厂商在线预设退役（`#25`）及零插件主页烟测已完成层 1 软件验证；桌面详情与均衡器打磨、安装器官方快照强校验门禁、正式包实物切换验收与正式发布仍在进行中。执行完整矩阵时固定 `0.2.0` 宿主构建、`nicehck.pureaural` 包原字节和完整内容指纹。分别记录自动化、实物与安装门禁的结果。[4B 验收矩阵](milestone4-plugin-registry-and-decoupling.md#验收矩阵) · [正式切换发布](plugin-source-publishing.md#4b-正式切换发布)
+4B 随附插件与槽位退役（`#24`）、厂商在线预设退役（`#25`）及零插件主页烟测已完成层 1 软件验证；桌面详情与均衡器打磨、安装器官方快照强校验门禁、正式包实物切换验收与正式发布已纳入架构 2.0 对应阶段。执行完整矩阵时固定 `0.2.0` 宿主构建、`nicehck.pureaural` 包原字节和完整内容指纹。分别记录自动化、实物与安装门禁的结果。[架构 2.0 演进蓝图](architecture-v2-blueprint.md) · [正式切换发布](plugin-source-publishing.md#4b-正式切换发布)
 
 - **切换与离线。** 使用隔离的 `LOCALAPPDATA`，覆盖断网干净安装、旧版原位升级、同 ID 本地包冲突、正式索引与离线快照一致性、旧槽 `1` / `2` 请求拒绝和同型号互斥。验证旧随附授权、旧 `Verified` 授权及可能扩大操作范围的旧直通授权在切换宿主中失效。可证明范围未扩大的本地包直通授权可接续。用兼容的同 ID 制品核对替换后的重新授权与绑定。断网启动时核对预设列表使用随包合成预设和本机自定义预设，忽略旧厂商缓存。
-- **实物与恢复。** 在独立 Windows 11 x64 普通用户环境，用候选正式包核对固件、六项标量、十段 PEQ、独立 DAC 全局增益和只读预设编号。保留已验证的基线，逐项复验同值跳过、断电保留、读回、人工恢复、拔插、同型号双机和休眠隔离。发生超时或结果不明时沿用停写、等待 worker 退出和独立只读核查的顺序。基础播放和采集分别实测。此前未支持的 HID 实物免编译接入、可写专属项和支持标准 `power.battery` 的实物各自留证。现有 PureAural `0.5` 单机结果作为对照。[单机试点](pureaural-development.md#2026-12-06-里程碑-3-单机试点) · [外部能力验收](external-plugin-parity-design.md)
-- **桌面。** 复用 Windows 原生烟测覆盖零插件主页、匹配提示、同型号计数、外部详情与均衡器、插件管理、插件源、模板和应用设置。分别检查浅色、深色和跟随系统的显示、焦点和键盘流程。[桌面 UI 验收](desktop-ui-refinement.md)
+- **实物与恢复。** 在独立 Windows 11 x64 普通用户环境，用候选正式包核对固件、六项标量、十段 PEQ、独立 DAC 全局增益和只读预设编号。保留已验证的基线，逐项复验同值跳过、断电保留、读回、人工恢复、拔插、同型号双机和休眠隔离。发生超时或结果不明时沿用停写、等待 worker 退出和独立只读核查的顺序。基础播放和采集分别实测。此前未支持的 HID 实物免编译接入、可写专属项和支持标准 `power.battery` 的实物各自留证。现有 PureAural `0.5` 单机结果作为对照。[单机试点](pureaural-development.md#2026-12-06-里程碑-3-单机试点)
+- **桌面。** 复用 Windows 原生烟测覆盖零插件主页、匹配提示、同型号计数、外部详情与均衡器、插件管理、插件源、模板和应用设置。分别检查浅色、深色和跟随系统的显示、焦点和键盘流程。[设计规范](../DESIGN.md)
 
 ## HID 集合只读复验
 
@@ -300,26 +300,6 @@ PEQ 挑选一套可明确区分的预设及非零全局增益。用宿主的完�
 
 桌面会过滤同值编辑。实物检查 `AlreadySet` 时，使用已绑定会话调用宿主单项提交接口，以完整读回值作为相同的起始值和目标值。USB 断电至少 10 秒并重连后，对保留的旧绑定用同值请求验证 `TargetInvalid`，再用新会话独立读回。遇 `Unconfirmed` 或超时立即停写，确认原 worker 退出后才发起新会话只读核查。确认状态后，显式提交一次原基线，随后独立读回。基础播放和采集由操作者在完整退出前后分别核对。[单机实测及耗时](pureaural-development.md#2026-12-06-里程碑-3-单机试点)
 
-## H6 Air 实物只读
+## 平台兼容边界
 
-H6 Air 的随附插件与永久槽 `1` 已在 `0.2.0` 退役（CLI `first_launch_install_inspect_remove` 已移除）；以下 `rigpanel-devices` 只读底层端点检查仍可供硬件对照：
-
-```powershell
-cargo test --locked -p rigpanel-devices --test connected_h6_air -- --ignored --nocapture
-```
-
-`0.1.0` 的 CLI 与 UI H6 Air 验收流程已随内置槽 `1` 在 `0.2.0` 退役，当前仅保留上述底层 `rigpanel-devices` 的 `connected_h6_air` 用例供硬件对照。
-
-已验证系统、驱动提供者、端点数见[硬件证据](research/h6-air.md)，窗口和辅助功能检查见[桌面证据](research/gpui.md)。没有改动系统默认设备，没有在这轮测试中播放或录音。单机运行不能建立整个 Windows 11 x64 版本范围的兼容保证。ARM64、Windows 10 不在当前认证范围。
-
-## H6 Air 原定发布门槛
-
-| 场景 | 怎么判断 |
-| --- | --- |
-| 干净 Windows 11 x64 | 在独立测试环境确认无 Hub、索尼服务、驱动及 APO，记录 Windows 构建、实际绑定的驱动提供者和物理连接方式。先证实系统基线可播放和采集。不要为测试改动在用游戏机的驱动。 |
-| 断开与恢复 | 覆盖冷启动、拔插、睡眠/唤醒、默认声卡不是 H6 Air、两只相同音频盒；不串设备、不改默认路由、不自动写回过期设置。 |
-| 控制进程消失 | 已有游戏播放不通过面板；分别退出 UI、使插件超时/崩溃。比较独立声源的连续性和输入输出归属。自动化的进程回收不代替连续播放实测。 |
-| 稳定性与“无感” | 用同一负载对比有/无 RigPanel，记录空闲 CPU、内存、音频中断及控制延迟；至少一次连续游戏/语音双工长测。每次结果记录测量时长和设备/系统版本，不写“永不掉音”。 |
-| 效果与回滚 | 未启用时与基线一致；切换、损坏配置、工作进程异常时可旁路。若引入实时音效组件，在干净镜像验证失败回滚，无需重启 Windows Audio 才能撤销。 |
-
-再次断声时，先记录发生时间、所用端点，以及另一个已知能响的输出是否也无声。经用户选择才做播放/录音或导出诊断。枚举成功不是断声根因证据，不自动重启音频服务或尝试修复其它声卡。
+认证目标仅为 Windows 11 x64 普通用户环境；ARM64 与 Windows 10 不在当前认证范围。实机验证不改动系统默认音频设备，不在脚本中触发播放或录音，不自动重启音频服务。
