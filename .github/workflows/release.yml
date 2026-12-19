@@ -15,7 +15,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 45
     env:
-      RUSTUP_TOOLCHAIN: 1.99.1-x86_64-pc-windows-msvc
+      RUSTUP_TOOLCHAIN: 1.100.1-x86_64-pc-windows-msvc
       CARGO_INCREMENTAL: "0"
     outputs:
       release-tag: ${{ steps.version.outputs.release-tag }}

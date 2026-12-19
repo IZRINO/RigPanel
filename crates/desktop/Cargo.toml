@@ -10,7 +10,7 @@ rigpanel-platform = { path = "../platform" }
 rigpanel-presentation = { path = "../presentation" }
 
 [target.'cfg(windows)'.dependencies]
-gpui-kit = { version = "=0.11.0", default-features = false, features = ["component", "assets"] }
+gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 raw-window-handle = "0.6.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

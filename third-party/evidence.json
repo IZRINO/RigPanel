@@ -50,9 +50,9 @@
       "label": "accesskit-2026 LICENSE.chromium",
       "sha256": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308"
     },
-    "evidence/gpui-kit-0.11.0-LICENSE-APACHE": {
-      "url": "https://raw.githubusercontent.com/longbridge/gpui-kit/e97fe438129c5e4ccab504f2e6fafd9a4e396bba/LICENSE-APACHE",
-      "label": "gpui-kit-0.11.0 LICENSE-APACHE",
+    "evidence/gpui-kit-1.0.0-LICENSE-APACHE": {
+      "url": "https://raw.githubusercontent.com/longbridge/gpui-kit/9c586e3a6ee147841a75aed97a33dcc8f47a870f/LICENSE-APACHE",
+      "label": "gpui-kit-1.0.0 LICENSE-APACHE",
       "sha256": "d1b0449e5478c574ba4f686c2656df7fe77d66821a61f8b6ed3378a58ed9a811"
     },
     "evidence/lyon-geom-1.0.20-LICENSE-APACHE": {
@@ -110,20 +110,10 @@
       "label": "svg-fmt-0.4.5 LICENSE",
       "sha256": "7e98bed7f100747aaae7d82ab94fbe6b76fd6b84b09a3aaa413bff8196d0fbb1"
     },
-    "evidence/taffy-0.15.1-LICENSE": {
-      "url": "https://raw.githubusercontent.com/DioxusLabs/taffy/0064bd54cbe38bf1d8bcd6ec6ab0704d45fb048a/LICENSE",
-      "label": "taffy-0.15.1 LICENSE",
+    "evidence/taffy-0.16.1-LICENSE": {
+      "url": "https://raw.githubusercontent.com/DioxusLabs/taffy/d0ab9cf7344d702d2d24774d31e5237bde989c14/LICENSE",
+      "label": "taffy-0.16.1 LICENSE",
       "sha256": "f97daf1a0124413dccf399a4e6626b4b74acd05282f80b6d64ac82225650b77a"
-    },
-    "evidence/zune-core-0.4.12-LICENSE.md": {
-      "url": "https://raw.githubusercontent.com/etemesi254/zune-image/f8fbb123d5ed04441e8324a555bfcda0cb1bd28f/LICENSE.md",
-      "label": "zune-core-0.4.12 LICENSE.md",
-      "sha256": "c6dff146a9f31848ac296faa5a08a4253caf2c384c86f906dc99e7fc0a39cc8c"
-    },
-    "evidence/zune-core-0.4.12-LICENSE-ZLIB": {
-      "url": "https://raw.githubusercontent.com/etemesi254/zune-image/f8fbb123d5ed04441e8324a555bfcda0cb1bd28f/LICENSE-ZLIB",
-      "label": "zune-core-0.4.12 LICENSE-ZLIB",
-      "sha256": "7fa429541e55b1509909e058f2d21a37467e4958ec713b357f6e0cf9dc4ee352"
     },
     "evidence/zune-inflate-0.2.54-LICENSE.md": {
       "url": "https://raw.githubusercontent.com/etemesi254/zune-image/69502ce83fdfecdd0beefd677e2abb3781b29d98/LICENSE.md",
@@ -133,16 +123,6 @@
     "evidence/zune-inflate-0.2.54-LICENSE-ZLIB": {
       "url": "https://raw.githubusercontent.com/etemesi254/zune-image/69502ce83fdfecdd0beefd677e2abb3781b29d98/LICENSE-ZLIB",
       "label": "zune-inflate-0.2.54 LICENSE-ZLIB",
-      "sha256": "7fa429541e55b1509909e058f2d21a37467e4958ec713b357f6e0cf9dc4ee352"
-    },
-    "evidence/zune-jpeg-0.4.21-LICENSE.md": {
-      "url": "https://raw.githubusercontent.com/etemesi254/zune-image/fa2c767a01d7d9373911d0bf63e0588553d67e0e/LICENSE.md",
-      "label": "zune-jpeg-0.4.21 LICENSE.md",
-      "sha256": "c6dff146a9f31848ac296faa5a08a4253caf2c384c86f906dc99e7fc0a39cc8c"
-    },
-    "evidence/zune-jpeg-0.4.21-LICENSE-ZLIB": {
-      "url": "https://raw.githubusercontent.com/etemesi254/zune-image/fa2c767a01d7d9373911d0bf63e0588553d67e0e/LICENSE-ZLIB",
-      "label": "zune-jpeg-0.4.21 LICENSE-ZLIB",
       "sha256": "7fa429541e55b1509909e058f2d21a37467e4958ec713b357f6e0cf9dc4ee352"
     },
     "evidence/luau-0.709-LICENSE.txt": {
@@ -193,14 +173,14 @@
         "evidence/accesskit-2026-LICENSE.chromium"
       ]
     },
-    "gpui-kit@0.11.0": {
+    "gpui-kit@1.0.0": {
       "originals": [
-        "evidence/gpui-kit-0.11.0-LICENSE-APACHE"
+        "evidence/gpui-kit-1.0.0-LICENSE-APACHE"
       ]
     },
-    "gpui-kit-assets@0.11.0": {
+    "gpui-kit-assets@1.0.0": {
       "originals": [
-        "evidence/gpui-kit-0.11.0-LICENSE-APACHE"
+        "evidence/gpui-kit-1.0.0-LICENSE-APACHE"
       ],
       "separate": [
         "LICENSE-LUCIDE"
@@ -266,9 +246,9 @@
         "evidence/svg-fmt-0.4.5-LICENSE"
       ]
     },
-    "taffy@0.15.1": {
+    "taffy@0.16.1": {
       "originals": [
-        "evidence/taffy-0.15.1-LICENSE"
+        "evidence/taffy-0.16.1-LICENSE"
       ]
     },
     "luajit-src@210.6.6+707c12b": {
@@ -295,11 +275,6 @@
         "src/polyfill/once_cell/LICENSE-MIT"
       ]
     },
-    "rustybuzz@0.20.1": {
-      "files": [
-        "scripts/ms-use/COPYING"
-      ]
-    },
     "tracing-core@0.1.36": {
       "files": [
         "src/spin/LICENSE"
@@ -311,28 +286,10 @@
         "src/chunked/LICENSE-MIT"
       ]
     },
-    "zune-core@0.4.12": {
-      "originals": [
-        "evidence/zune-core-0.4.12-LICENSE.md",
-        "evidence/zune-core-0.4.12-LICENSE-ZLIB",
-        "evidence/spdx-3.27.0-text-MIT.txt",
-        "evidence/spdx-3.27.0-text-Apache-2.0.txt"
-      ],
-      "note": "Upstream license declaration and zlib text, with standard texts for the other manifest alternatives."
-    },
     "zune-inflate@0.2.54": {
       "originals": [
         "evidence/zune-inflate-0.2.54-LICENSE.md",
         "evidence/zune-inflate-0.2.54-LICENSE-ZLIB",
-        "evidence/spdx-3.27.0-text-MIT.txt",
-        "evidence/spdx-3.27.0-text-Apache-2.0.txt"
-      ],
-      "note": "Upstream license declaration and zlib text, with standard texts for the other manifest alternatives."
-    },
-    "zune-jpeg@0.4.21": {
-      "originals": [
-        "evidence/zune-jpeg-0.4.21-LICENSE.md",
-        "evidence/zune-jpeg-0.4.21-LICENSE-ZLIB",
         "evidence/spdx-3.27.0-text-MIT.txt",
         "evidence/spdx-3.27.0-text-Apache-2.0.txt"
       ],
@@ -380,13 +337,13 @@
       "use": "GPUI Kit embedded SVG icon assets",
       "summary": true,
       "requires": {
-        "package": "gpui-kit-assets@0.11.0"
+        "package": "gpui-kit-assets@1.0.0"
       },
       "version_file": "lucide.json",
       "note": "The assets package records Lucide 1.43.0 in lucide.json and embeds its SVGs on native desktop builds. Its combined license identifies the Lucide contributors and the MIT-licensed icons derived from Cole Bemis’s Feather project.",
       "files": [
         {
-          "package": "gpui-kit-assets@0.11.0",
+          "package": "gpui-kit-assets@1.0.0",
           "path": "LICENSE-LUCIDE"
         }
       ]
@@ -410,7 +367,7 @@
       "license": "MIT",
       "use": "Code adapted by GPUI for text rendering",
       "requires": {
-        "package": "gpui-pre-windows@0.3.14"
+        "package": "gpui_renderer_d3d11@0.3.0"
       },
       "note": "GPUI credits Microsoft Corporation and links to the Windows Terminal revision in its Windows alpha-correction shader and gamma-correction code.",
       "originals": [
@@ -423,7 +380,7 @@
       "license": "MIT",
       "use": "Code adapted by GPUI for curve rendering on Windows",
       "requires": {
-        "package": "gpui-pre-windows@0.3.14"
+        "package": "gpui_renderer_d3d11@0.3.0"
       },
       "note": "GPUI credits Eric Lengyel and links to the MIT-licensed reference shader revision alongside the adapted coverage estimate in shaders.hlsl.",
       "originals": [

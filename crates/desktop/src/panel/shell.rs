@@ -1,5 +1,5 @@
 use crate::theme::controls::Button;
-use gpui_kit::{component::IconName, prelude::*, *};
+use gpui_kit::{IntoElement, component::IconName, prelude::*, *};
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
 /// One frame measured from the client area for headers, notices and scroll bodies.

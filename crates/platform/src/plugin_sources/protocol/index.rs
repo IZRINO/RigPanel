@@ -176,10 +176,15 @@ impl OfficialKeys {
         if let Some(keyset) = option_env!("RIGPANEL_OFFICIAL_INDEX_KEYS") {
             return Self::from_release_keyset(keyset).unwrap_or_default();
         }
-        let configured = option_env!("RIGPANEL_OFFICIAL_INDEX_KEY_ID")
-            .zip(option_env!("RIGPANEL_OFFICIAL_INDEX_PUBLIC_KEY"));
-        let configured = configured
-            .and_then(|(id, hex)| (valid_text(id)).then_some((id.to_owned(), decode_key(hex)?)));
+        let configured = match (
+            option_env!("RIGPANEL_OFFICIAL_INDEX_KEY_ID"),
+            option_env!("RIGPANEL_OFFICIAL_INDEX_PUBLIC_KEY"),
+        ) {
+            (Some(id), Some(hex)) if valid_text(id) => {
+                decode_key(hex).map(|key| (id.to_owned(), key))
+            }
+            _ => None,
+        };
         Self::new(configured)
     }
 

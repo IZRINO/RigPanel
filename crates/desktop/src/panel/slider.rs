@@ -1,4 +1,5 @@
 use gpui_kit::{
+    IntoElement,
     base::{Slider as BaseSlider, SliderIndicator, SliderThumb, SliderTrack},
     component::slider::SliderState,
     prelude::*,

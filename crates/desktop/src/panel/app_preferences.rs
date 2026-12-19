@@ -1,6 +1,7 @@
 use std::sync::{Arc, LazyLock};
 
 use gpui_kit::{
+    IntoElement,
     component::{
         Disableable, IconName, Sizable,
         input::{Textarea, TextareaState},

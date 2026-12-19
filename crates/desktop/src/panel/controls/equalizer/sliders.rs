@@ -5,7 +5,7 @@ use gpui_kit::{
         Selectable, Sizable,
         input::InputState,
         label::Label,
-        slider::{SliderEvent, SliderScale, SliderState, SliderValue},
+        slider::{SliderEvent, SliderState, SliderValue, ValueMapping},
     },
     prelude::*,
     *,
@@ -42,10 +42,10 @@ impl SliderField {
                 .max(max as f32 / factor)
                 .step(field.step() as f32)
                 .default_value(value as f32 / factor)
-                .scale(if matches!(field, Field::Frequency) {
-                    SliderScale::Logarithmic
+                .mapping(if matches!(field, Field::Frequency) {
+                    ValueMapping::Logarithmic
                 } else {
-                    SliderScale::Linear
+                    ValueMapping::Linear
                 })
         });
         let linked_input = input.clone();

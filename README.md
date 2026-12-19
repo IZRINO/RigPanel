@@ -47,7 +47,7 @@
 
 ## 核心特性
 
-- **原生桌面性能**：基于 Rust 与 [GPUI Kit](https://github.com/longbridge/gpui-kit)（`0.11.0`）构建，支持跟随系统、浅色与深色主题、开机自启与系统托盘驻留。
+- **原生桌面性能**：基于 Rust 与 [GPUI Kit](https://github.com/longbridge/gpui-kit)（`1.0.0`）构建，支持跟随系统、浅色与深色主题、开机自启与系统托盘驻留。
 - **非管理员运行**：全流程在普通 Windows 用户权限下完成，授权记录独立保存在 `%LOCALAPPDATA%\RigPanel\grants`。
 - **完整参数均衡器**：支持 10 段 PEQ 曲线编辑、独立 DAC 全局增益、随包合成示例预设与同 `plugin_id` 本机自定义曲线（`custom.json`），支持断网本地预览、新建、改名与删除（零 HID 写入），以及断电保留验证；启动和刷新不访问厂商预设服务，遗留 `official.json` 缓存忽略并原样留盘。
 - **精确硬件反馈**：滑块拖动本地预览、松手提交；档位、预设与 PEQ 数值须经设备读回确认后才更新为当前状态。

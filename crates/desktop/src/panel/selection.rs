@@ -3,6 +3,7 @@
 use std::rc::Rc;
 
 use gpui_kit::{
+    IntoElement,
     base::{Radio, RadioGroup, Tab, Tabs},
     component::{
         Disableable,

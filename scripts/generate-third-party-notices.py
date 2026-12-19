@@ -18,7 +18,7 @@ CRATES_IO_SOURCES = {
     "sparse+https://index.crates.io/",
 }
 SUMMARY_CRATES = (
-    "gpui-kit", "gpui-component", "gpui-pre", "mlua", "serde", "ureq", "windows",
+    "gpui-kit", "gpui-component", "gpui", "mlua", "serde", "ureq", "windows",
 )
 LEGAL_NAME = re.compile(
     r"^(?:licen[sc]es?|copying|copyright|notice|unlicense|legal|third[-_ ]party)"

@@ -4,7 +4,7 @@ RigPanel 0.2.0 for Windows 11 x64
 
 The inventory covers the default-feature desktop and CLI release build on `x86_64-pc-windows-msvc`. Cargo metadata supplies package and source identity. The locked, target-specific Cargo tree selects the active dependencies and excludes development dependencies.
 
-Cargo dependencies: 427 total, 336 target and 91 build or procedural macro only. Target records describe the dependency graph. Link optimization may omit unused code.
+Cargo dependencies: 410 total, 321 target and 89 build or procedural macro only. Target records describe the dependency graph. Link optimization may omit unused code.
 
 License expressions retain the upstream spelling. References beside each source link locate the matching license or notice reproduced below. The texts retain their original wording.
 
@@ -24,7 +24,7 @@ ISC AND MIT · GPUI Kit embedded SVG icon assets
 
 The assets package records Lucide 1.43.0 in lucide.json and embeds its SVGs on native desktop builds. Its combined license identifies the Lucide contributors and the MIT-licensed icons derived from Cole Bemis’s Feather project.
 
-[`LICENSE-LUCIDE`](https://docs.rs/crate/gpui-kit-assets/0.11.0/source/LICENSE-LUCIDE) [↗](#text-b495047bd93a9b06)
+[`LICENSE-LUCIDE`](https://docs.rs/crate/gpui-kit-assets/1.0.0/source/LICENSE-LUCIDE) [↗](#text-b495047bd93a9b06)
 
 ### libdeflate CRC tables
 
@@ -96,14 +96,14 @@ The RigPanel installer is made using RemObjects Pascal Script, which is availabl
 | `async-io` | `2.6.0` | `Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/async-io/2.6.0/source/Cargo.toml) · [Upstream](https://github.com/smol-rs/async-io) | Declared authors: Stjepan Glavina | [`LICENSE-APACHE`](https://docs.rs/crate/async-io/2.6.0/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/async-io/2.6.0/source/LICENSE-MIT) [↗](#text-23f18e03dc49df91) |
 | `async-lock` | `3.5.0` | `Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/async-lock/3.5.0/source/Cargo.toml) · [Upstream](https://github.com/smol-rs/async-lock) | Declared authors: Stjepan Glavina | [`LICENSE-APACHE`](https://docs.rs/crate/async-lock/3.5.0/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/async-lock/3.5.0/source/LICENSE-MIT) [↗](#text-23f18e03dc49df91) |
 | `async-net` | `2.0.0` | `Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/async-net/2.0.0/source/Cargo.toml) · [Upstream](https://github.com/smol-rs/async-net) | Declared authors: Stjepan Glavina | [`LICENSE-APACHE`](https://docs.rs/crate/async-net/2.0.0/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/async-net/2.0.0/source/LICENSE-MIT) [↗](#text-23f18e03dc49df91) |
-| `async-process` | `2.5.0` | `Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/async-process/2.5.0/source/Cargo.toml) · [Upstream](https://github.com/smol-rs/async-process) | Declared authors: Stjepan Glavina | [`LICENSE-APACHE`](https://docs.rs/crate/async-process/2.5.0/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/async-process/2.5.0/source/LICENSE-MIT) [↗](#text-23f18e03dc49df91) |
-| `async-task` | `4.7.1` | `Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/async-task/4.7.1/source/Cargo.toml) · [Upstream](https://github.com/smol-rs/async-task) | Declared authors: Stjepan Glavina | [`LICENSE-APACHE`](https://docs.rs/crate/async-task/4.7.1/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/async-task/4.7.1/source/LICENSE-MIT) [↗](#text-23f18e03dc49df91) |
+| `async-process` | `2.6.0` | `Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/async-process/2.6.0/source/Cargo.toml) · [Upstream](https://github.com/smol-rs/async-process) | Declared authors: Stjepan Glavina | [`LICENSE-APACHE`](https://docs.rs/crate/async-process/2.6.0/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/async-process/2.6.0/source/LICENSE-MIT) [↗](#text-23f18e03dc49df91) |
+| `async-task` | `4.8.0` | `Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/async-task/4.8.0/source/Cargo.toml) · [Upstream](https://github.com/smol-rs/async-task) | Declared authors: Stjepan Glavina | [`LICENSE-APACHE`](https://docs.rs/crate/async-task/4.8.0/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/async-task/4.8.0/source/LICENSE-MIT) [↗](#text-23f18e03dc49df91) |
 | `atomic-waker` | `1.1.2` | `Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/atomic-waker/1.1.2/source/Cargo.toml) · [Upstream](https://github.com/smol-rs/atomic-waker) | Copyright (c) 2016 Alex Crichton · Copyright (c) 2017 The Tokio Authors | [`LICENSE-APACHE`](https://docs.rs/crate/atomic-waker/1.1.2/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/atomic-waker/1.1.2/source/LICENSE-MIT) [↗](#text-23f18e03dc49df91) · [`LICENSE-THIRD-PARTY`](https://docs.rs/crate/atomic-waker/1.1.2/source/LICENSE-THIRD-PARTY) [↗](#text-6226d0632e2e1a80) |
 | `autocfg` | `1.5.1` | `Apache-2.0 OR MIT` | Build / proc-macro | [Published source](https://docs.rs/crate/autocfg/1.5.1/source/Cargo.toml) · [Upstream](https://github.com/cuviper/autocfg) | Copyright (c) 2018 Josh Stone | [`LICENSE-APACHE`](https://docs.rs/crate/autocfg/1.5.1/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/autocfg/1.5.1/source/LICENSE-MIT) [↗](#text-27995d58ad5c1145) |
 | `backtrace` | `0.3.77` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/backtrace/0.3.77/source/Cargo.toml) · [Upstream](https://github.com/rust-lang/backtrace-rs) | Copyright (c) 2014 Alex Crichton | [`LICENSE-APACHE`](https://docs.rs/crate/backtrace/0.3.77/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/backtrace/0.3.77/source/LICENSE-MIT) [↗](#text-378f5840b258e277) |
 | `base62` | `2.2.6` | `MIT` | Target | [Published source](https://docs.rs/crate/base62/2.2.6/source/Cargo.toml) · [Upstream](https://github.com/fbernier/base62) | Copyright (c) 2015 François Bernier | [`LICENSE`](https://docs.rs/crate/base62/2.2.6/source/LICENSE) [↗](#text-2b50b5084eee9948) |
 | `base64` | `0.22.1` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/base64/0.22.1/source/Cargo.toml) · [Upstream](https://github.com/marshallpierce/rust-base64) | Copyright (c) 2015 Alice Maz | [`LICENSE-APACHE`](https://docs.rs/crate/base64/0.22.1/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/base64/0.22.1/source/LICENSE-MIT) [↗](#text-0dd882e53de11566) |
-| `base64` | `0.23.1` | `MIT OR Apache-2.0` | Build / proc-macro | [Published source](https://docs.rs/crate/base64/0.23.1/source/Cargo.toml) · [Upstream](https://github.com/marshallpierce/rust-base64) | Copyright (c) 2025 Alice Maz, Marshall Pierce | [`LICENSE-APACHE`](https://docs.rs/crate/base64/0.23.1/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/base64/0.23.1/source/LICENSE-MIT) [↗](#text-ab499c75a0f0da8e) |
+| `base64` | `0.23.1` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/base64/0.23.1/source/Cargo.toml) · [Upstream](https://github.com/marshallpierce/rust-base64) | Copyright (c) 2025 Alice Maz, Marshall Pierce | [`LICENSE-APACHE`](https://docs.rs/crate/base64/0.23.1/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/base64/0.23.1/source/LICENSE-MIT) [↗](#text-ab499c75a0f0da8e) |
 | `bit_field` | `0.10.4` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/bit_field/0.10.4/source/Cargo.toml) · [Upstream](https://github.com/phil-opp/rust-bit-field) | Copyright (c) 2016 Philipp Oppermann | [`LICENSE-APACHE`](https://docs.rs/crate/bit_field/0.10.4/source/LICENSE-APACHE) [↗](#text-b40930bbcf80744c) · [`LICENSE-MIT`](https://docs.rs/crate/bit_field/0.10.4/source/LICENSE-MIT) [↗](#text-2346961b4509d62a) |
 | `bitflags` | `1.3.2` | `MIT/Apache-2.0` | Target | [Published source](https://docs.rs/crate/bitflags/1.3.2/source/Cargo.toml) · [Upstream](https://github.com/bitflags/bitflags) | Copyright (c) 2014 The Rust Project Developers | [`LICENSE-APACHE`](https://docs.rs/crate/bitflags/1.3.2/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/bitflags/1.3.2/source/LICENSE-MIT) [↗](#text-6485b8ed310d3f03) |
 | `bitflags` | `2.13.2` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/bitflags/2.13.2/source/Cargo.toml) · [Upstream](https://github.com/bitflags/bitflags) | Copyright (c) 2014 The Rust Project Developers | [`LICENSE-APACHE`](https://docs.rs/crate/bitflags/2.13.2/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/bitflags/2.13.2/source/LICENSE-MIT) [↗](#text-6485b8ed310d3f03) |
@@ -111,18 +111,17 @@ The RigPanel installer is made using RemObjects Pascal Script, which is availabl
 | `blocking` | `1.7.0` | `Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/blocking/1.7.0/source/Cargo.toml) · [Upstream](https://github.com/smol-rs/blocking) | See source notices | [`LICENSE-APACHE`](https://docs.rs/crate/blocking/1.7.0/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/blocking/1.7.0/source/LICENSE-MIT) [↗](#text-23f18e03dc49df91) |
 | `bstr` | `1.14.0` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/bstr/1.14.0/source/Cargo.toml) · [Upstream](https://github.com/BurntSushi/bstr) | Copyright (c) 2018-2019 Andrew Gallant | [`COPYING`](https://docs.rs/crate/bstr/1.14.0/source/COPYING) [↗](#text-68653aaa727a2bfa) · [`LICENSE-APACHE`](https://docs.rs/crate/bstr/1.14.0/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/bstr/1.14.0/source/LICENSE-MIT) [↗](#text-6b7374c39a57e57f) |
 | `bytemuck` | `1.25.2` | `Zlib OR Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/bytemuck/1.25.2/source/Cargo.toml) · [Upstream](https://github.com/Lokathor/bytemuck) | Copyright (c) 2019 Daniel "Lokathor" Gee. | [`LICENSE-APACHE`](https://docs.rs/crate/bytemuck/1.25.2/source/LICENSE-APACHE) [↗](#text-e3ba223bb1423f0a) · [`LICENSE-MIT`](https://docs.rs/crate/bytemuck/1.25.2/source/LICENSE-MIT) [↗](#text-9df9ba60a11af705) · [`LICENSE-ZLIB`](https://docs.rs/crate/bytemuck/1.25.2/source/LICENSE-ZLIB) [↗](#text-84b34dd7608f7fb9) |
+| `bytemuck_derive` | `1.12.1` | `Zlib OR Apache-2.0 OR MIT` | Build / proc-macro | [Published source](https://docs.rs/crate/bytemuck_derive/1.12.1/source/Cargo.toml) · [Upstream](https://github.com/Lokathor/bytemuck) | Copyright (c) 2019 Daniel "Lokathor" Gee. | [`LICENSE-APACHE`](https://docs.rs/crate/bytemuck_derive/1.12.1/source/LICENSE-APACHE) [↗](#text-e3ba223bb1423f0a) · [`LICENSE-MIT`](https://docs.rs/crate/bytemuck_derive/1.12.1/source/LICENSE-MIT) [↗](#text-9df9ba60a11af705) · [`LICENSE-ZLIB`](https://docs.rs/crate/bytemuck_derive/1.12.1/source/LICENSE-ZLIB) [↗](#text-84b34dd7608f7fb9) |
 | `byteorder` | `1.5.0` | `Unlicense OR MIT` | Target | [Published source](https://docs.rs/crate/byteorder/1.5.0/source/Cargo.toml) · [Upstream](https://github.com/BurntSushi/byteorder) | Copyright (c) 2015 Andrew Gallant | [`COPYING`](https://docs.rs/crate/byteorder/1.5.0/source/COPYING) [↗](#text-01c266bced4a434d) · [`LICENSE-MIT`](https://docs.rs/crate/byteorder/1.5.0/source/LICENSE-MIT) [↗](#text-0f96a83840e146e4) · [`UNLICENSE`](https://docs.rs/crate/byteorder/1.5.0/source/UNLICENSE) [↗](#text-7e12e5df4bae12cb) |
 | `byteorder-lite` | `0.1.0` | `Unlicense OR MIT` | Target | [Published source](https://docs.rs/crate/byteorder-lite/0.1.0/source/Cargo.toml) · [Upstream](https://github.com/image-rs/byteorder-lite) | Copyright (c) 2015 Andrew Gallant | [`LICENSE-MIT`](https://docs.rs/crate/byteorder-lite/0.1.0/source/LICENSE-MIT) [↗](#text-0f96a83840e146e4) · [`UNLICENSE`](https://docs.rs/crate/byteorder-lite/0.1.0/source/UNLICENSE) [↗](#text-7e12e5df4bae12cb) |
 | `bytes` | `1.12.2` | `MIT` | Target | [Published source](https://docs.rs/crate/bytes/1.12.2/source/Cargo.toml) · [Upstream](https://github.com/tokio-rs/bytes) | Copyright (c) 2018 Carl Lerche | [`LICENSE`](https://docs.rs/crate/bytes/1.12.2/source/LICENSE) [↗](#text-45f522cacecb1023) |
 | `cc` | `1.11.3` | `MIT OR Apache-2.0` | Build / proc-macro | [Published source](https://docs.rs/crate/cc/1.11.3/source/Cargo.toml) · [Upstream](https://github.com/rust-lang/cc-rs) | Copyright (c) 2014 Alex Crichton | [`LICENSE-APACHE`](https://docs.rs/crate/cc/1.11.3/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/cc/1.11.3/source/LICENSE-MIT) [↗](#text-378f5840b258e277) |
 | `cfg-if` | `1.0.5` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/cfg-if/1.0.5/source/Cargo.toml) · [Upstream](https://github.com/rust-lang/cfg-if) | Copyright (c) 2014 Alex Crichton | [`LICENSE-APACHE`](https://docs.rs/crate/cfg-if/1.0.5/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/cfg-if/1.0.5/source/LICENSE-MIT) [↗](#text-378f5840b258e277) |
-| `chrono` | `0.4.45` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/chrono/0.4.45/source/Cargo.toml) · [Upstream](https://github.com/chronotope/chrono) | Copyright (c) 2014, Kang Seonghoon. · Copyright (c) 2014--2026, Kang Seonghoon and | [`LICENSE.txt`](https://docs.rs/crate/chrono/0.4.45/source/LICENSE.txt) [↗](#text-946c9835d8034d24) |
 | `color_quant` | `1.1.0` | `MIT` | Target | [Published source](https://docs.rs/crate/color_quant/1.1.0/source/Cargo.toml) · [Upstream](https://github.com/image-rs/color_quant.git) | Copyright (c) 2016 PistonDevelopers | [`LICENSE`](https://docs.rs/crate/color_quant/1.1.0/source/LICENSE) [↗](#text-592dc80f1a865d20) |
 | `concurrent-queue` | `2.5.0` | `Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/concurrent-queue/2.5.0/source/Cargo.toml) · [Upstream](https://github.com/smol-rs/concurrent-queue) | Declared authors: Stjepan Glavina, Taiki Endo, John Nunley | [`LICENSE-APACHE`](https://docs.rs/crate/concurrent-queue/2.5.0/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/concurrent-queue/2.5.0/source/LICENSE-MIT) [↗](#text-23f18e03dc49df91) |
 | `const-oid` | `0.10.3` | `Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/const-oid/0.10.3/source/Cargo.toml) · [Upstream](https://github.com/RustCrypto/formats) | Copyright (c) 2020-2026 The RustCrypto Project Developers | [`LICENSE-APACHE`](https://docs.rs/crate/const-oid/0.10.3/source/LICENSE-APACHE) [↗](#text-a9040321c3712d8f) · [`LICENSE-MIT`](https://docs.rs/crate/const-oid/0.10.3/source/LICENSE-MIT) [↗](#text-73b9dc2e79c73089) |
 | `convert_case` | `0.10.0` | `MIT` | Build / proc-macro | [Published source](https://docs.rs/crate/convert_case/0.10.0/source/Cargo.toml) · [Upstream](https://github.com/rutrum/convert-case) | Copyright (c) 2025 rutrum | [`LICENSE`](https://docs.rs/crate/convert_case/0.10.0/source/LICENSE) [↗](#text-aed7b1758e35afa0) |
 | `core_detect` | `1.0.0` | `MIT/Apache-2.0` | Build / proc-macro | [Published source](https://docs.rs/crate/core_detect/1.0.0/source/Cargo.toml) · [Upstream](https://github.com/thomcc/core_detect) | Copyright (c) 2017-2020 The Rust Project Developers | [`LICENSE-APACHE`](https://docs.rs/crate/core_detect/1.0.0/source/LICENSE-APACHE) [↗](#text-769f80b5bcb42ed0) · [`LICENSE-MIT`](https://docs.rs/crate/core_detect/1.0.0/source/LICENSE-MIT) [↗](#text-8569ebf6bf52937b) |
-| `core_maths` | `0.1.1` | `MIT` | Target | [Published source](https://docs.rs/crate/core_maths/0.1.1/source/Cargo.toml) · [Upstream](https://github.com/robertbastian/core_maths) | Copyright (c) 2024 Robert Bastian | [`LICENSE`](https://docs.rs/crate/core_maths/0.1.1/source/LICENSE) [↗](#text-9ebf8c4cc0b735ca) |
 | `cpufeatures` | `0.3.1` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/cpufeatures/0.3.1/source/Cargo.toml) · [Upstream](https://github.com/RustCrypto/utils) | Copyright (c) 2020-2026 The RustCrypto Project Developers | [`LICENSE-APACHE`](https://docs.rs/crate/cpufeatures/0.3.1/source/LICENSE-APACHE) [↗](#text-a9040321c3712d8f) · [`LICENSE-MIT`](https://docs.rs/crate/cpufeatures/0.3.1/source/LICENSE-MIT) [↗](#text-73b9dc2e79c73089) |
 | `crc32fast` | `1.5.6` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/crc32fast/1.5.6/source/Cargo.toml) · [Upstream](https://github.com/srijs/rust-crc32fast) | Copyright (c) 2018 Sam Rijs, Alex Crichton and contributors | [`LICENSE-APACHE`](https://docs.rs/crate/crc32fast/1.5.6/source/LICENSE-APACHE) [↗](#text-c6596eb7be8581c1) · [`LICENSE-MIT`](https://docs.rs/crate/crc32fast/1.5.6/source/LICENSE-MIT) [↗](#text-61d383b05b87d78f) |
 | `crossbeam-deque` | `0.8.8` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/crossbeam-deque/0.8.8/source/Cargo.toml) · [Upstream](https://github.com/crossbeam-rs/crossbeam) | Copyright (c) 2019 The Crossbeam Project Developers | [`LICENSE-APACHE`](https://docs.rs/crate/crossbeam-deque/0.8.8/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/crossbeam-deque/0.8.8/source/LICENSE-MIT) [↗](#text-5734ed989dfca1f6) |
@@ -162,7 +161,8 @@ The RigPanel installer is made using RemObjects Pascal Script, which is availabl
 | `fluent-uri` | `0.1.4` | `MIT` | Target | [Published source](https://docs.rs/crate/fluent-uri/0.1.4/source/Cargo.toml) · [Upstream](https://github.com/yescallop/fluent-uri-rs) | Copyright (c) 2021 Scallop Ye | [`LICENSE`](https://docs.rs/crate/fluent-uri/0.1.4/source/LICENSE) [↗](#text-1cc5fa67b99a2749) |
 | `flume` | `0.12.0` | `Apache-2.0/MIT` | Target | [Published source](https://docs.rs/crate/flume/0.12.0/source/Cargo.toml) · [Upstream](https://github.com/zesterer/flume) | Declared authors: Joshua Barretto | [`LICENSE-APACHE`](https://docs.rs/crate/flume/0.12.0/source/LICENSE-APACHE) [↗](#text-d8621ec2eee5b9ca) · [`LICENSE-MIT`](https://docs.rs/crate/flume/0.12.0/source/LICENSE-MIT) [↗](#text-30fefc3a7d6a0041) |
 | `foldhash` | `0.2.0` | `Zlib` | Target | [Published source](https://docs.rs/crate/foldhash/0.2.0/source/Cargo.toml) · [Upstream](https://github.com/orlp/foldhash) | Copyright (c) 2024 Orson Peters | [`LICENSE`](https://docs.rs/crate/foldhash/0.2.0/source/LICENSE) [↗](#text-b1181a40b2a7b25c) |
-| `fontdb` | `0.23.0` | `MIT` | Target | [Published source](https://docs.rs/crate/fontdb/0.23.0/source/Cargo.toml) · [Upstream](https://github.com/RazrFalcon/fontdb) | Copyright (c) 2020 Yevhenii Reizner | [`LICENSE`](https://docs.rs/crate/fontdb/0.23.0/source/LICENSE) [↗](#text-59a1fdac3bd55004) |
+| `font-types` | `0.12.7` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/font-types/0.12.7/source/Cargo.toml) · [Upstream](https://github.com/googlefonts/fontations) | Copyright (c) 2019 Fontations Developers · Copyright 2019 Fontations Developers | [`LICENSE-APACHE`](https://docs.rs/crate/font-types/0.12.7/source/LICENSE-APACHE) [↗](#text-eba684204073ed71) · [`LICENSE-MIT`](https://docs.rs/crate/font-types/0.12.7/source/LICENSE-MIT) [↗](#text-7b4c9a3946dfcea7) |
+| `fontdb` | `0.24.0` | `MIT` | Target | [Published source](https://docs.rs/crate/fontdb/0.24.0/source/Cargo.toml) · [Upstream](https://github.com/RazrFalcon/fontdb) | Copyright (c) 2020 Yevhenii Reizner | [`LICENSE`](https://docs.rs/crate/fontdb/0.24.0/source/LICENSE) [↗](#text-59a1fdac3bd55004) |
 | `form_urlencoded` | `1.2.3` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/form_urlencoded/1.2.3/source/Cargo.toml) · [Upstream](https://github.com/servo/rust-url) | Copyright (c) 2013-2016 The rust-url developers | [`LICENSE-APACHE`](https://docs.rs/crate/form_urlencoded/1.2.3/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/form_urlencoded/1.2.3/source/LICENSE-MIT) [↗](#text-20c7855c364d57ea) |
 | `futf` | `0.1.5` | `MIT / Apache-2.0` | Target | [Published source](https://docs.rs/crate/futf/0.1.5/source/Cargo.toml) · [Upstream](https://github.com/servo/futf) | Copyright (c) 2015 Keegan McAllister | [`LICENSE-APACHE`](https://docs.rs/crate/futf/0.1.5/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/futf/0.1.5/source/LICENSE-MIT) [↗](#text-60a7062291b01ba0) |
 | `futures` | `0.3.34` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/futures/0.3.34/source/Cargo.toml) · [Upstream](https://github.com/rust-lang/futures-rs) | Copyright (c) 2016 Alex Crichton · Copyright (c) 2017 The Tokio Authors | [`LICENSE-APACHE`](https://docs.rs/crate/futures/0.3.34/source/LICENSE-APACHE) [↗](#text-275c491d6d116055) · [`LICENSE-MIT`](https://docs.rs/crate/futures/0.3.34/source/LICENSE-MIT) [↗](#text-6652c868f35dfe5e) |
@@ -178,32 +178,31 @@ The RigPanel installer is made using RemObjects Pascal Script, which is availabl
 | `getrandom` | `0.2.17` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/getrandom/0.2.17/source/Cargo.toml) · [Upstream](https://github.com/rust-random/getrandom) | Copyright (c) 2014 The Rust Project Developers · Copyright (c) 2018-2024 The rust-random Project Developers | [`LICENSE-APACHE`](https://docs.rs/crate/getrandom/0.2.17/source/LICENSE-APACHE) [↗](#text-aaff376532ea30a0) · [`LICENSE-MIT`](https://docs.rs/crate/getrandom/0.2.17/source/LICENSE-MIT) [↗](#text-42fa16951ce7f24b) |
 | `getrandom` | `0.3.4` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/getrandom/0.3.4/source/Cargo.toml) · [Upstream](https://github.com/rust-random/getrandom) | Copyright (c) 2014 The Rust Project Developers · Copyright (c) 2018-2025 The rust-random Project Developers | [`LICENSE-APACHE`](https://docs.rs/crate/getrandom/0.3.4/source/LICENSE-APACHE) [↗](#text-aaff376532ea30a0) · [`LICENSE-MIT`](https://docs.rs/crate/getrandom/0.3.4/source/LICENSE-MIT) [↗](#text-29e9fe5074bd27e0) |
 | `getrandom` | `0.4.3` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/getrandom/0.4.3/source/Cargo.toml) · [Upstream](https://github.com/rust-random/getrandom) | Copyright (c) 2014 The Rust Project Developers · Copyright (c) 2018-2026 The rust-random Project Developers | [`LICENSE-APACHE`](https://docs.rs/crate/getrandom/0.4.3/source/LICENSE-APACHE) [↗](#text-aaff376532ea30a0) · [`LICENSE-MIT`](https://docs.rs/crate/getrandom/0.4.3/source/LICENSE-MIT) [↗](#text-523a42c25d245dde) |
-| `gif` | `0.13.3` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/gif/0.13.3/source/Cargo.toml) · [Upstream](https://github.com/image-rs/image-gif) | Copyright (c) 2015 nwin | [`LICENSE-APACHE`](https://docs.rs/crate/gif/0.13.3/source/LICENSE-APACHE) [↗](#text-769f80b5bcb42ed0) · [`LICENSE-MIT`](https://docs.rs/crate/gif/0.13.3/source/LICENSE-MIT) [↗](#text-77257f3d2181236b) |
 | `gif` | `0.14.2` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/gif/0.14.2/source/Cargo.toml) · [Upstream](https://github.com/image-rs/image-gif) | Copyright (c) 2015 nwin | [`LICENSE-APACHE`](https://docs.rs/crate/gif/0.14.2/source/LICENSE-APACHE) [↗](#text-769f80b5bcb42ed0) · [`LICENSE-MIT`](https://docs.rs/crate/gif/0.14.2/source/LICENSE-MIT) [↗](#text-77257f3d2181236b) |
 | `glob` | `0.3.4` | `MIT OR Apache-2.0` | Build / proc-macro | [Published source](https://docs.rs/crate/glob/0.3.4/source/Cargo.toml) · [Upstream](https://github.com/rust-lang/glob) | Copyright (c) 2014 The Rust Project Developers | [`LICENSE-APACHE`](https://docs.rs/crate/glob/0.3.4/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/glob/0.3.4/source/LICENSE-MIT) [↗](#text-6485b8ed310d3f03) |
 | `globset` | `0.4.22` | `Unlicense OR MIT` | Target | [Published source](https://docs.rs/crate/globset/0.4.22/source/Cargo.toml) · [Upstream](https://github.com/BurntSushi/ripgrep/tree/master/crates/globset) | Copyright (c) 2015 Andrew Gallant | [`COPYING`](https://docs.rs/crate/globset/0.4.22/source/COPYING) [↗](#text-01c266bced4a434d) · [`LICENSE-MIT`](https://docs.rs/crate/globset/0.4.22/source/LICENSE-MIT) [↗](#text-0f96a83840e146e4) · [`UNLICENSE`](https://docs.rs/crate/globset/0.4.22/source/UNLICENSE) [↗](#text-7e12e5df4bae12cb) |
 | `globwalk` | `0.8.1` | `MIT` | Build / proc-macro | [Published source](https://docs.rs/crate/globwalk/0.8.1/source/Cargo.toml) · [Upstream](https://github.com/gilnaa/globwalk) | Copyright (c) 2017 Gilad Naaman | [`LICENSE`](https://docs.rs/crate/globwalk/0.8.1/source/LICENSE) [↗](#text-3234ac55816264ee) |
-| `gpui-base` | `0.11.0` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui-base/0.11.0/source/Cargo.toml) · [Upstream](https://github.com/longbridge/gpui-kit) | Copyright 2024 - 2026 Longbridge <https://longbridge.com> | [`LICENSE-APACHE`](https://docs.rs/crate/gpui-base/0.11.0/source/LICENSE-APACHE) [↗](#text-d1b0449e5478c574) |
-| `gpui-component` | `0.11.0` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui-component/0.11.0/source/Cargo.toml) · [Upstream](https://github.com/longbridge/gpui-kit) | Copyright 2024 - 2026 Longbridge <https://longbridge.com> | [`LICENSE-APACHE`](https://docs.rs/crate/gpui-component/0.11.0/source/LICENSE-APACHE) [↗](#text-d1b0449e5478c574) |
-| `gpui-component-macros` | `0.11.0` | `Apache-2.0` | Build / proc-macro | [Published source](https://docs.rs/crate/gpui-component-macros/0.11.0/source/Cargo.toml) | Copyright 2024 - 2026 Longbridge <https://longbridge.com> | [`LICENSE-APACHE`](https://docs.rs/crate/gpui-component-macros/0.11.0/source/LICENSE-APACHE) [↗](#text-d1b0449e5478c574) |
-| `gpui-kit` | `0.11.0` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui-kit/0.11.0/source/Cargo.toml) · [Upstream](https://github.com/longbridge/gpui-kit) | Copyright 2024 - 2026 Longbridge <https://longbridge.com> | [`gpui-kit-0.11.0 LICENSE-APACHE`](https://raw.githubusercontent.com/longbridge/gpui-kit/e97fe438129c5e4ccab504f2e6fafd9a4e396bba/LICENSE-APACHE) [↗](#text-d1b0449e5478c574) |
-| `gpui-kit-assets` | `0.11.0` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui-kit-assets/0.11.0/source/Cargo.toml) · [Upstream](https://github.com/longbridge/gpui-kit) | Copyright 2024 - 2026 Longbridge <https://longbridge.com> | [`gpui-kit-0.11.0 LICENSE-APACHE`](https://raw.githubusercontent.com/longbridge/gpui-kit/e97fe438129c5e4ccab504f2e6fafd9a4e396bba/LICENSE-APACHE) [↗](#text-d1b0449e5478c574) · Lucide and Feather artwork is covered under Native code, bundled assets and installer. |
-| `gpui-pre` | `0.3.14` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui-pre/0.3.14/source/Cargo.toml) · [Upstream](https://github.com/zed-industries/zed) | Copyright 2022 - 2025 Zed Industries, Inc. | [`LICENSE-APACHE`](https://docs.rs/crate/gpui-pre/0.3.14/source/LICENSE-APACHE) [↗](#text-752daf2fb234ca4a) |
-| `gpui-pre-collections` | `0.3.14` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui-pre-collections/0.3.14/source/Cargo.toml) · [Upstream](https://github.com/zed-industries/zed) | Copyright 2022 - 2025 Zed Industries, Inc. | [`LICENSE-APACHE`](https://docs.rs/crate/gpui-pre-collections/0.3.14/source/LICENSE-APACHE) [↗](#text-752daf2fb234ca4a) |
-| `gpui-pre-derive-refineable` | `0.3.14` | `Apache-2.0` | Build / proc-macro | [Published source](https://docs.rs/crate/gpui-pre-derive-refineable/0.3.14/source/Cargo.toml) · [Upstream](https://github.com/zed-industries/zed) | Copyright 2022 - 2025 Zed Industries, Inc. | [`LICENSE-APACHE`](https://docs.rs/crate/gpui-pre-derive-refineable/0.3.14/source/LICENSE-APACHE) [↗](#text-752daf2fb234ca4a) |
-| `gpui-pre-http-client` | `0.3.14` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui-pre-http-client/0.3.14/source/Cargo.toml) · [Upstream](https://github.com/zed-industries/zed) | Copyright 2022 - 2025 Zed Industries, Inc. | [`LICENSE-APACHE`](https://docs.rs/crate/gpui-pre-http-client/0.3.14/source/LICENSE-APACHE) [↗](#text-752daf2fb234ca4a) |
-| `gpui-pre-macros` | `0.3.14` | `Apache-2.0` | Build / proc-macro | [Published source](https://docs.rs/crate/gpui-pre-macros/0.3.14/source/Cargo.toml) · [Upstream](https://github.com/zed-industries/zed) | Copyright 2022 - 2025 Zed Industries, Inc. | [`LICENSE-APACHE`](https://docs.rs/crate/gpui-pre-macros/0.3.14/source/LICENSE-APACHE) [↗](#text-752daf2fb234ca4a) |
-| `gpui-pre-platform` | `0.3.14` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui-pre-platform/0.3.14/source/Cargo.toml) · [Upstream](https://github.com/zed-industries/zed) | Copyright 2022 - 2025 Zed Industries, Inc. | [`LICENSE-APACHE`](https://docs.rs/crate/gpui-pre-platform/0.3.14/source/LICENSE-APACHE) [↗](#text-752daf2fb234ca4a) |
-| `gpui-pre-refineable` | `0.3.14` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui-pre-refineable/0.3.14/source/Cargo.toml) · [Upstream](https://github.com/zed-industries/zed) | Copyright 2022 - 2025 Zed Industries, Inc. | [`LICENSE-APACHE`](https://docs.rs/crate/gpui-pre-refineable/0.3.14/source/LICENSE-APACHE) [↗](#text-752daf2fb234ca4a) |
-| `gpui-pre-scheduler` | `0.3.14` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui-pre-scheduler/0.3.14/source/Cargo.toml) · [Upstream](https://github.com/zed-industries/zed) | Copyright 2022 - 2025 Zed Industries, Inc. | [`LICENSE-APACHE`](https://docs.rs/crate/gpui-pre-scheduler/0.3.14/source/LICENSE-APACHE) [↗](#text-752daf2fb234ca4a) |
-| `gpui-pre-shared-string` | `0.3.14` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui-pre-shared-string/0.3.14/source/Cargo.toml) · [Upstream](https://github.com/zed-industries/zed) | Copyright 2022 - 2025 Zed Industries, Inc. | [`LICENSE-APACHE`](https://docs.rs/crate/gpui-pre-shared-string/0.3.14/source/LICENSE-APACHE) [↗](#text-752daf2fb234ca4a) |
-| `gpui-pre-sum-tree` | `0.3.14` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui-pre-sum-tree/0.3.14/source/Cargo.toml) · [Upstream](https://github.com/zed-industries/zed) | Copyright 2022 - 2025 Zed Industries, Inc. | [`LICENSE-APACHE`](https://docs.rs/crate/gpui-pre-sum-tree/0.3.14/source/LICENSE-APACHE) [↗](#text-752daf2fb234ca4a) |
-| `gpui-pre-util` | `0.3.14` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui-pre-util/0.3.14/source/Cargo.toml) · [Upstream](https://github.com/zed-industries/zed) | Copyright 2022 - 2025 Zed Industries, Inc. | [`LICENSE-APACHE`](https://docs.rs/crate/gpui-pre-util/0.3.14/source/LICENSE-APACHE) [↗](#text-752daf2fb234ca4a) |
-| `gpui-pre-windows` | `0.3.14` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui-pre-windows/0.3.14/source/Cargo.toml) · [Upstream](https://github.com/zed-industries/zed) | Copyright 2022 - 2025 Zed Industries, Inc. | [`LICENSE-APACHE`](https://docs.rs/crate/gpui-pre-windows/0.3.14/source/LICENSE-APACHE) [↗](#text-752daf2fb234ca4a) |
-| `gpui-pre-ztracing` | `0.3.14` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui-pre-ztracing/0.3.14/source/Cargo.toml) · [Upstream](https://github.com/zed-industries/zed) | Copyright 2022 - 2025 Zed Industries, Inc. | [`LICENSE-APACHE`](https://docs.rs/crate/gpui-pre-ztracing/0.3.14/source/LICENSE-APACHE) [↗](#text-752daf2fb234ca4a) |
-| `gpui-pre-ztracing-macro` | `0.3.14` | `Apache-2.0` | Build / proc-macro | [Published source](https://docs.rs/crate/gpui-pre-ztracing-macro/0.3.14/source/Cargo.toml) · [Upstream](https://github.com/zed-industries/zed) | Copyright 2022 - 2025 Zed Industries, Inc. | [`LICENSE-APACHE`](https://docs.rs/crate/gpui-pre-ztracing-macro/0.3.14/source/LICENSE-APACHE) [↗](#text-752daf2fb234ca4a) |
+| `gpui` | `0.3.0` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui/0.3.0/source/Cargo.toml) · [Upstream](https://github.com/zed-industries/gpui) | Copyright 2022 - 2025 Zed Industries, Inc. | [`LICENSE-APACHE`](https://docs.rs/crate/gpui/0.3.0/source/LICENSE-APACHE) [↗](#text-752daf2fb234ca4a) |
+| `gpui-base` | `1.0.0` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui-base/1.0.0/source/Cargo.toml) · [Upstream](https://github.com/longbridge/gpui-kit) | Copyright 2024 - 2026 Longbridge <https://longbridge.com> | [`LICENSE-APACHE`](https://docs.rs/crate/gpui-base/1.0.0/source/LICENSE-APACHE) [↗](#text-d1b0449e5478c574) |
+| `gpui-component` | `1.0.0` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui-component/1.0.0/source/Cargo.toml) · [Upstream](https://github.com/longbridge/gpui-kit) | Copyright 2024 - 2026 Longbridge <https://longbridge.com> | [`LICENSE-APACHE`](https://docs.rs/crate/gpui-component/1.0.0/source/LICENSE-APACHE) [↗](#text-d1b0449e5478c574) |
+| `gpui-component-macros` | `1.0.0` | `Apache-2.0` | Build / proc-macro | [Published source](https://docs.rs/crate/gpui-component-macros/1.0.0/source/Cargo.toml) | Copyright 2024 - 2026 Longbridge <https://longbridge.com> | [`LICENSE-APACHE`](https://docs.rs/crate/gpui-component-macros/1.0.0/source/LICENSE-APACHE) [↗](#text-d1b0449e5478c574) |
+| `gpui-kit` | `1.0.0` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui-kit/1.0.0/source/Cargo.toml) · [Upstream](https://github.com/longbridge/gpui-kit) | Copyright 2024 - 2026 Longbridge <https://longbridge.com> | [`gpui-kit-1.0.0 LICENSE-APACHE`](https://raw.githubusercontent.com/longbridge/gpui-kit/9c586e3a6ee147841a75aed97a33dcc8f47a870f/LICENSE-APACHE) [↗](#text-d1b0449e5478c574) |
+| `gpui-kit-assets` | `1.0.0` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui-kit-assets/1.0.0/source/Cargo.toml) · [Upstream](https://github.com/longbridge/gpui-kit) | Copyright 2024 - 2026 Longbridge <https://longbridge.com> | [`gpui-kit-1.0.0 LICENSE-APACHE`](https://raw.githubusercontent.com/longbridge/gpui-kit/9c586e3a6ee147841a75aed97a33dcc8f47a870f/LICENSE-APACHE) [↗](#text-d1b0449e5478c574) · Lucide and Feather artwork is covered under Native code, bundled assets and installer. |
+| `gpui-macros` | `0.3.0` | `Apache-2.0` | Build / proc-macro | [Published source](https://docs.rs/crate/gpui-macros/0.3.0/source/Cargo.toml) · [Upstream](https://github.com/zed-industries/gpui) | Copyright 2022 - 2025 Zed Industries, Inc. | [`LICENSE-APACHE`](https://docs.rs/crate/gpui-macros/0.3.0/source/LICENSE-APACHE) [↗](#text-752daf2fb234ca4a) |
+| `gpui-pre-macros` | `0.3.16` | `Apache-2.0` | Build / proc-macro | [Published source](https://docs.rs/crate/gpui-pre-macros/0.3.16/source/Cargo.toml) · [Upstream](https://github.com/zed-industries/zed) | Copyright 2022 - 2025 Zed Industries, Inc. | [`LICENSE-APACHE`](https://docs.rs/crate/gpui-pre-macros/0.3.16/source/LICENSE-APACHE) [↗](#text-752daf2fb234ca4a) |
+| `gpui_derive_refineable` | `0.3.0` | `Apache-2.0` | Build / proc-macro | [Published source](https://docs.rs/crate/gpui_derive_refineable/0.3.0/source/Cargo.toml) · [Upstream](https://github.com/zed-industries/gpui) | Copyright 2022 - 2025 Zed Industries, Inc. | [`LICENSE-APACHE`](https://docs.rs/crate/gpui_derive_refineable/0.3.0/source/LICENSE-APACHE) [↗](#text-752daf2fb234ca4a) |
+| `gpui_http_client` | `0.3.0` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui_http_client/0.3.0/source/Cargo.toml) · [Upstream](https://github.com/zed-industries/gpui) | Copyright 2022 - 2025 Zed Industries, Inc. | [`LICENSE-APACHE`](https://docs.rs/crate/gpui_http_client/0.3.0/source/LICENSE-APACHE) [↗](#text-752daf2fb234ca4a) |
+| `gpui_platform` | `0.3.0` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui_platform/0.3.0/source/Cargo.toml) · [Upstream](https://github.com/zed-industries/gpui) | Copyright 2022 - 2025 Zed Industries, Inc. | [`LICENSE-APACHE`](https://docs.rs/crate/gpui_platform/0.3.0/source/LICENSE-APACHE) [↗](#text-752daf2fb234ca4a) |
+| `gpui_platform_windows` | `0.3.0` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui_platform_windows/0.3.0/source/Cargo.toml) · [Upstream](https://github.com/zed-industries/gpui) | Copyright 2022 - 2025 Zed Industries, Inc. | [`LICENSE-APACHE`](https://docs.rs/crate/gpui_platform_windows/0.3.0/source/LICENSE-APACHE) [↗](#text-752daf2fb234ca4a) |
+| `gpui_refineable` | `0.3.0` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui_refineable/0.3.0/source/Cargo.toml) · [Upstream](https://github.com/zed-industries/gpui) | Copyright 2022 - 2025 Zed Industries, Inc. | [`LICENSE-APACHE`](https://docs.rs/crate/gpui_refineable/0.3.0/source/LICENSE-APACHE) [↗](#text-752daf2fb234ca4a) |
+| `gpui_renderer_d3d11` | `0.3.0` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui_renderer_d3d11/0.3.0/source/Cargo.toml) · [Upstream](https://github.com/zed-industries/gpui) | Copyright 2022 - 2025 Zed Industries, Inc. | [`LICENSE-APACHE`](https://docs.rs/crate/gpui_renderer_d3d11/0.3.0/source/LICENSE-APACHE) [↗](#text-752daf2fb234ca4a) |
+| `gpui_scheduler` | `0.3.0` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui_scheduler/0.3.0/source/Cargo.toml) · [Upstream](https://github.com/zed-industries/gpui) | Copyright 2022 - 2025 Zed Industries, Inc. | [`LICENSE-APACHE`](https://docs.rs/crate/gpui_scheduler/0.3.0/source/LICENSE-APACHE) [↗](#text-752daf2fb234ca4a) |
+| `gpui_shared_string` | `0.3.0` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui_shared_string/0.3.0/source/Cargo.toml) · [Upstream](https://github.com/zed-industries/gpui) | Copyright 2022 - 2025 Zed Industries, Inc. | [`LICENSE-APACHE`](https://docs.rs/crate/gpui_shared_string/0.3.0/source/LICENSE-APACHE) [↗](#text-752daf2fb234ca4a) |
+| `gpui_sum_tree` | `0.3.0` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui_sum_tree/0.3.0/source/Cargo.toml) · [Upstream](https://github.com/zed-industries/gpui) | Copyright 2022 - 2025 Zed Industries, Inc. | [`LICENSE-APACHE`](https://docs.rs/crate/gpui_sum_tree/0.3.0/source/LICENSE-APACHE) [↗](#text-752daf2fb234ca4a) |
+| `gpui_util` | `0.3.0` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/gpui_util/0.3.0/source/Cargo.toml) · [Upstream](https://github.com/zed-industries/gpui) | Copyright 2022 - 2025 Zed Industries, Inc. | [`LICENSE-APACHE`](https://docs.rs/crate/gpui_util/0.3.0/source/LICENSE-APACHE) [↗](#text-752daf2fb234ca4a) |
 | `granit-parser` | `1.3.0` | `MIT OR Apache-2.0` | Build / proc-macro | [Published source](https://docs.rs/crate/granit-parser/1.3.0/source/Cargo.toml) · [Upstream](https://github.com/bourumir-wyngs/granit-parser) | Copyright (c) 2026 Bourumir Wyngs and licensed under MIT OR Apache-2.0. | [`LICENSE`](https://docs.rs/crate/granit-parser/1.3.0/source/LICENSE) [↗](#text-1af262e6647807ee) |
 | `half` | `2.7.1` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/half/2.7.1/source/Cargo.toml) · [Upstream](https://github.com/VoidStarKat/half-rs) | Declared authors: Kathryn Long | [`LICENSE-APACHE`](https://docs.rs/crate/half/2.7.1/source/LICENSE-APACHE) [↗](#text-a6cba85bc92e0cff) · [`LICENSE-MIT`](https://docs.rs/crate/half/2.7.1/source/LICENSE-MIT) [↗](#text-508a77d2e7b51d98) |
+| `harfrust` | `0.12.0` | `MIT` | Target | [Published source](https://docs.rs/crate/harfrust/0.12.0/source/Cargo.toml) · [Upstream](https://github.com/harfbuzz/harfrust) | Copyright (c) 2020 Yevhenii Reizner · Copyright (c) HarfBuzz developers | [`LICENSE`](https://docs.rs/crate/harfrust/0.12.0/source/LICENSE) [↗](#text-3a7c3f0b887abb7c) |
 | `hash32` | `0.3.1` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/hash32/0.3.1/source/Cargo.toml) · [Upstream](https://github.com/japaric/hash32) | Copyright (c) 2018 Jorge Aparicio | [`LICENSE-APACHE`](https://docs.rs/crate/hash32/0.3.1/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/hash32/0.3.1/source/LICENSE-MIT) [↗](#text-c986bcdb83103d4d) |
 | `hashbrown` | `0.16.1` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/hashbrown/0.16.1/source/Cargo.toml) · [Upstream](https://github.com/rust-lang/hashbrown) | Copyright (c) 2016 Amanieu d'Antras | [`LICENSE-APACHE`](https://docs.rs/crate/hashbrown/0.16.1/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/hashbrown/0.16.1/source/LICENSE-MIT) [↗](#text-ff8f68cb076caf8c) |
 | `hashbrown` | `0.17.2` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/hashbrown/0.17.2/source/Cargo.toml) · [Upstream](https://github.com/rust-lang/hashbrown) | Copyright (c) 2016 Amanieu d'Antras | [`LICENSE-APACHE`](https://docs.rs/crate/hashbrown/0.17.2/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/hashbrown/0.17.2/source/LICENSE-MIT) [↗](#text-ff8f68cb076caf8c) |
@@ -231,21 +230,21 @@ The RigPanel installer is made using RemObjects Pascal Script, which is availabl
 | `image` | `0.25.10` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/image/0.25.10/source/Cargo.toml) · [Upstream](https://github.com/image-rs/image) | Declared authors: The image-rs Developers | [`LICENSE-APACHE`](https://docs.rs/crate/image/0.25.10/source/LICENSE-APACHE) [↗](#text-0d542e0c8804e39a) · [`LICENSE-MIT`](https://docs.rs/crate/image/0.25.10/source/LICENSE-MIT) [↗](#text-c77a4cf9da729987) |
 | `image-webp` | `0.2.4` | `MIT OR Apache-2.0` | Target | [Published source](https://github.com/image-rs/image-webp/blob/97077949011d348139a5ff16ce5ac47b5104d0f8/Cargo.toml) · [Upstream](https://github.com/image-rs/image-webp) | See source notices | [`LICENSE-APACHE`](https://github.com/image-rs/image-webp/blob/97077949011d348139a5ff16ce5ac47b5104d0f8/LICENSE-APACHE) [↗](#text-0d542e0c8804e39a) · [`LICENSE-MIT`](https://github.com/image-rs/image-webp/blob/97077949011d348139a5ff16ce5ac47b5104d0f8/LICENSE-MIT) [↗](#text-c77a4cf9da729987) |
 | `image-webp` | `0.2.4` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/image-webp/0.2.4/source/Cargo.toml) · [Upstream](https://github.com/image-rs/image-webp) | See source notices | [`LICENSE-APACHE`](https://docs.rs/crate/image-webp/0.2.4/source/LICENSE-APACHE) [↗](#text-0d542e0c8804e39a) · [`LICENSE-MIT`](https://docs.rs/crate/image-webp/0.2.4/source/LICENSE-MIT) [↗](#text-c77a4cf9da729987) |
-| `imagesize` | `0.13.0` | `MIT` | Target | [Published source](https://docs.rs/crate/imagesize/0.13.0/source/Cargo.toml) · [Upstream](https://github.com/Roughsketch/imagesize) | Copyright (c) 2017 Maiddog | [`LICENSE`](https://docs.rs/crate/imagesize/0.13.0/source/LICENSE) [↗](#text-fa0d694967d5c279) |
-| `imagesize` | `0.14.0` | `MIT` | Target | [Published source](https://docs.rs/crate/imagesize/0.14.0/source/Cargo.toml) · [Upstream](https://github.com/Roughsketch/imagesize) | Copyright (c) 2017 Maiddog | [`LICENSE`](https://docs.rs/crate/imagesize/0.14.0/source/LICENSE) [↗](#text-fa0d694967d5c279) |
+| `imagesize` | `0.15.0` | `MIT` | Target | [Published source](https://docs.rs/crate/imagesize/0.15.0/source/Cargo.toml) · [Upstream](https://github.com/Roughsketch/imagesize) | Copyright (c) 2017 Maiddog | [`LICENSE`](https://docs.rs/crate/imagesize/0.15.0/source/LICENSE) [↗](#text-fa0d694967d5c279) |
 | `indexmap` | `2.14.2` | `Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/indexmap/2.14.2/source/Cargo.toml) · [Upstream](https://github.com/indexmap-rs/indexmap) | Copyright (c) 2016--2017 | [`LICENSE-APACHE`](https://docs.rs/crate/indexmap/2.14.2/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/indexmap/2.14.2/source/LICENSE-MIT) [↗](#text-ecc269ef87fd38a1) |
-| `instant` | `0.1.13` | `BSD-3-Clause` | Target | [Published source](https://docs.rs/crate/instant/0.1.13/source/Cargo.toml) · [Upstream](https://github.com/sebcrozet/instant) | Copyright (c) 2019, Sébastien Crozet | [`LICENSE`](https://docs.rs/crate/instant/0.1.13/source/LICENSE) [↗](#text-cafd574024390a2f) |
 | `inventory` | `0.3.25` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/inventory/0.3.25/source/Cargo.toml) · [Upstream](https://github.com/dtolnay/inventory) | Declared authors: David Tolnay | [`LICENSE-APACHE`](https://docs.rs/crate/inventory/0.3.25/source/LICENSE-APACHE) [↗](#text-62c7a1e35f564068) · [`LICENSE-MIT`](https://docs.rs/crate/inventory/0.3.25/source/LICENSE-MIT) [↗](#text-23f18e03dc49df91) |
 | `itertools` | `0.11.0` | `MIT OR Apache-2.0` | Build / proc-macro | [Published source](https://docs.rs/crate/itertools/0.11.0/source/Cargo.toml) · [Upstream](https://github.com/rust-itertools/itertools) | Copyright (c) 2015 | [`LICENSE-APACHE`](https://docs.rs/crate/itertools/0.11.0/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/itertools/0.11.0/source/LICENSE-MIT) [↗](#text-7576269ea71f767b) |
-| `itertools` | `0.13.0` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/itertools/0.13.0/source/Cargo.toml) · [Upstream](https://github.com/rust-itertools/itertools) | Copyright (c) 2015 | [`LICENSE-APACHE`](https://docs.rs/crate/itertools/0.13.0/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/itertools/0.13.0/source/LICENSE-MIT) [↗](#text-7576269ea71f767b) |
 | `itertools` | `0.14.0` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/itertools/0.14.0/source/Cargo.toml) · [Upstream](https://github.com/rust-itertools/itertools) | Copyright (c) 2015 | [`LICENSE-APACHE`](https://docs.rs/crate/itertools/0.14.0/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/itertools/0.14.0/source/LICENSE-MIT) [↗](#text-7576269ea71f767b) |
 | `itoa` | `1.0.19` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/itoa/1.0.19/source/Cargo.toml) · [Upstream](https://github.com/dtolnay/itoa) | Declared authors: David Tolnay | [`LICENSE-APACHE`](https://docs.rs/crate/itoa/1.0.19/source/LICENSE-APACHE) [↗](#text-62c7a1e35f564068) · [`LICENSE-MIT`](https://docs.rs/crate/itoa/1.0.19/source/LICENSE-MIT) [↗](#text-23f18e03dc49df91) |
+| `jiff` | `0.2.46` | `Unlicense OR MIT` | Target | [Published source](https://docs.rs/crate/jiff/0.2.46/source/Cargo.toml) · [Upstream](https://github.com/BurntSushi/jiff) | Copyright (c) 2015 Andrew Gallant | [`COPYING`](https://docs.rs/crate/jiff/0.2.46/source/COPYING) [↗](#text-01c266bced4a434d) · [`LICENSE-MIT`](https://docs.rs/crate/jiff/0.2.46/source/LICENSE-MIT) [↗](#text-0f96a83840e146e4) · [`UNLICENSE`](https://docs.rs/crate/jiff/0.2.46/source/UNLICENSE) [↗](#text-7e12e5df4bae12cb) |
 | `jiff` | `1.0.3` | `Unlicense OR MIT` | Target | [Published source](https://docs.rs/crate/jiff/1.0.3/source/Cargo.toml) · [Upstream](https://github.com/BurntSushi/jiff) | Copyright (c) 2015 Andrew Gallant | [`COPYING`](https://docs.rs/crate/jiff/1.0.3/source/COPYING) [↗](#text-01c266bced4a434d) · [`LICENSE-MIT`](https://docs.rs/crate/jiff/1.0.3/source/LICENSE-MIT) [↗](#text-0f96a83840e146e4) · [`UNLICENSE`](https://docs.rs/crate/jiff/1.0.3/source/UNLICENSE) [↗](#text-7e12e5df4bae12cb) |
+| `jiff-core` | `0.1.8` | `Unlicense OR MIT` | Target | [Published source](https://docs.rs/crate/jiff-core/0.1.8/source/Cargo.toml) · [Upstream](https://github.com/BurntSushi/jiff) | Copyright (c) 2015 Andrew Gallant | [`COPYING`](https://docs.rs/crate/jiff-core/0.1.8/source/COPYING) [↗](#text-01c266bced4a434d) · [`LICENSE-MIT`](https://docs.rs/crate/jiff-core/0.1.8/source/LICENSE-MIT) [↗](#text-0f96a83840e146e4) · [`UNLICENSE`](https://docs.rs/crate/jiff-core/0.1.8/source/UNLICENSE) [↗](#text-7e12e5df4bae12cb) |
 | `jiff-core` | `1.0.2` | `Unlicense OR MIT` | Target | [Published source](https://docs.rs/crate/jiff-core/1.0.2/source/Cargo.toml) · [Upstream](https://github.com/BurntSushi/jiff) | Copyright (c) 2015 Andrew Gallant | [`COPYING`](https://docs.rs/crate/jiff-core/1.0.2/source/COPYING) [↗](#text-01c266bced4a434d) · [`LICENSE-MIT`](https://docs.rs/crate/jiff-core/1.0.2/source/LICENSE-MIT) [↗](#text-0f96a83840e146e4) · [`UNLICENSE`](https://docs.rs/crate/jiff-core/1.0.2/source/UNLICENSE) [↗](#text-7e12e5df4bae12cb) |
+| `jiff-tzdb` | `0.1.10` | `Unlicense OR MIT` | Target | [Published source](https://docs.rs/crate/jiff-tzdb/0.1.10/source/Cargo.toml) · [Upstream](https://github.com/BurntSushi/jiff) | Copyright (c) 2015 Andrew Gallant | [`COPYING`](https://docs.rs/crate/jiff-tzdb/0.1.10/source/COPYING) [↗](#text-01c266bced4a434d) · [`LICENSE-MIT`](https://docs.rs/crate/jiff-tzdb/0.1.10/source/LICENSE-MIT) [↗](#text-0f96a83840e146e4) · [`UNLICENSE`](https://docs.rs/crate/jiff-tzdb/0.1.10/source/UNLICENSE) [↗](#text-7e12e5df4bae12cb) |
 | `jiff-tzdb` | `1.0.0` | `Unlicense OR MIT` | Target | [Published source](https://docs.rs/crate/jiff-tzdb/1.0.0/source/Cargo.toml) · [Upstream](https://github.com/BurntSushi/jiff) | Copyright (c) 2015 Andrew Gallant | [`COPYING`](https://docs.rs/crate/jiff-tzdb/1.0.0/source/COPYING) [↗](#text-01c266bced4a434d) · [`LICENSE-MIT`](https://docs.rs/crate/jiff-tzdb/1.0.0/source/LICENSE-MIT) [↗](#text-0f96a83840e146e4) · [`UNLICENSE`](https://docs.rs/crate/jiff-tzdb/1.0.0/source/UNLICENSE) [↗](#text-7e12e5df4bae12cb) |
+| `jiff-tzdb-platform` | `0.1.3` | `Unlicense OR MIT` | Target | [Published source](https://docs.rs/crate/jiff-tzdb-platform/0.1.3/source/Cargo.toml) · [Upstream](https://github.com/BurntSushi/jiff) | Copyright (c) 2015 Andrew Gallant | [`COPYING`](https://docs.rs/crate/jiff-tzdb-platform/0.1.3/source/COPYING) [↗](#text-01c266bced4a434d) · [`LICENSE-MIT`](https://docs.rs/crate/jiff-tzdb-platform/0.1.3/source/LICENSE-MIT) [↗](#text-0f96a83840e146e4) · [`UNLICENSE`](https://docs.rs/crate/jiff-tzdb-platform/0.1.3/source/UNLICENSE) [↗](#text-7e12e5df4bae12cb) |
 | `jiff-tzdb-platform` | `1.0.0` | `Unlicense OR MIT` | Target | [Published source](https://docs.rs/crate/jiff-tzdb-platform/1.0.0/source/Cargo.toml) · [Upstream](https://github.com/BurntSushi/jiff) | Copyright (c) 2015 Andrew Gallant | [`COPYING`](https://docs.rs/crate/jiff-tzdb-platform/1.0.0/source/COPYING) [↗](#text-01c266bced4a434d) · [`LICENSE-MIT`](https://docs.rs/crate/jiff-tzdb-platform/1.0.0/source/LICENSE-MIT) [↗](#text-0f96a83840e146e4) · [`UNLICENSE`](https://docs.rs/crate/jiff-tzdb-platform/1.0.0/source/UNLICENSE) [↗](#text-7e12e5df4bae12cb) |
 | `jobserver` | `0.1.35` | `MIT OR Apache-2.0` | Build / proc-macro | [Published source](https://docs.rs/crate/jobserver/0.1.35/source/Cargo.toml) · [Upstream](https://github.com/rust-lang/jobserver-rs) | Copyright (c) 2014 Alex Crichton | [`LICENSE-APACHE`](https://docs.rs/crate/jobserver/0.1.35/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/jobserver/0.1.35/source/LICENSE-MIT) [↗](#text-378f5840b258e277) |
-| `kurbo` | `0.11.3` | `Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/kurbo/0.11.3/source/Cargo.toml) · [Upstream](https://github.com/linebender/kurbo) | Copyright (c) 2018 Raph Levien | [`LICENSE-APACHE`](https://docs.rs/crate/kurbo/0.11.3/source/LICENSE-APACHE) [↗](#text-cfc7749b96f63bd3) · [`LICENSE-MIT`](https://docs.rs/crate/kurbo/0.11.3/source/LICENSE-MIT) [↗](#text-23c23145f6eac25c) |
 | `kurbo` | `0.13.1` | `Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/kurbo/0.13.1/source/Cargo.toml) · [Upstream](https://github.com/linebender/kurbo) | Copyright (c) 2018 Raph Levien | [`LICENSE-APACHE`](https://docs.rs/crate/kurbo/0.13.1/source/LICENSE-APACHE) [↗](#text-cfc7749b96f63bd3) · [`LICENSE-MIT`](https://docs.rs/crate/kurbo/0.13.1/source/LICENSE-MIT) [↗](#text-23c23145f6eac25c) |
 | `lebe` | `0.5.3` | `BSD-3-Clause` | Target | [Published source](https://docs.rs/crate/lebe/0.5.3/source/Cargo.toml) · [Upstream](https://github.com/johannesvollmer/lebe) | Copyright (c) 2022 Contributors to the lebe Project. All rights reserved. | [`LICENSE-BSD-3-Clause`](https://docs.rs/crate/lebe/0.5.3/source/LICENSE-BSD-3-Clause) [↗](#text-e5d7cead4e816915) |
 | `libc` | `0.2.191` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/libc/0.2.191/source/Cargo.toml) · [Upstream](https://github.com/rust-lang/libc) | Copyright (c) The Rust Project Developers | [`LICENSE-APACHE`](https://docs.rs/crate/libc/0.2.191/source/LICENSE-APACHE) [↗](#text-62c7a1e35f564068) · [`LICENSE-MIT`](https://docs.rs/crate/libc/0.2.191/source/LICENSE-MIT) [↗](#text-123a331b5dbf04c3) |
@@ -278,7 +277,7 @@ The RigPanel installer is made using RemObjects Pascal Script, which is availabl
 | `new_debug_unreachable` | `1.0.6` | `MIT` | Target | [Published source](https://docs.rs/crate/new_debug_unreachable/1.0.6/source/Cargo.toml) · [Upstream](https://github.com/mbrubeck/rust-debug-unreachable) | Copyright (c) 2015 Jonathan Reem | [`LICENSE-MIT`](https://docs.rs/crate/new_debug_unreachable/1.0.6/source/LICENSE-MIT) [↗](#text-f7715d38a3fa1b4a) |
 | `nohash-hasher` | `0.2.0` | `Apache-2.0 OR MIT` | Build / proc-macro | [Published source](https://docs.rs/crate/nohash-hasher/0.2.0/source/Cargo.toml) · [Upstream](https://github.com/paritytech/nohash-hasher) | Copyright 2018 Parity Technologies (UK) Ltd. | [`LICENSE-APACHE`](https://docs.rs/crate/nohash-hasher/0.2.0/source/LICENSE-APACHE) [↗](#text-cfc7749b96f63bd3) · [`LICENSE-MIT`](https://docs.rs/crate/nohash-hasher/0.2.0/source/LICENSE-MIT) [↗](#text-ec353d4fecf7963b) |
 | `normpath` | `1.5.2` | `MIT OR Apache-2.0` | Build / proc-macro | [Published source](https://docs.rs/crate/normpath/1.5.2/source/Cargo.toml) · [Upstream](https://github.com/dylni/normpath) | Copyright (c) 2020 Nikolai Vazquez · Copyright (c) 2020 dylni (https://github.com/dylni) | [`COPYRIGHT`](https://docs.rs/crate/normpath/1.5.2/source/COPYRIGHT) [↗](#text-5efa35ce336ac08b) · [`LICENSE-APACHE`](https://docs.rs/crate/normpath/1.5.2/source/LICENSE-APACHE) [↗](#text-a6cba85bc92e0cff) · [`LICENSE-MIT`](https://docs.rs/crate/normpath/1.5.2/source/LICENSE-MIT) [↗](#text-e021c8dfcb52f12b) · [`LICENSE-THIRD-PARTY`](https://docs.rs/crate/normpath/1.5.2/source/LICENSE-THIRD-PARTY) [↗](#text-6caa651183dd30c0) |
-| `notify` | `8.2.2` | `CC0-1.0` | Target | [Published source](https://docs.rs/crate/notify/8.2.2/source/Cargo.toml) · [Upstream](https://github.com/notify-rs/notify.git) | Declared authors: Félix Saparelli, Daniel Faust, Aron Heinecke | [`LICENSE-CC0`](https://docs.rs/crate/notify/8.2.2/source/LICENSE-CC0) [↗](#text-e0456cbab4f7b5e7) |
+| `notify` | `9.0.0` | `CC0-1.0` | Target | [Published source](https://docs.rs/crate/notify/9.0.0/source/Cargo.toml) · [Upstream](https://github.com/notify-rs/notify.git) | Declared authors: Félix Saparelli, Daniel Faust, Aron Heinecke | [`LICENSE-CC0`](https://docs.rs/crate/notify/9.0.0/source/LICENSE-CC0) [↗](#text-e0456cbab4f7b5e7) |
 | `notify-types` | `2.3.1` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/notify-types/2.3.1/source/Cargo.toml) · [Upstream](https://github.com/notify-rs/notify.git) | Copyright (c) 2023 Notify Contributors · Copyright 2023 Notify Contributors | [`LICENSE-APACHE`](https://docs.rs/crate/notify-types/2.3.1/source/LICENSE-APACHE) [↗](#text-b5b413d7421d728c) · [`LICENSE-MIT`](https://docs.rs/crate/notify-types/2.3.1/source/LICENSE-MIT) [↗](#text-b63e167d61ced1d8) |
 | `num-traits` | `0.2.19` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/num-traits/0.2.19/source/Cargo.toml) · [Upstream](https://github.com/rust-num/num-traits) | Copyright (c) 2014 The Rust Project Developers | [`LICENSE-APACHE`](https://docs.rs/crate/num-traits/0.2.19/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/num-traits/0.2.19/source/LICENSE-MIT) [↗](#text-6485b8ed310d3f03) |
 | `num_cpus` | `1.17.0` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/num_cpus/1.17.0/source/Cargo.toml) · [Upstream](https://github.com/seanmonstar/num_cpus) | Copyright (c) 2015-2025 Sean McArthur | [`LICENSE-APACHE`](https://docs.rs/crate/num_cpus/1.17.0/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/num_cpus/1.17.0/source/LICENSE-MIT) [↗](#text-391a5396cec6230b) |
@@ -300,7 +299,6 @@ The RigPanel installer is made using RemObjects Pascal Script, which is availabl
 | `pin-project-lite` | `0.2.18` | `Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/pin-project-lite/0.2.18/source/Cargo.toml) · [Upstream](https://github.com/taiki-e/pin-project-lite) | See source notices | [`LICENSE-APACHE`](https://docs.rs/crate/pin-project-lite/0.2.18/source/LICENSE-APACHE) [↗](#text-0d542e0c8804e39a) · [`LICENSE-MIT`](https://docs.rs/crate/pin-project-lite/0.2.18/source/LICENSE-MIT) [↗](#text-23f18e03dc49df91) |
 | `piper` | `0.2.5` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/piper/0.2.5/source/Cargo.toml) · [Upstream](https://github.com/smol-rs/piper) | Declared authors: Stjepan Glavina, John Nunley | [`LICENSE-APACHE`](https://docs.rs/crate/piper/0.2.5/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/piper/0.2.5/source/LICENSE-MIT) [↗](#text-23f18e03dc49df91) |
 | `pkg-config` | `0.3.33` | `MIT OR Apache-2.0` | Build / proc-macro | [Published source](https://docs.rs/crate/pkg-config/0.3.33/source/Cargo.toml) · [Upstream](https://github.com/rust-lang/pkg-config-rs) | Copyright (c) 2014 Alex Crichton | [`LICENSE-APACHE`](https://docs.rs/crate/pkg-config/0.3.33/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/pkg-config/0.3.33/source/LICENSE-MIT) [↗](#text-378f5840b258e277) |
-| `png` | `0.17.16` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/png/0.17.16/source/Cargo.toml) · [Upstream](https://github.com/image-rs/image-png) | Copyright (c) 2015 nwin | [`LICENSE-APACHE`](https://docs.rs/crate/png/0.17.16/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/png/0.17.16/source/LICENSE-MIT) [↗](#text-eaf40297c75da471) |
 | `png` | `0.18.1` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/png/0.18.1/source/Cargo.toml) · [Upstream](https://github.com/image-rs/image-png) | Copyright (c) 2015 nwin | [`LICENSE-APACHE`](https://docs.rs/crate/png/0.18.1/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/png/0.18.1/source/LICENSE-MIT) [↗](#text-eaf40297c75da471) |
 | `polling` | `3.11.0` | `Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/polling/3.11.0/source/Cargo.toml) · [Upstream](https://github.com/smol-rs/polling) | Declared authors: Stjepan Glavina, John Nunley | [`LICENSE-APACHE`](https://docs.rs/crate/polling/3.11.0/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/polling/3.11.0/source/LICENSE-MIT) [↗](#text-23f18e03dc49df91) |
 | `pollster` | `0.4.0` | `Apache-2.0/MIT` | Target | [Published source](https://docs.rs/crate/pollster/0.4.0/source/Cargo.toml) · [Upstream](https://github.com/zesterer/pollster) | Copyright (c) 2020-2021 Joshua Barretto | [`LICENSE-APACHE`](https://docs.rs/crate/pollster/0.4.0/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/pollster/0.4.0/source/LICENSE-MIT) [↗](#text-cc02a53316678ca2) |
@@ -324,17 +322,16 @@ The RigPanel installer is made using RemObjects Pascal Script, which is availabl
 | `raw-window-handle` | `0.6.2` | `MIT OR Apache-2.0 OR Zlib` | Target | [Published source](https://docs.rs/crate/raw-window-handle/0.6.2/source/Cargo.toml) · [Upstream](https://github.com/rust-windowing/raw-window-handle) | Copyright (c) 2019 Osspial · Copyright (c) 2020 Osspial | [`LICENSE-APACHE.md`](https://docs.rs/crate/raw-window-handle/0.6.2/source/LICENSE-APACHE.md) [↗](#text-0d542e0c8804e39a) · [`LICENSE-MIT.md`](https://docs.rs/crate/raw-window-handle/0.6.2/source/LICENSE-MIT.md) [↗](#text-9c5a80639a57c1c9) · [`LICENSE-ZLIB.md`](https://docs.rs/crate/raw-window-handle/0.6.2/source/LICENSE-ZLIB.md) [↗](#text-ae895c8576e682f3) |
 | `rayon` | `1.12.0` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/rayon/1.12.0/source/Cargo.toml) · [Upstream](https://github.com/rayon-rs/rayon) | Copyright (c) 2010 The Rust Project Developers | [`LICENSE-APACHE`](https://docs.rs/crate/rayon/1.12.0/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/rayon/1.12.0/source/LICENSE-MIT) [↗](#text-0621878e61f0d0fd) |
 | `rayon-core` | `1.13.0` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/rayon-core/1.13.0/source/Cargo.toml) · [Upstream](https://github.com/rayon-rs/rayon) | Copyright (c) 2010 The Rust Project Developers | [`LICENSE-APACHE`](https://docs.rs/crate/rayon-core/1.13.0/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/rayon-core/1.13.0/source/LICENSE-MIT) [↗](#text-0621878e61f0d0fd) |
+| `read-fonts` | `0.41.0` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/read-fonts/0.41.0/source/Cargo.toml) · [Upstream](https://github.com/googlefonts/fontations) | Copyright (c) 2019 Fontations Developers · Copyright 2019 Fontations Developers | [`LICENSE-APACHE`](https://docs.rs/crate/read-fonts/0.41.0/source/LICENSE-APACHE) [↗](#text-eba684204073ed71) · [`LICENSE-MIT`](https://docs.rs/crate/read-fonts/0.41.0/source/LICENSE-MIT) [↗](#text-7b4c9a3946dfcea7) |
 | `ref-cast` | `1.0.27` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/ref-cast/1.0.27/source/Cargo.toml) · [Upstream](https://github.com/dtolnay/ref-cast) | Declared authors: David Tolnay | [`LICENSE-APACHE`](https://docs.rs/crate/ref-cast/1.0.27/source/LICENSE-APACHE) [↗](#text-62c7a1e35f564068) · [`LICENSE-MIT`](https://docs.rs/crate/ref-cast/1.0.27/source/LICENSE-MIT) [↗](#text-23f18e03dc49df91) |
 | `ref-cast-impl` | `1.0.27` | `MIT OR Apache-2.0` | Build / proc-macro | [Published source](https://docs.rs/crate/ref-cast-impl/1.0.27/source/Cargo.toml) · [Upstream](https://github.com/dtolnay/ref-cast) | Declared authors: David Tolnay | [`LICENSE-APACHE`](https://docs.rs/crate/ref-cast-impl/1.0.27/source/LICENSE-APACHE) [↗](#text-62c7a1e35f564068) · [`LICENSE-MIT`](https://docs.rs/crate/ref-cast-impl/1.0.27/source/LICENSE-MIT) [↗](#text-23f18e03dc49df91) |
 | `regex` | `1.13.2` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/regex/1.13.2/source/Cargo.toml) · [Upstream](https://github.com/rust-lang/regex) | Copyright (c) 2014 The Rust Project Developers | [`LICENSE-APACHE`](https://docs.rs/crate/regex/1.13.2/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/regex/1.13.2/source/LICENSE-MIT) [↗](#text-6485b8ed310d3f03) |
 | `regex-automata` | `0.4.19` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/regex-automata/0.4.19/source/Cargo.toml) · [Upstream](https://github.com/rust-lang/regex) | Copyright (c) 2014 The Rust Project Developers | [`LICENSE-APACHE`](https://docs.rs/crate/regex-automata/0.4.19/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/regex-automata/0.4.19/source/LICENSE-MIT) [↗](#text-6485b8ed310d3f03) |
 | `regex-syntax` | `0.8.12` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/regex-syntax/0.8.12/source/Cargo.toml) · [Upstream](https://github.com/rust-lang/regex) | Copyright (c) 2014 The Rust Project Developers · Copyright © 1991-2018 Unicode, Inc. All rights reserved. | [`LICENSE-APACHE`](https://docs.rs/crate/regex-syntax/0.8.12/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/regex-syntax/0.8.12/source/LICENSE-MIT) [↗](#text-6485b8ed310d3f03) · [`src/unicode_tables/LICENSE-UNICODE`](https://docs.rs/crate/regex-syntax/0.8.12/source/src/unicode_tables/LICENSE-UNICODE) [↗](#text-74db5baf44a41b10) |
-| `resvg` | `0.45.1` | `Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/resvg/0.45.1/source/Cargo.toml) · [Upstream](https://github.com/linebender/resvg) | Copyright 2017 the Resvg Authors | [`LICENSE-APACHE`](https://docs.rs/crate/resvg/0.45.1/source/LICENSE-APACHE) [↗](#text-a6cba85bc92e0cff) · [`LICENSE-MIT`](https://docs.rs/crate/resvg/0.45.1/source/LICENSE-MIT) [↗](#text-f5d934dc281b44e0) |
-| `resvg` | `0.46.0` | `Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/resvg/0.46.0/source/Cargo.toml) · [Upstream](https://github.com/linebender/resvg) | Copyright 2017 the Resvg Authors | [`LICENSE-APACHE`](https://docs.rs/crate/resvg/0.46.0/source/LICENSE-APACHE) [↗](#text-a6cba85bc92e0cff) · [`LICENSE-MIT`](https://docs.rs/crate/resvg/0.46.0/source/LICENSE-MIT) [↗](#text-f5d934dc281b44e0) |
+| `resvg` | `0.49.0` | `Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/resvg/0.49.0/source/Cargo.toml) · [Upstream](https://github.com/linebender/resvg) | Copyright 2017 the Resvg Authors | [`LICENSE-APACHE`](https://docs.rs/crate/resvg/0.49.0/source/LICENSE-APACHE) [↗](#text-a6cba85bc92e0cff) · [`LICENSE-MIT`](https://docs.rs/crate/resvg/0.49.0/source/LICENSE-MIT) [↗](#text-f5d934dc281b44e0) |
 | `rgb` | `0.8.53` | `MIT` | Target | [Published source](https://docs.rs/crate/rgb/0.8.53/source/Cargo.toml) · [Upstream](https://github.com/kornelski/rust-rgb) | Copyright (c) 2019 Kornel | [`LICENSE`](https://docs.rs/crate/rgb/0.8.53/source/LICENSE) [↗](#text-457b464bc0fba8a3) |
 | `ring` | `0.17.14` | `Apache-2.0 AND ISC` | Target | [Published source](https://docs.rs/crate/ring/0.17.14/source/Cargo.toml) · [Upstream](https://github.com/briansmith/ring) | Copyright (c) 2009 The Go Authors. All rights reserved. · Copyright 2015 The Chromium Authors. All rights reserved. · Copyright 2015-2020 the fiat-crypto authors (see the AUTHORS file) · Copyright 2015-2025 Brian Smith. | [`LICENSE`](https://docs.rs/crate/ring/0.17.14/source/LICENSE) [↗](#text-b3d734001a94efff) · [`LICENSE-BoringSSL`](https://docs.rs/crate/ring/0.17.14/source/LICENSE-BoringSSL) [↗](#text-005fc765ddc5115d) · [`LICENSE-other-bits`](https://docs.rs/crate/ring/0.17.14/source/LICENSE-other-bits) [↗](#text-f025ccfb7dfb6bdf) · [`src/polyfill/once_cell/LICENSE-APACHE`](https://docs.rs/crate/ring/0.17.14/source/src/polyfill/once_cell/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`src/polyfill/once_cell/LICENSE-MIT`](https://docs.rs/crate/ring/0.17.14/source/src/polyfill/once_cell/LICENSE-MIT) [↗](#text-6ee2ed6c77710de9) · [`third_party/fiat/LICENSE`](https://docs.rs/crate/ring/0.17.14/source/third_party/fiat/LICENSE) [↗](#text-9eacbcb81be66084) |
 | `ropey` | `2.0.0-beta.1` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/ropey/2.0.0-beta.1/source/Cargo.toml) · [Upstream](https://github.com/cessen/ropey) | Copyright (c) 2023 Nathan Vegdahl | [`LICENSE-APACHE`](https://docs.rs/crate/ropey/2.0.0-beta.1/source/LICENSE-APACHE) [↗](#text-0a7701ecfa4e7167) · [`LICENSE-MIT`](https://docs.rs/crate/ropey/2.0.0-beta.1/source/LICENSE-MIT) [↗](#text-c27cb4df201e3f85) |
-| `roxmltree` | `0.20.0` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/roxmltree/0.20.0/source/Cargo.toml) · [Upstream](https://github.com/RazrFalcon/roxmltree) | Copyright (c) 2018 Yevhenii Reizner | [`LICENSE-APACHE`](https://docs.rs/crate/roxmltree/0.20.0/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/roxmltree/0.20.0/source/LICENSE-MIT) [↗](#text-fffe218c1e349e1d) |
 | `roxmltree` | `0.21.2` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/roxmltree/0.21.2/source/Cargo.toml) · [Upstream](https://github.com/RazrFalcon/roxmltree) | Copyright (c) 2018 Yevhenii Reizner | [`LICENSE-APACHE`](https://docs.rs/crate/roxmltree/0.21.2/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/roxmltree/0.21.2/source/LICENSE-MIT) [↗](#text-fffe218c1e349e1d) |
 | `rust-embed` | `8.14.0` | `MIT` | Target | [Published source](https://docs.rs/crate/rust-embed/8.14.0/source/Cargo.toml) · [Upstream](https://pyrossh.dev/repos/rust-embed) | Copyright (c) 2018 pyros2097 | [`LICENSE`](https://docs.rs/crate/rust-embed/8.14.0/source/LICENSE) [↗](#text-d517148a36db1081) |
 | `rust-embed-impl` | `8.14.0` | `MIT` | Build / proc-macro | [Published source](https://docs.rs/crate/rust-embed-impl/8.14.0/source/Cargo.toml) · [Upstream](https://pyrossh.dev/repos/rust-embed) | Copyright (c) 2018 pyros2097 | [`LICENSE`](https://docs.rs/crate/rust-embed-impl/8.14.0/source/LICENSE) [↗](#text-d517148a36db1081) |
@@ -350,7 +347,6 @@ The RigPanel installer is made using RemObjects Pascal Script, which is availabl
 | `rustls-pki-types` | `1.14.1` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/rustls-pki-types/1.14.1/source/Cargo.toml) · [Upstream](https://github.com/rustls/pki-types) | Copyright (c) 2023 Dirkjan Ochtman <dirkjan@ochtman.nl> · Copyright 2023 Dirkjan Ochtman | [`LICENSE-APACHE`](https://docs.rs/crate/rustls-pki-types/1.14.1/source/LICENSE-APACHE) [↗](#text-45fd05c4865e7c35) · [`LICENSE-MIT`](https://docs.rs/crate/rustls-pki-types/1.14.1/source/LICENSE-MIT) [↗](#text-9117d922e6671255) |
 | `rustls-webpki` | `0.103.15` | `ISC` | Target | [Published source](https://docs.rs/crate/rustls-webpki/0.103.15/source/Cargo.toml) · [Upstream](https://github.com/rustls/webpki) | Copyright 2015 Brian Smith. | [`LICENSE`](https://docs.rs/crate/rustls-webpki/0.103.15/source/LICENSE) [↗](#text-5b698ca13897be3a) |
 | `rustversion` | `1.0.23` | `MIT OR Apache-2.0` | Build / proc-macro | [Published source](https://docs.rs/crate/rustversion/1.0.23/source/Cargo.toml) · [Upstream](https://github.com/dtolnay/rustversion) | Declared authors: David Tolnay | [`LICENSE-APACHE`](https://docs.rs/crate/rustversion/1.0.23/source/LICENSE-APACHE) [↗](#text-62c7a1e35f564068) · [`LICENSE-MIT`](https://docs.rs/crate/rustversion/1.0.23/source/LICENSE-MIT) [↗](#text-23f18e03dc49df91) |
-| `rustybuzz` | `0.20.1` | `MIT` | Target | [Published source](https://docs.rs/crate/rustybuzz/0.20.1/source/Cargo.toml) · [Upstream](https://github.com/harfbuzz/rustybuzz) | Copyright (c) 2020 Yevhenii Reizner · Copyright (c) HarfBuzz developers · Copyright (c) Microsoft Corporation. | [`LICENSE`](https://docs.rs/crate/rustybuzz/0.20.1/source/LICENSE) [↗](#text-3a7c3f0b887abb7c) · [`scripts/ms-use/COPYING`](https://docs.rs/crate/rustybuzz/0.20.1/source/scripts/ms-use/COPYING) [↗](#text-c2cfccb812fe4821) |
 | `ryu` | `1.0.23` | `Apache-2.0 OR BSL-1.0` | Target | [Published source](https://docs.rs/crate/ryu/1.0.23/source/Cargo.toml) · [Upstream](https://github.com/dtolnay/ryu) | Declared authors: David Tolnay | [`LICENSE-APACHE`](https://docs.rs/crate/ryu/1.0.23/source/LICENSE-APACHE) [↗](#text-62c7a1e35f564068) · [`LICENSE-BOOST`](https://docs.rs/crate/ryu/1.0.23/source/LICENSE-BOOST) [↗](#text-c9bff75738922193) |
 | `same-file` | `1.0.6` | `Unlicense/MIT` | Target | [Published source](https://docs.rs/crate/same-file/1.0.6/source/Cargo.toml) · [Upstream](https://github.com/BurntSushi/same-file) | Copyright (c) 2017 Andrew Gallant | [`COPYING`](https://docs.rs/crate/same-file/1.0.6/source/COPYING) [↗](#text-01c266bced4a434d) · [`LICENSE-MIT`](https://docs.rs/crate/same-file/1.0.6/source/LICENSE-MIT) [↗](#text-cb3c929a05e6cbc9) · [`UNLICENSE`](https://docs.rs/crate/same-file/1.0.6/source/UNLICENSE) [↗](#text-7e12e5df4bae12cb) |
 | `schemars` | `1.2.3` | `MIT` | Target | [Published source](https://docs.rs/crate/schemars/1.2.3/source/Cargo.toml) · [Upstream](https://github.com/GREsau/schemars) | Copyright (c) 2019 Graham Esau | [`LICENSE`](https://docs.rs/crate/schemars/1.2.3/source/LICENSE) [↗](#text-1954992a2b32e8a2) |
@@ -378,6 +374,7 @@ The RigPanel installer is made using RemObjects Pascal Script, which is availabl
 | `similar` | `2.7.0` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/similar/2.7.0/source/Cargo.toml) · [Upstream](https://github.com/mitsuhiko/similar) | Declared authors: Armin Ronacher, Pierre-Étienne Meunier, Brandon Williams | [`LICENSE`](https://docs.rs/crate/similar/2.7.0/source/LICENSE) [↗](#text-a60eea8175145316) |
 | `simplecss` | `0.2.2` | `Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/simplecss/0.2.2/source/Cargo.toml) · [Upstream](https://github.com/linebender/simplecss) | Copyright (c) 2018 Reizner Evgeniy | [`LICENSE-APACHE`](https://docs.rs/crate/simplecss/0.2.2/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/simplecss/0.2.2/source/LICENSE-MIT) [↗](#text-0b5f24524360e15b) |
 | `siphasher` | `1.0.4` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/siphasher/1.0.4/source/Cargo.toml) · [Upstream](https://github.com/jedisct1/rust-siphash) | Copyright 2012-2016 The Rust Project Developers. · Copyright 2016-2026 Frank Denis. | [`COPYING`](https://docs.rs/crate/siphasher/1.0.4/source/COPYING) [↗](#text-c962ee4d1d05ddc1) · [`LICENSE-APACHE`](https://docs.rs/crate/siphasher/1.0.4/source/LICENSE-APACHE) [↗](#text-cfc7749b96f63bd3) · [`LICENSE-MIT`](https://docs.rs/crate/siphasher/1.0.4/source/LICENSE-MIT) [↗](#text-f9c4c77baa382800) |
+| `skrifa` | `0.44.0` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/skrifa/0.44.0/source/Cargo.toml) · [Upstream](https://github.com/googlefonts/fontations) | Copyright (c) 2019 Fontations Developers · Copyright 2019 Fontations Developers | [`LICENSE-APACHE`](https://docs.rs/crate/skrifa/0.44.0/source/LICENSE-APACHE) [↗](#text-eba684204073ed71) · [`LICENSE-MIT`](https://docs.rs/crate/skrifa/0.44.0/source/LICENSE-MIT) [↗](#text-7b4c9a3946dfcea7) |
 | `slab` | `0.4.12` | `MIT` | Target | [Published source](https://docs.rs/crate/slab/0.4.12/source/Cargo.toml) · [Upstream](https://github.com/tokio-rs/slab) | Copyright (c) 2019 Carl Lerche | [`LICENSE`](https://docs.rs/crate/slab/0.4.12/source/LICENSE) [↗](#text-8ce0830173fdac60) |
 | `slotmap` | `1.1.1` | `Zlib` | Target | [Published source](https://docs.rs/crate/slotmap/1.1.1/source/Cargo.toml) · [Upstream](https://github.com/orlp/slotmap) | Copyright (c) 2021 Orson Peters <orsonpeters@gmail.com> | [`LICENSE`](https://docs.rs/crate/slotmap/1.1.1/source/LICENSE) [↗](#text-6cec81441b2ab2b5) |
 | `smallvec` | `1.16.6` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/smallvec/1.16.6/source/Cargo.toml) · [Upstream](https://github.com/smallvec/smallvec) | Copyright (c) 2018 The Servo Project Developers | [`LICENSE-APACHE`](https://docs.rs/crate/smallvec/1.16.6/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/smallvec/1.16.6/source/LICENSE-MIT) [↗](#text-0b28172679e0009b) |
@@ -395,21 +392,20 @@ The RigPanel installer is made using RemObjects Pascal Script, which is availabl
 | `strum_macros` | `0.28.0` | `MIT` | Build / proc-macro | [Published source](https://docs.rs/crate/strum_macros/0.28.0/source/Cargo.toml) · [Upstream](https://github.com/Peternator7/strum) | Copyright (c) 2019 Peter Glotfelty | [`LICENSE`](https://docs.rs/crate/strum_macros/0.28.0/source/LICENSE) [↗](#text-8bce3b45e49ecd14) |
 | `subtle` | `2.6.1` | `BSD-3-Clause` | Target | [Published source](https://docs.rs/crate/subtle/2.6.1/source/Cargo.toml) · [Upstream](https://github.com/dalek-cryptography/subtle) | Copyright (c) 2016-2017 Isis Agora Lovecruft, Henry de Valence. All rights reserved. · Copyright (c) 2016-2024 Isis Agora Lovecruft. All rights reserved. | [`LICENSE`](https://docs.rs/crate/subtle/2.6.1/source/LICENSE) [↗](#text-d1fc1bc0d155df60) |
 | `svg_fmt` | `0.4.5` | `MIT/Apache-2.0` | Target | [Published source](https://docs.rs/crate/svg_fmt/0.4.5/source/Cargo.toml) · [Upstream](https://github.com/nical/rust_debug) | Copyright (c) 2019 Nicolas Silva | [`svg-fmt-0.4.5 LICENSE`](https://raw.githubusercontent.com/nical/rust_debug/93f414cd572b5c2781df93dbdc068ed13443d05a/LICENSE) [↗](#text-7e98bed7f100747a) |
-| `svgtypes` | `0.15.3` | `Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/svgtypes/0.15.3/source/Cargo.toml) · [Upstream](https://github.com/linebender/svgtypes) | Copyright (c) 2018 Yevhenii Reizner | [`LICENSE-APACHE`](https://docs.rs/crate/svgtypes/0.15.3/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/svgtypes/0.15.3/source/LICENSE-MIT) [↗](#text-f3c9fe731c701ed7) |
 | `svgtypes` | `0.16.2` | `Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/svgtypes/0.16.2/source/Cargo.toml) · [Upstream](https://github.com/linebender/svgtypes) | Copyright (c) 2018 Yevhenii Reizner | [`LICENSE-APACHE`](https://docs.rs/crate/svgtypes/0.16.2/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/svgtypes/0.16.2/source/LICENSE-MIT) [↗](#text-f3c9fe731c701ed7) |
 | `syn` | `2.0.119` | `MIT OR Apache-2.0` | Build / proc-macro | [Published source](https://docs.rs/crate/syn/2.0.119/source/Cargo.toml) · [Upstream](https://github.com/dtolnay/syn) | Declared authors: David Tolnay | [`LICENSE-APACHE`](https://docs.rs/crate/syn/2.0.119/source/LICENSE-APACHE) [↗](#text-62c7a1e35f564068) · [`LICENSE-MIT`](https://docs.rs/crate/syn/2.0.119/source/LICENSE-MIT) [↗](#text-23f18e03dc49df91) |
 | `syn` | `3.0.10` | `MIT OR Apache-2.0` | Build / proc-macro | [Published source](https://docs.rs/crate/syn/3.0.10/source/Cargo.toml) · [Upstream](https://github.com/dtolnay/syn) | Declared authors: David Tolnay | [`LICENSE-APACHE`](https://docs.rs/crate/syn/3.0.10/source/LICENSE-APACHE) [↗](#text-62c7a1e35f564068) · [`LICENSE-MIT`](https://docs.rs/crate/syn/3.0.10/source/LICENSE-MIT) [↗](#text-23f18e03dc49df91) |
 | `synstructure` | `0.14.0` | `MIT` | Build / proc-macro | [Published source](https://docs.rs/crate/synstructure/0.14.0/source/Cargo.toml) · [Upstream](https://github.com/mystor/synstructure) | Copyright 2016 Nika Layzell | [`LICENSE`](https://docs.rs/crate/synstructure/0.14.0/source/LICENSE) [↗](#text-219920e865eee70b) |
 | `sys-locale` | `0.3.2` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/sys-locale/0.3.2/source/Cargo.toml) · [Upstream](https://github.com/1Password/sys-locale) | Copyright (c) 2021 1Password | [`LICENSE-APACHE`](https://docs.rs/crate/sys-locale/0.3.2/source/LICENSE-APACHE) [↗](#text-c71d239df91726fc) · [`LICENSE-MIT`](https://docs.rs/crate/sys-locale/0.3.2/source/LICENSE-MIT) [↗](#text-5cc390ab5e5e6507) |
-| `taffy` | `0.15.1` | `MIT` | Target | [Published source](https://docs.rs/crate/taffy/0.15.1/source/Cargo.toml) · [Upstream](https://github.com/DioxusLabs/taffy) | Copyright (c) 2018 Visly Inc. · Copyright (c) 2026 Taffy Authors | [`taffy-0.15.1 LICENSE`](https://raw.githubusercontent.com/DioxusLabs/taffy/0064bd54cbe38bf1d8bcd6ec6ab0704d45fb048a/LICENSE) [↗](#text-f97daf1a0124413d) |
+| `taffy` | `0.16.1` | `MIT` | Target | [Published source](https://docs.rs/crate/taffy/0.16.1/source/Cargo.toml) · [Upstream](https://github.com/DioxusLabs/taffy) | Copyright (c) 2018 Visly Inc. · Copyright (c) 2026 Taffy Authors | [`taffy-0.16.1 LICENSE`](https://raw.githubusercontent.com/DioxusLabs/taffy/d0ab9cf7344d702d2d24774d31e5237bde989c14/LICENSE) [↗](#text-f97daf1a0124413d) |
 | `target-features` | `0.1.6` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/target-features/0.1.6/source/Cargo.toml) · [Upstream](https://github.com/calebzulawski/target-features) | Copyright 2022 Caleb Zulawski | [`LICENSE-APACHE`](https://docs.rs/crate/target-features/0.1.6/source/LICENSE-APACHE) [↗](#text-cfc7749b96f63bd3) · [`LICENSE-MIT`](https://docs.rs/crate/target-features/0.1.6/source/LICENSE-MIT) [↗](#text-6cfe51b21bd30814) |
 | `tempfile` | `3.27.0` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/tempfile/3.27.0/source/Cargo.toml) · [Upstream](https://github.com/Stebalien/tempfile) | Copyright (c) 2015 Steven Allen | [`LICENSE-APACHE`](https://docs.rs/crate/tempfile/3.27.0/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/tempfile/3.27.0/source/LICENSE-MIT) [↗](#text-8b427f5bc5017645) |
 | `tendril` | `0.4.3` | `MIT/Apache-2.0` | Target | [Published source](https://docs.rs/crate/tendril/0.4.3/source/Cargo.toml) · [Upstream](https://github.com/servo/tendril) | Copyright (c) 2015 Keegan McAllister | [`LICENSE-APACHE`](https://docs.rs/crate/tendril/0.4.3/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/tendril/0.4.3/source/LICENSE-MIT) [↗](#text-60a7062291b01ba0) |
 | `thiserror` | `2.0.21` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/thiserror/2.0.21/source/Cargo.toml) · [Upstream](https://github.com/dtolnay/thiserror) | Declared authors: David Tolnay | [`LICENSE-APACHE`](https://docs.rs/crate/thiserror/2.0.21/source/LICENSE-APACHE) [↗](#text-62c7a1e35f564068) · [`LICENSE-MIT`](https://docs.rs/crate/thiserror/2.0.21/source/LICENSE-MIT) [↗](#text-23f18e03dc49df91) |
 | `thiserror-impl` | `2.0.21` | `MIT OR Apache-2.0` | Build / proc-macro | [Published source](https://docs.rs/crate/thiserror-impl/2.0.21/source/Cargo.toml) · [Upstream](https://github.com/dtolnay/thiserror) | Declared authors: David Tolnay | [`LICENSE-APACHE`](https://docs.rs/crate/thiserror-impl/2.0.21/source/LICENSE-APACHE) [↗](#text-62c7a1e35f564068) · [`LICENSE-MIT`](https://docs.rs/crate/thiserror-impl/2.0.21/source/LICENSE-MIT) [↗](#text-23f18e03dc49df91) |
 | `tiff` | `0.11.3` | `MIT` | Target | [Published source](https://docs.rs/crate/tiff/0.11.3/source/Cargo.toml) · [Upstream](https://github.com/image-rs/image-tiff) | Copyright (c) 2018 PistonDevelopers | [`LICENSE`](https://docs.rs/crate/tiff/0.11.3/source/LICENSE) [↗](#text-20c097d0de27e2ad) |
-| `tiny-skia` | `0.11.4` | `BSD-3-Clause` | Target | [Published source](https://docs.rs/crate/tiny-skia/0.11.4/source/Cargo.toml) · [Upstream](https://github.com/RazrFalcon/tiny-skia) | Copyright (c) 2011 Google Inc. All rights reserved. · Copyright (c) 2020 Yevhenii Reizner All rights reserved. | [`LICENSE`](https://docs.rs/crate/tiny-skia/0.11.4/source/LICENSE) [↗](#text-6d41e05f1d54fe72) |
-| `tiny-skia-path` | `0.11.4` | `BSD-3-Clause` | Target | [Published source](https://docs.rs/crate/tiny-skia-path/0.11.4/source/Cargo.toml) · [Upstream](https://github.com/RazrFalcon/tiny-skia/tree/master/path) | Copyright (c) 2011 Google Inc. All rights reserved. · Copyright (c) 2020 Yevhenii Reizner All rights reserved. | [`LICENSE`](https://docs.rs/crate/tiny-skia-path/0.11.4/source/LICENSE) [↗](#text-6d41e05f1d54fe72) |
+| `tiny-skia` | `0.12.0` | `BSD-3-Clause` | Target | [Published source](https://docs.rs/crate/tiny-skia/0.12.0/source/Cargo.toml) · [Upstream](https://github.com/linebender/tiny-skia) | Copyright (c) 2011 Google Inc. All rights reserved. · Copyright (c) 2020 Yevhenii Reizner All rights reserved. | [`LICENSE`](https://docs.rs/crate/tiny-skia/0.12.0/source/LICENSE) [↗](#text-6d41e05f1d54fe72) |
+| `tiny-skia-path` | `0.12.0` | `BSD-3-Clause` | Target | [Published source](https://docs.rs/crate/tiny-skia-path/0.12.0/source/Cargo.toml) · [Upstream](https://github.com/linebender/tiny-skia/tree/master/path) | Copyright (c) 2011 Google Inc. All rights reserved. · Copyright (c) 2020 Yevhenii Reizner All rights reserved. | [`LICENSE`](https://docs.rs/crate/tiny-skia-path/0.12.0/source/LICENSE) [↗](#text-6d41e05f1d54fe72) |
 | `tinystr` | `0.8.5` | `Unicode-3.0` | Target | [Published source](https://docs.rs/crate/tinystr/0.8.5/source/Cargo.toml) · [Upstream](https://github.com/unicode-org/icu4x) | Copyright © 2020-2024 Unicode, Inc. | [`LICENSE`](https://docs.rs/crate/tinystr/0.8.5/source/LICENSE) [↗](#text-f367c1b8e1aa2624) |
 | `tinyvec` | `1.13.3` | `Zlib OR Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/tinyvec/1.13.3/source/Cargo.toml) · [Upstream](https://github.com/Lokathor/tinyvec) | Copyright (c) 2019 Daniel "Lokathor" Gee. | [`LICENSE-APACHE.md`](https://docs.rs/crate/tinyvec/1.13.3/source/LICENSE-APACHE.md) [↗](#text-cfc7749b96f63bd3) · [`LICENSE-MIT.md`](https://docs.rs/crate/tinyvec/1.13.3/source/LICENSE-MIT.md) [↗](#text-fd80a26fbb3f644a) · [`LICENSE-ZLIB.md`](https://docs.rs/crate/tinyvec/1.13.3/source/LICENSE-ZLIB.md) [↗](#text-84b34dd7608f7fb9) |
 | `toml` | `0.8.23` | `MIT OR Apache-2.0` | Build / proc-macro | [Published source](https://docs.rs/crate/toml/0.8.23/source/Cargo.toml) · [Upstream](https://github.com/toml-rs/toml) | Copyright (c) Individual contributors | [`LICENSE-APACHE`](https://docs.rs/crate/toml/0.8.23/source/LICENSE-APACHE) [↗](#text-c6596eb7be8581c1) · [`LICENSE-MIT`](https://docs.rs/crate/toml/0.8.23/source/LICENSE-MIT) [↗](#text-6efb0476a1cc0850) |
@@ -430,12 +426,9 @@ The RigPanel installer is made using RemObjects Pascal Script, which is availabl
 | `typenum` | `1.20.1` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/typenum/1.20.1/source/Cargo.toml) · [Upstream](https://github.com/paholg/typenum) | Copyright (c) 2014 Paho Lurie-Gregg · Copyright 2014 Paho Lurie-Gregg | [`LICENSE`](https://docs.rs/crate/typenum/1.20.1/source/LICENSE) [↗](#text-db11fec9946737df) · [`LICENSE-APACHE`](https://docs.rs/crate/typenum/1.20.1/source/LICENSE-APACHE) [↗](#text-516b24e051bf5630) · [`LICENSE-MIT`](https://docs.rs/crate/typenum/1.20.1/source/LICENSE-MIT) [↗](#text-a825bd853ab71619) |
 | `unicase` | `2.10.0` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/unicase/2.10.0/source/Cargo.toml) · [Upstream](https://github.com/seanmonstar/unicase) | Copyright (c) 2014-2026 Sean McArthur | [`LICENSE-APACHE`](https://docs.rs/crate/unicase/2.10.0/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/unicase/2.10.0/source/LICENSE-MIT) [↗](#text-4f6bd11a0f17fe5b) |
 | `unicode-bidi` | `0.3.18` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/unicode-bidi/0.3.18/source/Cargo.toml) · [Upstream](https://github.com/servo/unicode-bidi) | Copyright (c) 2015 The Rust Project Developers · copyright 2015, The Servo Project Developers (given in the | [`COPYRIGHT`](https://docs.rs/crate/unicode-bidi/0.3.18/source/COPYRIGHT) [↗](#text-edb20b474f6cbd4f) · [`LICENSE-APACHE`](https://docs.rs/crate/unicode-bidi/0.3.18/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/unicode-bidi/0.3.18/source/LICENSE-MIT) [↗](#text-7b63ecd5f1902af1) |
-| `unicode-bidi-mirroring` | `0.4.0` | `MIT/Apache-2.0` | Target | [Published source](https://docs.rs/crate/unicode-bidi-mirroring/0.4.0/source/Cargo.toml) · [Upstream](https://github.com/RazrFalcon/unicode-bidi-mirroring) | Copyright (c) 2020 Yevhenii Reizner | [`LICENSE-APACHE`](https://docs.rs/crate/unicode-bidi-mirroring/0.4.0/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/unicode-bidi-mirroring/0.4.0/source/LICENSE-MIT) [↗](#text-59a1fdac3bd55004) |
-| `unicode-ccc` | `0.4.0` | `MIT/Apache-2.0` | Target | [Published source](https://docs.rs/crate/unicode-ccc/0.4.0/source/Cargo.toml) · [Upstream](https://github.com/RazrFalcon/unicode-ccc) | Copyright (c) 2020 Yevhenii Reizner | [`LICENSE-APACHE`](https://docs.rs/crate/unicode-ccc/0.4.0/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/unicode-ccc/0.4.0/source/LICENSE-MIT) [↗](#text-59a1fdac3bd55004) |
 | `unicode-id` | `0.3.7` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/unicode-id/0.3.7/source/Cargo.toml) · [Upstream](https://github.com/Boshen/unicode-id) | Copyright (c) 2015 The Rust Project Developers | [`COPYRIGHT`](https://docs.rs/crate/unicode-id/0.3.7/source/COPYRIGHT) [↗](#text-23860c2a7b5d96b2) · [`LICENSE-APACHE`](https://docs.rs/crate/unicode-id/0.3.7/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/unicode-id/0.3.7/source/LICENSE-MIT) [↗](#text-7b63ecd5f1902af1) |
 | `unicode-ident` | `1.0.27` | `(MIT OR Apache-2.0) AND Unicode-3.0` | Build / proc-macro | [Published source](https://docs.rs/crate/unicode-ident/1.0.27/source/Cargo.toml) · [Upstream](https://github.com/dtolnay/unicode-ident) | Copyright © 1991-2023 Unicode, Inc. | [`LICENSE-APACHE`](https://docs.rs/crate/unicode-ident/1.0.27/source/LICENSE-APACHE) [↗](#text-62c7a1e35f564068) · [`LICENSE-MIT`](https://docs.rs/crate/unicode-ident/1.0.27/source/LICENSE-MIT) [↗](#text-23f18e03dc49df91) · [`LICENSE-UNICODE`](https://docs.rs/crate/unicode-ident/1.0.27/source/LICENSE-UNICODE) [↗](#text-f7db81051789b729) |
 | `unicode-linebreak` | `0.1.5` | `Apache-2.0` | Target | [Published source](https://docs.rs/crate/unicode-linebreak/0.1.5/source/Cargo.toml) · [Upstream](https://github.com/axelf4/unicode-linebreak) | Declared authors: Axel Forsman | [`LICENSE`](https://docs.rs/crate/unicode-linebreak/0.1.5/source/LICENSE) [↗](#text-c71d239df91726fc) |
-| `unicode-properties` | `0.1.5` | `(MIT OR Apache-2.0) AND Unicode-3.0` | Target | [Published source](https://docs.rs/crate/unicode-properties/0.1.5/source/Cargo.toml) · [Upstream](https://github.com/unicode-rs/unicode-properties) | Copyright (c) 2015 The Rust Project Developers · Copyright © 1991-2026 Unicode, Inc. | [`COPYRIGHT`](https://docs.rs/crate/unicode-properties/0.1.5/source/COPYRIGHT) [↗](#text-23860c2a7b5d96b2) · [`LICENSE-APACHE`](https://docs.rs/crate/unicode-properties/0.1.5/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/unicode-properties/0.1.5/source/LICENSE-MIT) [↗](#text-7b63ecd5f1902af1) · [`LICENSE-UNICODE`](https://docs.rs/crate/unicode-properties/0.1.5/source/LICENSE-UNICODE) [↗](#text-e7a93b009565cfce) |
 | `unicode-script` | `0.5.9` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/unicode-script/0.5.9/source/Cargo.toml) · [Upstream](https://github.com/unicode-rs/unicode-script) | Copyright (c) 2019 Manish Goregaokar · Copyright 2021 The Unicode-rs Developers | [`LICENSE-APACHE`](https://docs.rs/crate/unicode-script/0.5.9/source/LICENSE-APACHE) [↗](#text-512a9e571c08a0fc) · [`LICENSE-MIT`](https://docs.rs/crate/unicode-script/0.5.9/source/LICENSE-MIT) [↗](#text-15656cc11a8331f2) |
 | `unicode-segmentation` | `1.13.3` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/unicode-segmentation/1.13.3/source/Cargo.toml) · [Upstream](https://github.com/unicode-rs/unicode-segmentation) | Copyright (c) 2015 The Rust Project Developers | [`COPYRIGHT`](https://docs.rs/crate/unicode-segmentation/1.13.3/source/COPYRIGHT) [↗](#text-23860c2a7b5d96b2) · [`LICENSE-APACHE`](https://docs.rs/crate/unicode-segmentation/1.13.3/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/unicode-segmentation/1.13.3/source/LICENSE-MIT) [↗](#text-7b63ecd5f1902af1) |
 | `unicode-vo` | `0.1.0` | `MIT/Apache-2.0` | Target | [Published source](https://docs.rs/crate/unicode-vo/0.1.0/source/Cargo.toml) · [Upstream](https://github.com/RazrFalcon/unicode-vo) | Copyright (c) 2018 Reizner Evgeniy | [`LICENSE-APACHE`](https://docs.rs/crate/unicode-vo/0.1.0/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/unicode-vo/0.1.0/source/LICENSE-MIT) [↗](#text-0b5f24524360e15b) |
@@ -443,8 +436,7 @@ The RigPanel installer is made using RemObjects Pascal Script, which is availabl
 | `untrusted` | `0.9.0` | `ISC` | Target | [Published source](https://docs.rs/crate/untrusted/0.9.0/source/Cargo.toml) · [Upstream](https://github.com/briansmith/untrusted) | Copyright 2015-2016 Brian Smith. | [`LICENSE.txt`](https://docs.rs/crate/untrusted/0.9.0/source/LICENSE.txt) [↗](#text-7abd9b6960dcf7d4) |
 | `ureq` | `2.12.1` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/ureq/2.12.1/source/Cargo.toml) · [Upstream](https://github.com/algesten/ureq) | Copyright (c) 2015 The rust-chunked-transfer Contributors · Copyright (c) 2015 The tiny-http Contributors · Copyright (c) 2019 Martin Algesten | [`LICENSE-APACHE`](https://docs.rs/crate/ureq/2.12.1/source/LICENSE-APACHE) [↗](#text-c71d239df91726fc) · [`LICENSE-MIT`](https://docs.rs/crate/ureq/2.12.1/source/LICENSE-MIT) [↗](#text-7e5886959f67f8c7) · [`src/chunked/LICENSE-APACHE`](https://docs.rs/crate/ureq/2.12.1/source/src/chunked/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`src/chunked/LICENSE-MIT`](https://docs.rs/crate/ureq/2.12.1/source/src/chunked/LICENSE-MIT) [↗](#text-5eda8c6538e7d543) |
 | `url` | `2.5.9` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/url/2.5.9/source/Cargo.toml) · [Upstream](https://github.com/servo/rust-url) | Copyright (c) 2013-2025 The rust-url developers | [`LICENSE-APACHE`](https://docs.rs/crate/url/2.5.9/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/url/2.5.9/source/LICENSE-MIT) [↗](#text-b38f11f6096706e6) |
-| `usvg` | `0.45.1` | `Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/usvg/0.45.1/source/Cargo.toml) · [Upstream](https://github.com/linebender/resvg) | Copyright 2017 the Resvg Authors | [`LICENSE-APACHE`](https://docs.rs/crate/usvg/0.45.1/source/LICENSE-APACHE) [↗](#text-a6cba85bc92e0cff) · [`LICENSE-MIT`](https://docs.rs/crate/usvg/0.45.1/source/LICENSE-MIT) [↗](#text-f5d934dc281b44e0) |
-| `usvg` | `0.46.0` | `Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/usvg/0.46.0/source/Cargo.toml) · [Upstream](https://github.com/linebender/resvg) | Copyright 2017 the Resvg Authors | [`LICENSE-APACHE`](https://docs.rs/crate/usvg/0.46.0/source/LICENSE-APACHE) [↗](#text-a6cba85bc92e0cff) · [`LICENSE-MIT`](https://docs.rs/crate/usvg/0.46.0/source/LICENSE-MIT) [↗](#text-f5d934dc281b44e0) |
+| `usvg` | `0.49.0` | `Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/usvg/0.49.0/source/Cargo.toml) · [Upstream](https://github.com/linebender/resvg) | Copyright 2017 the Resvg Authors | [`LICENSE-APACHE`](https://docs.rs/crate/usvg/0.49.0/source/LICENSE-APACHE) [↗](#text-a6cba85bc92e0cff) · [`LICENSE-MIT`](https://docs.rs/crate/usvg/0.49.0/source/LICENSE-MIT) [↗](#text-f5d934dc281b44e0) |
 | `utf-8` | `0.7.6` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/utf-8/0.7.6/source/Cargo.toml) · [Upstream](https://github.com/SimonSapin/rust-utf8) | Declared authors: Simon Sapin | [`LICENSE-APACHE`](https://docs.rs/crate/utf-8/0.7.6/source/LICENSE-APACHE) [↗](#text-62c7a1e35f564068) · [`LICENSE-MIT`](https://docs.rs/crate/utf-8/0.7.6/source/LICENSE-MIT) [↗](#text-23f18e03dc49df91) |
 | `utf8_iter` | `1.1.0` | `Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/utf8_iter/1.1.0/source/Cargo.toml) · [Upstream](https://github.com/hsivonen/utf8_iter) | Declared authors: Henri Sivonen | [`COPYRIGHT`](https://docs.rs/crate/utf8_iter/1.1.0/source/COPYRIGHT) [↗](#text-c30152c94a6d75e0) · [`LICENSE-APACHE`](https://docs.rs/crate/utf8_iter/1.1.0/source/LICENSE-APACHE) [↗](#text-cfc7749b96f63bd3) · [`LICENSE-MIT`](https://docs.rs/crate/utf8_iter/1.1.0/source/LICENSE-MIT) [↗](#text-3fa4ca83dcc92378) |
 | `utf_types` | `1.0.0` | `Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/utf_types/1.0.0/source/Cargo.toml) · [Upstream](https://github.com/hsivonen/utf_types) | Declared authors: Henri Sivonen | [`COPYRIGHT`](https://docs.rs/crate/utf_types/1.0.0/source/COPYRIGHT) [↗](#text-3210be7332b5bdf4) · [`LICENSE-APACHE`](https://docs.rs/crate/utf_types/1.0.0/source/LICENSE-APACHE) [↗](#text-cfc7749b96f63bd3) · [`LICENSE-MIT`](https://docs.rs/crate/utf_types/1.0.0/source/LICENSE-MIT) [↗](#text-3fa4ca83dcc92378) |
@@ -460,33 +452,26 @@ The RigPanel installer is made using RemObjects Pascal Script, which is availabl
 | `weezl` | `0.1.12` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/weezl/0.1.12/source/Cargo.toml) · [Upstream](https://github.com/image-rs/weezl) | Copyright (c) HeroicKatora 2020 | [`LICENSE-APACHE`](https://docs.rs/crate/weezl/0.1.12/source/LICENSE-APACHE) [↗](#text-769f80b5bcb42ed0) · [`LICENSE-MIT`](https://docs.rs/crate/weezl/0.1.12/source/LICENSE-MIT) [↗](#text-573f5227db835cd3) |
 | `which` | `8.0.6` | `MIT` | Target | [Published source](https://docs.rs/crate/which/8.0.6/source/Cargo.toml) · [Upstream](https://github.com/harryfei/which-rs.git) | Copyright (c) 2015 fangyuanziti | [`LICENSE.txt`](https://docs.rs/crate/which/8.0.6/source/LICENSE.txt) [↗](#text-0041560f5d419c30) |
 | `winapi-util` | `0.1.11` | `Unlicense OR MIT` | Target | [Published source](https://docs.rs/crate/winapi-util/0.1.11/source/Cargo.toml) · [Upstream](https://github.com/BurntSushi/winapi-util) | Copyright (c) 2017 Andrew Gallant | [`COPYING`](https://docs.rs/crate/winapi-util/0.1.11/source/COPYING) [↗](#text-01c266bced4a434d) · [`LICENSE-MIT`](https://docs.rs/crate/winapi-util/0.1.11/source/LICENSE-MIT) [↗](#text-cb3c929a05e6cbc9) · [`UNLICENSE`](https://docs.rs/crate/winapi-util/0.1.11/source/UNLICENSE) [↗](#text-7e12e5df4bae12cb) |
-| `windows` | `0.58.0` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/windows/0.58.0/source/Cargo.toml) · [Upstream](https://github.com/microsoft/windows-rs) | Copyright (c) Microsoft Corporation. | [`license-apache-2.0`](https://docs.rs/crate/windows/0.58.0/source/license-apache-2.0) [↗](#text-c16f8dcf1a368b83) · [`license-mit`](https://docs.rs/crate/windows/0.58.0/source/license-mit) [↗](#text-c2cfccb812fe4821) |
 | `windows` | `0.62.2` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/windows/0.62.2/source/Cargo.toml) · [Upstream](https://github.com/microsoft/windows-rs) | Copyright (c) Microsoft Corporation. | [`license-apache-2.0`](https://docs.rs/crate/windows/0.62.2/source/license-apache-2.0) [↗](#text-c16f8dcf1a368b83) · [`license-mit`](https://docs.rs/crate/windows/0.62.2/source/license-mit) [↗](#text-c2cfccb812fe4821) |
 | `windows-collections` | `0.3.2` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/windows-collections/0.3.2/source/Cargo.toml) · [Upstream](https://github.com/microsoft/windows-rs) | Copyright (c) Microsoft Corporation. | [`license-apache-2.0`](https://docs.rs/crate/windows-collections/0.3.2/source/license-apache-2.0) [↗](#text-c16f8dcf1a368b83) · [`license-mit`](https://docs.rs/crate/windows-collections/0.3.2/source/license-mit) [↗](#text-c2cfccb812fe4821) |
-| `windows-core` | `0.58.0` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/windows-core/0.58.0/source/Cargo.toml) · [Upstream](https://github.com/microsoft/windows-rs) | Copyright (c) Microsoft Corporation. | [`license-apache-2.0`](https://docs.rs/crate/windows-core/0.58.0/source/license-apache-2.0) [↗](#text-c16f8dcf1a368b83) · [`license-mit`](https://docs.rs/crate/windows-core/0.58.0/source/license-mit) [↗](#text-c2cfccb812fe4821) |
 | `windows-core` | `0.62.2` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/windows-core/0.62.2/source/Cargo.toml) · [Upstream](https://github.com/microsoft/windows-rs) | Copyright (c) Microsoft Corporation. | [`license-apache-2.0`](https://docs.rs/crate/windows-core/0.62.2/source/license-apache-2.0) [↗](#text-c16f8dcf1a368b83) · [`license-mit`](https://docs.rs/crate/windows-core/0.62.2/source/license-mit) [↗](#text-c2cfccb812fe4821) |
 | `windows-future` | `0.3.2` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/windows-future/0.3.2/source/Cargo.toml) · [Upstream](https://github.com/microsoft/windows-rs) | Copyright (c) Microsoft Corporation. | [`license-apache-2.0`](https://docs.rs/crate/windows-future/0.3.2/source/license-apache-2.0) [↗](#text-c16f8dcf1a368b83) · [`license-mit`](https://docs.rs/crate/windows-future/0.3.2/source/license-mit) [↗](#text-c2cfccb812fe4821) |
-| `windows-implement` | `0.58.0` | `MIT OR Apache-2.0` | Build / proc-macro | [Published source](https://docs.rs/crate/windows-implement/0.58.0/source/Cargo.toml) · [Upstream](https://github.com/microsoft/windows-rs) | Copyright (c) Microsoft Corporation. | [`license-apache-2.0`](https://docs.rs/crate/windows-implement/0.58.0/source/license-apache-2.0) [↗](#text-c16f8dcf1a368b83) · [`license-mit`](https://docs.rs/crate/windows-implement/0.58.0/source/license-mit) [↗](#text-c2cfccb812fe4821) |
 | `windows-implement` | `0.60.2` | `MIT OR Apache-2.0` | Build / proc-macro | [Published source](https://docs.rs/crate/windows-implement/0.60.2/source/Cargo.toml) · [Upstream](https://github.com/microsoft/windows-rs) | Copyright (c) Microsoft Corporation. | [`license-apache-2.0`](https://docs.rs/crate/windows-implement/0.60.2/source/license-apache-2.0) [↗](#text-c16f8dcf1a368b83) · [`license-mit`](https://docs.rs/crate/windows-implement/0.60.2/source/license-mit) [↗](#text-c2cfccb812fe4821) |
-| `windows-interface` | `0.58.0` | `MIT OR Apache-2.0` | Build / proc-macro | [Published source](https://docs.rs/crate/windows-interface/0.58.0/source/Cargo.toml) · [Upstream](https://github.com/microsoft/windows-rs) | Copyright (c) Microsoft Corporation. | [`license-apache-2.0`](https://docs.rs/crate/windows-interface/0.58.0/source/license-apache-2.0) [↗](#text-c16f8dcf1a368b83) · [`license-mit`](https://docs.rs/crate/windows-interface/0.58.0/source/license-mit) [↗](#text-c2cfccb812fe4821) |
 | `windows-interface` | `0.59.3` | `MIT OR Apache-2.0` | Build / proc-macro | [Published source](https://docs.rs/crate/windows-interface/0.59.3/source/Cargo.toml) · [Upstream](https://github.com/microsoft/windows-rs) | Copyright (c) Microsoft Corporation. | [`license-apache-2.0`](https://docs.rs/crate/windows-interface/0.59.3/source/license-apache-2.0) [↗](#text-c16f8dcf1a368b83) · [`license-mit`](https://docs.rs/crate/windows-interface/0.59.3/source/license-mit) [↗](#text-c2cfccb812fe4821) |
 | `windows-link` | `0.2.1` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/windows-link/0.2.1/source/Cargo.toml) · [Upstream](https://github.com/microsoft/windows-rs) | Copyright (c) Microsoft Corporation. | [`license-apache-2.0`](https://docs.rs/crate/windows-link/0.2.1/source/license-apache-2.0) [↗](#text-c16f8dcf1a368b83) · [`license-mit`](https://docs.rs/crate/windows-link/0.2.1/source/license-mit) [↗](#text-c2cfccb812fe4821) |
 | `windows-numerics` | `0.3.1` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/windows-numerics/0.3.1/source/Cargo.toml) · [Upstream](https://github.com/microsoft/windows-rs) | Copyright (c) Microsoft Corporation. | [`license-apache-2.0`](https://docs.rs/crate/windows-numerics/0.3.1/source/license-apache-2.0) [↗](#text-c16f8dcf1a368b83) · [`license-mit`](https://docs.rs/crate/windows-numerics/0.3.1/source/license-mit) [↗](#text-c2cfccb812fe4821) |
 | `windows-registry` | `0.6.1` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/windows-registry/0.6.1/source/Cargo.toml) · [Upstream](https://github.com/microsoft/windows-rs) | Copyright (c) Microsoft Corporation. | [`license-apache-2.0`](https://docs.rs/crate/windows-registry/0.6.1/source/license-apache-2.0) [↗](#text-c16f8dcf1a368b83) · [`license-mit`](https://docs.rs/crate/windows-registry/0.6.1/source/license-mit) [↗](#text-c2cfccb812fe4821) |
-| `windows-result` | `0.2.0` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/windows-result/0.2.0/source/Cargo.toml) · [Upstream](https://github.com/microsoft/windows-rs) | Copyright (c) Microsoft Corporation. | [`license-apache-2.0`](https://docs.rs/crate/windows-result/0.2.0/source/license-apache-2.0) [↗](#text-c16f8dcf1a368b83) · [`license-mit`](https://docs.rs/crate/windows-result/0.2.0/source/license-mit) [↗](#text-c2cfccb812fe4821) |
 | `windows-result` | `0.4.1` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/windows-result/0.4.1/source/Cargo.toml) · [Upstream](https://github.com/microsoft/windows-rs) | Copyright (c) Microsoft Corporation. | [`license-apache-2.0`](https://docs.rs/crate/windows-result/0.4.1/source/license-apache-2.0) [↗](#text-c16f8dcf1a368b83) · [`license-mit`](https://docs.rs/crate/windows-result/0.4.1/source/license-mit) [↗](#text-c2cfccb812fe4821) |
-| `windows-strings` | `0.1.0` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/windows-strings/0.1.0/source/Cargo.toml) · [Upstream](https://github.com/microsoft/windows-rs) | Copyright (c) Microsoft Corporation. | [`license-apache-2.0`](https://docs.rs/crate/windows-strings/0.1.0/source/license-apache-2.0) [↗](#text-c16f8dcf1a368b83) · [`license-mit`](https://docs.rs/crate/windows-strings/0.1.0/source/license-mit) [↗](#text-c2cfccb812fe4821) |
 | `windows-strings` | `0.5.1` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/windows-strings/0.5.1/source/Cargo.toml) · [Upstream](https://github.com/microsoft/windows-rs) | Copyright (c) Microsoft Corporation. | [`license-apache-2.0`](https://docs.rs/crate/windows-strings/0.5.1/source/license-apache-2.0) [↗](#text-c16f8dcf1a368b83) · [`license-mit`](https://docs.rs/crate/windows-strings/0.5.1/source/license-mit) [↗](#text-c2cfccb812fe4821) |
 | `windows-sys` | `0.61.2` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/windows-sys/0.61.2/source/Cargo.toml) · [Upstream](https://github.com/microsoft/windows-rs) | Copyright (c) Microsoft Corporation. | [`license-apache-2.0`](https://docs.rs/crate/windows-sys/0.61.2/source/license-apache-2.0) [↗](#text-c16f8dcf1a368b83) · [`license-mit`](https://docs.rs/crate/windows-sys/0.61.2/source/license-mit) [↗](#text-c2cfccb812fe4821) |
-| `windows-targets` | `0.52.6` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/windows-targets/0.52.6/source/Cargo.toml) · [Upstream](https://github.com/microsoft/windows-rs) | Copyright (c) Microsoft Corporation. | [`license-apache-2.0`](https://docs.rs/crate/windows-targets/0.52.6/source/license-apache-2.0) [↗](#text-c16f8dcf1a368b83) · [`license-mit`](https://docs.rs/crate/windows-targets/0.52.6/source/license-mit) [↗](#text-c2cfccb812fe4821) |
 | `windows-threading` | `0.2.1` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/windows-threading/0.2.1/source/Cargo.toml) · [Upstream](https://github.com/microsoft/windows-rs) | Copyright (c) Microsoft Corporation. | [`license-apache-2.0`](https://docs.rs/crate/windows-threading/0.2.1/source/license-apache-2.0) [↗](#text-c16f8dcf1a368b83) · [`license-mit`](https://docs.rs/crate/windows-threading/0.2.1/source/license-mit) [↗](#text-c2cfccb812fe4821) |
-| `windows_x86_64_msvc` | `0.52.6` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/windows_x86_64_msvc/0.52.6/source/Cargo.toml) · [Upstream](https://github.com/microsoft/windows-rs) | Copyright (c) Microsoft Corporation. | [`license-apache-2.0`](https://docs.rs/crate/windows_x86_64_msvc/0.52.6/source/license-apache-2.0) [↗](#text-c16f8dcf1a368b83) · [`license-mit`](https://docs.rs/crate/windows_x86_64_msvc/0.52.6/source/license-mit) [↗](#text-c2cfccb812fe4821) |
 | `winnow` | `0.7.15` | `MIT` | Build / proc-macro | [Published source](https://docs.rs/crate/winnow/0.7.15/source/Cargo.toml) · [Upstream](https://github.com/winnow-rs/winnow) | See source notices | [`LICENSE-MIT`](https://docs.rs/crate/winnow/0.7.15/source/LICENSE-MIT) [↗](#text-cb5aedb296c5246d) |
 | `winnow` | `1.0.5` | `MIT` | Target | [Published source](https://docs.rs/crate/winnow/1.0.5/source/Cargo.toml) · [Upstream](https://github.com/winnow-rs/winnow) | See source notices | [`LICENSE-MIT`](https://docs.rs/crate/winnow/1.0.5/source/LICENSE-MIT) [↗](#text-cb5aedb296c5246d) |
 | `winreg` | `0.56.0` | `MIT` | Target | [Published source](https://docs.rs/crate/winreg/0.56.0/source/Cargo.toml) · [Upstream](https://github.com/gentoo90/winreg-rs) | Copyright (c) 2015 Igor Shaula | [`LICENSE`](https://docs.rs/crate/winreg/0.56.0/source/LICENSE) [↗](#text-ea021d8c6383c84d) |
 | `writeable` | `0.6.4` | `Unicode-3.0` | Target | [Published source](https://docs.rs/crate/writeable/0.6.4/source/Cargo.toml) · [Upstream](https://github.com/unicode-org/icu4x) | Copyright © 2020-2024 Unicode, Inc. | [`LICENSE`](https://docs.rs/crate/writeable/0.6.4/source/LICENSE) [↗](#text-f367c1b8e1aa2624) |
 | `xml5ever` | `0.18.1` | `MIT OR Apache-2.0` | Target | [Published source](https://docs.rs/crate/xml5ever/0.18.1/source/Cargo.toml) · [Upstream](https://github.com/servo/html5ever) | Copyright (c) 2014 The html5ever Project Developers | [`LICENSE-APACHE`](https://docs.rs/crate/xml5ever/0.18.1/source/LICENSE-APACHE) [↗](#text-a60eea8175145316) · [`LICENSE-MIT`](https://docs.rs/crate/xml5ever/0.18.1/source/LICENSE-MIT) [↗](#text-86dd7f026f916daf) |
 | `xmlwriter` | `0.1.0` | `MIT` | Target | [Published source](https://docs.rs/crate/xmlwriter/0.1.0/source/Cargo.toml) · [Upstream](https://github.com/RazrFalcon/xmlwriter) | Copyright (c) 2019 Reizner Evgeniy | [`LICENSE`](https://docs.rs/crate/xmlwriter/0.1.0/source/LICENSE) [↗](#text-2cdce1ff4ca8f455) |
+| `xxhash-rust` | `0.8.21` | `BSL-1.0` | Target | [Published source](https://docs.rs/crate/xxhash-rust/0.8.21/source/Cargo.toml) · [Upstream](https://github.com/DoumanAsh/xxhash-rust) | Declared authors: Douman | [`LICENSE`](https://docs.rs/crate/xxhash-rust/0.8.21/source/LICENSE) [↗](#text-c9bff75738922193) |
 | `yoke` | `0.8.4` | `Unicode-3.0` | Target | [Published source](https://docs.rs/crate/yoke/0.8.4/source/Cargo.toml) · [Upstream](https://github.com/unicode-org/icu4x) | Copyright © 2020-2024 Unicode, Inc. | [`LICENSE`](https://docs.rs/crate/yoke/0.8.4/source/LICENSE) [↗](#text-f367c1b8e1aa2624) |
 | `yoke-derive` | `0.8.4` | `Unicode-3.0` | Build / proc-macro | [Published source](https://docs.rs/crate/yoke-derive/0.8.4/source/Cargo.toml) · [Upstream](https://github.com/unicode-org/icu4x) | Copyright © 2020-2024 Unicode, Inc. | [`LICENSE`](https://docs.rs/crate/yoke-derive/0.8.4/source/LICENSE) [↗](#text-f367c1b8e1aa2624) |
 | `zerocopy` | `0.8.66` | `BSD-2-Clause OR Apache-2.0 OR MIT` | Target | [Published source](https://docs.rs/crate/zerocopy/0.8.66/source/Cargo.toml) · [Upstream](https://github.com/google/zerocopy) | Copyright 2019 The Fuchsia Authors. · Copyright 2023 The Fuchsia Authors | [`LICENSE-APACHE`](https://docs.rs/crate/zerocopy/0.8.66/source/LICENSE-APACHE) [↗](#text-9d185ac6703c4b04) · [`LICENSE-BSD`](https://docs.rs/crate/zerocopy/0.8.66/source/LICENSE-BSD) [↗](#text-83c1763356e822ad) · [`LICENSE-MIT`](https://docs.rs/crate/zerocopy/0.8.66/source/LICENSE-MIT) [↗](#text-1a2f5c12ddc934d5) |
@@ -500,10 +485,8 @@ The RigPanel installer is made using RemObjects Pascal Script, which is availabl
 | `zip` | `4.6.1` | `MIT` | Target | [Published source](https://docs.rs/crate/zip/4.6.1/source/Cargo.toml) · [Upstream](https://github.com/zip-rs/zip2.git) | Copyright (c) 2014 Mathijs van de Nes | [`LICENSE`](https://docs.rs/crate/zip/4.6.1/source/LICENSE) [↗](#text-04dc52136d82400b) |
 | `zlib-rs` | `0.6.9` | `Zlib` | Target | [Published source](https://docs.rs/crate/zlib-rs/0.6.9/source/Cargo.toml) · [Upstream](https://github.com/trifectatechfoundation/zlib-rs) | See source notices | [`LICENSE`](https://docs.rs/crate/zlib-rs/0.6.9/source/LICENSE) [↗](#text-e72111c52b7d96eb) |
 | `zmij` | `1.0.23` | `MIT` | Target | [Published source](https://docs.rs/crate/zmij/1.0.23/source/Cargo.toml) · [Upstream](https://github.com/dtolnay/zmij) | Declared authors: David Tolnay | [`LICENSE-MIT`](https://docs.rs/crate/zmij/1.0.23/source/LICENSE-MIT) [↗](#text-23f18e03dc49df91) |
-| `zune-core` | `0.4.12` | `MIT OR Apache-2.0 OR Zlib` | Target | [Published source](https://docs.rs/crate/zune-core/0.4.12/source/Cargo.toml) | Copyright (c) zune-image developers | [`zune-core-0.4.12 LICENSE.md`](https://raw.githubusercontent.com/etemesi254/zune-image/f8fbb123d5ed04441e8324a555bfcda0cb1bd28f/LICENSE.md) [↗](#text-c6dff146a9f31848) · [`zune-core-0.4.12 LICENSE-ZLIB`](https://raw.githubusercontent.com/etemesi254/zune-image/f8fbb123d5ed04441e8324a555bfcda0cb1bd28f/LICENSE-ZLIB) [↗](#text-7fa429541e55b150) · [`MIT (SPDX reference text)`](https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/MIT.txt) [↗](#text-b05785f9f18e6716) · [`Apache-2.0 (SPDX reference text)`](https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/Apache-2.0.txt) [↗](#text-074e6e32c86a4c0e) · Upstream license declaration and zlib text, with standard texts for the other manifest alternatives. |
 | `zune-core` | `0.5.3` | `MIT OR Apache-2.0 OR Zlib` | Target | [Published source](https://docs.rs/crate/zune-core/0.5.3/source/Cargo.toml) · [Upstream](https://github.com/etemesi254/zune-image) | Copyright (c) zune-image developers | [`LICENSE-APACHE`](https://docs.rs/crate/zune-core/0.5.3/source/LICENSE-APACHE) [↗](#text-c71d239df91726fc) · [`LICENSE-MIT`](https://docs.rs/crate/zune-core/0.5.3/source/LICENSE-MIT) [↗](#text-d30047bca3b51663) · [`LICENSE-ZLIB`](https://docs.rs/crate/zune-core/0.5.3/source/LICENSE-ZLIB) [↗](#text-d201d14804d3bcd3) |
 | `zune-inflate` | `0.2.54` | `MIT OR Apache-2.0 OR Zlib` | Target | [Published source](https://docs.rs/crate/zune-inflate/0.2.54/source/Cargo.toml) | Copyright (c) 2022 zune-image developers | [`zune-inflate-0.2.54 LICENSE.md`](https://raw.githubusercontent.com/etemesi254/zune-image/69502ce83fdfecdd0beefd677e2abb3781b29d98/LICENSE.md) [↗](#text-e870d7fd7819a9f0) · [`zune-inflate-0.2.54 LICENSE-ZLIB`](https://raw.githubusercontent.com/etemesi254/zune-image/69502ce83fdfecdd0beefd677e2abb3781b29d98/LICENSE-ZLIB) [↗](#text-7fa429541e55b150) · [`MIT (SPDX reference text)`](https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/MIT.txt) [↗](#text-b05785f9f18e6716) · [`Apache-2.0 (SPDX reference text)`](https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/Apache-2.0.txt) [↗](#text-074e6e32c86a4c0e) · Upstream license declaration and zlib text, with standard texts for the other manifest alternatives. |
-| `zune-jpeg` | `0.4.21` | `MIT OR Apache-2.0 OR Zlib` | Target | [Published source](https://docs.rs/crate/zune-jpeg/0.4.21/source/Cargo.toml) · [Upstream](https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg) | Copyright (c) zune-image developers | [`zune-jpeg-0.4.21 LICENSE.md`](https://raw.githubusercontent.com/etemesi254/zune-image/fa2c767a01d7d9373911d0bf63e0588553d67e0e/LICENSE.md) [↗](#text-c6dff146a9f31848) · [`zune-jpeg-0.4.21 LICENSE-ZLIB`](https://raw.githubusercontent.com/etemesi254/zune-image/fa2c767a01d7d9373911d0bf63e0588553d67e0e/LICENSE-ZLIB) [↗](#text-7fa429541e55b150) · [`MIT (SPDX reference text)`](https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/MIT.txt) [↗](#text-b05785f9f18e6716) · [`Apache-2.0 (SPDX reference text)`](https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/Apache-2.0.txt) [↗](#text-074e6e32c86a4c0e) · Upstream license declaration and zlib text, with standard texts for the other manifest alternatives. |
 | `zune-jpeg` | `0.5.15` | `MIT OR Apache-2.0 OR Zlib` | Target | [Published source](https://docs.rs/crate/zune-jpeg/0.5.15/source/Cargo.toml) · [Upstream](https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg) | Copyright (c) zune-image developers | [`LICENSE-APACHE`](https://docs.rs/crate/zune-jpeg/0.5.15/source/LICENSE-APACHE) [↗](#text-c71d239df91726fc) · [`LICENSE-MIT`](https://docs.rs/crate/zune-jpeg/0.5.15/source/LICENSE-MIT) [↗](#text-d30047bca3b51663) · [`LICENSE-ZLIB`](https://docs.rs/crate/zune-jpeg/0.5.15/source/LICENSE-ZLIB) [↗](#text-d201d14804d3bcd3) |
 
 ## License and notice texts
@@ -9120,6 +9103,36 @@ SOFTWARE.
 // OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ~~~
 
+### Text `7b4c9a3946dfcea7`
+
+~~~
+Copyright (c) 2019 Fontations Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+~~~
+
 ### Text `7b63ecd5f1902af1`
 
 ~~~
@@ -10701,251 +10714,6 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ~~~
 
-### Text `946c9835d8034d24`
-
-~~~~~
-Rust-chrono is dual-licensed under The MIT License [1] and
-Apache 2.0 License [2]. Copyright (c) 2014--2026, Kang Seonghoon and
-contributors.
-
-Nota Bene: This is same as the Rust Project's own license.
-
-
-[1]: <http://opensource.org/licenses/MIT>, which is reproduced below:
-
-~~~~
-The MIT License (MIT)
-
-Copyright (c) 2014, Kang Seonghoon.
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-~~~~
-
-
-[2]: <http://www.apache.org/licenses/LICENSE-2.0>, which is reproduced below:
-
-~~~~
-                              Apache License
-                        Version 2.0, January 2004
-                     http://www.apache.org/licenses/
-
-TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
-
-1. Definitions.
-
-   "License" shall mean the terms and conditions for use, reproduction,
-   and distribution as defined by Sections 1 through 9 of this document.
-
-   "Licensor" shall mean the copyright owner or entity authorized by
-   the copyright owner that is granting the License.
-
-   "Legal Entity" shall mean the union of the acting entity and all
-   other entities that control, are controlled by, or are under common
-   control with that entity. For the purposes of this definition,
-   "control" means (i) the power, direct or indirect, to cause the
-   direction or management of such entity, whether by contract or
-   otherwise, or (ii) ownership of fifty percent (50%) or more of the
-   outstanding shares, or (iii) beneficial ownership of such entity.
-
-   "You" (or "Your") shall mean an individual or Legal Entity
-   exercising permissions granted by this License.
-
-   "Source" form shall mean the preferred form for making modifications,
-   including but not limited to software source code, documentation
-   source, and configuration files.
-
-   "Object" form shall mean any form resulting from mechanical
-   transformation or translation of a Source form, including but
-   not limited to compiled object code, generated documentation,
-   and conversions to other media types.
-
-   "Work" shall mean the work of authorship, whether in Source or
-   Object form, made available under the License, as indicated by a
-   copyright notice that is included in or attached to the work
-   (an example is provided in the Appendix below).
-
-   "Derivative Works" shall mean any work, whether in Source or Object
-   form, that is based on (or derived from) the Work and for which the
-   editorial revisions, annotations, elaborations, or other modifications
-   represent, as a whole, an original work of authorship. For the purposes
-   of this License, Derivative Works shall not include works that remain
-   separable from, or merely link (or bind by name) to the interfaces of,
-   the Work and Derivative Works thereof.
-
-   "Contribution" shall mean any work of authorship, including
-   the original version of the Work and any modifications or additions
-   to that Work or Derivative Works thereof, that is intentionally
-   submitted to Licensor for inclusion in the Work by the copyright owner
-   or by an individual or Legal Entity authorized to submit on behalf of
-   the copyright owner. For the purposes of this definition, "submitted"
-   means any form of electronic, verbal, or written communication sent
-   to the Licensor or its representatives, including but not limited to
-   communication on electronic mailing lists, source code control systems,
-   and issue tracking systems that are managed by, or on behalf of, the
-   Licensor for the purpose of discussing and improving the Work, but
-   excluding communication that is conspicuously marked or otherwise
-   designated in writing by the copyright owner as "Not a Contribution."
-
-   "Contributor" shall mean Licensor and any individual or Legal Entity
-   on behalf of whom a Contribution has been received by Licensor and
-   subsequently incorporated within the Work.
-
-2. Grant of Copyright License. Subject to the terms and conditions of
-   this License, each Contributor hereby grants to You a perpetual,
-   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-   copyright license to reproduce, prepare Derivative Works of,
-   publicly display, publicly perform, sublicense, and distribute the
-   Work and such Derivative Works in Source or Object form.
-
-3. Grant of Patent License. Subject to the terms and conditions of
-   this License, each Contributor hereby grants to You a perpetual,
-   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-   (except as stated in this section) patent license to make, have made,
-   use, offer to sell, sell, import, and otherwise transfer the Work,
-   where such license applies only to those patent claims licensable
-   by such Contributor that are necessarily infringed by their
-   Contribution(s) alone or by combination of their Contribution(s)
-   with the Work to which such Contribution(s) was submitted. If You
-   institute patent litigation against any entity (including a
-   cross-claim or counterclaim in a lawsuit) alleging that the Work
-   or a Contribution incorporated within the Work constitutes direct
-   or contributory patent infringement, then any patent licenses
-   granted to You under this License for that Work shall terminate
-   as of the date such litigation is filed.
-
-4. Redistribution. You may reproduce and distribute copies of the
-   Work or Derivative Works thereof in any medium, with or without
-   modifications, and in Source or Object form, provided that You
-   meet the following conditions:
-
-   (a) You must give any other recipients of the Work or
-       Derivative Works a copy of this License; and
-
-   (b) You must cause any modified files to carry prominent notices
-       stating that You changed the files; and
-
-   (c) You must retain, in the Source form of any Derivative Works
-       that You distribute, all copyright, patent, trademark, and
-       attribution notices from the Source form of the Work,
-       excluding those notices that do not pertain to any part of
-       the Derivative Works; and
-
-   (d) If the Work includes a "NOTICE" text file as part of its
-       distribution, then any Derivative Works that You distribute must
-       include a readable copy of the attribution notices contained
-       within such NOTICE file, excluding those notices that do not
-       pertain to any part of the Derivative Works, in at least one
-       of the following places: within a NOTICE text file distributed
-       as part of the Derivative Works; within the Source form or
-       documentation, if provided along with the Derivative Works; or,
-       within a display generated by the Derivative Works, if and
-       wherever such third-party notices normally appear. The contents
-       of the NOTICE file are for informational purposes only and
-       do not modify the License. You may add Your own attribution
-       notices within Derivative Works that You distribute, alongside
-       or as an addendum to the NOTICE text from the Work, provided
-       that such additional attribution notices cannot be construed
-       as modifying the License.
-
-   You may add Your own copyright statement to Your modifications and
-   may provide additional or different license terms and conditions
-   for use, reproduction, or distribution of Your modifications, or
-   for any such Derivative Works as a whole, provided Your use,
-   reproduction, and distribution of the Work otherwise complies with
-   the conditions stated in this License.
-
-5. Submission of Contributions. Unless You explicitly state otherwise,
-   any Contribution intentionally submitted for inclusion in the Work
-   by You to the Licensor shall be under the terms and conditions of
-   this License, without any additional terms or conditions.
-   Notwithstanding the above, nothing herein shall supersede or modify
-   the terms of any separate license agreement you may have executed
-   with Licensor regarding such Contributions.
-
-6. Trademarks. This License does not grant permission to use the trade
-   names, trademarks, service marks, or product names of the Licensor,
-   except as required for reasonable and customary use in describing the
-   origin of the Work and reproducing the content of the NOTICE file.
-
-7. Disclaimer of Warranty. Unless required by applicable law or
-   agreed to in writing, Licensor provides the Work (and each
-   Contributor provides its Contributions) on an "AS IS" BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-   implied, including, without limitation, any warranties or conditions
-   of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
-   PARTICULAR PURPOSE. You are solely responsible for determining the
-   appropriateness of using or redistributing the Work and assume any
-   risks associated with Your exercise of permissions under this License.
-
-8. Limitation of Liability. In no event and under no legal theory,
-   whether in tort (including negligence), contract, or otherwise,
-   unless required by applicable law (such as deliberate and grossly
-   negligent acts) or agreed to in writing, shall any Contributor be
-   liable to You for damages, including any direct, indirect, special,
-   incidental, or consequential damages of any character arising as a
-   result of this License or out of the use or inability to use the
-   Work (including but not limited to damages for loss of goodwill,
-   work stoppage, computer failure or malfunction, or any and all
-   other commercial damages or losses), even if such Contributor
-   has been advised of the possibility of such damages.
-
-9. Accepting Warranty or Additional Liability. While redistributing
-   the Work or Derivative Works thereof, You may choose to offer,
-   and charge a fee for, acceptance of support, warranty, indemnity,
-   or other liability obligations and/or rights consistent with this
-   License. However, in accepting such obligations, You may act only
-   on Your own behalf and on Your sole responsibility, not on behalf
-   of any other Contributor, and only if You agree to indemnify,
-   defend, and hold each Contributor harmless for any liability
-   incurred by, or claims asserted against, such Contributor by reason
-   of your accepting any such warranty or additional liability.
-
-END OF TERMS AND CONDITIONS
-
-APPENDIX: How to apply the Apache License to your work.
-
-   To apply the Apache License to your work, attach the following
-   boilerplate notice, with the fields enclosed by brackets "[]"
-   replaced with your own identifying information. (Don't include
-   the brackets!)  The text should be enclosed in the appropriate
-   comment syntax for the file format. We also recommend that a
-   file or class name and description of purpose be included on the
-   same "printed page" as the copyright notice for easier
-   identification within third-party archives.
-
-Copyright [yyyy] [name of copyright owner]
-
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-	http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
-~~~~
-
-~~~~~
-
 ### Text `95bd3988beee069f`
 
 ~~~
@@ -11480,32 +11248,6 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
-~~~
-
-### Text `9ebf8c4cc0b735ca`
-
-~~~
-MIT License
-
-Copyright (c) 2024 Robert Bastian
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
 ~~~
 
 ### Text `a11232911aa0d746`
@@ -14065,20 +13807,6 @@ SOFTWARE.
 
 ~~~
 
-### Text `c6dff146a9f31848`
-
-~~~
-Copyright (c) zune-image developers 
-
-Licensed under the Apache License, Version 2.0
-<LICENSE-APACHE or
-http://www.apache.org/licenses/LICENSE-2.0> or the MIT
-license <LICENSE-MIT or http://opensource.org/licenses/MIT>,
-at your option. All files in the project carrying such
-notice may not be copied, modified, or distributed except
-according to those terms
-~~~
-
 ### Text `c71d239df91726fc`
 
 ~~~
@@ -14439,38 +14167,6 @@ SHALL THE COPYRIGHT HOLDERS OR ANYONE DISTRIBUTING THE SOFTWARE BE LIABLE
 FOR ANY DAMAGES OR OTHER LIABILITY, WHETHER IN CONTRACT, TORT OR OTHERWISE,
 ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
-~~~
-
-### Text `cafd574024390a2f`
-
-~~~
-Copyright (c) 2019, Sébastien Crozet
-All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are met:
-
-1. Redistributions of source code must retain the above copyright notice, this
-   list of conditions and the following disclaimer.
-
-2. Redistributions in binary form must reproduce the above copyright notice,
-   this list of conditions and the following disclaimer in the documentation
-   and/or other materials provided with the distribution.
-
-3. Neither the name of the author nor the names of its contributors may be used
-   to endorse or promote products derived from this software without specific
-   prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
-ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
-WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
-FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ~~~
 
 ### Text `cb3c929a05e6cbc9`
@@ -15927,50 +15623,6 @@ freely, subject to the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 ~~~
 
-### Text `e7a93b009565cfce`
-
-~~~
-UNICODE LICENSE V3
-
-COPYRIGHT AND PERMISSION NOTICE
-
-Copyright © 1991-2026 Unicode, Inc.
-
-NOTICE TO USER: Carefully read the following legal agreement. BY
-DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
-SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
-TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
-DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
-
-Permission is hereby granted, free of charge, to any person obtaining a
-copy of data files and any associated documentation (the "Data Files") or
-software and any associated documentation (the "Software") to deal in the
-Data Files or Software without restriction, including without limitation
-the rights to use, copy, modify, merge, publish, distribute, and/or sell
-copies of the Data Files or Software, and to permit persons to whom the
-Data Files or Software are furnished to do so, provided that either (a)
-this copyright and permission notice appear with all copies of the Data
-Files or Software, or (b) this copyright and permission notice appear in
-associated Documentation.
-
-THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
-KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
-THIRD PARTY RIGHTS.
-
-IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
-BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
-OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
-WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
-ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
-FILES OR SOFTWARE.
-
-Except as contained in this notice, the name of a copyright holder shall
-not be used in advertising or otherwise to promote the sale, use or other
-dealings in these Data Files or Software without prior written
-authorization of the copyright holder.
-~~~
-
 ### Text `e870d7fd7819a9f0`
 
 ~~~
@@ -16062,6 +15714,78 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+~~~
+
+### Text `eba684204073ed71`
+
+~~~
+Apache License
+
+Version 2.0, January 2004
+
+http://www.apache.org/licenses/
+
+TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+1. Definitions.
+
+"License" shall mean the terms and conditions for use, reproduction, and distribution as defined by Sections 1 through 9 of this document.
+
+"Licensor" shall mean the copyright owner or entity authorized by the copyright owner that is granting the License.
+
+"Legal Entity" shall mean the union of the acting entity and all other entities that control, are controlled by, or are under common control with that entity. For the purposes of this definition, "control" means (i) the power, direct or indirect, to cause the direction or management of such entity, whether by contract or otherwise, or (ii) ownership of fifty percent (50%) or more of the outstanding shares, or (iii) beneficial ownership of such entity.
+
+"You" (or "Your") shall mean an individual or Legal Entity exercising permissions granted by this License.
+
+"Source" form shall mean the preferred form for making modifications, including but not limited to software source code, documentation source, and configuration files.
+
+"Object" form shall mean any form resulting from mechanical transformation or translation of a Source form, including but not limited to compiled object code, generated documentation, and conversions to other media types.
+
+"Work" shall mean the work of authorship, whether in Source or Object form, made available under the License, as indicated by a copyright notice that is included in or attached to the work (an example is provided in the Appendix below).
+
+"Derivative Works" shall mean any work, whether in Source or Object form, that is based on (or derived from) the Work and for which the editorial revisions, annotations, elaborations, or other modifications represent, as a whole, an original work of authorship. For the purposes of this License, Derivative Works shall not include works that remain separable from, or merely link (or bind by name) to the interfaces of, the Work and Derivative Works thereof.
+
+"Contribution" shall mean any work of authorship, including the original version of the Work and any modifications or additions to that Work or Derivative Works thereof, that is intentionally submitted to Licensor for inclusion in the Work by the copyright owner or by an individual or Legal Entity authorized to submit on behalf of the copyright owner. For the purposes of this definition, "submitted" means any form of electronic, verbal, or written communication sent to the Licensor or its representatives, including but not limited to communication on electronic mailing lists, source code control systems, and issue tracking systems that are managed by, or on behalf of, the Licensor for the purpose of discussing and improving the Work, but excluding communication that is conspicuously marked or otherwise designated in writing by the copyright owner as "Not a Contribution."
+
+"Contributor" shall mean Licensor and any individual or Legal Entity on behalf of whom a Contribution has been received by Licensor and subsequently incorporated within the Work.
+
+2. Grant of Copyright License. Subject to the terms and conditions of this License, each Contributor hereby grants to You a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable copyright license to reproduce, prepare Derivative Works of, publicly display, publicly perform, sublicense, and distribute the Work and such Derivative Works in Source or Object form.
+
+3. Grant of Patent License. Subject to the terms and conditions of this License, each Contributor hereby grants to You a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable (except as stated in this section) patent license to make, have made, use, offer to sell, sell, import, and otherwise transfer the Work, where such license applies only to those patent claims licensable by such Contributor that are necessarily infringed by their Contribution(s) alone or by combination of their Contribution(s) with the Work to which such Contribution(s) was submitted. If You institute patent litigation against any entity (including a cross-claim or counterclaim in a lawsuit) alleging that the Work or a Contribution incorporated within the Work constitutes direct or contributory patent infringement, then any patent licenses granted to You under this License for that Work shall terminate as of the date such litigation is filed.
+
+4. Redistribution. You may reproduce and distribute copies of the Work or Derivative Works thereof in any medium, with or without modifications, and in Source or Object form, provided that You meet the following conditions:
+
+You must give any other recipients of the Work or Derivative Works a copy of this License; and
+You must cause any modified files to carry prominent notices stating that You changed the files; and
+You must retain, in the Source form of any Derivative Works that You distribute, all copyright, patent, trademark, and attribution notices from the Source form of the Work, excluding those notices that do not pertain to any part of the Derivative Works; and
+If the Work includes a "NOTICE" text file as part of its distribution, then any Derivative Works that You distribute must include a readable copy of the attribution notices contained within such NOTICE file, excluding those notices that do not pertain to any part of the Derivative Works, in at least one of the following places: within a NOTICE text file distributed as part of the Derivative Works; within the Source form or documentation, if provided along with the Derivative Works; or, within a display generated by the Derivative Works, if and wherever such third-party notices normally appear. The contents of the NOTICE file are for informational purposes only and do not modify the License. You may add Your own attribution notices within Derivative Works that You distribute, alongside or as an addendum to the NOTICE text from the Work, provided that such additional attribution notices cannot be construed as modifying the License.
+
+You may add Your own copyright statement to Your modifications and may provide additional or different license terms and conditions for use, reproduction, or distribution of Your modifications, or for any such Derivative Works as a whole, provided Your use, reproduction, and distribution of the Work otherwise complies with the conditions stated in this License.
+5. Submission of Contributions. Unless You explicitly state otherwise, any Contribution intentionally submitted for inclusion in the Work by You to the Licensor shall be under the terms and conditions of this License, without any additional terms or conditions. Notwithstanding the above, nothing herein shall supersede or modify the terms of any separate license agreement you may have executed with Licensor regarding such Contributions.
+
+6. Trademarks. This License does not grant permission to use the trade names, trademarks, service marks, or product names of the Licensor, except as required for reasonable and customary use in describing the origin of the Work and reproducing the content of the NOTICE file.
+
+7. Disclaimer of Warranty. Unless required by applicable law or agreed to in writing, Licensor provides the Work (and each Contributor provides its Contributions) on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied, including, without limitation, any warranties or conditions of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A PARTICULAR PURPOSE. You are solely responsible for determining the appropriateness of using or redistributing the Work and assume any risks associated with Your exercise of permissions under this License.
+
+8. Limitation of Liability. In no event and under no legal theory, whether in tort (including negligence), contract, or otherwise, unless required by applicable law (such as deliberate and grossly negligent acts) or agreed to in writing, shall any Contributor be liable to You for damages, including any direct, indirect, special, incidental, or consequential damages of any character arising as a result of this License or out of the use or inability to use the Work (including but not limited to damages for loss of goodwill, work stoppage, computer failure or malfunction, or any and all other commercial damages or losses), even if such Contributor has been advised of the possibility of such damages.
+
+9. Accepting Warranty or Additional Liability. While redistributing the Work or Derivative Works thereof, You may choose to offer, and charge a fee for, acceptance of support, warranty, indemnity, or other liability obligations and/or rights consistent with this License. However, in accepting such obligations, You may act only on Your own behalf and on Your sole responsibility, not on behalf of any other Contributor, and only if You agree to indemnify, defend, and hold each Contributor harmless for any liability incurred by, or claims asserted against, such Contributor by reason of your accepting any such warranty or additional liability.
+
+END OF TERMS AND CONDITIONS
+
+Copyright 2019 Fontations Developers
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
 ~~~
 
 ### Text `ec353d4fecf7963b`

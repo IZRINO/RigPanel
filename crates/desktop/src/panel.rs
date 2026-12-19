@@ -110,7 +110,13 @@ fn run(
             window_min_size: Some(size(px(520.), px(400.))),
             ..Default::default()
         };
-        if let Err(err) = gpui_kit::open_window(options, cx, move |window, cx| {
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        let open = gpui_kit::open_window(options, cx, move |window, cx| {
             window_lifecycle.attach_window(window, cx, starts_hidden);
             let panel = cx.new(|cx| {
                 let mut panel = make_panel(window, cx);
@@ -138,15 +144,12 @@ fn run(
                 })
                 .detach();
             panel
-        }) {
-            eprintln!("未能打开 RigPanel 窗口：{err}");
-            failed_on_start.set(true);
-            cx.quit();
-            return;
-        }
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
+        });
+        cx.spawn(async move |cx| {
+            if let Err(err) = open.await {
+                eprintln!("未能打开 RigPanel 窗口：{err}");
+                failed_on_start.set(true);
+                cx.update(|cx| cx.quit());
             }
         })
         .detach();
