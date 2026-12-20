@@ -1,138 +1,1193 @@
 {
-  "schemaVersion": 2,
-  "generatedAt": "2026-12-06T20:45:30+08:00",
-  "title": "Design System: RigPanel",
-  "extensions": {
-    "breakpoints": [
-      { "name": "window-minimum", "value": "520px" },
-      { "name": "device-grid-two-columns", "value": "640px" },
-      { "name": "device-grid-three-columns", "value": "1040px" },
-      { "name": "equalizer-two-panes", "value": "1120px" },
-      { "name": "preset-grid-two-columns", "value": "640px" },
-      { "name": "preset-grid-four-columns", "value": "1120px" },
-      { "name": "content-maximum", "value": "1200px" }
-    ]
-  },
-  "components": [
-    {
-      "name": "插件候选操作",
-      "kind": "button",
-      "refersTo": "button-primary",
-      "description": "候选卡突出下载并预览，匹配为状态，实物记录使用链接。",
-      "html": "<div class='ds-candidate-actions'><span class='ds-match'>匹配已连接设备</span><button class='ds-primary' type='button'>下载并预览</button><a href='https://github.com/IZRINO/RigPanel/blob/main/docs/pureaural-development.md'>查看实物记录</a></div>",
-      "css": ".ds-candidate-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; color:#eef1f5; font:400 13px 'Segoe UI Variable Text','Microsoft YaHei UI','Segoe UI',sans-serif; }\n.ds-match { border-radius:4px; padding:2px 6px; background:#20242b; color:#9aa3b2; font-size:12px; }\n.ds-primary { min-height:32px; padding:0 12px; border:1px solid transparent; border-radius:6px; background:#2c72e0; color:#fff; font:inherit; font-weight:500; cursor:pointer; }\n.ds-primary:hover { background:#3c75cc; }\n.ds-primary:active { background:#2c72e0; }\n.ds-candidate-actions a { color:#86b5ff; text-decoration:underline; text-underline-offset:2px; }\n.ds-candidate-actions a:hover { text-decoration-thickness:2px; }\n.ds-candidate-actions :focus-visible { outline:2px solid #2f7cf6; outline-offset:2px; }\n@media (prefers-color-scheme:light) { .ds-candidate-actions { color:#14171c; } .ds-match { background:#f8f9fb; color:#555e6e; } .ds-candidate-actions a { color:#1a5fae; } }"
-    },
-    {
-      "name": "重新读取",
-      "kind": "button",
-      "refersTo": "button-secondary",
-      "html": "<button class='ds-secondary' type='button'><svg aria-hidden='true' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'><path d='M20 7v5h-5M4 17v-5h5'/><path d='M5.8 8a7 7 0 0 1 11.6-1.7L20 12M4 12l2.6 5.7A7 7 0 0 0 18.2 16'/></svg>重新读取</button>",
-      "css": ".ds-secondary { display:inline-flex; align-items:center; gap:8px; min-height:32px; padding:0 12px; border:1px solid #788497; border-radius:6px; background:#20242b; color:#eef1f5; font:500 13px 'Segoe UI Variable Text','Microsoft YaHei UI','Segoe UI',sans-serif; cursor:pointer; }\n.ds-secondary:hover { background:#262b33; }\n.ds-secondary:active { background:#192840; }\n.ds-secondary:focus-visible { outline:2px solid #2f7cf6; outline-offset:2px; }\n@media (prefers-color-scheme:light) { .ds-secondary { background:#f8f9fb; border-color:#6c7787; color:#14171c; } .ds-secondary:hover { background:#eceff3; } .ds-secondary:active { background:#e8f1fe; } }"
-    },
-    {
-      "name": "频率输入",
-      "kind": "input",
-      "html": "<label class='ds-field'>频率 (Hz)<input type='text' inputmode='numeric' value='1000'></label>",
-      "css": ".ds-field { display:inline-flex; align-items:center; gap:12px; color:#eef1f5; font:400 13px 'Segoe UI Variable Text','Microsoft YaHei UI','Segoe UI',sans-serif; }\n.ds-field input { box-sizing:border-box; width:80px; height:24px; padding:0 8px; border:1px solid #788497; border-radius:6px; background:#20242b; color:inherit; caret-color:#2f7cf6; text-align:center; font:500 12px 'Cascadia Mono',Consolas,monospace; font-variant-numeric:tabular-nums; }\n.ds-field input:focus-visible { outline:2px solid #2f7cf6; outline-offset:2px; }\n.ds-field input::selection { background:#192840; }\n@media (prefers-color-scheme:light) { .ds-field { color:#14171c; } .ds-field input { border-color:#6c7787; background:#f8f9fb; } .ds-field input::selection { background:#e8f1fe; } }"
-    },
-    {
-      "name": "详情页导航",
-      "kind": "nav",
-      "description": "统一的返回、确认后的连接及固件摘要、二级 Tab 和撤权入口。",
-      "html": "<div class='ds-detail'><header class='ds-detail-header'><button class='ds-back' type='button'><span aria-hidden='true'>←</span> 返回</button><strong>测试耳放</strong><span class='ds-status'>USB-C · 固件 <data value='0.5'>0.5</data> · 已连接</span></header><div class='ds-detail-nav'><div role='tablist' aria-label='设备设置'><button type='button' role='tab' id='ds-adjust-tab' aria-controls='ds-adjust-page' aria-selected='true'>常规设置</button><button type='button' role='tab' id='ds-eq-tab' aria-controls='ds-eq-page' aria-selected='false' tabindex='-1'>均衡器</button></div><button class='ds-revoke' type='button'>撤销设备授权</button></div><div id='ds-adjust-page' role='tabpanel' aria-labelledby='ds-adjust-tab' tabindex='0'><p>麦克风增益 <data value='0'>0 dB</data></p></div><div id='ds-eq-page' role='tabpanel' aria-labelledby='ds-eq-tab' hidden></div></div>",
-      "css": ".ds-detail { color:#eef1f5; font:400 13px 'Segoe UI Variable Text','Microsoft YaHei UI','Segoe UI',sans-serif; }\n.ds-detail-header,.ds-detail-nav,.ds-detail-nav [role=tablist] { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }\n.ds-detail-header { margin-bottom:12px; }\n.ds-detail-header strong { font-size:20px; font-weight:600; }\n.ds-detail-nav { justify-content:space-between; padding-bottom:8px; border-bottom:1px solid #2b303a; }\n.ds-detail button { min-height:32px; padding:0 12px; border:1px solid transparent; border-radius:6px; background:transparent; color:inherit; font:inherit; font-weight:500; cursor:pointer; }\n.ds-detail button:hover { background:#262b33; }\n.ds-detail :focus-visible { outline:2px solid #2f7cf6; outline-offset:2px; }\n.ds-detail button[aria-selected=true] { background:#192840; border-color:#2f7cf6; }\n.ds-detail .ds-back { border-color:#788497; background:#20242b; }\n.ds-detail .ds-revoke,.ds-status { color:#9aa3b2; font-size:12px; }\n.ds-status { border-radius:4px; padding:2px 6px; background:#20242b; }\n.ds-detail data { font:500 12px 'Cascadia Mono',Consolas,monospace; font-variant-numeric:tabular-nums; }\n@media (prefers-color-scheme:light) { .ds-detail { color:#14171c; } .ds-detail-nav { border-color:#dde1e8; } .ds-detail button:hover { background:#eceff3; } .ds-detail button[aria-selected=true] { background:#e8f1fe; } .ds-detail .ds-back { border-color:#6c7787; background:#f8f9fb; } .ds-detail .ds-revoke,.ds-status { color:#555e6e; } .ds-status { background:#f8f9fb; } }"
-    },
-    {
-      "name": "设备卡片",
-      "kind": "card",
-      "refersTo": "device-card",
-      "description": "未读取工况时的有线耳放卡片。示例名称来自合成烟测。",
-      "html": "<button type='button' class='ds-device'><span class='ds-device-header'><strong>测试耳放</strong><span class='ds-device-link'>USB-C</span><span class='ds-device-online'>已连接</span></span><span class='ds-device-stage'><svg aria-hidden='true' width='192' height='96' viewBox='0 0 192 96' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'><path d='M56 31h91l13 11v17l-13 12H56l-9-9V40z'/><path d='M58 37h86l8 6M58 65h86l8-7M140 31v40'/><path d='M47 42H29a7 7 0 0 0 0 14h18M29 47h13m-13 4h13'/><path d='M67 45h46m-46 6h37m-37 6h46'/><path d='M160 42h5a5 5 0 0 1 5 5v7a5 5 0 0 1-5 5h-5'/><circle cx='150' cy='50.5' r='4.25'/></svg></span><span class='ds-device-footer'>点击卡片打开设置</span></button>",
-      "css": ".ds-device { box-sizing:border-box; display:grid; grid-template-rows:auto 112px 1fr; gap:12px; width:min(100%,340px); height:256px; padding:16px; border:1px solid #2b303a; border-radius:12px; background:#181b20; color:#eef1f5; text-align:left; font:400 13px 'Segoe UI Variable Text','Microsoft YaHei UI','Segoe UI',sans-serif; cursor:pointer; }\n.ds-device:hover { background:#262b33; border-color:#3b4250; }\n.ds-device:focus-visible { outline:2px solid #2f7cf6; outline-offset:2px; }\n.ds-device-header { display:flex; align-items:center; gap:6px; min-width:0; }\n.ds-device-header strong { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:14px; font-weight:600; }\n.ds-device-link { padding:2px 6px; border-radius:4px; background:#20242b; color:#9aa3b2; font-size:12px; white-space:nowrap; }\n.ds-device-online { margin-left:auto; display:flex; align-items:center; gap:4px; color:#9aa3b2; font-size:12px; white-space:nowrap; }\n.ds-device-online::before { content:''; width:6px; height:6px; border-radius:999px; background:#22b573; }\n.ds-device-stage { display:grid; place-items:center; color:#9aa3b2; }\n.ds-device-footer { display:flex; align-items:center; border-top:1px solid #2b303a; color:#9aa3b2; }\n@media (prefers-color-scheme:light) { .ds-device { background:#fff; border-color:#dde1e8; color:#14171c; } .ds-device:hover { background:#eceff3; border-color:#c4cbd6; } .ds-device-link { background:#f8f9fb; color:#555e6e; } .ds-device-online,.ds-device-stage,.ds-device-footer { color:#555e6e; } .ds-device-online::before { background:#137846; } .ds-device-footer { border-color:#dde1e8; } }"
-    },
-    {
-      "name": "零插件主页",
-      "kind": "custom",
-      "description": "零插件空态。已有可用匹配候选时，主操作换为「查看匹配插件」。",
-      "html": "<section class='ds-empty' aria-labelledby='ds-empty-title'><h2 id='ds-empty-title'>还没有设备插件</h2><p>浏览插件源为设备选装插件，或导入你已有的插件包。</p><div><button class='ds-empty-primary' type='button'>浏览插件源</button><button class='ds-empty-secondary' type='button'>导入插件</button></div></section>",
-      "css": ".ds-empty { padding:24px 0; color:#eef1f5; font:400 13px/1.5 'Segoe UI Variable Text','Microsoft YaHei UI','Segoe UI',sans-serif; }\n.ds-empty h2 { margin:0; font-size:15px; font-weight:600; }\n.ds-empty p { margin:4px 0 12px; color:#9aa3b2; }\n.ds-empty div { display:flex; flex-wrap:wrap; gap:8px; }\n.ds-empty button { min-height:32px; padding:0 12px; border:1px solid transparent; border-radius:6px; font:inherit; font-weight:500; cursor:pointer; }\n.ds-empty button:focus-visible { outline:2px solid #2f7cf6; outline-offset:2px; }\n.ds-empty .ds-empty-primary { background:#2c72e0; color:#fff; }\n.ds-empty .ds-empty-primary:hover { background:#3c75cc; }\n.ds-empty .ds-empty-secondary { border-color:#788497; background:#20242b; color:inherit; }\n.ds-empty .ds-empty-secondary:hover { background:#262b33; }\n@media (prefers-color-scheme:light) { .ds-empty { color:#14171c; } .ds-empty p { color:#555e6e; } .ds-empty .ds-empty-secondary { border-color:#6c7787; background:#f8f9fb; } .ds-empty .ds-empty-secondary:hover { background:#eceff3; } }"
-    },
-    {
-      "name": "均衡器预设条",
-      "kind": "chip",
-      "refersTo": "preset-chip",
-      "description": "合成条目演示预览选中态及显式应用。默认收合长列表。",
-      "html": "<section class='ds-presets' aria-label='音乐预设'><p>音乐 · 插件附带</p><div class='ds-preset-grid'><button type='button' aria-pressed='true' aria-describedby='ds-preset-readout'>示例预设 A</button><button type='button' aria-pressed='false'>示例预设 B</button></div><div class='ds-preset-footer'><span id='ds-preset-readout'>正在预览示例预设 A</span><button class='ds-preset-apply' type='button'>应用预设</button></div></section>",
-      "css": ".ds-presets { --ds-ink:#eef1f5; --ds-secondary-ink:#9aa3b2; --ds-raised:#20242b; --ds-hover:#262b33; --ds-selected:#192840; --ds-edge:#788497; color:var(--ds-ink); font:400 13px 'Segoe UI Variable Text','Microsoft YaHei UI','Segoe UI',sans-serif; }\n.ds-presets p { margin:0 0 8px; color:var(--ds-secondary-ink); font-size:12px; }\n.ds-preset-grid { display:grid; grid-template-columns:minmax(0,1fr); gap:8px; }\n.ds-presets button { border:1px solid var(--ds-edge); border-radius:6px; background:var(--ds-raised); color:inherit; padding:0 12px; font:inherit; cursor:pointer; }\n.ds-presets button:hover { background:var(--ds-hover); }\n.ds-presets button:focus-visible { outline:2px solid #2f7cf6; outline-offset:2px; }\n.ds-preset-grid button { min-width:0; height:40px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-align:left; }\n.ds-preset-grid button[aria-pressed=true] { border-color:#2f7cf6; background:var(--ds-selected); font-weight:600; }\n.ds-preset-footer { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px 12px; margin-top:8px; color:var(--ds-secondary-ink); font-size:12px; }\n.ds-presets .ds-preset-apply { min-height:32px; background:#2c72e0; border-color:transparent; color:#fff; font-size:13px; }\n.ds-presets .ds-preset-apply:hover { background:#3c75cc; }\n@media (min-width:640px) { .ds-preset-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }\n@media (min-width:1120px) { .ds-preset-grid { grid-template-columns:repeat(4,minmax(0,1fr)); } }\n@media (prefers-color-scheme:light) { .ds-presets { --ds-ink:#14171c; --ds-secondary-ink:#555e6e; --ds-raised:#f8f9fb; --ds-hover:#eceff3; --ds-selected:#e8f1fe; --ds-edge:#6c7787; } }"
-    },
-    {
-      "name": "主题分段选择",
-      "kind": "custom",
-      "description": "与桌面相同的单选语义及分段外观。",
-      "html": "<fieldset class='ds-theme'><legend>主题</legend><div class='ds-theme-options'><label><input name='ds-appearance' type='radio' checked><span>跟随系统</span></label><label><input name='ds-appearance' type='radio'><span>浅色</span></label><label><input name='ds-appearance' type='radio'><span>深色</span></label></div></fieldset>",
-      "css": ".ds-theme { --ds-ink:#eef1f5; --ds-raised:#20242b; --ds-hover:#262b33; --ds-selected:#192840; --ds-edge:#788497; margin:0; padding:0; border:0; color:var(--ds-ink); font:400 13px 'Segoe UI Variable Text','Microsoft YaHei UI','Segoe UI',sans-serif; }\n.ds-theme legend { padding:0; margin-bottom:8px; font-weight:600; }\n.ds-theme-options { display:inline-flex; border:1px solid var(--ds-edge); border-radius:6px; background:var(--ds-raised); padding:2px; }\n.ds-theme label { position:relative; display:block; cursor:pointer; }\n.ds-theme input { position:absolute; opacity:0; width:1px; height:1px; }\n.ds-theme label span { display:flex; align-items:center; justify-content:center; min-height:32px; padding:0 10px; border:1px solid transparent; border-radius:6px; }\n.ds-theme label:hover span { background:var(--ds-hover); }\n.ds-theme input:checked + span { border-color:#2f7cf6; background:var(--ds-selected); font-weight:600; }\n.ds-theme input:focus-visible + span { outline:2px solid #2f7cf6; outline-offset:1px; }\n@media (prefers-color-scheme:light) { .ds-theme { --ds-ink:#14171c; --ds-raised:#f8f9fb; --ds-hover:#eceff3; --ds-selected:#e8f1fe; --ds-edge:#6c7787; } }"
-    },
-    {
-      "name": "开关状态",
-      "kind": "custom",
-      "description": "开启、关闭和禁用开关各有可辨识轨道和拇指，禁用原因与控件关联。",
-      "html": "<div class='ds-switches'><button type='button' role='switch' aria-checked='true'><span class='ds-track' aria-hidden='true'></span>任务栏显示设备电量</button><button type='button' role='switch' aria-checked='false'><span class='ds-track' aria-hidden='true'></span>开机自启动</button><button type='button' role='switch' aria-checked='false' aria-describedby='ds-switch-reason' disabled><span class='ds-track' aria-hidden='true'></span>自启动时最小化到托盘</button><p id='ds-switch-reason'>当前自启动项指向其他命令。关闭后可为此版本重新开启。</p></div>",
-      "css": ".ds-switches { --ds-ink:#eef1f5; --ds-secondary-ink:#9aa3b2; --ds-disabled-track:#2b303a; --ds-edge:#788497; --ds-hover:#262b33; color:var(--ds-ink); font:400 13px 'Segoe UI Variable Text','Microsoft YaHei UI','Segoe UI',sans-serif; }\n.ds-switches button { display:grid; grid-template-columns:36px 1fr; align-items:center; gap:8px; min-height:32px; padding:0 4px; border:0; border-radius:6px; background:transparent; color:inherit; font:inherit; text-align:left; cursor:pointer; }\n.ds-switches button:enabled:hover { background:var(--ds-hover); }\n.ds-switches button:focus-visible { outline:2px solid #2f7cf6; outline-offset:2px; }\n.ds-switches .ds-track { position:relative; display:block; box-sizing:border-box; width:36px; height:20px; border:1px solid var(--ds-edge); border-radius:999px; background:var(--ds-edge); }\n.ds-switches .ds-track::before { content:''; position:absolute; left:2px; top:2px; width:14px; height:14px; border-radius:999px; background:#fff; }\n.ds-switches [aria-checked=true] .ds-track { background:#2c72e0; border-color:#2c72e0; }\n.ds-switches [aria-checked=true] .ds-track::before { left:18px; }\n.ds-switches button:disabled { color:var(--ds-secondary-ink); cursor:default; }\n.ds-switches button:disabled .ds-track { background:var(--ds-disabled-track); border-color:var(--ds-edge); }\n.ds-switches button:disabled .ds-track::before { background:var(--ds-secondary-ink); }\n.ds-switches p { margin:0 0 0 48px; color:var(--ds-secondary-ink); font-size:12px; }\n@media (prefers-color-scheme:light) { .ds-switches { --ds-ink:#14171c; --ds-secondary-ink:#555e6e; --ds-disabled-track:#dde1e8; --ds-edge:#6c7787; --ds-hover:#eceff3; } }"
-    },
-    {
-      "name": "插件删除",
-      "kind": "button",
-      "refersTo": "button-danger",
-      "description": "列表入口用危险色描边，确认页以取消为初始焦点。",
-      "html": "<div class='ds-delete'><button class='ds-delete-entry' type='button'>删除</button><div class='ds-delete-confirm' role='group' aria-label='删除插件确认'><button class='ds-delete-cancel' type='button'>取消</button><button class='ds-delete-final' type='button'>删除插件</button></div></div>",
-      "css": ".ds-delete { --ds-raised:#20242b; --ds-hover:#262b33; --ds-edge:#788497; --ds-ink:#eef1f5; --ds-danger:#ff8e9b; display:flex; flex-wrap:wrap; gap:12px 24px; font:400 13px 'Segoe UI Variable Text','Microsoft YaHei UI','Segoe UI',sans-serif; }\n.ds-delete-confirm { display:flex; flex-wrap:wrap; gap:8px; }\n.ds-delete button { min-height:32px; padding:0 12px; border:1px solid transparent; border-radius:6px; font:inherit; font-weight:500; cursor:pointer; }\n.ds-delete button:focus-visible { outline:2px solid #2f7cf6; outline-offset:2px; }\n.ds-delete .ds-delete-entry { border-color:var(--ds-danger); background:var(--ds-raised); color:var(--ds-danger); }\n.ds-delete .ds-delete-cancel { border-color:var(--ds-edge); background:var(--ds-raised); color:var(--ds-ink); }\n.ds-delete .ds-delete-entry:hover,.ds-delete .ds-delete-cancel:hover { background:var(--ds-hover); }\n.ds-delete .ds-delete-final { background:#b73547; color:#fff; }\n.ds-delete .ds-delete-final:hover { background:#a93242; }\n@media (prefers-color-scheme:light) { .ds-delete { --ds-raised:#f8f9fb; --ds-hover:#eceff3; --ds-edge:#6c7787; --ds-ink:#14171c; --ds-danger:#a92742; } }"
-    },
-    {
-      "name": "频响预览图",
-      "kind": "custom",
-      "description": "合成曲线示例展示标准化入口、编辑曲线、设备当前曲线和参考线。",
-      "html": "<figure class='ds-response'><figcaption><div class='ds-response-heading'><strong>频响预览</strong><button type='button' aria-expanded='false'><span aria-hidden='true'>≡</span> 标准化</button></div><div class='ds-response-legend'><span class='ds-draft'>草稿曲线</span><span>设备当前曲线</span><span class='ds-guide'>平直参考线</span></div></figcaption><div class='ds-response-main'><div class='ds-response-y'><span>12.0 dB</span><span>0.0 dB</span><span>−12.0 dB</span></div><div class='ds-response-plot'><svg role='img' aria-label='合成频响曲线，已选中第四频段' viewBox='0 0 360 200' preserveAspectRatio='none'><path class='ds-response-grid' d='M0 0H360M0 50H360M0 150H360M0 200H360M0 0V200M84 0V200M204 0V200M324 0V200M360 0V200'/><path class='ds-response-reference' d='M0 100H360'/><path class='ds-response-current' d='M0 113Q75 114 102 129T205 119Q235 106 266 110T360 113'/><path class='ds-response-draft' d='M0 98Q18 98 24 96T58 90Q78 90 94 83T130 59Q143 49 166 85T203 110Q230 122 239 109T275 84Q298 82 310 92T348 99L360 99'/><path class='ds-response-nodes' d='M24 96h.1M58 90h.1M94 83h.1M166 85h.1M203 110h.1M239 109h.1M275 84h.1M310 92h.1M348 99h.1'/><circle class='ds-response-selection' cx='130' cy='59' r='7'/><circle class='ds-response-selection' cx='130' cy='59' r='4'/></svg><div class='ds-response-x'><span>20</span><span>100</span><span>1k</span><span>10k</span><span>20k Hz</span></div></div></div></figure>",
-      "css": ".ds-response { --ds-axis:#9aa3b2; --ds-grid:#2b303a; --ds-canvas:#111316; --ds-control:#20242b; --ds-hover:#262b33; --ds-edge:#788497; box-sizing:border-box; width:min(100%,540px); margin:0; padding:12px; border:1px solid var(--ds-grid); border-radius:12px; background:var(--ds-canvas); color:#eef1f5; }\n.ds-response figcaption { margin-bottom:12px; font:400 12px 'Segoe UI Variable Text','Microsoft YaHei UI','Segoe UI',sans-serif; }\n.ds-response-heading,.ds-response-legend { display:flex; align-items:center; flex-wrap:wrap; gap:4px 12px; }\n.ds-response-heading { justify-content:space-between; margin-bottom:8px; }\n.ds-response-heading strong { font-size:15px; }\n.ds-response-heading button { min-height:32px; padding:0 10px; background:var(--ds-control); border:1px solid var(--ds-edge); border-radius:6px; color:inherit; font:inherit; cursor:pointer; }\n.ds-response-heading button:hover { background:var(--ds-hover); }\n.ds-response-heading button:focus-visible { outline:2px solid #2f7cf6; outline-offset:2px; }\n.ds-response-legend span { display:inline-flex; gap:4px; align-items:center; }\n.ds-response-legend span::before { content:''; width:18px; border-top:1.5px solid var(--ds-axis); }\n.ds-response-legend .ds-draft::before { border-top:2px solid #2f7cf6; }\n.ds-response-legend .ds-guide::before { border-top:1px dashed var(--ds-axis); }\n.ds-response-main { display:grid; grid-template-columns:80px minmax(0,1fr); color:var(--ds-axis); font:500 12px 'Cascadia Mono',Consolas,monospace; font-variant-numeric:tabular-nums; }\n.ds-response-y { display:flex; flex-direction:column; justify-content:space-between; height:214px; padding-top:3px; text-align:right; }\n.ds-response-plot { min-width:0; padding:10px 10px 0; }\n.ds-response-plot svg { display:block; width:100%; height:200px; overflow:visible; }\n.ds-response-plot svg path,.ds-response-plot svg circle { vector-effect:non-scaling-stroke; }\n.ds-response-grid { fill:none; stroke:var(--ds-grid); stroke-width:1px; }\n.ds-response-reference { fill:none; stroke:var(--ds-axis); stroke-width:1px; stroke-dasharray:5 4; }\n.ds-response-current { fill:none; stroke:var(--ds-axis); stroke-width:1.5px; }\n.ds-response-draft { fill:none; stroke:#2f7cf6; stroke-width:2px; }\n.ds-response-nodes { fill:none; stroke:#2f7cf6; stroke-width:5px; stroke-linecap:round; }\n.ds-response-selection { fill:var(--ds-canvas); stroke:#2f7cf6; stroke-width:1.5px; }\n.ds-response-x { display:flex; justify-content:space-between; gap:4px; margin-top:10px; white-space:nowrap; }\n@media (prefers-color-scheme:light) { .ds-response { --ds-canvas:#f4f5f7; --ds-grid:#dde1e8; --ds-axis:#555e6e; --ds-control:#f8f9fb; --ds-hover:#eceff3; --ds-edge:#6c7787; color:#14171c; } }\n@media (max-width:360px) { .ds-response-x span:nth-child(4) { display:none; } }"
-    }
-  ],
-  "narrative": {
-    "northStar": "Anodized Desk Rig",
-    "overview": "RigPanel 是面向 Windows 11 桌面玩家的硬件控制面（Operate 模式）。界面服务于「一眼确认外设状态 → 最少点击完成调节 → 明确知道是否已写入设备」的真实使用场景。\n\n设计语言从阳极氧化铝合金与专业音频/外设仪表汲取克制、精准与材质层次：",
-    "keyCharacteristics": [
-      "完整支持浅色、深色与跟随系统。深色保留炭灰层次。浅色使用同一套排版和状态层级。「跟随系统」即时采用 Windows 外观。",
-      "硬件是主角，界面退居二线。主页卡片中央展示真实去背渲染图或精确几何线稿简图，底部只呈现与设备类型匹配的真实工况。",
-      "拒绝“电竞光污染”与“AI 默认灰屏”。不用霓虹发光边框、玻璃拟态、无意义的眉标（Eyebrow）或装饰性渐变。颜色只承担明确的状态或选中语义。",
-      "签名视觉。等宽数字读数（Tabular Numerals）、统一描边（1.5px）的几何硬件简图和实时频响曲线预览图。"
-    ],
-    "rules": [
-      {
-        "name": "对比度",
-        "body": "两套主题的标题、正文、占位符、控件标签和状态文字对实际底色至少为 4.5:1。焦点框、选中轮廓、开关轨道和拇指、频响曲线等必要非文本信息对相邻颜色至少为 3:1。必要控件轮廓使用 `control-border`，装饰分隔线使用 `border`。RigPanel 也要求禁用控件的辨识轮廓达到 3:1，禁用原因文字达到 4.5:1。开关以拇指位置、颜色及可访问状态区分开启、关闭、禁用。",
-        "section": "colors"
-      },
-      {
-        "name": "Mono Means Measurement",
-        "body": "使用 Cascadia Mono / Consolas 和等宽数字呈现设备数量、音量百分比、增益 dB、频率 Hz、Q 值、DPI、回报率、电池百分比、固件版本和插件专属数值。读数与单位共享测量字形，标签与状态用界面字体。麦克风零增益显示「0 dB」，非零半分贝读数保留符号和精度。指纹在核验处也可用等宽字体，便于逐字对照。",
-        "section": "typography"
-      },
-      {
-        "name": "Declare Elevation Once",
-        "body": "GPUI 原生界面采用 Tonal Surface + 1px Hairline Border，不在描边下再叠宽泛的弥散阴影。",
-        "section": "elevation"
-      }
-    ],
-    "dos": [
-      "Do 按真实硬件类别及供电形态选择底部工况。",
-      "Do 给数字读数使用等宽数字，确保滑动与切换时不抖动。",
-      "Do 隐藏未连接、未授权或不支持读取的指标，或显示未读取提示。",
-      "Do 所有矢量硬件简图保持统一的几何精度与 1.5px 描边。",
-      "Do 让状态文字、键盘焦点和原生可访问状态相互对应。"
-    ],
-    "donts": [
-      "Don't 在有线设备卡片上加电池图标或「无电池/N/A」占位。",
-      "Don't 使用霓虹发光、渐变文字、玻璃模糊或卡片套卡片。",
-      "Don't 用「工作进程」「设备读回」「能力声明」等实现术语代替操作和反馈。",
-      "Don't 在卡片标题上方堆全大写眉标或装饰性编号（01 / 02）。"
-    ]
-  }
+    "schemaVersion":  2,
+    "generatedAt":  "2026-12-20T19:50:06+08:00",
+    "title":  "Design System: RigPanel",
+    "extensions":  {
+                       "colorMeta":  {
+                                         "dark-frame":  {
+                                                            "role":  "neutral",
+                                                            "displayName":  "Dark Chassis Frame",
+                                                            "canonical":  "#080B0D",
+                                                            "tonalRamp":  [
+                                                                              "#1E2529",
+                                                                              "#33424D",
+                                                                              "#496374",
+                                                                              "#5F839B",
+                                                                              "#84A0B3",
+                                                                              "#ABBDC9",
+                                                                              "#CFD8DD",
+                                                                              "#EEF0F1"
+                                                                          ]
+                                                        },
+                                         "dark-canvas":  {
+                                                             "role":  "neutral",
+                                                             "displayName":  "Dark Tactical Canvas",
+                                                             "canonical":  "#0D1114",
+                                                             "tonalRamp":  [
+                                                                               "#1F2429",
+                                                                               "#34414B",
+                                                                               "#4B6172",
+                                                                               "#628197",
+                                                                               "#879FB0",
+                                                                               "#ADBCC7",
+                                                                               "#D0D7DC",
+                                                                               "#EEF0F1"
+                                                                           ]
+                                                         },
+                                         "dark-rail":  {
+                                                           "role":  "neutral",
+                                                           "displayName":  "Dark Channel Rail",
+                                                           "canonical":  "#0F1418",
+                                                           "tonalRamp":  [
+                                                                             "#1E2429",
+                                                                             "#33414C",
+                                                                             "#496173",
+                                                                             "#60809A",
+                                                                             "#859EB2",
+                                                                             "#ACBCC8",
+                                                                             "#CFD7DD",
+                                                                             "#EEF0F1"
+                                                                         ]
+                                                       },
+                                         "dark-topbar":  {
+                                                             "role":  "neutral",
+                                                             "displayName":  "Dark Telemetry Topbar",
+                                                             "canonical":  "#11171B",
+                                                             "tonalRamp":  [
+                                                                               "#1E2529",
+                                                                               "#33424C",
+                                                                               "#4A6273",
+                                                                               "#618399",
+                                                                               "#85A0B2",
+                                                                               "#ACBDC8",
+                                                                               "#D0D8DD",
+                                                                               "#EEF0F1"
+                                                                           ]
+                                                         },
+                                         "dark-surface":  {
+                                                              "role":  "neutral",
+                                                              "displayName":  "Dark Armor Panel",
+                                                              "canonical":  "#141B20",
+                                                              "tonalRamp":  [
+                                                                                "#1E2529",
+                                                                                "#33424C",
+                                                                                "#496273",
+                                                                                "#60829A",
+                                                                                "#859FB2",
+                                                                                "#ACBDC8",
+                                                                                "#CFD7DD",
+                                                                                "#EEF0F1"
+                                                                            ]
+                                                          },
+                                         "dark-surface-top":  {
+                                                                  "role":  "neutral",
+                                                                  "displayName":  "Dark Armor Gradient Top",
+                                                                  "canonical":  "#172026",
+                                                                  "tonalRamp":  [
+                                                                                    "#1E252A",
+                                                                                    "#32424D",
+                                                                                    "#486375",
+                                                                                    "#5E839C",
+                                                                                    "#84A0B4",
+                                                                                    "#ABBDC9",
+                                                                                    "#CFD8DD",
+                                                                                    "#EEF0F1"
+                                                                                ]
+                                                              },
+                                         "dark-surface-bottom":  {
+                                                                     "role":  "neutral",
+                                                                     "displayName":  "Dark Armor Gradient Bottom",
+                                                                     "canonical":  "#131A1F",
+                                                                     "tonalRamp":  [
+                                                                                       "#1E252A",
+                                                                                       "#33424D",
+                                                                                       "#496274",
+                                                                                       "#5F829B",
+                                                                                       "#849FB3",
+                                                                                       "#ABBDC9",
+                                                                                       "#CFD7DD",
+                                                                                       "#EEF0F1"
+                                                                                   ]
+                                                                 },
+                                         "dark-surface-hover":  {
+                                                                    "role":  "neutral",
+                                                                    "displayName":  "Dark Armor Hover",
+                                                                    "canonical":  "#1B242B",
+                                                                    "tonalRamp":  [
+                                                                                      "#1E2429",
+                                                                                      "#33414C",
+                                                                                      "#4A6173",
+                                                                                      "#60819A",
+                                                                                      "#859EB2",
+                                                                                      "#ACBCC8",
+                                                                                      "#CFD7DD",
+                                                                                      "#EEF0F1"
+                                                                                  ]
+                                                                },
+                                         "dark-well":  {
+                                                           "role":  "neutral",
+                                                           "displayName":  "Dark Control Well",
+                                                           "canonical":  "#0E1418",
+                                                           "tonalRamp":  [
+                                                                             "#1D252A",
+                                                                             "#31434E",
+                                                                             "#476376",
+                                                                             "#5C849E",
+                                                                             "#82A1B5",
+                                                                             "#AABDCA",
+                                                                             "#CED8DE",
+                                                                             "#EEF0F2"
+                                                                         ]
+                                                       },
+                                         "dark-stage":  {
+                                                            "role":  "neutral",
+                                                            "displayName":  "Dark Hardware Stage",
+                                                            "canonical":  "#0B1014",
+                                                            "tonalRamp":  [
+                                                                              "#1D242B",
+                                                                              "#30414F",
+                                                                              "#446179",
+                                                                              "#5981A1",
+                                                                              "#7F9FB8",
+                                                                              "#A8BCCC",
+                                                                              "#CED7DF",
+                                                                              "#EEF0F2"
+                                                                          ]
+                                                        },
+                                         "dark-border":  {
+                                                             "role":  "neutral",
+                                                             "displayName":  "Steel Cyan Hairline",
+                                                             "canonical":  "#293640",
+                                                             "tonalRamp":  [
+                                                                               "#1E2429",
+                                                                               "#34414C",
+                                                                               "#4B6172",
+                                                                               "#628198",
+                                                                               "#869EB1",
+                                                                               "#ADBCC8",
+                                                                               "#D0D7DD",
+                                                                               "#EEF0F1"
+                                                                           ]
+                                                         },
+                                         "dark-border-strong":  {
+                                                                    "role":  "neutral",
+                                                                    "displayName":  "Steel Cyan Strong",
+                                                                    "canonical":  "#3A4C5A",
+                                                                    "tonalRamp":  [
+                                                                                      "#1E2429",
+                                                                                      "#34414B",
+                                                                                      "#4B6172",
+                                                                                      "#628098",
+                                                                                      "#869EB1",
+                                                                                      "#ADBCC8",
+                                                                                      "#D0D7DD",
+                                                                                      "#EEF0F1"
+                                                                                  ]
+                                                                },
+                                         "dark-control-border":  {
+                                                                     "role":  "neutral",
+                                                                     "displayName":  "Dark Control Edge",
+                                                                     "canonical":  "#6A8090",
+                                                                     "tonalRamp":  [
+                                                                                       "#202427",
+                                                                                       "#384148",
+                                                                                       "#51616C",
+                                                                                       "#6A8090",
+                                                                                       "#8D9EAA",
+                                                                                       "#B1BCC4",
+                                                                                       "#D2D7DB",
+                                                                                       "#EFF0F1"
+                                                                                   ]
+                                                                 },
+                                         "dark-ink":  {
+                                                          "role":  "neutral",
+                                                          "displayName":  "HUD White",
+                                                          "canonical":  "#EDF3F7",
+                                                          "tonalRamp":  [
+                                                                            "#1A262D",
+                                                                            "#2B4455",
+                                                                            "#3C6581",
+                                                                            "#4D87AD",
+                                                                            "#76A3C1",
+                                                                            "#A2BFD2",
+                                                                            "#CBD8E1",
+                                                                            "#EDF0F2"
+                                                                        ]
+                                                      },
+                                         "dark-ink-muted":  {
+                                                                "role":  "neutral",
+                                                                "displayName":  "Telemetry Slate",
+                                                                "canonical":  "#889BA9",
+                                                                "tonalRamp":  [
+                                                                                  "#202428",
+                                                                                  "#374148",
+                                                                                  "#50616D",
+                                                                                  "#698091",
+                                                                                  "#8C9EAB",
+                                                                                  "#B0BCC4",
+                                                                                  "#D1D7DB",
+                                                                                  "#EFF0F1"
+                                                                              ]
+                                                            },
+                                         "dark-accent":  {
+                                                             "role":  "primary",
+                                                             "displayName":  "Tactical Sulfur",
+                                                             "canonical":  "#D4F33B",
+                                                             "tonalRamp":  [
+                                                                               "#32390E",
+                                                                               "#607010",
+                                                                               "#93AE0E",
+                                                                               "#C6EB0E",
+                                                                               "#D5F245",
+                                                                               "#DEF183",
+                                                                               "#E7F0BC",
+                                                                               "#F4F6EA"
+                                                                           ]
+                                                         },
+                                         "dark-accent-hover":  {
+                                                                   "role":  "primary",
+                                                                   "displayName":  "Sulfur Flare",
+                                                                   "canonical":  "#E0FA5C",
+                                                                   "tonalRamp":  [
+                                                                                     "#333B0D",
+                                                                                     "#62730D",
+                                                                                     "#97B409",
+                                                                                     "#CCF207",
+                                                                                     "#D9F740",
+                                                                                     "#E1F480",
+                                                                                     "#E9F2BB",
+                                                                                     "#F4F6E9"
+                                                                                 ]
+                                                               },
+                                         "dark-accent-subtle":  {
+                                                                    "role":  "primary",
+                                                                    "displayName":  "Sulfur Well",
+                                                                    "canonical":  "#1E2614",
+                                                                    "tonalRamp":  [
+                                                                                      "#252B1C",
+                                                                                      "#42512F",
+                                                                                      "#617A42",
+                                                                                      "#81A456",
+                                                                                      "#9FBA7D",
+                                                                                      "#BCCDA7",
+                                                                                      "#D7DFCD",
+                                                                                      "#F0F2EE"
+                                                                                  ]
+                                                                },
+                                         "dark-on-accent":  {
+                                                                "role":  "neutral",
+                                                                "displayName":  "Carbon Ink",
+                                                                "canonical":  "#0C1012",
+                                                                "tonalRamp":  [
+                                                                                  "#1F2529",
+                                                                                  "#35434B",
+                                                                                  "#4C6470",
+                                                                                  "#648596",
+                                                                                  "#88A2AF",
+                                                                                  "#AEBEC7",
+                                                                                  "#D0D8DC",
+                                                                                  "#EEF0F1"
+                                                                              ]
+                                                            },
+                                         "dark-online":  {
+                                                             "role":  "semantic",
+                                                             "displayName":  "Telemetry Mint",
+                                                             "canonical":  "#38D39F",
+                                                             "tonalRamp":  [
+                                                                               "#143329",
+                                                                               "#1D624B",
+                                                                               "#259871",
+                                                                               "#2DCD97",
+                                                                               "#5DDAB0",
+                                                                               "#93E2C7",
+                                                                               "#C3E9DC",
+                                                                               "#EBF4F1"
+                                                                           ]
+                                                         },
+                                         "dark-warning-bg":  {
+                                                                 "role":  "semantic",
+                                                                 "displayName":  "Dark Caution Surface",
+                                                                 "canonical":  "#262211",
+                                                                 "tonalRamp":  [
+                                                                                   "#2D291A",
+                                                                                   "#544D2B",
+                                                                                   "#81743C",
+                                                                                   "#AD9A4D",
+                                                                                   "#C1B376",
+                                                                                   "#D2C9A2",
+                                                                                   "#E1DDCB",
+                                                                                   "#F2F1ED"
+                                                                               ]
+                                                             },
+                                         "dark-warning-ink":  {
+                                                                  "role":  "semantic",
+                                                                  "displayName":  "Dark Caution Ink",
+                                                                  "canonical":  "#F3E59A",
+                                                                  "tonalRamp":  [
+                                                                                    "#373111",
+                                                                                    "#6A5D15",
+                                                                                    "#A68F17",
+                                                                                    "#DFC01B",
+                                                                                    "#E8D04F",
+                                                                                    "#EBDC89",
+                                                                                    "#EDE6BF",
+                                                                                    "#F5F3EA"
+                                                                                ]
+                                                              },
+                                         "dark-warning-border":  {
+                                                                     "role":  "semantic",
+                                                                     "displayName":  "Dark Caution Border",
+                                                                     "canonical":  "#706423",
+                                                                     "tonalRamp":  [
+                                                                                       "#302C17",
+                                                                                       "#5C5323",
+                                                                                       "#8E7F2F",
+                                                                                       "#BEAA3C",
+                                                                                       "#CFBF68",
+                                                                                       "#DBD09A",
+                                                                                       "#E6E1C7",
+                                                                                       "#F3F2EC"
+                                                                                   ]
+                                                                 },
+                                         "dark-danger":  {
+                                                             "role":  "semantic",
+                                                             "displayName":  "Crimson Alert Signal",
+                                                             "canonical":  "#F43F5E",
+                                                             "tonalRamp":  [
+                                                                               "#390E15",
+                                                                               "#700F20",
+                                                                               "#AF0E29",
+                                                                               "#EC0E34",
+                                                                               "#F24562",
+                                                                               "#F18396",
+                                                                               "#F0BCC5",
+                                                                               "#F6EAEC"
+                                                                           ]
+                                                         },
+                                         "dark-danger-fill":  {
+                                                                  "role":  "semantic",
+                                                                  "displayName":  "Crimson Alert Fill",
+                                                                  "canonical":  "#C81E3E",
+                                                                  "tonalRamp":  [
+                                                                                    "#361219",
+                                                                                    "#681827",
+                                                                                    "#A11B35",
+                                                                                    "#D92143",
+                                                                                    "#E4546F",
+                                                                                    "#E88C9E",
+                                                                                    "#ECC0C9",
+                                                                                    "#F5EBED"
+                                                                                ]
+                                                              },
+                                         "dark-danger-fill-hover":  {
+                                                                        "role":  "semantic",
+                                                                        "displayName":  "Crimson Alert Fill Hover",
+                                                                        "canonical":  "#B41937",
+                                                                        "tonalRamp":  [
+                                                                                          "#361118",
+                                                                                          "#691727",
+                                                                                          "#A31A34",
+                                                                                          "#DB1E43",
+                                                                                          "#E5526E",
+                                                                                          "#E98B9D",
+                                                                                          "#ECC0C9",
+                                                                                          "#F5EAED"
+                                                                                      ]
+                                                                    },
+                                         "dark-danger-ink":  {
+                                                                 "role":  "semantic",
+                                                                 "displayName":  "Crimson Alert Ink",
+                                                                 "canonical":  "#FF7A90",
+                                                                 "tonalRamp":  [
+                                                                                   "#3C0B13",
+                                                                                   "#760A1B",
+                                                                                   "#B90422",
+                                                                                   "#FA0029",
+                                                                                   "#FD3A5A",
+                                                                                   "#F87C91",
+                                                                                   "#F4B9C3",
+                                                                                   "#F7E9EB"
+                                                                               ]
+                                                             },
+                                         "dark-offline":  {
+                                                              "role":  "semantic",
+                                                              "displayName":  "Dark Offline Slate",
+                                                              "canonical":  "#7A8D9B",
+                                                              "tonalRamp":  [
+                                                                                "#202427",
+                                                                                "#384147",
+                                                                                "#52606B",
+                                                                                "#6B808F",
+                                                                                "#8E9EA9",
+                                                                                "#B1BBC3",
+                                                                                "#D2D7DA",
+                                                                                "#EFF0F1"
+                                                                            ]
+                                                          },
+                                         "light-frame":  {
+                                                             "role":  "neutral",
+                                                             "displayName":  "Aero Outer Frame",
+                                                             "canonical":  "#D5DCE2",
+                                                             "tonalRamp":  [
+                                                                               "#1F2428",
+                                                                               "#36414A",
+                                                                               "#4E606F",
+                                                                               "#667F94",
+                                                                               "#8A9DAD",
+                                                                               "#AFBBC5",
+                                                                               "#D1D7DC",
+                                                                               "#EEF0F1"
+                                                                           ]
+                                                         },
+                                         "light-canvas":  {
+                                                              "role":  "neutral",
+                                                              "displayName":  "Ceramic Canvas",
+                                                              "canonical":  "#E7EBEF",
+                                                              "tonalRamp":  [
+                                                                                "#1F2429",
+                                                                                "#35404B",
+                                                                                "#4C5E70",
+                                                                                "#647D96",
+                                                                                "#889CAF",
+                                                                                "#AEBAC7",
+                                                                                "#D0D6DC",
+                                                                                "#EEF0F1"
+                                                                            ]
+                                                          },
+                                         "light-canvas-top":  {
+                                                                  "role":  "neutral",
+                                                                  "displayName":  "Ceramic Canvas Top",
+                                                                  "canonical":  "#EDF1F4",
+                                                                  "tonalRamp":  [
+                                                                                    "#1E252A",
+                                                                                    "#33424D",
+                                                                                    "#486174",
+                                                                                    "#5F819B",
+                                                                                    "#849FB3",
+                                                                                    "#ABBCC9",
+                                                                                    "#CFD7DD",
+                                                                                    "#EEF0F1"
+                                                                                ]
+                                                              },
+                                         "light-canvas-bottom":  {
+                                                                     "role":  "neutral",
+                                                                     "displayName":  "Ceramic Canvas Bottom",
+                                                                     "canonical":  "#E5EAEF",
+                                                                     "tonalRamp":  [
+                                                                                       "#1E2429",
+                                                                                       "#33404D",
+                                                                                       "#495E74",
+                                                                                       "#5F7D9B",
+                                                                                       "#849CB3",
+                                                                                       "#ABBAC9",
+                                                                                       "#CFD6DD",
+                                                                                       "#EEF0F1"
+                                                                                   ]
+                                                                 },
+                                         "light-rail":  {
+                                                            "role":  "neutral",
+                                                            "displayName":  "Light Steel Rail",
+                                                            "canonical":  "#DCE2E8",
+                                                            "tonalRamp":  [
+                                                                              "#1F2429",
+                                                                              "#35404B",
+                                                                              "#4C5E71",
+                                                                              "#637D97",
+                                                                              "#879CB0",
+                                                                              "#ADBAC7",
+                                                                              "#D0D6DC",
+                                                                              "#EEF0F1"
+                                                                          ]
+                                                        },
+                                         "light-topbar":  {
+                                                              "role":  "neutral",
+                                                              "displayName":  "Ceramic Topbar Mid",
+                                                              "canonical":  "#F4F7FA",
+                                                              "tonalRamp":  [
+                                                                                "#1B242D",
+                                                                                "#2B4054",
+                                                                                "#3C5E80",
+                                                                                "#4E7DAC",
+                                                                                "#779CC0",
+                                                                                "#A3BAD1",
+                                                                                "#CBD6E1",
+                                                                                "#EDF0F2"
+                                                                            ]
+                                                          },
+                                         "light-topbar-end":  {
+                                                                  "role":  "neutral",
+                                                                  "displayName":  "Ceramic Topbar End",
+                                                                  "canonical":  "#E6ECF1",
+                                                                  "tonalRamp":  [
+                                                                                    "#1D242B",
+                                                                                    "#30414F",
+                                                                                    "#456178",
+                                                                                    "#5A80A0",
+                                                                                    "#809EB7",
+                                                                                    "#A9BCCC",
+                                                                                    "#CED7DE",
+                                                                                    "#EEF0F2"
+                                                                                ]
+                                                              },
+                                         "light-surface":  {
+                                                               "role":  "neutral",
+                                                               "displayName":  "Avionics Tile",
+                                                               "canonical":  "#F8FAFB",
+                                                               "tonalRamp":  [
+                                                                                 "#1D262A",
+                                                                                 "#31454F",
+                                                                                 "#466777",
+                                                                                 "#5B889F",
+                                                                                 "#81A4B6",
+                                                                                 "#A9C0CB",
+                                                                                 "#CED9DE",
+                                                                                 "#EEF0F2"
+                                                                             ]
+                                                           },
+                                         "light-surface-top":  {
+                                                                   "role":  "neutral",
+                                                                   "displayName":  "Avionics Tile Top",
+                                                                   "canonical":  "#FFFFFF",
+                                                                   "tonalRamp":  [
+                                                                                     "#242424",
+                                                                                     "#404040",
+                                                                                     "#5E5E5E",
+                                                                                     "#7D7D7D",
+                                                                                     "#9C9C9C",
+                                                                                     "#BABABA",
+                                                                                     "#D6D6D6",
+                                                                                     "#F0F0F0"
+                                                                                 ]
+                                                               },
+                                         "light-surface-bottom":  {
+                                                                      "role":  "neutral",
+                                                                      "displayName":  "Avionics Tile Bottom",
+                                                                      "canonical":  "#F3F6F9",
+                                                                      "tonalRamp":  [
+                                                                                        "#1C242C",
+                                                                                        "#2E4052",
+                                                                                        "#405E7D",
+                                                                                        "#537DA7",
+                                                                                        "#7B9CBC",
+                                                                                        "#A5BACF",
+                                                                                        "#CCD6E0",
+                                                                                        "#EDF0F2"
+                                                                                    ]
+                                                                  },
+                                         "light-surface-hover":  {
+                                                                     "role":  "neutral",
+                                                                     "displayName":  "Ceramic Hover",
+                                                                     "canonical":  "#E6ECF0",
+                                                                     "tonalRamp":  [
+                                                                                       "#1E252A",
+                                                                                       "#32424D",
+                                                                                       "#486375",
+                                                                                       "#5E839C",
+                                                                                       "#83A0B4",
+                                                                                       "#ABBDCA",
+                                                                                       "#CFD8DE",
+                                                                                       "#EEF0F1"
+                                                                                   ]
+                                                                 },
+                                         "light-well":  {
+                                                            "role":  "neutral",
+                                                            "displayName":  "Recessed Well",
+                                                            "canonical":  "#E1E7EC",
+                                                            "tonalRamp":  [
+                                                                              "#1E2429",
+                                                                              "#34414C",
+                                                                              "#4A6073",
+                                                                              "#617F99",
+                                                                              "#869EB1",
+                                                                              "#ACBBC8",
+                                                                              "#D0D7DD",
+                                                                              "#EEF0F1"
+                                                                          ]
+                                                        },
+                                         "light-stage":  {
+                                                             "role":  "neutral",
+                                                             "displayName":  "Light Hardware Stage",
+                                                             "canonical":  "#E6EBEF",
+                                                             "tonalRamp":  [
+                                                                               "#1E2429",
+                                                                               "#34414C",
+                                                                               "#4A6172",
+                                                                               "#628098",
+                                                                               "#869EB1",
+                                                                               "#ADBCC8",
+                                                                               "#D0D7DD",
+                                                                               "#EEF0F1"
+                                                                           ]
+                                                         },
+                                         "light-eq-canvas-top":  {
+                                                                     "role":  "neutral",
+                                                                     "displayName":  "Blueprint EQ Top",
+                                                                     "canonical":  "#F8FAFC",
+                                                                     "tonalRamp":  [
+                                                                                       "#1A242D",
+                                                                                       "#2A4055",
+                                                                                       "#3A5E83",
+                                                                                       "#4B7DAF",
+                                                                                       "#759CC3",
+                                                                                       "#A1BAD3",
+                                                                                       "#CAD6E2",
+                                                                                       "#EDF0F2"
+                                                                                   ]
+                                                                 },
+                                         "light-eq-canvas-bottom":  {
+                                                                        "role":  "neutral",
+                                                                        "displayName":  "Blueprint EQ Bottom",
+                                                                        "canonical":  "#EDF2F6",
+                                                                        "tonalRamp":  [
+                                                                                          "#1C252C",
+                                                                                          "#2E4252",
+                                                                                          "#40627D",
+                                                                                          "#5382A7",
+                                                                                          "#7B9FBC",
+                                                                                          "#A5BCCF",
+                                                                                          "#CCD7E0",
+                                                                                          "#EDF0F2"
+                                                                                      ]
+                                                                    },
+                                         "light-border":  {
+                                                              "role":  "neutral",
+                                                              "displayName":  "Ceramic Hairline",
+                                                              "canonical":  "#B5C0C9",
+                                                              "tonalRamp":  [
+                                                                                "#202427",
+                                                                                "#374148",
+                                                                                "#50606D",
+                                                                                "#697F90",
+                                                                                "#8C9DAB",
+                                                                                "#B0BBC4",
+                                                                                "#D2D7DB",
+                                                                                "#EFF0F1"
+                                                                            ]
+                                                          },
+                                         "light-border-strong":  {
+                                                                     "role":  "neutral",
+                                                                     "displayName":  "Ceramic Strong",
+                                                                     "canonical":  "#95A4B1",
+                                                                     "tonalRamp":  [
+                                                                                       "#202427",
+                                                                                       "#384048",
+                                                                                       "#515F6C",
+                                                                                       "#6A7E90",
+                                                                                       "#8D9DAA",
+                                                                                       "#B1BBC4",
+                                                                                       "#D2D7DB",
+                                                                                       "#EFF0F1"
+                                                                                   ]
+                                                                 },
+                                         "light-control-border":  {
+                                                                      "role":  "neutral",
+                                                                      "displayName":  "Light Control Edge",
+                                                                      "canonical":  "#5D6E7C",
+                                                                      "tonalRamp":  [
+                                                                                        "#202427",
+                                                                                        "#384047",
+                                                                                        "#51606B",
+                                                                                        "#6B7F8F",
+                                                                                        "#8E9DA9",
+                                                                                        "#B1BBC3",
+                                                                                        "#D2D7DA",
+                                                                                        "#EFF0F1"
+                                                                                    ]
+                                                                  },
+                                         "light-ink":  {
+                                                           "role":  "neutral",
+                                                           "displayName":  "Avionics Charcoal",
+                                                           "canonical":  "#141B21",
+                                                           "tonalRamp":  [
+                                                                             "#1E242A",
+                                                                             "#32414D",
+                                                                             "#486075",
+                                                                             "#5E7F9C",
+                                                                             "#849DB3",
+                                                                             "#ABBBC9",
+                                                                             "#CFD7DD",
+                                                                             "#EEF0F1"
+                                                                         ]
+                                                       },
+                                         "light-ink-muted":  {
+                                                                 "role":  "neutral",
+                                                                 "displayName":  "Instrument Slate",
+                                                                 "canonical":  "#4E5E6C",
+                                                                 "tonalRamp":  [
+                                                                                   "#202428",
+                                                                                   "#374048",
+                                                                                   "#505F6D",
+                                                                                   "#697E91",
+                                                                                   "#8C9DAB",
+                                                                                   "#B0BBC4",
+                                                                                   "#D1D7DB",
+                                                                                   "#EFF0F1"
+                                                                               ]
+                                                             },
+                                         "light-accent":  {
+                                                              "role":  "secondary",
+                                                              "displayName":  "Signal Orange",
+                                                              "canonical":  "#D64515",
+                                                              "tonalRamp":  [
+                                                                                "#381A10",
+                                                                                "#6C2913",
+                                                                                "#A93914",
+                                                                                "#E44916",
+                                                                                "#EC734C",
+                                                                                "#EDA187",
+                                                                                "#EECABE",
+                                                                                "#F5EDEA"
+                                                                            ]
+                                                          },
+                                         "light-accent-fill":  {
+                                                                   "role":  "secondary",
+                                                                   "displayName":  "Signal Orange Fill",
+                                                                   "canonical":  "#C53C0E",
+                                                                   "tonalRamp":  [
+                                                                                     "#39190F",
+                                                                                     "#6F2811",
+                                                                                     "#AD3710",
+                                                                                     "#E94711",
+                                                                                     "#F07247",
+                                                                                     "#F09F84",
+                                                                                     "#F0CABD",
+                                                                                     "#F6EDEA"
+                                                                                 ]
+                                                               },
+                                         "light-accent-fill-hover":  {
+                                                                         "role":  "secondary",
+                                                                         "displayName":  "Signal Orange Fill Hover",
+                                                                         "canonical":  "#AE340B",
+                                                                         "tonalRamp":  [
+                                                                                           "#39190E",
+                                                                                           "#6F2810",
+                                                                                           "#AE370F",
+                                                                                           "#EB460F",
+                                                                                           "#F17146",
+                                                                                           "#F19F84",
+                                                                                           "#F0C9BC",
+                                                                                           "#F6EDEA"
+                                                                                       ]
+                                                                     },
+                                         "light-accent-ink":  {
+                                                                  "role":  "secondary",
+                                                                  "displayName":  "Signal Orange Deep Ink",
+                                                                  "canonical":  "#B3350B",
+                                                                  "tonalRamp":  [
+                                                                                    "#39190E",
+                                                                                    "#702810",
+                                                                                    "#AE360E",
+                                                                                    "#EB460E",
+                                                                                    "#F27045",
+                                                                                    "#F19F83",
+                                                                                    "#F0C9BC",
+                                                                                    "#F6EDEA"
+                                                                                ]
+                                                              },
+                                         "light-accent-subtle":  {
+                                                                     "role":  "secondary",
+                                                                     "displayName":  "Ceramic Apricot",
+                                                                     "canonical":  "#FCECE6",
+                                                                     "tonalRamp":  [
+                                                                                       "#371B11",
+                                                                                       "#6A2C15",
+                                                                                       "#A63E17",
+                                                                                       "#DF501B",
+                                                                                       "#E8794F",
+                                                                                       "#EBA489",
+                                                                                       "#EDCCBF",
+                                                                                       "#F5EDEA"
+                                                                                   ]
+                                                                 },
+                                         "light-on-accent":  {
+                                                                 "role":  "neutral",
+                                                                 "displayName":  "Pure White On Accent",
+                                                                 "canonical":  "#FFFFFF",
+                                                                 "tonalRamp":  [
+                                                                                   "#242424",
+                                                                                   "#404040",
+                                                                                   "#5E5E5E",
+                                                                                   "#7D7D7D",
+                                                                                   "#9C9C9C",
+                                                                                   "#BABABA",
+                                                                                   "#D6D6D6",
+                                                                                   "#F0F0F0"
+                                                                               ]
+                                                             },
+                                         "light-online":  {
+                                                              "role":  "semantic",
+                                                              "displayName":  "Aero Emerald",
+                                                              "canonical":  "#13785A",
+                                                              "tonalRamp":  [
+                                                                                "#12352B",
+                                                                                "#186750",
+                                                                                "#1DA079",
+                                                                                "#22D8A2",
+                                                                                "#55E2B8",
+                                                                                "#8DE7CC",
+                                                                                "#C1ECDF",
+                                                                                "#EBF5F2"
+                                                                            ]
+                                                          },
+                                         "light-online-ink":  {
+                                                                  "role":  "semantic",
+                                                                  "displayName":  "Deep Emerald Ink",
+                                                                  "canonical":  "#0F6B50",
+                                                                  "tonalRamp":  [
+                                                                                    "#11362B",
+                                                                                    "#176951",
+                                                                                    "#1AA37B",
+                                                                                    "#1FDBA4",
+                                                                                    "#52E5BA",
+                                                                                    "#8BE9CD",
+                                                                                    "#C0ECDF",
+                                                                                    "#EBF5F2"
+                                                                                ]
+                                                              },
+                                         "light-warning-bg":  {
+                                                                  "role":  "semantic",
+                                                                  "displayName":  "Signal Caution Surface",
+                                                                  "canonical":  "#FCECE6",
+                                                                  "tonalRamp":  [
+                                                                                    "#371B11",
+                                                                                    "#6A2C15",
+                                                                                    "#A63E17",
+                                                                                    "#DF501B",
+                                                                                    "#E8794F",
+                                                                                    "#EBA489",
+                                                                                    "#EDCCBF",
+                                                                                    "#F5EDEA"
+                                                                                ]
+                                                              },
+                                         "light-warning-ink":  {
+                                                                   "role":  "semantic",
+                                                                   "displayName":  "Signal Caution Ink",
+                                                                   "canonical":  "#7A280E",
+                                                                   "tonalRamp":  [
+                                                                                     "#371A10",
+                                                                                     "#6B2915",
+                                                                                     "#A63916",
+                                                                                     "#E0491A",
+                                                                                     "#E9734E",
+                                                                                     "#EBA189",
+                                                                                     "#EECABF",
+                                                                                     "#F5EDEA"
+                                                                                 ]
+                                                               },
+                                         "light-warning-border":  {
+                                                                      "role":  "semantic",
+                                                                      "displayName":  "Signal Caution Border",
+                                                                      "canonical":  "#E2AC97",
+                                                                      "tonalRamp":  [
+                                                                                        "#311E16",
+                                                                                        "#5E3221",
+                                                                                        "#91482B",
+                                                                                        "#C35E36",
+                                                                                        "#D38365",
+                                                                                        "#DDAB97",
+                                                                                        "#E7CFC6",
+                                                                                        "#F4EEEC"
+                                                                                    ]
+                                                                  },
+                                         "light-warning-mark":  {
+                                                                    "role":  "semantic",
+                                                                    "displayName":  "Signal Caution Mark",
+                                                                    "canonical":  "#A6421C",
+                                                                    "tonalRamp":  [
+                                                                                      "#351C12",
+                                                                                      "#662E19",
+                                                                                      "#9F411E",
+                                                                                      "#D65524",
+                                                                                      "#E17C56",
+                                                                                      "#E6A68E",
+                                                                                      "#EBCDC1",
+                                                                                      "#F5EDEB"
+                                                                                  ]
+                                                                },
+                                         "light-danger":  {
+                                                              "role":  "semantic",
+                                                              "displayName":  "Aero Crimson",
+                                                              "canonical":  "#B82633",
+                                                              "tonalRamp":  [
+                                                                                "#341417",
+                                                                                "#631C22",
+                                                                                "#9A232D",
+                                                                                "#CF2B39",
+                                                                                "#DC5B67",
+                                                                                "#E39199",
+                                                                                "#EAC3C6",
+                                                                                "#F4EBEC"
+                                                                            ]
+                                                          },
+                                         "light-danger-hover":  {
+                                                                    "role":  "semantic",
+                                                                    "displayName":  "Aero Crimson Hover",
+                                                                    "canonical":  "#9E1F2A",
+                                                                    "tonalRamp":  [
+                                                                                      "#341316",
+                                                                                      "#641B22",
+                                                                                      "#9B212C",
+                                                                                      "#D12938",
+                                                                                      "#DD5A65",
+                                                                                      "#E49198",
+                                                                                      "#EAC2C6",
+                                                                                      "#F4EBEC"
+                                                                                  ]
+                                                                },
+                                         "light-offline":  {
+                                                               "role":  "semantic",
+                                                               "displayName":  "Offline Ceramic",
+                                                               "canonical":  "#647482",
+                                                               "tonalRamp":  [
+                                                                                 "#212427",
+                                                                                 "#394047",
+                                                                                 "#535F6A",
+                                                                                 "#6D7E8D",
+                                                                                 "#8F9CA8",
+                                                                                 "#B2BBC2",
+                                                                                 "#D2D6DA",
+                                                                                 "#EFF0F1"
+                                                                             ]
+                                                           },
+                                         "on-danger":  {
+                                                           "role":  "neutral",
+                                                           "displayName":  "Pure White On Danger",
+                                                           "canonical":  "#FFFFFF",
+                                                           "tonalRamp":  [
+                                                                             "#242424",
+                                                                             "#404040",
+                                                                             "#5E5E5E",
+                                                                             "#7D7D7D",
+                                                                             "#9C9C9C",
+                                                                             "#BABABA",
+                                                                             "#D6D6D6",
+                                                                             "#F0F0F0"
+                                                                         ]
+                                                       }
+                                     },
+                       "typographyMeta":  {
+                                              "page-title":  {
+                                                                 "displayName":  "Page Title",
+                                                                 "purpose":  "顶栏页面主标题与设备详情页型号名（Oxanium 700，+0.02em，中文回退 Noto Sans SC / Microsoft YaHei UI）。"
+                                                             },
+                                              "section-title":  {
+                                                                    "displayName":  "Section Title",
+                                                                    "purpose":  "分区标题、弹窗标题、空状态标题与 EQ 图表标题（Oxanium 600，+0.02em）。"
+                                                                },
+                                              "card-title":  {
+                                                                 "displayName":  "Card Title",
+                                                                 "purpose":  "主页设备卡片型号与插件条目名称（Oxanium 600，+0.02em）。"
+                                                             },
+                                              "channel-id":  {
+                                                                 "displayName":  "Channel ID",
+                                                                 "purpose":  "左侧 58px 紧凑通道栏 CH01 / CH02 / CH03 通道编号（Oxanium 600，11px 下限）。"
+                                                             },
+                                              "body":  {
+                                                           "displayName":  "Body",
+                                                           "purpose":  "简体中文正文、按钮标签、控件名称、说明文案与错误提示（原生 UI Body，行高 1.55）。"
+                                                       },
+                                              "caption":  {
+                                                              "displayName":  "Caption",
+                                                              "purpose":  "次要元信息、状态标签、禁用原因与预设分组来源（原生 UI Body，行高 1.45）。"
+                                                          },
+                                              "telemetry-hero":  {
+                                                                     "displayName":  "Telemetry Hero",
+                                                                     "purpose":  "详情页核心实时数值大读数（Martian Mono 600，强制 tnum=1 与 calt=0）。"
+                                                                 },
+                                              "telemetry-readout":  {
+                                                                        "displayName":  "Telemetry Readout",
+                                                                        "purpose":  "卡片工况、滑块双读数、EQ 轴刻度、电池百分比与固件号（Martian Mono 500，强制 tnum=1 与 calt=0）。"
+                                                                    },
+                                              "telemetry-hex":  {
+                                                                    "displayName":  "Telemetry Hex",
+                                                                    "purpose":  "VID:PID、Usage Page、Report ID 与完整 content_sha256 逐字核验（Martian Mono 400，强制 tnum=1 与 calt=0）。"
+                                                                }
+                                          },
+                       "shadows":  [
+                                       {
+                                           "name":  "focus-ring-dark",
+                                           "value":  "0 0 0 1px #0D1114, 0 0 0 3px #D4F33B",
+                                           "purpose":  "深色主题零模糊 2px 战术硫黄键盘焦点外框与 1px 画布间隔（布局外绘制）。"
+                                       },
+                                       {
+                                           "name":  "focus-ring-light",
+                                           "value":  "0 0 0 1px #E7EBEF, 0 0 0 3px #D64515",
+                                           "purpose":  "浅色主题零模糊 2px 信号橙键盘焦点外框与 1px 画布间隔（布局外绘制）。"
+                                       },
+                                       {
+                                           "name":  "dialog-lift-dark",
+                                           "value":  "0 12px 32px rgba(8, 11, 13, 0.48)",
+                                           "purpose":  "深色模态确认弹窗与任务栏分层浮窗的克制结构抬升，无彩色外晕。"
+                                       },
+                                       {
+                                           "name":  "dialog-lift-light",
+                                           "value":  "0 10px 28px rgba(20, 27, 33, 0.16)",
+                                           "purpose":  "浅色模态确认弹窗与任务栏分层浮窗的克制结构抬升，无彩色外晕。"
+                                       }
+                                   ],
+                       "motion":  [
+                                      {
+                                          "name":  "ease-tactical",
+                                          "value":  "cubic-bezier(0.22, 1, 0.36, 1)",
+                                          "purpose":  "指数级减速缓动，用于面板展开、视角重置与浮窗呈现，尊重系统减弱动画偏好。"
+                                      },
+                                      {
+                                          "name":  "duration-control",
+                                          "value":  "120ms",
+                                          "purpose":  "按钮、通道栏与开关状态切换的瞬时机械响应。"
+                                      },
+                                      {
+                                          "name":  "duration-surface",
+                                          "value":  "180ms",
+                                          "purpose":  "授权折叠详情展开、预设切换与弹窗过渡时长。"
+                                      }
+                                  ],
+                       "breakpoints":  [
+                                           {
+                                               "name":  "window-minimum",
+                                               "value":  "520px"
+                                           },
+                                           {
+                                               "name":  "device-grid-two-columns",
+                                               "value":  "640px"
+                                           },
+                                           {
+                                               "name":  "window-default",
+                                               "value":  "960px"
+                                           },
+                                           {
+                                               "name":  "device-grid-three-columns",
+                                               "value":  "1040px"
+                                           },
+                                           {
+                                               "name":  "wide-split-eq-and-3d",
+                                               "value":  "1120px"
+                                           },
+                                           {
+                                               "name":  "content-maximum",
+                                               "value":  "1200px"
+                                           }
+                                       ]
+                   },
+    "components":  [
+                       {
+                           "name":  "深色战术硫黄主按钮",
+                           "kind":  "button",
+                           "refersTo":  "button-primary",
+                           "description":  "深色 #05 主题唯一首要动作按钮，战术硫黄 #D4F33B 配深炭黑字 #0C1012（15.19:1）。",
+                           "html":  "\u003cbutton type=\u0027button\u0027 class=\u0027ds-btn-primary-dark\u0027\u003e\u003csvg aria-hidden=\u0027true\u0027 width=\u002714\u0027 height=\u002714\u0027 viewBox=\u00270 0 24 24\u0027 fill=\u0027none\u0027 stroke=\u0027currentColor\u0027 stroke-width=\u00272\u0027 stroke-linecap=\u0027round\u0027 stroke-linejoin=\u0027round\u0027\u003e\u003cpath d=\u0027M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z\u0027/\u003e\u003cpath d=\u0027m9 12 2 2 4-4\u0027/\u003e\u003c/svg\u003e允许操控设备\u003c/button\u003e",
+                           "css":  ".ds-btn-primary-dark { display:inline-flex; align-items:center; gap:8px; min-height:32px; padding:0 14px; border:1px solid #D4F33B; border-radius:3px; background:#D4F33B; color:#0C1012; font:600 13px/1 \u0027Noto Sans SC\u0027,\u0027Microsoft YaHei UI\u0027,\u0027Segoe UI Variable Text\u0027,sans-serif; cursor:pointer; transition:background 120ms cubic-bezier(0.22,1,0.36,1), border-color 120ms; }\n.ds-btn-primary-dark:hover { background:#E0FA5C; border-color:#E0FA5C; }\n.ds-btn-primary-dark:active { background:#C5E52C; border-color:#C5E52C; }\n.ds-btn-primary-dark:focus-visible { outline:none; box-shadow:0 0 0 1px #0D1114, 0 0 0 3px #D4F33B; }"
+                       },
+                       {
+                           "name":  "浅色信号橙主按钮",
+                           "kind":  "button",
+                           "refersTo":  "button-primary-light",
+                           "description":  "浅色 #L3 主题首要动作按钮，深信号橙实底 #C53C0E 配纯白字 #FFFFFF（5.22:1）。",
+                           "html":  "\u003cbutton type=\u0027button\u0027 class=\u0027ds-btn-primary-light\u0027\u003e\u003csvg aria-hidden=\u0027true\u0027 width=\u002714\u0027 height=\u002714\u0027 viewBox=\u00270 0 24 24\u0027 fill=\u0027none\u0027 stroke=\u0027currentColor\u0027 stroke-width=\u00272\u0027 stroke-linecap=\u0027round\u0027 stroke-linejoin=\u0027round\u0027\u003e\u003cpath d=\u0027M5 12h14\u0027/\u003e\u003cpath d=\u0027m12 5 7 7-7 7\u0027/\u003e\u003c/svg\u003e应用预设\u003c/button\u003e",
+                           "css":  ".ds-btn-primary-light { display:inline-flex; align-items:center; gap:8px; min-height:32px; padding:0 14px; border:1px solid #C53C0E; border-radius:3px; background:#C53C0E; color:#FFFFFF; font:600 13px/1 \u0027Noto Sans SC\u0027,\u0027Microsoft YaHei UI\u0027,\u0027Segoe UI Variable Text\u0027,sans-serif; cursor:pointer; transition:background 120ms cubic-bezier(0.22,1,0.36,1), border-color 120ms; }\n.ds-btn-primary-light:hover { background:#AE340B; border-color:#AE340B; }\n.ds-btn-primary-light:active { background:#9B2E09; border-color:#9B2E09; }\n.ds-btn-primary-light:focus-visible { outline:none; box-shadow:0 0 0 1px #E7EBEF, 0 0 0 3px #D64515; }"
+                       },
+                       {
+                           "name":  "危险实底与描边按钮",
+                           "kind":  "button",
+                           "refersTo":  "button-danger",
+                           "description":  "列表入口用危险描边，不可逆确认与「撤销全部权限」强制使用校核过线的 .danger() 实底。",
+                           "html":  "\u003cdiv class=\u0027ds-danger-group\u0027\u003e\u003cbutton type=\u0027button\u0027 class=\u0027ds-btn-danger-outline\u0027\u003e撤销设备授权\u003c/button\u003e\u003cbutton type=\u0027button\u0027 class=\u0027ds-btn-danger-solid\u0027\u003e\u003csvg aria-hidden=\u0027true\u0027 width=\u002714\u0027 height=\u002714\u0027 viewBox=\u00270 0 24 24\u0027 fill=\u0027none\u0027 stroke=\u0027currentColor\u0027 stroke-width=\u00272\u0027 stroke-linecap=\u0027round\u0027 stroke-linejoin=\u0027round\u0027\u003e\u003cpath d=\u0027M3 6h18\u0027/\u003e\u003cpath d=\u0027M8 6V4h8v2\u0027/\u003e\u003cpath d=\u0027M19 6l-1 14H6L5 6\u0027/\u003e\u003c/svg\u003e撤销全部权限\u003c/button\u003e\u003c/div\u003e",
+                           "css":  ".ds-danger-group { display:inline-flex; flex-wrap:wrap; gap:10px; font:500 13px/1 \u0027Noto Sans SC\u0027,\u0027Microsoft YaHei UI\u0027,\u0027Segoe UI Variable Text\u0027,sans-serif; }\n.ds-btn-danger-outline { min-height:32px; padding:0 12px; border:1px solid #FF7A90; border-radius:3px; background:#0E1418; color:#FF7A90; font:inherit; cursor:pointer; transition:background 120ms; }\n.ds-btn-danger-outline:hover { background:#1B242B; }\n.ds-btn-danger-outline:active { background:#141B20; }\n.ds-btn-danger-solid { display:inline-flex; align-items:center; gap:6px; min-height:32px; padding:0 14px; border:1px solid #C81E3E; border-radius:3px; background:#C81E3E; color:#FFFFFF; font:inherit; font-weight:600; cursor:pointer; transition:background 120ms, border-color 120ms; }\n.ds-btn-danger-solid:hover { background:#B41937; border-color:#B41937; }\n.ds-btn-danger-solid:active { background:#9F1530; }\n.ds-danger-group button:focus-visible { outline:none; box-shadow:0 0 0 1px #0D1114, 0 0 0 3px #D4F33B; }\n@media (prefers-color-scheme:light) { .ds-btn-danger-outline { border-color:#B82633; background:#E1E7EC; color:#B82633; } .ds-btn-danger-outline:hover { background:#E6ECF0; } .ds-btn-danger-solid { background:#B82633; border-color:#B82633; } .ds-btn-danger-solid:hover { background:#9E1F2A; border-color:#9E1F2A; } .ds-danger-group button:focus-visible { box-shadow:0 0 0 1px #E7EBEF, 0 0 0 3px #D64515; } }"
+                       },
+                       {
+                           "name":  "倒角设备卡片",
+                           "kind":  "card",
+                           "refersTo":  "device-card",
+                           "description":  "6px 结构倒角三段式设备卡片，含防融底舞台、统一 1.5px 线稿与等宽工况读数。",
+                           "html":  "\u003carticle class=\u0027ds-card-shell\u0027\u003e\u003cbutton type=\u0027button\u0027 class=\u0027ds-device-card\u0027\u003e\u003cspan class=\u0027ds-card-head\u0027\u003e\u003cstrong class=\u0027ds-card-title\u0027\u003ePUREAURAL\u003c/strong\u003e\u003cspan class=\u0027ds-card-bus\u0027\u003eUSB-C\u003c/span\u003e\u003cspan class=\u0027ds-card-status\u0027\u003e\u003ci aria-hidden=\u0027true\u0027\u003e\u003c/i\u003e已连接\u003c/span\u003e\u003c/span\u003e\u003cspan class=\u0027ds-card-stage\u0027\u003e\u003csvg aria-hidden=\u0027true\u0027 width=\u0027192\u0027 height=\u002796\u0027 viewBox=\u00270 0 192 96\u0027 fill=\u0027none\u0027 stroke=\u0027currentColor\u0027 stroke-width=\u00271.5\u0027 stroke-linecap=\u0027round\u0027 stroke-linejoin=\u0027round\u0027\u003e\u003cpath d=\u0027M56 31h91l13 11v17l-13 12H56l-9-9V40z\u0027/\u003e\u003cpath d=\u0027M58 37h86l8 6M58 65h86l8-7M140 31v40\u0027/\u003e\u003cpath d=\u0027M47 42H29a7 7 0 0 0 0 14h18M29 47h13m-13 4h13\u0027/\u003e\u003cpath d=\u0027M67 45h46m-46 6h37m-37 6h46\u0027/\u003e\u003cpath d=\u0027M160 42h5a5 5 0 0 1 5 5v7a5 5 0 0 1-5 5h-5\u0027/\u003e\u003ccircle cx=\u0027150\u0027 cy=\u002750.5\u0027 r=\u00274.25\u0027/\u003e\u003c/svg\u003e\u003c/span\u003e\u003cspan class=\u0027ds-card-foot\u0027\u003e\u003cspan class=\u0027ds-metric\u0027\u003e音量 \u003cdata value=\u002764\u0027\u003e64%\u003c/data\u003e\u003c/span\u003e\u003cspan class=\u0027ds-metric\u0027\u003e增益 \u003cdata value=\u00270\u0027\u003e0 dB\u003c/data\u003e\u003c/span\u003e\u003cspan class=\u0027ds-metric-note\u0027\u003e高增益 · 音乐预设\u003c/span\u003e\u003c/span\u003e\u003c/button\u003e\u003c/article\u003e",
+                           "css":  ".ds-card-shell { display:inline-block; width:min(100%,344px); padding:1px; background:#293640; clip-path:polygon(6px 0,calc(100% - 6px) 0,100% 6px,100% calc(100% - 6px),calc(100% - 6px) 100%,6px 100%,0 calc(100% - 6px),0 6px); transition:background 120ms; }\n.ds-card-shell:hover { background:#3A4C5A; }\n.ds-device-card { box-sizing:border-box; display:grid; grid-template-rows:auto 120px 1fr; gap:12px; width:100%; min-height:262px; padding:16px; border:0; background:linear-gradient(180deg,#172026 0%,#131A1F 100%); color:#EDF3F7; text-align:left; font:400 13px/1.45 \u0027Noto Sans SC\u0027,\u0027Microsoft YaHei UI\u0027,\u0027Segoe UI Variable Text\u0027,sans-serif; clip-path:polygon(6px 0,calc(100% - 6px) 0,100% 6px,100% calc(100% - 6px),calc(100% - 6px) 100%,6px 100%,0 calc(100% - 6px),0 6px); cursor:pointer; }\n.ds-device-card:hover { background:#1B242B; }\n.ds-device-card:active { background:#141B20; }\n.ds-device-card:focus-visible { outline:2px solid #D4F33B; outline-offset:-3px; }\n.ds-card-head { display:flex; align-items:center; gap:6px; min-width:0; }\n.ds-card-title { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font:600 14px/1.35 \u0027Oxanium\u0027,\u0027Noto Sans SC\u0027,\u0027Microsoft YaHei UI\u0027,sans-serif; letter-spacing:0.02em; }\n.ds-card-bus { padding:2px 6px; border:1px solid #293640; border-radius:2px; background:#0E1418; color:#889BA9; font:500 11px/1.2 \u0027Martian Mono\u0027,\u0027Cascadia Mono\u0027,monospace; font-variant-numeric:tabular-nums; font-feature-settings:\u0027tnum\u0027 1,\u0027calt\u0027 0; }\n.ds-card-status { margin-left:auto; display:inline-flex; align-items:center; gap:5px; color:#38D39F; font-size:12px; white-space:nowrap; }\n.ds-card-status i { width:6px; height:6px; border-radius:999px; background:#38D39F; }\n.ds-card-stage { display:grid; place-items:center; border:1px solid #293640; border-radius:2px; background:radial-gradient(ellipse at center,#162028 0%,#0B1014 74%); color:#889BA9; }\n.ds-card-foot { display:flex; align-items:center; gap:10px; min-width:0; padding-top:10px; border-top:1px solid #293640; color:#889BA9; font-size:12px; }\n.ds-metric { white-space:nowrap; }\n.ds-metric data { color:#EDF3F7; font:500 12px/1.25 \u0027Martian Mono\u0027,\u0027Cascadia Mono\u0027,monospace; font-variant-numeric:tabular-nums; font-feature-settings:\u0027tnum\u0027 1,\u0027calt\u0027 0; }\n.ds-metric-note { margin-left:auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }\n@media (prefers-color-scheme:light) { .ds-card-shell { background:#B5C0C9; } .ds-card-shell:hover { background:#95A4B1; } .ds-device-card { background:linear-gradient(180deg,#FFFFFF 0%,#F3F6F9 100%); color:#141B21; } .ds-device-card:hover { background:#E6ECF0; } .ds-device-card:focus-visible { outline-color:#D64515; } .ds-card-bus { border-color:#B5C0C9; background:#E1E7EC; color:#4E5E6C; } .ds-card-status { color:#13785A; } .ds-card-status i { background:#13785A; } .ds-card-stage { border-color:#B5C0C9; background:radial-gradient(ellipse at center,#DAE2E8 0%,#E6EBEF 74%); color:#4E5E6C; } .ds-card-foot { border-color:#B5C0C9; color:#4E5E6C; } .ds-metric data { color:#C53C0E; } }"
+                       },
+                       {
+                           "name":  "左侧紧凑通道栏",
+                           "kind":  "nav",
+                           "refersTo":  "channel-rail-item-active",
+                           "description":  "58px 宽纵向通道导航栏（CH01 / CH02 / CH03），支持后续多能力域与自动化扩展位。",
+                           "html":  "\u003cnav class=\u0027ds-rail\u0027 aria-label=\u0027主导航通道\u0027\u003e\u003cbutton type=\u0027button\u0027 class=\u0027ds-rail-item\u0027 aria-current=\u0027page\u0027 aria-label=\u0027CH01 我的设备\u0027\u003e\u003csvg aria-hidden=\u0027true\u0027 width=\u002716\u0027 height=\u002716\u0027 viewBox=\u00270 0 24 24\u0027 fill=\u0027none\u0027 stroke=\u0027currentColor\u0027 stroke-width=\u00271.75\u0027 stroke-linecap=\u0027round\u0027 stroke-linejoin=\u0027round\u0027\u003e\u003crect x=\u00274\u0027 y=\u00274\u0027 width=\u002716\u0027 height=\u002716\u0027 rx=\u00272\u0027/\u003e\u003cpath d=\u0027M9 9h6v6H9z\u0027/\u003e\u003c/svg\u003e\u003cspan\u003eCH01\u003c/span\u003e\u003c/button\u003e\u003cbutton type=\u0027button\u0027 class=\u0027ds-rail-item\u0027 aria-label=\u0027CH02 插件与源\u0027\u003e\u003csvg aria-hidden=\u0027true\u0027 width=\u002716\u0027 height=\u002716\u0027 viewBox=\u00270 0 24 24\u0027 fill=\u0027none\u0027 stroke=\u0027currentColor\u0027 stroke-width=\u00271.75\u0027 stroke-linecap=\u0027round\u0027 stroke-linejoin=\u0027round\u0027\u003e\u003cpath d=\u0027M12 2v6\u0027/\u003e\u003cpath d=\u0027M12 16v6\u0027/\u003e\u003crect x=\u00276\u0027 y=\u00278\u0027 width=\u002712\u0027 height=\u00278\u0027 rx=\u00271\u0027/\u003e\u003c/svg\u003e\u003cspan\u003eCH02\u003c/span\u003e\u003c/button\u003e\u003cbutton type=\u0027button\u0027 class=\u0027ds-rail-item\u0027 aria-label=\u0027CH03 应用设置\u0027\u003e\u003csvg aria-hidden=\u0027true\u0027 width=\u002716\u0027 height=\u002716\u0027 viewBox=\u00270 0 24 24\u0027 fill=\u0027none\u0027 stroke=\u0027currentColor\u0027 stroke-width=\u00271.75\u0027 stroke-linecap=\u0027round\u0027 stroke-linejoin=\u0027round\u0027\u003e\u003ccircle cx=\u002712\u0027 cy=\u002712\u0027 r=\u00273\u0027/\u003e\u003cpath d=\u0027M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06-2 3.46-.08-.03a1.65 1.65 0 0 0-1.82.33l-.06.06h-4l-.06-.06a1.65 1.65 0 0 0-1.82-.33l-.08.03-2-3.46.06-.06a1.65 1.65 0 0 0 .33-1.82l-.06-.06v-4l.06-.06a1.65 1.65 0 0 0-.33-1.82l-.06-.06 2-3.46.08.03a1.65 1.65 0 0 0 1.82-.33l.06-.06h4l.06.06a1.65 1.65 0 0 0 1.82.33l.08-.03 2 3.46-.06.06a1.65 1.65 0 0 0-.33 1.82l.06.06z\u0027/\u003e\u003c/svg\u003e\u003cspan\u003eCH03\u003c/span\u003e\u003c/button\u003e\u003c/nav\u003e",
+                           "css":  ".ds-rail { box-sizing:border-box; display:flex; flex-direction:column; align-items:center; gap:8px; width:58px; padding:10px 0; border-right:1px solid #293640; background:#0F1418; }\n.ds-rail-item { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:4px; width:44px; height:44px; padding:0; border:1px solid transparent; border-radius:2px; background:transparent; color:#889BA9; font:600 11px/1.2 \u0027Oxanium\u0027,\u0027Noto Sans SC\u0027,sans-serif; letter-spacing:0.02em; cursor:pointer; transition:background 120ms, color 120ms, border-color 120ms; }\n.ds-rail-item:hover { background:#1B242B; color:#EDF3F7; }\n.ds-rail-item:active { background:#141B20; }\n.ds-rail-item[aria-current=\u0027page\u0027] { border-color:#D4F33B; background:#1E2614; color:#D4F33B; }\n.ds-rail-item:focus-visible { outline:none; box-shadow:0 0 0 1px #0D1114, 0 0 0 3px #D4F33B; }\n@media (prefers-color-scheme:light) { .ds-rail { border-color:#B5C0C9; background:#DCE2E8; } .ds-rail-item { color:#4E5E6C; } .ds-rail-item:hover { background:#E6ECF0; color:#141B21; } .ds-rail-item[aria-current=\u0027page\u0027] { border-color:#D64515; background:#FCECE6; color:#B3350B; } .ds-rail-item:focus-visible { box-shadow:0 0 0 1px #E7EBEF, 0 0 0 3px #D64515; } }"
+                       },
+                       {
+                           "name":  "双读数标量滑块",
+                           "kind":  "input",
+                           "refersTo":  "preset-chip",
+                           "description":  "拖动或等待确认期间同时展示待确认草稿读数与已确认设备读数，强制等宽数字。",
+                           "html":  "\u003cdiv class=\u0027ds-scalar\u0027\u003e\u003cdiv class=\u0027ds-scalar-top\u0027\u003e\u003clabel for=\u0027ds-mic-gain\u0027\u003e麦克风增益\u003c/label\u003e\u003cdiv class=\u0027ds-scalar-readouts\u0027\u003e\u003cspan class=\u0027ds-draft-val\u0027\u003e待确认 \u003cdata value=\u0027-1.5\u0027\u003e-1.5 dB\u003c/data\u003e\u003c/span\u003e\u003cspan class=\u0027ds-confirmed-val\u0027\u003e已确认 \u003cdata value=\u00270\u0027\u003e0 dB\u003c/data\u003e\u003c/span\u003e\u003c/div\u003e\u003c/div\u003e\u003cinput id=\u0027ds-mic-gain\u0027 class=\u0027ds-range\u0027 type=\u0027range\u0027 min=\u0027-12\u0027 max=\u002712\u0027 step=\u00271.5\u0027 value=\u0027-1.5\u0027\u003e\u003c/div\u003e",
+                           "css":  ".ds-scalar { box-sizing:border-box; width:min(100%,420px); padding:12px 14px; border:1px solid #293640; border-radius:3px; background:linear-gradient(180deg,#172026 0%,#131A1F 100%); color:#EDF3F7; font:400 13px/1.55 \u0027Noto Sans SC\u0027,\u0027Microsoft YaHei UI\u0027,sans-serif; }\n.ds-scalar-top { display:flex; align-items:baseline; justify-content:space-between; gap:12px; margin-bottom:10px; }\n.ds-scalar-readouts { display:inline-flex; align-items:baseline; gap:10px; font-size:12px; }\n.ds-draft-val { color:#D4F33B; }\n.ds-confirmed-val { color:#889BA9; }\n.ds-scalar data { font:500 12px/1.25 \u0027Martian Mono\u0027,\u0027Cascadia Mono\u0027,monospace; font-variant-numeric:tabular-nums; font-feature-settings:\u0027tnum\u0027 1,\u0027calt\u0027 0; }\n.ds-range { width:100%; height:6px; margin:0; accent-color:#D4F33B; cursor:pointer; }\n.ds-range:focus-visible { outline:none; box-shadow:0 0 0 1px #0D1114, 0 0 0 3px #D4F33B; border-radius:2px; }\n@media (prefers-color-scheme:light) { .ds-scalar { border-color:#B5C0C9; background:linear-gradient(180deg,#FFFFFF 0%,#F3F6F9 100%); color:#141B21; } .ds-draft-val { color:#C53C0E; } .ds-confirmed-val { color:#4E5E6C; } .ds-range { accent-color:#D64515; } .ds-range:focus-visible { box-shadow:0 0 0 1px #E7EBEF, 0 0 0 3px #D64515; } }"
+                       },
+                       {
+                           "name":  "响应式授权确认弹窗",
+                           "kind":  "custom",
+                           "refersTo":  "device-card",
+                           "description":  "宽 min(100% - 32px, 624px)、玩家语言风险说明、默认折叠技术端点与指纹详情。",
+                           "html":  "\u003csection class=\u0027ds-dialog-shell\u0027 role=\u0027dialog\u0027 aria-modal=\u0027true\u0027 aria-labelledby=\u0027ds-consent-title\u0027\u003e\u003cdiv class=\u0027ds-dialog\u0027\u003e\u003cheader class=\u0027ds-dialog-head\u0027\u003e\u003ch2 id=\u0027ds-consent-title\u0027\u003e允许操控设备\u003c/h2\u003e\u003cp\u003ePureAural · 官方插件源包\u003c/p\u003e\u003c/header\u003e\u003cdiv class=\u0027ds-dialog-warn\u0027 role=\u0027alert\u0027\u003e\u003csvg aria-hidden=\u0027true\u0027 width=\u002716\u0027 height=\u002716\u0027 viewBox=\u00270 0 24 24\u0027 fill=\u0027none\u0027 stroke=\u0027currentColor\u0027 stroke-width=\u00272\u0027 stroke-linecap=\u0027round\u0027 stroke-linejoin=\u0027round\u0027\u003e\u003ccircle cx=\u002712\u0027 cy=\u002712\u0027 r=\u002710\u0027/\u003e\u003cpath d=\u0027M12 8v4\u0027/\u003e\u003cpath d=\u0027M12 16h.01\u0027/\u003e\u003c/svg\u003e\u003cspan\u003e即使仅允许读取设备设置，插件发送的查询指令也可能改变该设备的当前或板载状态。\u003c/span\u003e\u003c/div\u003e\u003cdetails class=\u0027ds-tech-fold\u0027\u003e\u003csummary\u003e查看技术接口与校验指纹\u003c/summary\u003e\u003cdl\u003e\u003cdiv\u003e\u003cdt\u003eVID:PID\u003c/dt\u003e\u003cdd\u003e3302:4322\u003c/dd\u003e\u003c/div\u003e\u003cdiv\u003e\u003cdt\u003eSHA-256\u003c/dt\u003e\u003cdd\u003e7d3b414d...2895cae5\u003c/dd\u003e\u003c/div\u003e\u003c/dl\u003e\u003c/details\u003e\u003cfooter class=\u0027ds-dialog-foot\u0027\u003e\u003cbutton type=\u0027button\u0027 class=\u0027ds-dialog-cancel\u0027\u003e取消\u003c/button\u003e\u003cbutton type=\u0027button\u0027 class=\u0027ds-dialog-ok\u0027\u003e保存设备控制权限\u003c/button\u003e\u003c/footer\u003e\u003c/div\u003e\u003c/section\u003e",
+                           "css":  ".ds-dialog-shell { width:min(calc(100% - 32px),624px); padding:1px; background:#293640; box-shadow:0 12px 32px rgba(8,11,13,0.48); clip-path:polygon(6px 0,calc(100% - 6px) 0,100% 6px,100% calc(100% - 6px),calc(100% - 6px) 100%,6px 100%,0 calc(100% - 6px),0 6px); }\n.ds-dialog { display:flex; flex-direction:column; gap:12px; padding:18px; background:linear-gradient(180deg,#172026 0%,#131A1F 100%); color:#EDF3F7; font:400 13px/1.55 \u0027Noto Sans SC\u0027,\u0027Microsoft YaHei UI\u0027,sans-serif; clip-path:polygon(6px 0,calc(100% - 6px) 0,100% 6px,100% calc(100% - 6px),calc(100% - 6px) 100%,6px 100%,0 calc(100% - 6px),0 6px); }\n.ds-dialog-head h2 { margin:0; font:600 15px/1.35 \u0027Oxanium\u0027,\u0027Noto Sans SC\u0027,sans-serif; letter-spacing:0.02em; }\n.ds-dialog-head p { margin:2px 0 0; color:#889BA9; font-size:12px; }\n.ds-dialog-warn { display:flex; align-items:flex-start; gap:8px; padding:10px 12px; border:1px solid #706423; border-radius:2px; background:#262211; color:#F3E59A; font-size:12px; }\n.ds-tech-fold { border:1px solid #293640; border-radius:2px; background:#0E1418; padding:8px 12px; }\n.ds-tech-fold summary { cursor:pointer; color:#889BA9; font-size:12px; }\n.ds-tech-fold dl { margin:8px 0 0; display:grid; gap:4px; }\n.ds-tech-fold dl div { display:flex; justify-content:space-between; gap:12px; font-size:12px; }\n.ds-tech-fold dt { color:#889BA9; }\n.ds-tech-fold dd { margin:0; font:400 12px/1.35 \u0027Martian Mono\u0027,\u0027Cascadia Mono\u0027,monospace; font-variant-numeric:tabular-nums; font-feature-settings:\u0027tnum\u0027 1,\u0027calt\u0027 0; }\n.ds-dialog-foot { display:flex; justify-content:flex-end; gap:8px; padding-top:6px; }\n.ds-dialog-foot button { min-height:32px; padding:0 14px; border-radius:3px; font:500 13px/1 inherit; cursor:pointer; }\n.ds-dialog-cancel { border:1px solid #6A8090; background:#0E1418; color:#EDF3F7; }\n.ds-dialog-cancel:hover { background:#1B242B; }\n.ds-dialog-ok { border:1px solid #D4F33B; background:#D4F33B; color:#0C1012; font-weight:600; }\n.ds-dialog-ok:hover { background:#E0FA5C; }\n.ds-dialog :focus-visible { outline:none; box-shadow:0 0 0 1px #0D1114, 0 0 0 3px #D4F33B; }\n@media (prefers-color-scheme:light) { .ds-dialog-shell { background:#B5C0C9; box-shadow:0 10px 28px rgba(20,27,33,0.16); } .ds-dialog { background:linear-gradient(180deg,#FFFFFF 0%,#F3F6F9 100%); color:#141B21; } .ds-dialog-head p,.ds-tech-fold summary,.ds-tech-fold dt { color:#4E5E6C; } .ds-dialog-warn { border-color:#E2AC97; background:#FCECE6; color:#7A280E; } .ds-tech-fold { border-color:#B5C0C9; background:#E1E7EC; } .ds-dialog-cancel { border-color:#5D6E7C; background:#E1E7EC; color:#141B21; } .ds-dialog-cancel:hover { background:#E6ECF0; } .ds-dialog-ok { border-color:#C53C0E; background:#C53C0E; color:#FFFFFF; } .ds-dialog-ok:hover { background:#AE340B; } .ds-dialog :focus-visible { box-shadow:0 0 0 1px #E7EBEF, 0 0 0 3px #D64515; } }"
+                       },
+                       {
+                           "name":  "统一语义通知条",
+                           "kind":  "custom",
+                           "refersTo":  "notice-bar-warning",
+                           "description":  "固定于内容滚动区之上的 Role::Alert 警告条，彩底配专用高对比墨色与关闭幽灵按钮。",
+                           "html":  "\u003cdiv class=\u0027ds-notice\u0027 role=\u0027alert\u0027\u003e\u003csvg aria-hidden=\u0027true\u0027 width=\u002716\u0027 height=\u002716\u0027 viewBox=\u00270 0 24 24\u0027 fill=\u0027none\u0027 stroke=\u0027currentColor\u0027 stroke-width=\u00272\u0027 stroke-linecap=\u0027round\u0027 stroke-linejoin=\u0027round\u0027\u003e\u003cpath d=\u0027m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z\u0027/\u003e\u003cpath d=\u0027M12 9v4\u0027/\u003e\u003cpath d=\u0027M12 17h.01\u0027/\u003e\u003c/svg\u003e\u003cspan class=\u0027ds-notice-body\u0027\u003e设备状态在外部发生了变化，已暂停本次写入。请点击「重新读取」确认当前设置。\u003c/span\u003e\u003cbutton type=\u0027button\u0027 class=\u0027ds-notice-close\u0027 aria-label=\u0027关闭提示\u0027\u003e\u003csvg aria-hidden=\u0027true\u0027 width=\u002714\u0027 height=\u002714\u0027 viewBox=\u00270 0 24 24\u0027 fill=\u0027none\u0027 stroke=\u0027currentColor\u0027 stroke-width=\u00272\u0027 stroke-linecap=\u0027round\u0027 stroke-linejoin=\u0027round\u0027\u003e\u003cpath d=\u0027M18 6 6 18\u0027/\u003e\u003cpath d=\u0027m6 6 12 12\u0027/\u003e\u003c/svg\u003e\u003c/button\u003e\u003c/div\u003e",
+                           "css":  ".ds-notice { box-sizing:border-box; display:flex; align-items:center; gap:10px; width:min(100%,680px); padding:10px 14px; border:1px solid #706423; border-radius:2px; background:#262211; color:#F3E59A; font:400 13px/1.5 \u0027Noto Sans SC\u0027,\u0027Microsoft YaHei UI\u0027,sans-serif; }\n.ds-notice-body { flex:1; min-width:0; }\n.ds-notice-close { display:inline-flex; align-items:center; justify-content:center; width:28px; height:28px; padding:0; border:1px solid transparent; border-radius:3px; background:transparent; color:inherit; cursor:pointer; }\n.ds-notice-close:hover { background:rgba(243,229,154,0.14); }\n.ds-notice-close:active { background:rgba(243,229,154,0.22); }\n.ds-notice-close:focus-visible { outline:none; box-shadow:0 0 0 1px #262211, 0 0 0 3px #D4F33B; }\n@media (prefers-color-scheme:light) { .ds-notice { border-color:#E2AC97; background:#FCECE6; color:#7A280E; } .ds-notice-close:hover { background:rgba(122,40,14,0.10); } .ds-notice-close:focus-visible { box-shadow:0 0 0 1px #FCECE6, 0 0 0 3px #D64515; } }"
+                       }
+                   ],
+    "narrative":  {
+                      "northStar":  "Aero Tactical Desk Rig（航空战术桌面遥测台）",
+                      "overview":  "RigPanel 2.0 面向 Windows 11 桌面玩家的硬件控制面，从 `0.2.0` 的克制中性阳极氧化壳体（`Anodized Desk Rig`）进一步进化为更具精密航空仪表与赛车遥测台秩序的 **Aero Tactical Desk Rig**。界面继续围绕「一眼确认外设真实工况 → 最少点击完成精确调节 → 读回核验明确是否写入硬件」的硬核操作闭环展开，同时把硬件本体、等宽遥测读数与多品类能力域统一纳入同一套机加工几何骨架。\n\n深色主题（`#05 航空战术遥测 · Aero Tactical HUD`）服务于低照度电竞房与硬核暗房桌面，以钢青装甲底板配合高识别度战术硫黄强调色，在暗环境中保持零刺眼晕光的高对比读数；浅色主题（`#L3 航天瓷灰 × 信号橙 · Ceramic Aero \u0026 Signal Orange`）服务于明亮桌面与日间工程工作站，取材 NASA 白色航电隔热瓦与精密工业无人机外壳，并以对等的克制微渐变光泽与深航天信号橙承接日间高可读性。两套主题共享同一套排版节奏、结构倒角、状态优先级与自动化对比度门禁。\n\n为守住工业仪器级的克制与可信度，RigPanel 2.0 明确拒绝一切廉价装饰性反模式：零霓虹外发光与零偏移彩色光晕、零渐变文字、零卡片套卡片（Nested Cards）、零卡片单侧彩色竖条（Side-stripe border）、零标题上方全大写眉标（Eyebrow/Kicker）或装饰编号、零 Unicode/Emoji 替代图标、零彩底灰字。",
+                      "keyCharacteristics":  [
+                                                 "双场景真实物理明暗主题：深色 `#05` 钢青装甲配战术硫黄（`#D4F33B`），浅色 `#L3` 航天瓷灰配深信号橙（`#D64515` / `#C53C0E`），两套主题均具备低落差定向金属/瓷面微渐变光泽，并通过「跟随系统 / 浅色 / 深色」即时响应 Windows 外观。",
+                                                 "瑞士航天精密三声部字体（`#F3`）：`Oxanium` 承担标题、型号与通道编号，原生中文字体承载中文正文与说明，`Martian Mono`（强制 `tnum` 与 `calt=0`）专职所有遥测数值与十六进制核验信息。",
+                                                 "6px 结构倒角与锐角工程秩序：主面板、设备卡片与弹窗采用 `6px` 切角（Chamfer）几何语言，不支持切角的原生子控件统一采用 `2px–3px` 锐角边框，严禁混用大圆角胶囊。",
+                                                 "跨 Surface 统一秩序：主页透明产品预览大卡片、详情与 10 段均衡器、原生 Win11 Direct2D 任务栏电量浮窗与分阶段 D3D11 3D 视口共享同一套色板语义、电量优先级与诚实状态契约。"
+                                             ],
+                      "rules":  [
+                                    {
+                                        "name":  "The Machined Sheen Rule",
+                                        "body":  "顶栏与主面板允许且仅允许使用低落差定向微渐变模拟阳极铝与航电瓷瓦的表面受光（深色顶栏 `rgba(212,243,59,0.11)` 起始定向衰减，浅色顶栏 `rgba(214,69,21,0.10)` 起始定向衰减；面板上下明度差控制在 `4%` 以内），任何渐变起止点在 sRGB 叠合后均须满足全文字 ≥`4.5:1`，严禁出现彩虹渐变、发光霓虹晕染或渐变文字。",
+                                        "section":  "colors"
+                                    },
+                                    {
+                                        "name":  "The Cross-Surface Color Parity Rule",
+                                        "body":  "GPUI 主窗口与 Win32 Direct2D 任务栏多设备电量浮窗必须消费同一套源自 `theme.rs` 的语义色板与电量状态优先级：**`严重低电 (0%–10%, Danger) \u003e 低电量 (11%–20%, Warning) \u003e 充电中 (21%–100%, Online) \u003e 常规电量 (21%–100%, Neutral)`**。当设备电量 `≤ 20%` 且处于充电中时，必须保留低电/严重低电的警示色并叠加充电图标与文字，严禁以绿色充电态覆盖低电告警（彻底消除旧版托盘与首页卡片优先级冲突）。",
+                                        "section":  "colors"
+                                    },
+                                    {
+                                        "name":  "The Zero-Gray-On-Tint Rule",
+                                        "body":  "在彩色底或状态条（如 `#262211`、`#FCECE6`、`#1E2614`）之上，禁止铺设未调色中性灰字，所有文字与图标必须取自该色系的专用高对比墨色令牌（`warning-ink`、`accent-ink`、`ink`），并经自动化 sRGB 叠合测试验收。",
+                                        "section":  "colors"
+                                    },
+                                    {
+                                        "name":  "The Mono Means Measurement Rule",
+                                        "body":  "中文标签、状态文字与操作说明必须使用 UI Body 字体，严禁将中文标签混入 `Martian Mono`；所有设备数值、单位、频率/分贝刻度、版本号与十六进制指纹必须使用开启 `tnum` 与 `calt=0` 的 `Martian Mono`，绝不把等宽字体当作装饰性“极客风”外衣滥用。",
+                                        "section":  "typography"
+                                    },
+                                    {
+                                        "name":  "The Declare Elevation Once Rule",
+                                        "body":  "界面层级通过表面明度阶梯、克制定向微渐变与 `1px` 结构线一次声明到位；禁止在描边卡片下叠弥散阴影，禁止任何零偏移彩色霓虹光晕，禁止使用装饰性毛玻璃模糊。",
+                                        "section":  "elevation"
+                                    }
+                                ],
+                      "dos":  [
+                                  "Do 严格遵守深色 `#05`（`#0D1114` / `#141B20` / `#D4F33B`）与浅色 `#L3`（`#E7EBEF` / `#F8FAFB` / `#D64515` \u0026 `#C53C0E`）双主题令牌，确保所有文本对叠合底色 ≥ `4.5:1`、非文本与焦点框 ≥ `3:1`。",
+                                  "Do 在实底危险按钮与「撤销全部权限」中使用对比度校核的 `.danger()` 实底（深色 `#C81E3E` / 浅色 `#B82633` 配 `#FFFFFF`），绝不直接使用未过线的 `#F43F5E` 配白字。",
+                                  "Do 使用 `Oxanium`（`+0.02em`）承载标题与通道编码、原生 UI Body 承载中文文案、`Martian Mono`（`tnum=1, calt=0`）承载全部数值与十六进制核验信息。",
+                                  "Do 让主页设备卡片与 Win11 任务栏电量浮窗共享同一电量优先级：`严重低电 (≤10%) \u003e 低电量 (11%–20%) \u003e 充电中 (21%–100%) \u003e 常规`。",
+                                  "Do 对可折叠区与「标准化」按钮提供 `aria_expanded`，对输入控件提供 `Role::TextInput`，对重要通知条提供 `Role::Alert`，且绝不仅靠颜色圆点传递状态。",
+                                  "Do 按真实硬件类别、有效授权与读回确认渲染工况；所有面向用户的文案统一使用玩家语言（「允许操控设备」「设备控制权限」「重新读取」）。",
+                                  "Do 为所有 3D 视口热点交互提供等价纯键盘与列表控制路径，并在模型加载失败或畸形时无闪烁降级为 `preview.webp` 或统一 `1.5px` 硬件线稿。"
+                              ],
+                      "donts":  [
+                                    "Don\u0027t 在任何界面中使用霓虹外发光、零偏移彩色光晕、渐变文字、装饰性毛玻璃、卡片套卡片、单侧彩色竖条（Side-stripe border）或大圆角胶囊混搭。",
+                                    "Don\u0027t 在标题上方堆砌全大写眉标（Eyebrow / Kicker）或无语义装饰编号（`01 / 02`），也不要用 Unicode 符号或 Emoji 替代 Lucide 线性图标。",
+                                    "Don\u0027t 在彩色底或状态警告条上放置未调色中性灰字，也不要把中文标签混入 `Martian Mono` 字体。",
+                                    "Don\u0027t 在面向玩家的任何界面文案中出现「社区直通」或 `hid.query` 等内部实现词，也不要使用「工作进程」「设备读回」「能力声明」代替清晰操作与反馈。",
+                                    "Don\u0027t 在有线设备卡片上渲染电池图标或「无电池 / N/A」占位，绝不伪造未获读回确认的硬件写入状态或音频通路健康状态。",
+                                    "Don\u0027t 在 GPUI `RenderImage`（必须非预乘 BGRA）与 Win32 `UpdateLayeredWindow` 任务栏浮窗（必须预乘 BGRA）之间混用 Alpha 缓冲区格式。",
+                                    "Don\u0027t 向桌面端打包 `4–12 MB` 中文字体库或未裁剪的全量图标集。"
+                                ]
+                  }
 }

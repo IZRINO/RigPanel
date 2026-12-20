@@ -1,84 +1,128 @@
 ---
 name: RigPanel
-description: Anodized desk rig instrumentation. Quiet neutral chassis, crisp tabular readouts, and geometric hardware silhouettes.
+description: 航空战术桌面遥测台。深色硫黄遥测与浅色航天瓷灰双主题、瑞士航天精密三声部字体与 6px 结构倒角硬件控制面。
 colors:
-  canvas-dark: "#111316"
-  surface-dark: "#181b20"
-  surface-raised-dark: "#20242b"
-  surface-hover-dark: "#262b33"
-  border-dark: "#2b303a"
-  border-strong-dark: "#3b4250"
-  control-border-dark: "#788497"
-  ink-dark: "#eef1f5"
-  ink-muted-dark: "#9aa3b2"
-  ink-faint-dark: "#687182"
-  canvas-light: "#f4f5f7"
-  surface-light: "#ffffff"
-  surface-raised-light: "#f8f9fb"
-  surface-hover-light: "#eceff3"
-  border-light: "#dde1e8"
-  border-strong-light: "#c4cbd6"
-  control-border-light: "#6c7787"
-  ink-light: "#14171c"
-  ink-muted-light: "#555e6e"
-  ink-faint-light: "#8690a0"
-  accent: "#2f7cf6"
-  accent-hover: "#468cf8"
-  accent-fill: "#2c72e0"
-  accent-fill-hover: "#3c75cc"
-  accent-subtle-dark: "#192840"
-  accent-subtle-light: "#e8f1fe"
-  on-accent: "#ffffff"
-  link-dark: "#86b5ff"
-  link-light: "#1a5fae"
-  status-online: "#22b573"
-  status-online-light: "#137846"
-  status-warning: "#e59a24"
-  status-warning-light: "#895808"
-  status-danger: "#e04f5f"
-  status-danger-ink-dark: "#ff8e9b"
-  status-danger-ink-light: "#a92742"
-  status-danger-fill: "#b73547"
-  status-danger-fill-hover: "#a93242"
-  status-offline: "#687182"
+  dark-frame: "#080B0D"
+  dark-canvas: "#0D1114"
+  dark-rail: "#0F1418"
+  dark-topbar: "#11171B"
+  dark-surface: "#141B20"
+  dark-surface-top: "#172026"
+  dark-surface-bottom: "#131A1F"
+  dark-surface-hover: "#1B242B"
+  dark-well: "#0E1418"
+  dark-stage: "#0B1014"
+  dark-border: "#293640"
+  dark-border-strong: "#3A4C5A"
+  dark-control-border: "#6A8090"
+  dark-ink: "#EDF3F7"
+  dark-ink-muted: "#889BA9"
+  dark-accent: "#D4F33B"
+  dark-accent-hover: "#E0FA5C"
+  dark-accent-subtle: "#1E2614"
+  dark-on-accent: "#0C1012"
+  dark-online: "#38D39F"
+  dark-warning-bg: "#262211"
+  dark-warning-ink: "#F3E59A"
+  dark-warning-border: "#706423"
+  dark-danger: "#F43F5E"
+  dark-danger-fill: "#C81E3E"
+  dark-danger-fill-hover: "#B41937"
+  dark-danger-ink: "#FF7A90"
+  dark-offline: "#7A8D9B"
+  light-frame: "#D5DCE2"
+  light-canvas: "#E7EBEF"
+  light-canvas-top: "#EDF1F4"
+  light-canvas-bottom: "#E5EAEF"
+  light-rail: "#DCE2E8"
+  light-topbar: "#F4F7FA"
+  light-topbar-end: "#E6ECF1"
+  light-surface: "#F8FAFB"
+  light-surface-top: "#FFFFFF"
+  light-surface-bottom: "#F3F6F9"
+  light-surface-hover: "#E6ECF0"
+  light-well: "#E1E7EC"
+  light-stage: "#E6EBEF"
+  light-eq-canvas-top: "#F8FAFC"
+  light-eq-canvas-bottom: "#EDF2F6"
+  light-border: "#B5C0C9"
+  light-border-strong: "#95A4B1"
+  light-control-border: "#5D6E7C"
+  light-ink: "#141B21"
+  light-ink-muted: "#4E5E6C"
+  light-accent: "#D64515"
+  light-accent-fill: "#C53C0E"
+  light-accent-fill-hover: "#AE340B"
+  light-accent-ink: "#B3350B"
+  light-accent-subtle: "#FCECE6"
+  light-on-accent: "#FFFFFF"
+  light-online: "#13785A"
+  light-online-ink: "#0F6B50"
+  light-warning-bg: "#FCECE6"
+  light-warning-ink: "#7A280E"
+  light-warning-border: "#E2AC97"
+  light-warning-mark: "#A6421C"
+  light-danger: "#B82633"
+  light-danger-hover: "#9E1F2A"
+  light-offline: "#647482"
+  on-danger: "#FFFFFF"
 typography:
   page-title:
-    fontFamily: '"Segoe UI Variable Display", "Microsoft YaHei UI", "Segoe UI", sans-serif'
+    fontFamily: '"Oxanium", "Noto Sans SC", "Microsoft YaHei UI", "Segoe UI", sans-serif'
     fontSize: "20px"
-    fontWeight: 600
+    fontWeight: 700
     lineHeight: 1.25
-    letterSpacing: "-0.02em"
+    letterSpacing: "0.02em"
   section-title:
-    fontFamily: '"Segoe UI Variable Text", "Microsoft YaHei UI", "Segoe UI", sans-serif'
+    fontFamily: '"Oxanium", "Noto Sans SC", "Microsoft YaHei UI", "Segoe UI", sans-serif'
     fontSize: "15px"
     fontWeight: 600
     lineHeight: 1.35
+    letterSpacing: "0.02em"
   card-title:
-    fontFamily: '"Segoe UI Variable Text", "Microsoft YaHei UI", "Segoe UI", sans-serif'
+    fontFamily: '"Oxanium", "Noto Sans SC", "Microsoft YaHei UI", "Segoe UI", sans-serif'
     fontSize: "14px"
     fontWeight: 600
     lineHeight: 1.35
+    letterSpacing: "0.02em"
+  channel-id:
+    fontFamily: '"Oxanium", "Noto Sans SC", "Microsoft YaHei UI", sans-serif'
+    fontSize: "11px"
+    fontWeight: 600
+    lineHeight: 1.2
+    letterSpacing: "0.02em"
   body:
-    fontFamily: '"Segoe UI Variable Text", "Microsoft YaHei UI", "Segoe UI", sans-serif'
+    fontFamily: '"Noto Sans SC", "HarmonyOS Sans", "Microsoft YaHei UI", "Segoe UI Variable Text", sans-serif'
     fontSize: "13px"
     fontWeight: 400
-    lineHeight: 1.5
+    lineHeight: 1.55
   caption:
-    fontFamily: '"Segoe UI Variable Text", "Microsoft YaHei UI", "Segoe UI", sans-serif'
+    fontFamily: '"Noto Sans SC", "HarmonyOS Sans", "Microsoft YaHei UI", "Segoe UI Variable Text", sans-serif'
     fontSize: "12px"
     fontWeight: 400
-    lineHeight: 1.4
-  readout:
-    fontFamily: '"Cascadia Mono", Consolas, monospace'
+    lineHeight: 1.45
+  telemetry-hero:
+    fontFamily: '"Martian Mono", "Cascadia Mono", Consolas, monospace'
+    fontSize: "22px"
+    fontWeight: 600
+    lineHeight: 1.15
+    fontFeature: '"tnum" 1, "calt" 0'
+  telemetry-readout:
+    fontFamily: '"Martian Mono", "Cascadia Mono", Consolas, monospace'
     fontSize: "12px"
     fontWeight: 500
-    lineHeight: 1.2
-    fontFeature: '"tnum" 1'
+    lineHeight: 1.25
+    fontFeature: '"tnum" 1, "calt" 0'
+  telemetry-hex:
+    fontFamily: '"Martian Mono", "Cascadia Mono", Consolas, monospace'
+    fontSize: "12px"
+    fontWeight: 400
+    lineHeight: 1.35
+    fontFeature: '"tnum" 1, "calt" 0'
 rounded:
-  xs: "4px"
-  sm: "6px"
-  md: "10px"
-  card: "12px"
+  chamfer: "6px"
+  sharp: "2px"
+  control: "3px"
   pill: "999px"
 spacing:
   xs: "4px"
@@ -87,159 +131,391 @@ spacing:
   lg: "16px"
   xl: "24px"
 components:
+  button-primary:
+    backgroundColor: "{colors.dark-accent}"
+    textColor: "{colors.dark-on-accent}"
+    typography: "{typography.body}"
+    rounded: "{rounded.control}"
+    height: "32px"
+    padding: "0 14px"
+  button-primary-hover:
+    backgroundColor: "{colors.dark-accent-hover}"
+  button-primary-light:
+    backgroundColor: "{colors.light-accent-fill}"
+    textColor: "{colors.light-on-accent}"
+    typography: "{typography.body}"
+    rounded: "{rounded.control}"
+    height: "32px"
+    padding: "0 14px"
+  button-primary-light-hover:
+    backgroundColor: "{colors.light-accent-fill-hover}"
+  button-secondary:
+    backgroundColor: "{colors.dark-well}"
+    textColor: "{colors.dark-ink}"
+    typography: "{typography.body}"
+    rounded: "{rounded.control}"
+    height: "32px"
+    padding: "0 12px"
+  button-secondary-hover:
+    backgroundColor: "{colors.dark-surface-hover}"
+  button-danger:
+    backgroundColor: "{colors.dark-danger-fill}"
+    textColor: "{colors.on-danger}"
+    typography: "{typography.body}"
+    rounded: "{rounded.control}"
+    height: "32px"
+    padding: "0 14px"
+  button-danger-hover:
+    backgroundColor: "{colors.dark-danger-fill-hover}"
+  button-danger-light:
+    backgroundColor: "{colors.light-danger}"
+    textColor: "{colors.on-danger}"
+    typography: "{typography.body}"
+    rounded: "{rounded.control}"
+    height: "32px"
+    padding: "0 14px"
+  channel-rail-item:
+    backgroundColor: "{colors.dark-rail}"
+    textColor: "{colors.dark-ink-muted}"
+    typography: "{typography.channel-id}"
+    rounded: "{rounded.sharp}"
+    width: "44px"
+    height: "44px"
+  channel-rail-item-active:
+    backgroundColor: "{colors.dark-accent-subtle}"
+    textColor: "{colors.dark-accent}"
+    typography: "{typography.channel-id}"
+    rounded: "{rounded.sharp}"
+    width: "44px"
+    height: "44px"
   device-card:
-    backgroundColor: "{colors.surface-dark}"
-    textColor: "{colors.ink-dark}"
-    rounded: "{rounded.card}"
+    backgroundColor: "{colors.dark-surface}"
+    textColor: "{colors.dark-ink}"
+    typography: "{typography.card-title}"
+    rounded: "{rounded.chamfer}"
     padding: "16px"
   device-card-hover:
-    backgroundColor: "{colors.surface-hover-dark}"
+    backgroundColor: "{colors.dark-surface-hover}"
   device-card-light:
-    backgroundColor: "{colors.surface-light}"
-    textColor: "{colors.ink-light}"
-    rounded: "{rounded.card}"
+    backgroundColor: "{colors.light-surface}"
+    textColor: "{colors.light-ink}"
+    typography: "{typography.card-title}"
+    rounded: "{rounded.chamfer}"
     padding: "16px"
-  button-primary:
-    backgroundColor: "{colors.accent-fill}"
-    textColor: "{colors.on-accent}"
-    rounded: "{rounded.sm}"
-    height: "32px"
-    padding: "0 12px"
-  button-primary-hover:
-    backgroundColor: "{colors.accent-fill-hover}"
-  button-danger:
-    backgroundColor: "{colors.status-danger-fill}"
-    textColor: "{colors.on-accent}"
-    rounded: "{rounded.sm}"
-    height: "32px"
-    padding: "0 12px"
-  button-danger-hover:
-    backgroundColor: "{colors.status-danger-fill-hover}"
-  button-secondary:
-    backgroundColor: "{colors.surface-raised-dark}"
-    textColor: "{colors.ink-dark}"
-    rounded: "{rounded.sm}"
-    height: "32px"
-    padding: "0 12px"
-  status-pill:
-    backgroundColor: "{colors.surface-raised-dark}"
-    textColor: "{colors.ink-muted-dark}"
-    typography: "{typography.caption}"
-    rounded: "{rounded.xs}"
-    padding: "2px 6px"
-  preset-chip:
-    backgroundColor: "{colors.surface-raised-dark}"
-    textColor: "{colors.ink-dark}"
+  notice-bar-warning:
+    backgroundColor: "{colors.dark-warning-bg}"
+    textColor: "{colors.dark-warning-ink}"
     typography: "{typography.body}"
-    rounded: "{rounded.sm}"
+    rounded: "{rounded.sharp}"
+    padding: "10px 14px"
+  notice-bar-warning-light:
+    backgroundColor: "{colors.light-warning-bg}"
+    textColor: "{colors.light-warning-ink}"
+    typography: "{typography.body}"
+    rounded: "{rounded.sharp}"
+    padding: "10px 14px"
+  preset-chip:
+    backgroundColor: "{colors.dark-well}"
+    textColor: "{colors.dark-ink}"
+    typography: "{typography.body}"
+    rounded: "{rounded.control}"
     height: "40px"
     padding: "0 12px"
+  status-pill:
+    backgroundColor: "{colors.dark-well}"
+    textColor: "{colors.dark-ink-muted}"
+    typography: "{typography.caption}"
+    rounded: "{rounded.sharp}"
+    padding: "2px 6px"
 ---
 
 # Design System: RigPanel
 
 ## Overview
 
-**Creative North Star: "Anodized Desk Rig"**
+**Creative North Star: "Aero Tactical Desk Rig（航空战术桌面遥测台）"**
 
-RigPanel 是面向 Windows 11 桌面玩家的硬件控制面（Operate 模式）。界面服务于「一眼确认外设状态 → 最少点击完成调节 → 明确知道是否已写入设备」的真实使用场景。
+RigPanel 2.0 面向 Windows 11 桌面玩家的硬件控制面，从 `0.2.0` 的克制中性阳极氧化壳体（`Anodized Desk Rig`）进一步进化为更具精密航空仪表与赛车遥测台秩序的 **Aero Tactical Desk Rig**。界面继续围绕「一眼确认外设真实工况 → 最少点击完成精确调节 → 读回核验明确是否写入硬件」的硬核操作闭环展开，同时把硬件本体、等宽遥测读数与多品类能力域统一纳入同一套机加工几何骨架。
 
-设计语言从阳极氧化铝合金与专业音频/外设仪表汲取克制、精准与材质层次：
+深色主题（`#05 航空战术遥测 · Aero Tactical HUD`）服务于低照度电竞房与硬核暗房桌面，以钢青装甲底板配合高识别度战术硫黄强调色，在暗环境中保持零刺眼晕光的高对比读数；浅色主题（`#L3 航天瓷灰 × 信号橙 · Ceramic Aero & Signal Orange`）服务于明亮桌面与日间工程工作站，取材 NASA 白色航电隔热瓦与精密工业无人机外壳，并以对等的克制微渐变光泽与深航天信号橙承接日间高可读性。两套主题共享同一套排版节奏、结构倒角、状态优先级与自动化对比度门禁。
 
-- **完整支持浅色、深色与跟随系统。** 深色保留炭灰层次。浅色使用同一套排版和状态层级。「跟随系统」即时采用 Windows 外观。
-- **硬件是主角，界面退居二线。** 主页卡片中央展示真实去背渲染图或精确几何线稿简图，底部只呈现与设备类型匹配的真实工况。
-- **拒绝“电竞光污染”与“AI 默认灰屏”。** 不用霓虹发光边框、玻璃拟态、无意义的眉标（Eyebrow）或装饰性渐变。颜色只承担明确的状态或选中语义。
-- **签名视觉。** 等宽数字读数（Tabular Numerals）、统一描边（1.5px）的几何硬件简图和实时频响曲线预览图。
+为守住工业仪器级的克制与可信度，RigPanel 2.0 明确拒绝一切廉价装饰性反模式：零霓虹外发光与零偏移彩色光晕、零渐变文字、零卡片套卡片（Nested Cards）、零卡片单侧彩色竖条（Side-stripe border）、零标题上方全大写眉标（Eyebrow/Kicker）或装饰编号、零 Unicode/Emoji 替代图标、零彩底灰字。
 
-本文件记录桌面端视觉令牌、版式与组件规范；演进路线与验收门禁见[架构 2.0 演进蓝图](docs/architecture-v2-blueprint.md)与[测试指南](docs/testing.md)。
+**Key Characteristics:**
+- **双场景真实物理明暗主题**：深色 `#05` 钢青装甲配战术硫黄（`#D4F33B`），浅色 `#L3` 航天瓷灰配深信号橙（`#D64515` / `#C53C0E`），两套主题均具备低落差定向金属/瓷面微渐变光泽，并通过「跟随系统 / 浅色 / 深色」即时响应 Windows 外观。
+- **瑞士航天精密三声部字体（`#F3`）**：`Oxanium` 承担标题、型号与通道编号，原生中文字体承载中文正文与说明，`Martian Mono`（强制 `tnum` 与 `calt=0`）专职所有遥测数值与十六进制核验信息。
+- **6px 结构倒角与锐角工程秩序**：主面板、设备卡片与弹窗采用 `6px` 切角（Chamfer）几何语言，不支持切角的原生子控件统一采用 `2px–3px` 锐角边框，严禁混用大圆角胶囊。
+- **跨 Surface 统一秩序**：主页透明产品预览大卡片、详情与 10 段均衡器、原生 Win11 Direct2D 任务栏电量浮窗与分阶段 D3D11 3D 视口共享同一套色板语义、电量优先级与诚实状态契约。
+
+本文件规范 RigPanel 2.0 的视觉令牌、排版、跨 Surface 布局与共享组件；持久产品定位见 [PRODUCT.md](PRODUCT.md)，工程阶段与量化门禁见 [架构 2.0 演进蓝图](docs/architecture-v2-blueprint.md) 与 [测试指南](docs/testing.md)。
 
 ## Colors
 
-- **表面阶梯（Tonal Layering）** 从 canvas、surface（设备卡片和内容面板）到 surface-raised（状态标签和输入底）。用细边和底色区分层级。
-- **单一主色（Accent）** 用于选中轮廓、焦点框、滑块已填充轨道和编辑曲线。主要按钮使用适配白字的 `accent-fill` 与 `accent-fill-hover`。链接使用适配当前底色的 `link-dark` 或 `link-light`。
-- **Online** 标识连接、充电和成功。状态圆点与文字并用。
-- **Warning** 标识待确认、低电量（≤ 20%）和设备状态外部变更。
-- **Danger** 标识严重低电（≤ 10%）、超界、滤波不稳定、写入失败及删除。列表删除用危险色描边和文字，确认删除用危险色实底。
-- **Offline** 标识离线、只读或待授权。辅助文案使用有足够对比度的正文次色。
+双主题色板由物理环境光驱动而非简单反色：深色以冷钢青暗板托举高能见度战术硫黄，浅色以微冷航天瓷灰托举高可读深信号橙，所有表面层级与状态语义严格通过 sRGB 叠合对比度门禁。
 
-**对比度。** 两套主题的标题、正文、占位符、控件标签和状态文字对实际底色至少为 4.5:1。焦点框、选中轮廓、开关轨道和拇指、频响曲线等必要非文本信息对相邻颜色至少为 3:1。必要控件轮廓使用 `control-border`，装饰分隔线使用 `border`。RigPanel 也要求禁用控件的辨识轮廓达到 3:1，禁用原因文字达到 4.5:1。开关以拇指位置、颜色及可访问状态区分开启、关闭、禁用。
+### Dark Theme — `#05 航空战术遥测 · Aero Tactical HUD`（默认深色）
+
+#### Primary & Accent
+- **Tactical Sulfur（战术硫黄）** (`#D4F33B`，`dark-accent`)：深色主操作按钮实底、激活通道标识、EQ 编辑曲线与关键焦点框；主按钮文字固定配 **Carbon Ink（深炭黑）** (`#0C1012`，`dark-on-accent`，实测对比度 `15.19:1`)。
+- **Sulfur Flare（硫黄悬停）** (`#E0FA5C`，`dark-accent-hover`)：主按钮悬停态底色，配 `#0C1012`（实测 `16.38:1`）。
+- **Sulfur Well（硫黄选中槽）** (`#1E2614`，`dark-accent-subtle`)：激活通道、选中 Tab、当前预览预设与文本选区底色，配 `#D4F33B`（`12.43:1`）或 `#EDF3F7`（`13.98:1`）。
+
+#### Neutral Surfaces & Borders
+- **Chassis Frame（外框深底）** (`#080B0D`，`dark-frame`)：窗口最外层框架与深层分割底。
+- **Tactical Canvas（主画布）** (`#0D1114`，`dark-canvas`)：主工作区与滚动容器背景。
+- **Channel Rail（左通道栏）** (`#0F1418`，`dark-rail`)：`58px` 左侧通道导航栏底色。
+- **Telemetry Topbar（顶栏）** (`#11171B`，`dark-topbar`)：附克制定向微渐变光泽 `linear-gradient(90deg, rgba(212,243,59,0.11) 0%, #11171B 48%, #0E1317 100%)`（0% 起点 sRGB 叠合色 `#262F1F`）。
+- **Armor Panel（装甲面板）** (`#141B20`，`dark-surface`)：设备卡片与主要面板基色，支持克制纵向微渐变 `#172026`（`dark-surface-top`）→ `#131A1F`（`dark-surface-bottom`）；悬停态使用 **Armor Hover** (`#1B242B`，`dark-surface-hover`)。
+- **Control Well（凹槽 / 控制井）** (`#0E1418`，`dark-well`)：次级按钮底、输入框井、状态标签底与滑块未填充轨道。
+- **Hardware Stage（设备舞台）** (`#0B1014`，`dark-stage`)：主页透明预览图舞台、EQ 示波画布底与 3D 视口底。
+- **Steel Cyan Hairline（钢青结构线）** (`#293640`，`dark-border`)：面板与区块分隔线；卡片悬停加强边框使用 **Steel Cyan Strong** (`#3A4C5A`，`dark-border-strong`)。
+- **Control Edge（控件可辨识轮廓）** (`#6A8090`，`dark-control-border`)：次级按钮、输入框、未选复选框、开关轨道及禁用控件的必填轮廓，对所有深色表面均 ≥ `3.80:1`。
+- **HUD White（主文字）** (`#EDF3F7`，`dark-ink`)：标题、正文与活跃读数。
+- **Telemetry Slate（次级文字）** (`#889BA9`，`dark-ink-muted`)：辅助说明、占位符、次要标签与禁用原因文字（在 `#141B20` 为 `6.05:1`，在最浅 `#1E2614` 仍为 `5.44:1`）。
+
+#### Semantic Status（深色）
+- **Telemetry Mint（正常 / 在线 / 充电）** (`#38D39F`，`dark-online`)：在线状态、充电指示与写后确认成功（在 `#141B20` 为 `9.10:1`）。
+- **Amber Caution（警告条）**：底色 `#262211`（`dark-warning-bg`）、文字与图标 `#F3E59A`（`dark-warning-ink`，实测 `12.50:1`）、容器边框 `#706423`（`dark-warning-border`，对画布外边 `3.19:1`）。
+- **Crimson Alert（危险 / 撤权）**：品牌信号标记与高警示描边保留 `#F43F5E`（`dark-danger`，对 `#141B20` `4.74:1`，对 `#1B242B` `4.29:1`，满足 ≥`3:1` 非文本标准）。由于 `#FFFFFF` 配 `#F43F5E` 实测仅 `3.67:1`（低于 `4.5:1` 小字门禁），**实底危险按钮强制采用对比度校核色 `#C81E3E`（`dark-danger-fill`，配 `#FFFFFF` 实测 `5.66:1`）及悬停 `#B41937`（`dark-danger-fill-hover`，实测 `6.70:1`）**；深色底上的小字危险文案与危险描边按钮采用 `#FF7A90`（`dark-danger-ink`，对 `#141B20` `6.99:1`，对 `#1B242B` `6.33:1`）。
+- **Offline Slate（离线 / 只读 / 待授权）** (`#7A8D9B`，`dark-offline`)：离线图标与状态标识（对 `#0E1418` `5.40:1`，对 `#1B242B` `4.58:1`）。
+
+### Light Theme — `#L3 航天瓷灰 × 信号橙 · Ceramic Aero & Signal Orange`（浅色）
+
+#### Primary & Accent
+- **Signal Orange（深航天信号橙）** (`#D64515`，`light-accent`)：焦点框、激活通道指示、滑块进度、选中边框与 EQ 曲线描边（对 `#F8FAFB` `4.25:1`、对 `#EDF2F6` `3.95:1`、对 `#DCE2E8` `3.41:1`，全表面满足 ≥`3:1` 非文本门禁）。
+- **Signal Orange Fill（深信号橙实底 / 读数）** (`#C53C0E`，`light-accent-fill`)：由于 `#FFFFFF` 配 `#D64515` 实测为 `4.45:1`（略低于 `4.50:1`），浅色主操作按钮实底直接采用已锁定的深航天信号橙数据色 `#C53C0E` 配纯白字 `#FFFFFF`（`light-on-accent`，实测 `5.22:1`），悬停态采用 `#AE340B`（`light-accent-fill-hover`，实测 `6.37:1`）；同时用于面板（`4.98:1`）、EQ 画布（`4.63:1`）与选中浅底（`4.54:1`）上的数据与曲线读数。
+- **Signal Orange Deep Ink（深槽橙字 / 链接）** (`#B3350B`，`light-accent-ink`)：当小号橙色文字或链接落于较深瓷灰底（`#E1E7EC` 凹槽 `4.91:1`、`#DCE2E8` 通道栏 `4.69:1`、`#E7EBEF` 画布 `5.11:1`）时使用，保证全表面 ≥`4.5:1`。
+- **Ceramic Apricot（浅橙选中槽）** (`#FCECE6`，`light-accent-subtle`)：激活项、选中 Tab、预览预设与警告底色。
+
+#### Neutral Surfaces & Borders
+- **Aero Outer Frame（外框瓷灰）** (`#D5DCE2`，`light-frame`)：最外层窗口框架底色。
+- **Ceramic Canvas（主画布）** (`#E7EBEF`，`light-canvas`)：工作区基色，配克制微渐变 `#EDF1F4`（`light-canvas-top`）→ `#E5EAEF`（`light-canvas-bottom`）。
+- **Light Steel Rail（浅钢左通道栏）** (`#DCE2E8`，`light-rail`)：`58px` 左侧通道栏底色。
+- **Ceramic Topbar（顶栏）** (`#F4F7FA` → `#E6ECF1`，`light-topbar` / `light-topbar-end`)：附与深色对等的克制微渐变光泽 `linear-gradient(90deg, rgba(214,69,21,0.10) 0%, #F4F7FA 44%, #E6ECF1 100%)`（0% 起点 sRGB 叠合色 `#F1E5E3`）。
+- **Avionics Tile（机身面板）** (`#F8FAFB`，`light-surface`)：卡片与内容面板基色，配克制微渐变 `#FFFFFF`（`light-surface-top`）→ `#F3F6F9`（`light-surface-bottom`）；悬停态使用 **Ceramic Hover** (`#E6ECF0`，`light-surface-hover`)。
+- **Recessed Well（凹槽）** (`#E1E7EC`，`light-well`)：次级控件井、输入框底与滑块槽。
+- **Hardware Stage（设备舞台）** (`#E6EBEF`，`light-stage`)：主页产品预览舞台与 3D 视口底。
+- **Blueprint EQ Canvas（浅底图纸 EQ 画布）**：克制微渐变 `#F8FAFC`（`light-eq-canvas-top`）→ `#EDF2F6`（`light-eq-canvas-bottom`）。
+- **Ceramic Hairline（结构边框）** (`#B5C0C9`，`light-border`) 与悬停加强边框 **Ceramic Strong** (`#95A4B1`，`light-border-strong`)。
+- **Control Edge（控件可辨识轮廓）** (`#5D6E7C`，`light-control-border`)：在所有浅色表面均 ≥`4.03:1`。
+- **Avionics Charcoal（主文字）** (`#141B21`，`light-ink`) 与 **Instrument Slate（次级文字）** (`#4E5E6C`，`light-ink-muted`，在 `#F8FAFB` 为 `6.38:1`，在 `#E7EBEF` 为 `5.58:1`，在最深 `#D5DCE2` 仍为 `4.83:1`)。
+
+#### Semantic Status（浅色）
+- **Aero Emerald（正常 / 在线 / 充电）** (`#13785A`，`light-online`)：在 `#F8FAFB` 为 `5.19:1`、在 `#E7EBEF` 为 `4.54:1`；当小号在线文字置于较深凹槽 `#E1E7EC` 或通道栏 `#DCE2E8` 时，切换为 **Deep Emerald Ink** (`#0F6B50`，`light-online-ink`，实测 `5.20:1` / `4.97:1`)。
+- **Signal Caution（警告条）**：底色 `#FCECE6`（`light-warning-bg`）、文字 `#7A280E`（`light-warning-ink`，实测 `8.55:1`）、容器装饰框 `#E2AC97`（`light-warning-border`）；需要独立满足 ≥`3:1` 非文本门禁的警告图标或强描边使用 **Caution Mark** (`#A6421C`，`light-warning-mark`，对 `#FCECE6` `5.35:1`，对 `#E7EBEF` `5.13:1`) 或 `#7A280E`。
+- **Aero Crimson（危险 / 撤权）** (`#B82633`，`light-danger`)：危险按钮配 `#FFFFFF`（实测 `6.24:1`），悬停 `#9E1F2A`（`light-danger-hover`，实测 `7.83:1`）；作为危险文字与描边在 `#F8FAFB`（`5.96:1`）、`#E7EBEF`（`5.21:1`）及 `#E1E7EC`（`5.01:1`）全数过线。
+- **Offline Ceramic（离线 / 只读）** (`#647482`，`light-offline`)：非文本离线图标与状态标识（对 `#F8FAFB` `4.60:1`，对 `#E1E7EC` `3.86:1`）；辅助离线文案一律使用 `#4E5E6C`。
+
+### 自动化 sRGB 叠合对比度门禁与实测校验表
+
+两套主题的所有标题、正文、占位符、控件标签、状态文字和禁用原因文字对实际 sRGB 叠合底色均须达到 **≥ 4.5:1**；焦点框、选中轮廓、开关轨道与拇指、频响曲线、必要控件轮廓及禁用控件辨识边框对相邻像素均须达到 **≥ 3.0:1**（沿用 `crates/desktop/src/theme/tests.rs` 8-bit Windows sRGB 混合口径）。
+
+| 主题 | 组合说明（前景 / 背景） | 令牌 hex | 门禁要求 | sRGB 实测比值 | 校核说明 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 深色 `#05` | 主文字 / 装甲面板（顶→底） | `#EDF3F7` / `#172026`–`#131A1F` | ≥ 4.5:1 | `14.76:1`–`15.70:1` | 通过 |
+| 深色 `#05` | 次级文字 / 装甲面板・悬停・选中槽 | `#889BA9` / `#141B20`・`#1B242B`・`#1E2614` | ≥ 4.5:1 | `6.05:1` / `5.48:1` / `5.44:1` | 全表面通过 |
+| 深色 `#05` | 顶栏左端渐变叠合底（`#262F1F`）主/次字 | `#EDF3F7` & `#889BA9` / `#262F1F` | ≥ 4.5:1 | `12.44:1` / `4.84:1` | 渐变起点过线 |
+| 深色 `#05` | 主按钮字 / 战术硫黄底（静态・悬停） | `#0C1012` / `#D4F33B`・`#E0FA5C` | ≥ 4.5:1 | `15.19:1` / `16.38:1` | 满足 ≥14:1 |
+| 深色 `#05` | 在线状态 / 面板・悬停・凹槽 | `#38D39F` / `#141B20`・`#1B242B`・`#0E1418` | ≥ 4.5:1 | `9.10:1` / `8.24:1` / `9.71:1` | 通过 |
+| 深色 `#05` | 警告条文字 / 警告条底 | `#F3E59A` / `#262211` | ≥ 4.5:1 | `12.50:1` | 通过 |
+| 深色 `#05` | 实底危险按钮字 / 校核危险底（静态・悬停） | `#FFFFFF` / `#C81E3E`・`#B41937` | ≥ 4.5:1 | `5.66:1` / `6.70:1` | `#F43F5E` 配白仅 `3.67:1`，实底按钮微调至 `#C81E3E` |
+| 深色 `#05` | 危险小字与描边 / 面板・悬停 | `#FF7A90` / `#141B20`・`#1B242B` | ≥ 4.5:1 | `6.99:1` / `6.33:1` | `#F43F5E` 保留作信号标记（`4.29:1`–`4.74:1`） |
+| 深色 `#05` | 控件边框 / 悬停・选中槽・禁用轨道 | `#6A8090` / `#1B242B`・`#1E2614`・`#0D1114` | ≥ 3.0:1 | `3.83:1` / `3.80:1` / `4.61:1` | 通过 |
+| 浅色 `#L3` | 主文字 / 面板・画布・通道栏・外框 | `#141B21` / `#F8FAFB`・`#E7EBEF`・`#DCE2E8`・`#D5DCE2` | ≥ 4.5:1 | `16.60:1`–`12.55:1` | 全表面通过 |
+| 浅色 `#L3` | 次级文字 / 面板・画布・凹槽・外框 | `#4E5E6C` / `#F8FAFB`・`#E7EBEF`・`#E1E7EC`・`#D5DCE2` | ≥ 4.5:1 | `6.38:1` / `5.58:1` / `5.36:1` / `4.83:1` | 全表面通过 |
+| 浅色 `#L3` | 顶栏左端渐变叠合底（`#F1E5E3`）主/次字 | `#141B21` & `#4E5E6C` / `#F1E5E3` | ≥ 4.5:1 | `14.11:1` / `5.43:1` | 渐变起点过线 |
+| 浅色 `#L3` | 主按钮纯白字 / 深信号橙实底（静态・悬停） | `#FFFFFF` / `#C53C0E`・`#AE340B` | ≥ 4.5:1 | `5.22:1` / `6.37:1` | `#D64515` 配白为 `4.45:1`，实底按钮采用已锁定 `#C53C0E` 过线 |
+| 浅色 `#L3` | 信号橙非文本（焦点/曲线/激活边） | `#D64515` / `#F8FAFB`・`#EDF2F6`・`#DCE2E8` | ≥ 3.0:1 | `4.25:1` / `3.95:1` / `3.41:1` | 非文本全表面过线 |
+| 浅色 `#L3` | 橙色数据读数 / 面板・EQ 画布・深凹槽 | `#C53C0E` (`#B3350B` 于凹槽) | ≥ 4.5:1 | `4.98:1` / `4.63:1` / `4.91:1` | 深凹槽切换 `#B3350B` |
+| 浅色 `#L3` | 在线状态 / 面板・画布・深凹槽 | `#13785A` (`#0F6B50` 于凹槽) | ≥ 4.5:1 | `5.19:1` / `4.54:1` / `5.20:1` | 深凹槽切换 `#0F6B50` |
+| 浅色 `#L3` | 警告条文字 / 警告条底 | `#7A280E` / `#FCECE6` | ≥ 4.5:1 | `8.55:1` | 警告图标配 `#A6421C`（`5.35:1`） |
+| 浅色 `#L3` | 危险按钮与危险文字 / 纯白・面板・凹槽 | `#B82633` / `#FFFFFF`・`#F8FAFB`・`#E1E7EC` | ≥ 4.5:1 | `6.24:1` / `5.96:1` / `5.01:1` | 悬停 `#9E1F2A` 达 `7.83:1` |
+| 浅色 `#L3` | 控件边框 / 面板・凹槽・通道栏・选中槽 | `#5D6E7C` / `#F8FAFB`・`#E1E7EC`・`#DCE2E8`・`#FCECE6` | ≥ 3.0:1 | `5.03:1` / `4.22:1` / `4.03:1` / `4.59:1` | 全表面通过 |
+
+### Named Rules
+
+**The Machined Sheen Rule.** 顶栏与主面板允许且仅允许使用低落差定向微渐变模拟阳极铝与航电瓷瓦的表面受光（深色顶栏 `rgba(212,243,59,0.11)` 起始定向衰减，浅色顶栏 `rgba(214,69,21,0.10)` 起始定向衰减；面板上下明度差控制在 `4%` 以内），任何渐变起止点在 sRGB 叠合后均须满足全文字 ≥`4.5:1`，严禁出现彩虹渐变、发光霓虹晕染或渐变文字。
+
+**The Cross-Surface Color Parity Rule.** GPUI 主窗口与 Win32 Direct2D 任务栏多设备电量浮窗必须消费同一套源自 `theme.rs` 的语义色板与电量状态优先级：**`严重低电 (0%–10%, Danger) > 低电量 (11%–20%, Warning) > 充电中 (21%–100%, Online) > 常规电量 (21%–100%, Neutral)`**。当设备电量 `≤ 20%` 且处于充电中时，必须保留低电/严重低电的警示色并叠加充电图标与文字，严禁以绿色充电态覆盖低电告警（彻底消除旧版托盘与首页卡片优先级冲突）。
+
+**The Zero-Gray-On-Tint Rule.** 在彩色底或状态条（如 `#262211`、`#FCECE6`、`#1E2614`）之上，禁止铺设未调色中性灰字，所有文字与图标必须取自该色系的专用高对比墨色令牌（`warning-ink`、`accent-ink`、`ink`），并经自动化 sRGB 叠合测试验收。
 
 ## Typography
 
-- **界面字体：** Windows 11 原生 Segoe UI Variable 与 Microsoft YaHei UI，保证中英文混排清晰，与系统标题栏融为一体。
-- **Mono Means Measurement** 使用 Cascadia Mono / Consolas 和等宽数字呈现设备数量、音量百分比、增益 dB、频率 Hz、Q 值、DPI、回报率、电池百分比、固件版本和插件专属数值。读数与单位共享测量字形，标签与状态用界面字体。麦克风零增益显示「0 dB」，非零半分贝读数保留符号和精度。指纹在核验处也可用等宽字体，便于逐字对照。
-- **字阶：** 页面标题 20px / 600，分区标题 15px / 600，卡片标题 14px / 600，正文与控件标签 13px / 400，辅助说明与刻度 12px / 400；功能性文字不低于 11px。
+**Display / Body / Telemetry-Mono Fonts（`#F3 瑞士航天精密 · Swiss Aerospace`，SIL OFL 1.1）：**
+- **Display（页面标题 / 分区标题 / 外设型号 / 通道标识）**：`Oxanium`（`500` / `600` / `700`，固定字距 `+0.02em`），中文字符平滑回退至 `Noto Sans SC` / `Microsoft YaHei UI`。冷峻硬朗的几何倒角字形与 `6px` 切角面板形成同源工业辨识度。
+- **UI Body（简体中文标签 / 界面正文 / 说明与反馈）**：`Noto Sans SC` / `HarmonyOS Sans`，Windows 11 桌面端优先调用系统原生 `Microsoft YaHei UI` / `Segoe UI Variable Text`——**桌面安装包仅内嵌约 `240 KB` 的 `Oxanium` 与 `Martian Mono` 拉丁与等宽子集，严禁内嵌 `4–12 MB` 大体积中文字库**，兼顾 Release 体积与 Windows 原生 ClearType 清晰度。
+- **Telemetry Mono（精密遥测数值与十六进制核验）**：`Martian Mono`（`400` / `500` / `600`，强制启用 `tnum` 等宽数字与关闭连字 `calt=0`），系统回退 `Cascadia Mono` / `Consolas`。专职音量百分比、DPI、回报率 Hz、磁轴触发行程 mm、均衡器增益 dB / 频率 Hz / Q 值、电池百分比、固件版本、VID:PID 与完整 SHA-256 指纹。
+
+### Hierarchy
+
+| 角色（Token） | 字体声部 | 字重 | 字号 | 行高 | 字距 / 特性 | 用途与约束 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Page Title** (`PAGE_TITLE` / `page-title`) | Display (`Oxanium` + CJK) | `700` | `20px` | `1.25` | `+0.02em` | 顶栏页面主标题与设备详情页型号名 |
+| **Section Title** (`SECTION_TITLE` / `section-title`) | Display (`Oxanium` + CJK) | `600` | `15px` | `1.35` | `+0.02em` | 分区标题、弹窗标题、空状态标题与 EQ 图表标题 |
+| **Card Title** (`CARD_TITLE` / `card-title`) | Display (`Oxanium` + CJK) | `600` | `14px` | `1.35` | `+0.02em` | 主页设备卡片型号、插件条目名称 |
+| **Channel ID** (`channel-id`) | Display (`Oxanium`) | `600` | `11px` | `1.20` | `+0.02em` | 左侧通道栏 `CH01 / CH02 / CH03` 编号（功能性文字底线 `11px`） |
+| **Body** (`BODY` / `body`) | UI Body | `400` / `500` | `13px` | `1.55` | `0em` | 正文、按钮标签、控件名称、说明文案与错误提示 |
+| **Caption** (`CAPTION` / `caption`) | UI Body | `400` | `12px` | `1.45` | `0em` | 次要元信息、状态标签、禁用原因、预设分组来源 |
+| **Telemetry Hero** (`TELEMETRY_HERO` / `telemetry-hero`) | Telemetry Mono (`Martian Mono`) | `600` | `22px` | `1.15` | `tnum=1, calt=0` | 详情页核心实时读数（如主音量、当前 DPI、触发行程） |
+| **Telemetry Readout** (`telemetry-readout`) | Telemetry Mono (`Martian Mono`) | `500` | `12px` | `1.25` | `tnum=1, calt=0` | 卡片工况数值、滑块双读数、EQ 轴刻度、电池百分比、固件号 |
+| **Telemetry Hex** (`telemetry-hex`) | Telemetry Mono (`Martian Mono`) | `400` | `12px` | `1.35` | `tnum=1, calt=0` | VID:PID、Usage Page、Report ID、完整 `content_sha256` 逐字核验 |
+
+### 中文排版与深色底防晕光规范
+- **行宽与行高**：中文说明与授权风险段落正文行高固定 `1.55`（次级说明 `1.45`），阅读段落限宽 `65–75ch`（约 `34–42` 个汉字），避免宽屏下出现难以扫视的超长单行。
+- **深色底防晕光补偿**：深色主题正文使用低眩光冷白 `#EDF3F7` 而非刺眼纯白 `#FFFFFF`，常规正文坚持 `400` 字重，标题与关键按钮中文标签使用 `500–600`，避免在深暗底板上产生 ClearType 笔画发虚或泛光。
+- **读数精度约定**：麦克风零增益固定显示 `0 dB`，非零半分贝读数保留正负号与 `.5` 精度（如 `-1.5 dB`、`+1.5 dB`）；所有数值与单位共享 Telemetry Mono 字形，防止滑块拖动时横向抖动。
+
+### Named Rules
+
+**The Mono Means Measurement Rule.** 中文标签、状态文字与操作说明必须使用 UI Body 字体，严禁将中文标签混入 `Martian Mono`；所有设备数值、单位、频率/分贝刻度、版本号与十六进制指纹必须使用开启 `tnum` 与 `calt=0` 的 `Martian Mono`，绝不把等宽字体当作装饰性“极客风”外衣滥用。
 
 ## Layout
 
-- **窗口和内容宽度** 所有尺寸以逻辑像素为准，断点按客户区宽度计算。默认 960 × 700，最小 520 × 400。全应用的内容区最大宽度为 1200px（含内边距），水平居中。宽度 < 640px 时两侧内边距各 16px，其余为 24px。顶栏、二级栏、状态提示和正文共用内容边线。表单和阅读内容可在正文内限宽，沿左边线对齐。
-- **设备网格** 宽度 < 640px 为 1 列，640px–1039px 为 2 列，≥ 1040px 为 3 列，卡片间距 16px。
-- **主页工具栏** 并列标题、设备数量及操作。可用的匹配候选随主页状态放进空态或简短的上下文提示条。
-- **详情工具栏** 左侧为带边框的「← 返回」，中部为设备名称及连接、固件摘要，右侧为「重新读取」。二级栏放「常规设置」与可用的「均衡器」，已有授权时在同栏右侧提供撤销入口。
-- **均衡器** 预设条在上。≥ 1120px 时下方左图右参，较窄时先图后参数。预设控件每项高 40–44px，宽度 < 640px 为 1 列，640px–1119px 为 2 列，≥ 1120px 为 4 列。按组浏览，长列表可展开。标准样例在默认窗口首屏同时显示完整频响图及首段参数。
-- **节奏** 组件内部 4–8px，关联项 12px，功能区间 20–24px。标题上方留白大于下方。
+### 顶层壳层与多能力域路由架构
+RigPanel 2.0 升级为**顶部遥测状态栏 + 左侧 `58px` 紧凑通道栏 + 响应式主工作区**三区结构，为 `#48` / `#49` 全外设工作台与全局自动化预留稳定导航骨架，以显式多能力域枚举路由取代旧版扁平 `Option` 页面覆盖：
+
+- **顶部遥测状态栏（Topbar，高 `44px–48px`）**：承载当前视图标题（或详情页「← 返回」与设备摘要）、全局连接/扫描计数、固定忙态指示（防布局抖动）与页面主操作按钮；附克制微渐变光泽。
+- **左侧紧凑通道栏（Channel Rail，固定宽 `58px`）**：纵向排布主工作域入口，默认固定通道编号与图标语义：
+  - `CH01` **我的设备**（主页网格与外设总览）
+  - `CH02` **插件与源**（本地已装插件、签名插件源与导入）
+  - `CH03` **应用设置**（主题、托盘电量、开机自启、关于与许可）
+  - **多能力域扩展位（`#48` / `#49`）**：进入多品类工作台或启用全局自动化后，通道栏下方或设备二级上下文槽自然承接 **Profile 与联动**、**宏（Macro IR）** 及 **调试输出**，保持 `58px` 窄轨零文字溢出、全项暴露 `aria-label` 与 Tooltip。
+- **窗口尺寸、断点与分数 DPI 规范**：所有尺寸以逻辑像素为准，按 Win32 客户区宽度分断：
+  - 默认窗口 **`960 × 700`**，最小窗口 **`520 × 400`**；主工作区内容最大宽度 **`1200px`**（含内边距）并水平居中。
+  - 客户区 `< 640px` 时内容两侧内边距 `16px`，`≥ 640px` 为 `24px`；顶栏、二级栏、状态提示条与滚动正文严格对齐同一内容边线。
+  - **设备网格**：`< 640px` 为 `1` 列，`640px–1039px` 为 `2` 列，`≥ 1040px` 为 `3` 列，卡片间距 `16px`。
+  - **宽屏双栏断点**：`≥ 1120px` 时均衡器采用「左频响图 + 右参数」双栏、3D 视口采用「左 3D 舞台 + 右能力控制」双栏；`< 1120px` 自动降级为纵向堆叠。
+  - **分数 DPI 聚焦留白**：在 `100% / 125% / 150% / 200%` Windows 缩放下，焦点滚动容器按 `ceil(3 * scale_factor) / scale_factor` 为 `2px` 焦点外框 + `1px` 间隔预留整像素安全留白，键盘 Tab 到达控件时自动滚入可视区域且不裁切边框。
+  - **间距节奏**：控件内部 `4–8px`，关联项 `12px`，功能区块 `20–24px`，标题上方留白严格大于下方。
+
+### 架构 2.0 跨 Surface 布局与交互规范
+
+#### 1. 主页透明产品预览大卡片（`#41`）
+- **双主题防融底衬托规则**：主页卡片中央舞台（高 `112px–136px`，底色 `dark-stage #0B1014` / `light-stage #E6EBEF`）展示插件包内透明背景预览图 `preview.webp`（清单 `device_image` 字段，推荐 `960×480`）时，禁止使用硬边圆形/多边形遮罩裁切产品轮廓。为防止纯黑外设融进深色舞台或纯白外设融进浅色舞台，舞台内层采用柔和径向背衬微光（深色中心提亮至 `#162028` 过渡到 `#0B1014`，浅色中心压实至 `#DAE2E8` 过渡到 `#E6EBEF`）并配 `1px` 内缩结构线，使黑白外设在双主题下均保持清晰轮廓。
+- **多长宽比留白安全区**：无论耳放、鼠标还是全尺寸键盘，渲染图四周在舞台内强制保留 ≥ `10%` 安全留白并按 `contain` 等比缩放，不贴边、不变形；无预览图或解码失败时平滑回退至统一 `192×96` 几何线稿。
+- **显存与缓存生命周期**：后台异步解码并纳入有界 LRU 缓存；主窗口最小化至系统托盘或不可见时主动执行 `drop_image` 释放纹理显存，唤醒后按需恢复。
+
+#### 2. 设备详情与 10 段均衡器收口（`#18` / `#45`）
+- **工具栏与二级栏精简**：详情页顶栏左为带边框「← 返回」，中为设备型号与已确认的连接/固件摘要，右为「重新读取」及固定忙态位；二级栏左为能力分面 Tab（「常规设置」/「均衡器」），右侧集成轻量权限管理与「撤销设备授权」入口。**彻底移除旧版常驻的大面积权限说明框与 6 行重复能力标签**，将完整指纹与技术明细折叠进权限管理弹窗。
+- **标量双读数反馈**：标量滑块拖动期间实时显示**待确认草稿读数**，同时保留设备最后一次读回的**已确认读数**；松开滑块提交并在写后读回一致时合并为单一确认值；超时或结果不明时标示待核查并禁止静默重放。
+- **10 段均衡器布局与交互**：预设条置顶，预设项高 `40–44px`，`< 640px` 为 `1` 列、`640px–1119px` 为 `2` 列、`≥ 1120px` 为 `4` 列，按分组展示且长列表默认折叠；`≥ 1120px` 下方左图右参，默认 `960×700` 首屏可同时看到完整频响图与首段参数。
+- **性能与无障碍收口**：频响曲线由 `PreparedEqCurve` 预计算并做参数/尺寸记忆化静帧缓存（静帧 0 次重算）；只读态或无写入权限时禁用曲线画布点选并给出明确说明；「标准化」使用带图标的次级描边按钮并暴露 `aria_expanded`；当任意频段滤波系数不稳定或超界时，除图形警示外必须提供清晰的中文文本与 ARIA 描述说明具体频段与恢复建议。
+
+#### 3. Win11 原生任务栏多设备电量浮窗（`#44`）
+- **渲染与配色共享**：基于原生 Win32 分层窗口 + Direct2D / DirectWrite 离屏绘制并经 `UpdateLayeredWindow` 提交**预乘（Premultiplied）BGRA**（严禁与 GPUI 3D 视口的非预乘格式混用）；浮窗色板与 `theme.rs` 共享，实时监听 `WM_SETTINGCHANGE` 与 `SystemUsesLightTheme` 注册表键值在 `#05` 深色与 `#L3` 浅色任务栏方案间自动切换。
+- **统一电量优先级**：严格执行 **Cross-Surface Color Parity Rule**（`严重低电 ≤10% > 低电量 11%–20% > 充电中 21%–100% > 常规`），修复旧版托盘绿色充电态掩盖低电警示的问题。
+- **1–4+ 设备聚合阈值**：`1–3` 台已授权在线无线外设在任务栏通知区左侧并排展示「品类迷你图标 + 等宽百分比」；`≥ 4` 台时自动折叠为「最低电量/警示设备优先 + `+N` 聚合徽标」，单击展开无焦点抢占的轻量倒角浮窗列出全部设备；在独占或无边框全屏游戏期间自动隐藏，退出即恢复，且随 `TaskbarCreated` 与 `WM_DPICHANGED` 自动重锚。
+
+#### 4. 原生 D3D11 交互 3D 视口（`#47`）
+- **渲染桥接与响应占比**：经分阶段原生 Direct3D 11 渲染为**非预乘（Straight）BGRA** `RenderImage` 呈现在设备设置页舞台；宽屏（`≥ 1120px`）占左侧 `48%–54%` 宽度与右侧控制面板并排，窄屏置顶并限高 `240px–300px` 避免挤压操作控件。
+- **视角栏与热点防遮挡**：视口右下角悬浮克制的视角快捷重置栏（正面 / 俯视 / 侧面 / 重置），采用半透明装甲底与 `1px` 钢青边；2D/3D 语义热点（`model_hotspots`）标签具备视口边界钳制与碰撞避让，禁止热点浮签互相叠压或挡住设备核心区域。
+- **无障碍与安全降级**：每个 3D 可拾取热点（如鼠标侧键、滚轮、键盘区域）必须在右侧或下方同步提供等价的纯键盘列表/下拉选择路径；模型加载中、硬件设备丢失（`DXGI_ERROR_DEVICE_REMOVED`）或遇到畸形/超限/不支持扩展的 `.glb` 时，无闪烁平滑降级回 `preview.webp`（或线稿）并停止占用 GPU。
+
+#### 5. Schema 驱动全外设工作台与自动化（`#48` / `#49`）
+- **左侧能力域导航**：多能力外设详情页在主工作区内提供紧凑能力域子导航（概览 / 音频与均衡器 / 鼠标性能 / 磁轴按键 / 灯光 / 宏 / 专属设置），仅渲染插件实际声明并验证的能力域。
+- **多品类专有控件规约**：
+  - **鼠标 DPI 色标阶梯**：最多 5–8 档横向/纵向阶梯条，每档同时呈现档位号、色标方块（带 1px 轮廓）与等宽 `DPI` 数值，当前激活档位以主题强调色高亮并与实体 DPI 切换上报联动；
+  - **磁轴键盘配列行程与 RT 死区**：紧凑交互键位矩阵支持单键/框选/全选，按键内显示简明触发行程数值（`mm`），右侧以双游标可视化标尺调节触发点（Actuation）、快速触发灵敏度（Rapid Trigger）与上下死区；
+  - **灯光色盘与模式**：提供色相/明度网格 + 精确 `#HEX` 等宽输入 + 预设色块，确保所有色块外框与底板满足 ≥`3:1` 分辨度；
+  - **Macro IR 限时前景录制防护栏**：宏录制仅在应用处于前台、用户显式点击「开始录制」且限时自动截止的受控防护栏内运行，顶部常驻醒目红色录制状态条、剩余倒计时与一键「停止录制（Esc）」入口，绝不在后台驻留全局键钩。
+- **全局 Profile 三态诊断条**：在工作台与 Profile 管理顶部呈现统一的三态诊断条——**「已手动固定」**（强调色标记 + 解除固定）、**「前景规则联动中（应用名）」**（在线色标记 + 规则优先级摘要）、**「未接管 / 已恢复原值」**（中性态），外部改动或状态不明时即时切换警告态并停止覆盖。
+- **五维身份三模合一与一拖 N 归属**：同一 `LogicalDeviceId` 在 USB 有线 / 2.4G / 蓝牙三模切换时归并为一张设备卡片与同一套 Profile，卡片顶部微标动态切换当前有效传输方式；1 拖 N 无线接收器下的各逻辑子设备拆分为独立设备卡片、独立授权、独立呈现接收器归属徽标，严禁串机或合并控制。
 
 ## Elevation & Depth
 
-**Declare Elevation Once：** GPUI 原生界面采用 Tonal Surface + 1px Hairline Border，不在描边下再叠宽泛的弥散阴影。
+RigPanel 2.0 摒弃大面积弥散投影与毛玻璃模糊，以**低落差定向微渐变表面 + `1px` 机加工结构边框**构建清晰、锐利、低视觉噪声的深度阶梯：
 
-- **悬停：** 卡片用 surface-hover 表面和 border-strong 边界反馈。
-- Tab 和分段控件用 1px 主色边框及 `accent-subtle` 填充标明当前项，同步公开选中状态。
-- 键盘聚焦元素显示 2px 主色外框。滚动区为外框保留空间，聚焦会带入视野。
+- **四级物理表面阶梯**：`Frame`（外框深底）→ `Canvas`（主画布）→ `Surface`（装甲/瓷灰微渐变面板）→ `Well / Stage`（凹陷控制井与设备舞台）。卡片与面板通过底色差与 `1px` `border` 确立边界，绝不在 `1px` 描边之下再叠加宽泛弥散投影。
+- **悬停与激活反馈**：卡片悬停切换至 `surface-hover` 并将边框提亮至 `border-strong`；Tab、通道栏与分段控件激活态以 `1px` 主强调色边框与 `accent-subtle` 填充双信号标识，并同步暴露原生 `aria-selected`。
+- **焦点外框（唯一允许的外部盒影）**：键盘聚焦控件统一使用零模糊、不透明的 **`2px` 主强调色外框 + `1px` 画布色间隔**（GPUI 经无模糊 `box_shadow` 在布局外绘制，不引起任何元素抖动）。
+- **弹窗遮罩与浮层**：仅模态确认框与任务栏独立分层浮窗允许轻微结构投影（`0 12px 32px rgba(8,11,13,0.48)` 深色 / `0 10px 28px rgba(20,27,33,0.16)` 浅色）以与下层画布脱离，绝不使用彩色发光外晕。
+
+### Shadow Vocabulary
+- **Focus Ring（键盘焦点外框）**：`0 0 0 1px <canvas>, 0 0 0 3px <accent>` — 零模糊、整像素、布局外绘制，所有可聚焦控件共享。
+- **Dialog Lift（确认弹窗与分层浮窗）**：深色 `0 12px 32px rgba(8, 11, 13, 0.48)` / 浅色 `0 10px 28px rgba(20, 27, 33, 0.16)` — 仅用于中断式模态框与 Win11 任务栏弹出详情面板。
+- **No Ambient Card Shadow**：常规卡片、按钮、输入框与通知条一律 `none`。
+
+### Named Rules
+
+**The Declare Elevation Once Rule.** 界面层级通过表面明度阶梯、克制定向微渐变与 `1px` 结构线一次声明到位；禁止在描边卡片下叠弥散阴影，禁止任何零偏移彩色霓虹光晕，禁止使用装饰性毛玻璃模糊。
 
 ## Shapes
 
-- 设备卡片与图表容器：12px。
-- 次级面板与表单容器：10px。
-- 按钮、输入框和分段控件：6px。
-- 状态小标签与快捷键徽章：4px；仅状态圆点与滑块拇指使用全圆（999px）。
-- 卡片不加左侧单边彩色竖条（Side-stripe border）。
+RigPanel 2.0 以 **`6px` 结构倒角（Structural Chamfer）** 为标志性硬件工业几何语言，呼应品牌标志的 45° 机械折角支架：
+
+- **核心倒角层（`6px` Chamfer）**：主页设备卡片、主要内容装甲面板、确认弹窗与关键视觉舞台采用 **6px 45° 结构切角**（Web/预览侧使用 `clip-path: polygon(6px 0, calc(100% - 6px) 0, 100% 6px, 100% calc(100% - 6px), calc(100% - 6px) 100%, 6px 100%, 0 calc(100% - 6px), 0 6px)`）。
+- **GPUI 原生实现策略**：
+  1. 设备卡片、模态面板与主容器优先通过 GPUI 自定义切角路径绘制 `6px` 倒角轮廓与 `1px` 钢青/瓷灰折线描边；
+  2. 对 GPUI Kit 原生子控件（按钮、文本输入框、下拉菜单、预设块、状态标签、通道栏项）中暂不支持任意多边形切角的组件，**统一采用 `2px–3px` 锐角边框（`rounded.sharp: 2px` / `rounded.control: 3px`）与 6px 切角母体保持硬朗几何协同**，彻底摒弃旧版 `10px / 12px` 柔和圆角，**严禁在界面中混用大圆角胶囊按钮或圆润标签**；
+  3. 全圆（`999px`）严格限定于三类微小物理指示器：**状态圆点（`6px`）、开关轨道与滑块拇指**。
+- **无单侧彩条**：所有卡片与提示条一律采用完整四边闭合结构线或整面语义着色，严禁在左侧或单侧加粗彩色竖条（Side-stripe border）。
+- **硬件简图与图标规范**：
+  - 4 张内置矢量硬件线稿（`dac-amp.svg`、`audio-box.svg`、`mouse.svg`、`keyboard.svg`）固定 `192 × 96` 视口、`1.5px` 统一描边、圆端点与圆连接、无填充渐变，离线态舞台整体透明度降至 `0.42`；
+  - 界面功能图标统一来自 Lucide 线性图标集，并在 `P1-A` 通过 `gpui-kit-assets` 的 `icon_assets!` 宏**精准裁剪为桌面端实际引用的最小图标子集**，零冗余打包，严禁用 Unicode 符号或 Emoji 替代图标。
 
 ## Components
 
-### 主页设备卡片（Device Card）
+### 按钮家族（Buttons）
+高密度、边界清晰的机加工按键，最小高度 `32px`，横向内边距 `12–14px`，圆角 `3px`（主卡片/大动作区可配 `6px` 切角），全状态内置 `2px` 焦点外框。
+- **主按钮（Primary）**：深色为战术硫黄 `#D4F33B` 配深炭黑字 `#0C1012`（悬停 `#E0FA5C`）；浅色为深航天信号橙 `#C53C0E` 配纯白字 `#FFFFFF`（悬停 `#AE340B`）。每屏聚焦单一首要动作（如「允许操控设备」「下载并预览」「应用预设」）。
+- **次级按钮（Secondary / Outline）**：凹槽底色（`dark-well` / `light-well`）+ `1px` `control-border` + 主文字，悬停切 `surface-hover`，按下切 `accent-subtle`。用于「← 返回」「重新读取」「标准化」「导入插件」与取消动作。
+- **幽灵按钮（Ghost / Quiet）**：默认透明底无边框，悬停显现 `surface-hover`，仅用于工具栏次要图标或「关闭」按钮，且必须提供高对比图标与 `accessibility_label`。
+- **危险描边按钮（DangerOutline）**：凹槽底 + `1px` `danger-ink` 边框与文字，用于列表中的「删除」或「撤销设备授权」触发入口。
+- **危险实底按钮（Danger，`.danger()`）**：深色 `#C81E3E`（悬停 `#B41937`）、浅色 `#B82633`（悬停 `#9E1F2A`），一律配纯白字 `#FFFFFF`。**所有不可逆确认动作与「撤销全部权限」按钮强制使用 `.danger()` 实底样式**，并在按钮文案中明确写出实际结果（如「删除插件」「撤销全部权限」）。
+- **禁用态**：所有禁用按钮统一切换画布底 + `1px` 虚线 `control-border`（≥`3:1`）+ `ink-muted`（≥`4.5:1`）+ 禁用光标，绝不通过单纯降低透明度隐藏边界。
 
-卡片采用统一的三段式结构（248px–268px），内部不再嵌套子卡片。
+### 左侧紧凑通道栏（Channel Rail）
+宽 `58px` 纵列导航，承载 `CH01 / CH02 / CH03` 与后续多能力域扩展位。
+- 单项尺寸 `44 × 44px`（锐角 `2px`），上方 `16px` 线性图标，下方 `11px` `Oxanium` 通道编码；
+- 默认态使用 `rail` 底与 `ink-muted`，悬停切换 `surface-hover` 与 `ink`；
+- 激活态使用 `accent-subtle` 填充、`1px` `accent` 完整边框与 `accent`（深色）/`accent-ink`（浅色）图标文字，并暴露 `aria-current="page"` / `aria-selected="true"`。
 
-- **顶部状态栏：** 左侧为单行设备名称、连接方式微标和必要的 ×N；右侧为状态圆点、「已连接」或「离线」及轻量更多操作。
-- **中央视觉舞台（112px）：** 优先展示透明 PNG/WebP 去背实图，不用几何遮罩硬裁。无实图时使用统一 1.5px 描边的精密几何线稿：解码耳放为 Type-C 插头、倒角机身和 3.5mm 端口；USB 音频盒为头戴耳机及控制盒；鼠标为带滚轮及侧键的俯视轮廓；键盘为紧凑键位矩阵。不使用手绘表现、渐变填充或阴影。离线时视觉区透明度为 0.42。
-- **底部工况** 有电池时可显示充电、低电状态及等宽百分比。耳放可显示音量、功放模式、增益和匹配的 EQ 名。工况来自当前包、当前授权及当前连接有效的设备读数。相同能力和状态共用卡片样式。
-- **未启用或未读取：** 用单行提示替代工况，只保留明确主动作。可控设备从卡片进入设置，已有读取许可时自动读取；需要授权时由一个「允许操控设备」入口处理，不逐项询问。检测状态和停用放在次要入口。
+### 倒角设备卡片与主页空状态（Device Card & Empty Home）
+采用 `6px` 结构倒角的三段式装甲卡片（高 `256px–276px`），内部绝不嵌套子卡片。
+- **顶部状态行**：左侧单行截断设备名（`Oxanium 14px / 600`）、传输微标（`USB-C` / `2.4G` / `BLE`）与必要同型号计数 `×N`；右侧状态圆点 + 明确文字（「已连接」/「离线」，绝不单靠色点）及轻量更多管理菜单（收纳「检测设备」「停用插件」「管理权限」）。
+- **中央视觉舞台（`112px–136px`）**：优先显示透明 `preview.webp`（附双主题防融底微光背衬与 ≥`10%` 安全留白），缺失或损毁时无闪烁回退 `192×96` `1.5px` 几何线稿；离线态整体透明度 `0.42`。
+- **底部工况区（溢出保护）**：按设备类别与真实供电形态渲染经读回确认的等宽工况指标（有线设备绝不渲染电池位或 `N/A`），指标行启用弹性截断与单行溢出保护，避免多指标叠加撑破卡片高度。未授权或未读取时以单行清晰提示替代工况，只保留单一主动作「允许操控设备」或「打开设置」。
+- **主页空状态**：扫描完成且无可用插件时，标题「还没有设备插件」，说明「浏览插件源为设备选装插件，或导入你已有的插件包。」主操作「浏览插件源」（有已连接匹配候选时替换为「查看匹配插件」），副操作「导入插件」。
 
-### 主页空状态
+### 标量双读数滑块与插件专属控件行（Scalar Row）
+左右结构：左侧中文参数名（`UI Body 13px`），右侧 `Martian Mono` 双读数区——静止时显示单一已确认设备值；拖动或提交等待期间并列呈现**待确认草稿值**（强调色）与**设备已确认值**（次级文字），读回核验一致后合并更新。下方为高对比滑动轨道或分段档位选择器。插件专属设置（开关、整数、枚举）复用同一行结构，整区共用一层外框与单层水平分隔线。
 
-扫描完成且没有可加载的设备插件时，标题为「还没有设备插件」，正文为「浏览插件源为设备选装插件，或导入你已有的插件包。」主操作为「浏览插件源」，副操作为「导入插件」。已有可用匹配候选时，主操作为「查看匹配插件」。已有卡片时，将这条发现放入网格前的简短提示条。
+### 10 段均衡器示波画布与预设条（Frequency Response Chart & Preset Strip）
+- **示波画布**：高 `200–220px`，左侧纵轴固定预留 `80px` 放等宽分贝刻度（`+12.0 dB` / `0.0 dB` / `-12.0 dB`），上下预留防撞边空隙。深色使用 `#0B1014` 舞台底，浅色使用 `#F8FAFC → #EDF2F6` 图纸微渐变底。编辑草稿曲线采用主题主强调色 `2px` 实线与频段圆点（当前选中频段双环标识），设备已确认曲线用 `1.5px` `ink-muted` 实线，`0 dB` 平直参考线用 `1px` `chart_guide` 虚线（实测对比度深 `4.44:1` / 浅 `3.65:1`）。
+- **控制与无障碍**：图表标题右侧提供带图标次级描边按钮「标准化」并暴露 `aria_expanded`；只读态禁用曲线点选并明确提示原因；不稳定频段以危险色标记并附中文文本与 ARIA 说明。
+- **预设条**：分组名称与来源（「插件附带」/「本机自定义」）分别标识；切换分组与点击预设仅本地预览（零硬件写入），仅点击主按钮「应用预设」才发起设备写入并等待读回确认。
 
-### 顶部通知条（Notice Bar）
+### 统一顶部通知条（Notice Bar）
+固定在内容滚动区上方（与顶栏共用边线），不随后台轮询闪烁或堆叠多条冗长横幅；错误与重要警告暴露原生 `Role::Alert`。带明确语义图标、单段清晰问题与下一步建议、以及带可访问标签的「关闭」幽灵按钮。正在读取/写入的忙态反馈固定于顶栏或二级栏预留槽位，绝不通过动态插入/删除通知条引发正文跳动。
 
-固定在内容滚动区之上，带语义图标与「关闭」按钮，不随后台任务开始而闪烁或堆叠多条冗长警告。
+### 统一确认弹窗与响应式授权确认弹窗（ConfirmDialog & DirectConsentDialog）
+- **响应式容器与滚动**：弹窗宽度统一为 **`min(viewport - 32px, 624px)`**（在 `520×400` 最小窗口下保持 `488px` 零水平裁切），正文区限高并支持内部垂直滚动，底部按钮栏固定置底；高危破坏性确认弹窗默认将初始焦点置于「取消」按钮。
+- **授权确认弹窗收口**：以玩家可理解的语言命名标题「允许操控设备」或「管理设备控制权限」，顶部警告条清晰说明风险（即使仅读取设备设置也可能向设备发送查询指令并影响当前状态），主区展示设备型号、插件来源与勾选权限范围；**将完整 `content_sha256`、VID:PID、Usage Page、Report ID 等技术端点详情默认折叠在可展开区域**（带 `aria_expanded` 与等宽 `Martian Mono` 展示），兼顾普通玩家清晰度与高级用户逐字核验需求。当取消全部已选权限准备撤回时，主提交按钮切换为 `.danger()`「撤销全部权限」。
 
-### 标量控件行（Scalar Row）
+### 表单输入与十六进制核验字段（TextInput & Hex Field）
+输入框统一使用 `well` 凹槽底、`1px` `control-border`、`3px` 锐角与 `Role::TextInput` 原生语义；数值与十六进制输入（频率、Q 值、VID:PID、颜色 `#HEX`、SHA-256 核对）强制采用 `Martian Mono`（`tnum=1, calt=0`）。内联校验错误紧贴输入行下方，以 `danger-ink` 图标 + 中文具体范围提示同步关联 `aria-describedby` 与 `danger-ink` 边框。
 
-左侧参数名，右侧等宽设备读数，下方为滑块或分段选择。选定档位或松开滑块即提交。同步期间同时提供待确认反馈和已确认读数，读回一致后才更新确认状态。插件专属设置沿用同一控件行，分组用文字和一层行分隔，整区共用一层边框。
-
-### Tab、分段选择与按钮
-
-页面 Tab 暴露导航及当前分面。应用主题「跟随系统 / 浅色 / 深色」使用分段外观和单选语义，恰有一项选中。重复选择当前主题不写入偏好。路径中的「← 返回」和工具操作用次级描边按钮。可用的「下载并预览」是候选卡主操作，「匹配已连接设备」是状态标签，「查看实物记录」用链接。
-
-### 频响预览图（Frequency Response Chart）
-
-高度约 200–220px，纵轴预留 80px，上下留白避免刻度撞到图例。编辑曲线用主色 2px 实线与频段圆点，选中频段用双环标识。设备当前曲线用中性灰 1.5px 实线，参考线用中性灰 1px 虚线。「标准化」为有图标的次级描边按钮，切换预览参考，公开展开状态。
-
-预设分组与来源分别显示。浏览分组和选中预设仅更新本机预览。「应用预设」才提交设备曲线，并等待确认读数。高级参数的有效编辑在松开滑块、短暂停顿或按 Enter 后提交。
-
-### 文案原则（Voice & Copy）
-
-说玩家听得懂的设备语言。按钮用「动词 + 对象」或明确结果，错误提示交代发生了什么及下一步，破坏性确认按钮写明实际动作。
+### 四态开关与分段单选（Switch & ChoiceGroup）
+- **Switch**：`36 × 20px` 全圆轨道与 `14px` 拇指，通过位置、颜色与原生 `Role::Switch` / `aria-checked` 区分四态：开启态轨道用主按钮实底（深 `#D4F33B` + `#0C1012` 拇指 `15.19:1` / 浅 `#C53C0E` + `#FFFFFF` 拇指 `5.22:1`），关闭态轨道用 `control-border`（深 `#6A8090` + `#0C1012` 拇指 `4.65:1` / 浅 `#5D6E7C` + `#FFFFFF` 拇指 `5.27:1`），禁用态用画布底 + 虚线 `control-border` + `ink-muted` 拇指（均 ≥`4.4:1`）并关联禁用原因说明。
+- **ChoiceGroup（主题与单选档位）**：使用分段容器外观与原生单选语义（`Role::RadioGroup` / `aria-checked`），选中项用 `accent-subtle` 填底与 `1px` `accent` 描边，重复点击当前选中项不触发多余磁盘写入。
 
 ## Do's and Don'ts
 
-- **Do** 按真实硬件类别及供电形态选择底部工况。
-- **Do** 给数字读数使用等宽数字，确保滑动与切换时不抖动。
-- **Do** 隐藏未连接、未授权或不支持读取的指标，或显示未读取提示。
-- **Do** 所有矢量硬件简图保持统一的几何精度与 1.5px 描边。
-- **Do** 让状态文字、键盘焦点和原生可访问状态相互对应。
-- **Don't** 在有线设备卡片上加电池图标或「无电池/N/A」占位。
-- **Don't** 使用霓虹发光、渐变文字、玻璃模糊或卡片套卡片。
-- **Don't** 用「工作进程」「设备读回」「能力声明」等实现术语代替操作和反馈。
-- **Don't** 在卡片标题上方堆全大写眉标或装饰性编号（01 / 02）。
+### Do:
+- **Do** 严格遵守深色 `#05`（`#0D1114` / `#141B20` / `#D4F33B`）与浅色 `#L3`（`#E7EBEF` / `#F8FAFB` / `#D64515` & `#C53C0E`）双主题令牌，确保所有文本对叠合底色 ≥ `4.5:1`、非文本与焦点框 ≥ `3:1`。
+- **Do** 在实底危险按钮与「撤销全部权限」中使用对比度校核的 `.danger()` 实底（深色 `#C81E3E` / 浅色 `#B82633` 配 `#FFFFFF`），绝不直接使用未过线的 `#F43F5E` 配白字。
+- **Do** 使用 `Oxanium`（`+0.02em`）承载标题与通道编码、原生 UI Body 承载中文文案、`Martian Mono`（`tnum=1, calt=0`）承载全部数值与十六进制核验信息。
+- **Do** 让主页设备卡片与 Win11 任务栏电量浮窗共享同一电量优先级：`严重低电 (≤10%) > 低电量 (11%–20%) > 充电中 (21%–100%) > 常规`。
+- **Do** 对可折叠区与「标准化」按钮提供 `aria_expanded`，对输入控件提供 `Role::TextInput`，对重要通知条提供 `Role::Alert`，且绝不仅靠颜色圆点传递状态。
+- **Do** 按真实硬件类别、有效授权与读回确认渲染工况；所有面向用户的文案统一使用玩家语言（「允许操控设备」「设备控制权限」「重新读取」）。
+- **Do** 为所有 3D 视口热点交互提供等价纯键盘与列表控制路径，并在模型加载失败或畸形时无闪烁降级为 `preview.webp` 或统一 `1.5px` 硬件线稿。
+
+### Don't:
+- **Don't** 在任何界面中使用霓虹外发光、零偏移彩色光晕、渐变文字、装饰性毛玻璃、卡片套卡片、单侧彩色竖条（Side-stripe border）或大圆角胶囊混搭。
+- **Don't** 在标题上方堆砌全大写眉标（Eyebrow / Kicker）或无语义装饰编号（`01 / 02`），也不要用 Unicode 符号或 Emoji 替代 Lucide 线性图标。
+- **Don't** 在彩色底或状态警告条上放置未调色中性灰字，也不要把中文标签混入 `Martian Mono` 字体。
+- **Don't** 在面向玩家的任何界面文案中出现「社区直通」或 `hid.query` 等内部实现词，也不要使用「工作进程」「设备读回」「能力声明」代替清晰操作与反馈。
+- **Don't** 在有线设备卡片上渲染电池图标或「无电池 / N/A」占位，绝不伪造未获读回确认的硬件写入状态或音频通路健康状态。
+- **Don't** 在 GPUI `RenderImage`（必须非预乘 BGRA）与 Win32 `UpdateLayeredWindow` 任务栏浮窗（必须预乘 BGRA）之间混用 Alpha 缓冲区格式。
+- **Don't** 向桌面端打包 `4–12 MB` 中文字体库或未裁剪的全量图标集。
