@@ -2,7 +2,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::panel::checkbox::checkbox;
 use crate::panel::selection::{Choice, ChoiceGroup};
-use crate::theme::{RADIUS_XS, controls::native_link};
+use crate::theme::{
+    RADIUS_SHARP,
+    controls::{busy_spinner, native_link, topbar_success_badge},
+};
 use rigpanel_platform::plugin_sources::{
     Candidate, CandidateProblem, Catalog, SourceAction, SourceError, SourceId, SourceKind,
     SourceStatus,
@@ -61,25 +64,25 @@ impl CatalogBannerPaint {
         Self {
             fill: p.accent_subtle,
             border: p.accent,
-            icon: p.link,
+            icon: p.accent_ink,
             title: p.ink,
-            detail: p.muted,
+            detail: p.ink,
         }
     }
 
     pub(crate) fn warning(p: Palette) -> Self {
         Self {
-            fill: p.raised,
-            border: p.control_border,
-            icon: p.state_ink(p.warning),
-            title: p.ink,
-            detail: p.muted,
+            fill: p.warning_bg,
+            border: p.warning_mark,
+            icon: p.warning_mark,
+            title: p.warning_ink,
+            detail: p.warning_ink,
         }
     }
 
     pub(crate) fn danger(p: Palette) -> Self {
         Self {
-            fill: p.raised,
+            fill: p.well,
             border: p.danger_ink,
             icon: p.danger_ink,
             title: p.ink,
@@ -523,10 +526,14 @@ impl PluginManagement {
     ) -> impl IntoElement {
         shell
             .band()
+            .min_h(px(44.))
             .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
             .flex_shrink_0()
             .gap_2()
-            .pb_2()
+            .py_2()
             .mb_2()
             .border_b_1()
             .border_color(p.border)
@@ -543,6 +550,38 @@ impl PluginManagement {
                 )
                 .disabled(self.busy.is_some())
                 .tabs(p, cx.listener(|view, &tab, _, cx| view.switch_tab(tab, cx))),
+            )
+            .child(
+                div()
+                    .min_w(px(168.))
+                    .min_h(px(24.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_1p5()
+                    .when_some(self.busy, |slot, pending| {
+                        slot.child(busy_spinner("plugin-tab-status-spin", px(13.), p.muted))
+                            .child(
+                                label("plugin-status", pending)
+                                    .text_color(p.muted)
+                                    .text_size(CAPTION)
+                                    .line_height(LH_CAPTION),
+                            )
+                    })
+                    .when_some(
+                        self.feedback
+                            .as_ref()
+                            .filter(|_| self.busy.is_none())
+                            .filter(|feedback| !feedback.error && feedback.detail.is_empty()),
+                        |slot, feedback| {
+                            slot.child(topbar_success_badge(
+                                "plugin-status-saved",
+                                feedback.title,
+                                p,
+                            ))
+                        },
+                    ),
             )
     }
 
@@ -583,11 +622,26 @@ impl PluginManagement {
                         row(false, p)
                             .gap_3()
                             .child(
-                                label(
-                                    "plugin-source-load-error",
-                                    format!("无法读取插件源。{error}"),
-                                )
-                                .text_color(p.state_ink(p.danger)),
+                                div()
+                                    .id("plugin-source-load-error-alert")
+                                    .role(Role::Alert)
+                                    .flex()
+                                    .items_start()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(IconName::CircleAlert)
+                                            .mt(px(3.))
+                                            .size_4()
+                                            .flex_shrink_0()
+                                            .text_color(p.danger_ink),
+                                    )
+                                    .child(
+                                        label(
+                                            "plugin-source-load-error",
+                                            format!("无法读取插件源。{error}"),
+                                        )
+                                        .text_color(p.danger_ink),
+                                    ),
                             )
                             .child(
                                 div()
@@ -616,7 +670,16 @@ impl PluginManagement {
                     )
                     .into_any_element(),
                 (None, None) => surface(p)
-                    .child(row(false, p).child(help("正在读取插件源目录…", p)))
+                    .child(
+                        row(false, p).child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(busy_spinner("plugin-source-loading-spin", px(16.), p.muted))
+                                .child(help("正在读取插件源目录…", p)),
+                        ),
+                    )
                     .into_any_element(),
             })
     }
@@ -641,6 +704,7 @@ impl PluginManagement {
                         "plugin-source-list-title",
                         "已配置的来源",
                         SECTION_TITLE,
+                        cx,
                     ))
                     .child(
                         button("plugin-source-add", "添加插件源")
@@ -692,16 +756,22 @@ impl PluginManagement {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(heading(
-                        format!("plugin-source-name:{id}"),
-                        source_kind(source),
-                        CARD_TITLE,
-                    ))
+                    .child(
+                        heading(
+                            format!("plugin-source-name:{id}"),
+                            source_kind(source),
+                            CARD_TITLE,
+                            cx,
+                        )
+                        .flex_1()
+                        .min_w_0(),
+                    )
                     .when(!snapshot, |row| {
                         row.child(
                             div()
                                 .flex()
                                 .flex_wrap()
+                                .flex_shrink_0()
                                 .gap_1()
                                 .child(
                                     button(
@@ -809,13 +879,11 @@ impl PluginManagement {
                     source_health(source, refreshing, refresh_error),
                 )
                 .text_size(CAPTION)
-                .text_color(
-                    if matches!(source.status, SourceStatus::Failed(_) | SourceStatus::Stale) {
-                        p.state_ink(p.warning)
-                    } else {
-                        p.muted
-                    },
-                ),
+                .text_color(match source.status {
+                    SourceStatus::Failed(_) => p.danger_ink,
+                    SourceStatus::Stale => p.warning_ink,
+                    _ => p.muted,
+                }),
             )
     }
 
@@ -937,9 +1005,31 @@ impl PluginManagement {
         };
         let mut list = surface(p);
         if let Some(empty_state) = state.empty {
-            let mut empty_row = row(false, p)
-                .gap_2()
-                .child(label("plugin-candidates-empty", empty_state.message()).text_color(p.ink));
+            let empty_icon = match empty_state {
+                CatalogEmptyState::Refreshing => {
+                    busy_spinner("plugin-candidates-refreshing-spin", px(16.), p.muted)
+                }
+                CatalogEmptyState::SignatureFailed => Icon::new(IconName::CircleAlert)
+                    .size_4()
+                    .flex_shrink_0()
+                    .text_color(p.danger_ink)
+                    .into_any_element(),
+                CatalogEmptyState::OfflineNoCache => Icon::new(IconName::CircleAlert)
+                    .size_4()
+                    .flex_shrink_0()
+                    .text_color(p.warning_mark)
+                    .into_any_element(),
+                _ => Icon::new(IconName::Info)
+                    .size_4()
+                    .flex_shrink_0()
+                    .text_color(p.muted)
+                    .into_any_element(),
+            };
+            let mut empty_row = row(false, p).gap_2().child(
+                div().flex().items_center().gap_2().child(empty_icon).child(
+                    label("plugin-candidates-empty", empty_state.message()).text_color(p.ink),
+                ),
+            );
             if state.banner.is_none() {
                 if !state.actions.is_empty() {
                     empty_row = empty_row.child(self.render_catalog_actions(
@@ -967,16 +1057,21 @@ impl PluginManagement {
             }
             list = list.child(empty_row);
         }
-        for (index, (recommended, candidate)) in visible
+        let page_items: Vec<(bool, &Candidate)> = visible
             .into_iter()
             .skip(page * PAGE_SIZE)
             .take(PAGE_SIZE)
-            .enumerate()
-        {
+            .collect();
+        let primary_index = page_items
+            .iter()
+            .position(|(_, candidate)| candidate.problem.is_none());
+        for (index, (recommended, candidate)) in page_items.iter().enumerate() {
             let divider = index + 1 < PAGE_SIZE && page * PAGE_SIZE + index + 1 < count;
+            let is_primary = primary_index == Some(index);
             list = list.child(row(divider, p).child(self.candidate_row(
                 candidate,
-                recommended,
+                *recommended,
+                is_primary,
                 p,
                 cx,
             )));
@@ -991,9 +1086,43 @@ impl PluginManagement {
                 | CatalogBannerKind::Stale => CatalogBannerPaint::warning(p),
                 CatalogBannerKind::SignatureFailed => CatalogBannerPaint::danger(p),
             };
-            let icon = match banner.kind {
-                CatalogBannerKind::Refreshing => IconName::RefreshCw,
-                _ => IconName::CircleAlert,
+            let is_alert = matches!(
+                banner.kind,
+                CatalogBannerKind::SignatureFailed
+                    | CatalogBannerKind::OfflineNoCache
+                    | CatalogBannerKind::OfflineWithCache
+                    | CatalogBannerKind::Stale
+            );
+            let banner_icon = match banner.kind {
+                CatalogBannerKind::Refreshing => div()
+                    .mt(px(2.))
+                    .flex_shrink_0()
+                    .child(busy_spinner(
+                        "plugin-catalog-banner-spin",
+                        px(16.),
+                        paint.icon,
+                    ))
+                    .into_any_element(),
+                CatalogBannerKind::SignatureFailed => Icon::new(IconName::CircleAlert)
+                    .mt(px(2.))
+                    .size_4()
+                    .flex_shrink_0()
+                    .text_color(paint.icon)
+                    .into_any_element(),
+                CatalogBannerKind::OfflineWithCache
+                | CatalogBannerKind::OfflineNoCache
+                | CatalogBannerKind::Stale => Icon::new(IconName::TriangleAlert)
+                    .mt(px(2.))
+                    .size_4()
+                    .flex_shrink_0()
+                    .text_color(paint.icon)
+                    .into_any_element(),
+                CatalogBannerKind::NeverRefreshed => Icon::new(IconName::Info)
+                    .mt(px(2.))
+                    .size_4()
+                    .flex_shrink_0()
+                    .text_color(paint.icon)
+                    .into_any_element(),
             };
             let banner_actions = state
                 .actions
@@ -1010,8 +1139,8 @@ impl PluginManagement {
             div()
                 .id("plugin-catalog-status")
                 .accessibility_id("plugin-catalog-status")
-                .role(Role::Group)
-                .rounded(RADIUS_MD)
+                .role(if is_alert { Role::Alert } else { Role::Group })
+                .rounded(RADIUS_SHARP)
                 .border_1()
                 .border_color(paint.border)
                 .bg(paint.fill)
@@ -1021,35 +1150,27 @@ impl PluginManagement {
                 .flex_col()
                 .gap_2()
                 .child(
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap_2()
-                        .child(
-                            Icon::new(icon)
-                                .mt_1()
-                                .size_4()
-                                .flex_shrink_0()
-                                .text_color(paint.icon),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    label("plugin-catalog-status-title", banner.title)
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(paint.title),
-                                )
-                                .child(
-                                    label("plugin-catalog-status-detail", banner.detail.clone())
-                                        .text_size(CAPTION)
-                                        .text_color(paint.detail),
-                                ),
-                        ),
+                    div().flex().items_start().gap_2().child(banner_icon).child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                label("plugin-catalog-status-title", banner.title)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .max_w(px(680.))
+                                    .text_color(paint.title),
+                            )
+                            .child(
+                                label("plugin-catalog-status-detail", banner.detail.clone())
+                                    .text_size(CAPTION)
+                                    .line_height(LH_CAPTION)
+                                    .max_w(px(680.))
+                                    .text_color(paint.detail),
+                            ),
+                    ),
                 )
                 .when(!banner_actions.is_empty(), |box_| {
                     box_.child(self.render_catalog_actions(&banner_actions, retry_label, p, cx))
@@ -1070,6 +1191,7 @@ impl PluginManagement {
                         "plugin-candidate-list-title",
                         "可选装的插件",
                         SECTION_TITLE,
+                        cx,
                     ))
                     .child(
                         div()
@@ -1125,10 +1247,11 @@ impl PluginManagement {
                         .items_center()
                         .justify_end()
                         .gap_2()
-                        .child(label(
-                            "plugin-source-page",
-                            format!("{} / {pages}", page + 1),
-                        ))
+                        .child(
+                            label("plugin-source-page", format!("{} / {pages}", page + 1))
+                                .font(theme::mono_font(cx))
+                                .text_size(CAPTION),
+                        )
                         .child(
                             button("plugin-source-page-prev", "上一页")
                                 .small()
@@ -1155,6 +1278,7 @@ impl PluginManagement {
         &self,
         candidate: &Candidate,
         recommended: bool,
+        is_primary: bool,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1208,13 +1332,14 @@ impl PluginManagement {
                                 format!("plugin-candidate:{id}"),
                                 entry.device.clone(),
                                 CARD_TITLE,
+                                cx,
                             )),
                     )
                     .child({
                         let candidate_key = id.clone();
                         button(format!("plugin-candidate-preview:{id}"), action)
                             .small()
-                            .when(candidate.problem.is_none(), Button::primary)
+                            .when(is_primary, Button::primary)
                             .track_focus(
                                 &self.target_focus(FocusTarget::CandidatePreview(id.clone()), cx),
                             )
@@ -1247,17 +1372,46 @@ impl PluginManagement {
                 .text_size(CAPTION)
                 .text_color(p.muted),
             )
-            .child(help(
-                format!(
-                    "版本 {} · {} · {:04X}:{:04X} · {}",
-                    entry.version,
-                    entry.plugin_id,
-                    entry.device_match.vid,
-                    entry.device_match.pid,
-                    text::connection_label(entry.device_match.connection),
-                ),
-                p,
-            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x_2()
+                    .gap_y_1()
+                    .text_size(CAPTION)
+                    .line_height(LH_CAPTION)
+                    .text_color(p.muted)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(div().font(theme::ui_font(cx)).child("版本"))
+                            .child(
+                                div()
+                                    .font(theme::mono_font(cx))
+                                    .child(entry.version.to_string()),
+                            ),
+                    )
+                    .child("·")
+                    .child(
+                        div()
+                            .font(theme::mono_font(cx))
+                            .child(entry.plugin_id.clone()),
+                    )
+                    .child("·")
+                    .child(div().font(theme::mono_font(cx)).child(format!(
+                        "{:04X}:{:04X}",
+                        entry.device_match.vid, entry.device_match.pid
+                    )))
+                    .child("·")
+                    .child(
+                        div()
+                            .font(theme::ui_font(cx))
+                            .child(text::connection_label(entry.device_match.connection)),
+                    ),
+            )
             .child(fingerprint_abbreviated(
                 &format!("plugin-candidate-sha256:{id}"),
                 &format!("plugin-candidate-copy:{id}"),
@@ -1279,13 +1433,13 @@ impl PluginManagement {
                                 .accessibility_id(format!("plugin-candidate-match:{id}"))
                                 .role(Role::Label)
                                 .aria_value("匹配已连接设备")
-                                .rounded(RADIUS_XS)
+                                .rounded(RADIUS_SHARP)
                                 .border_1()
                                 .border_color(p.accent)
                                 .bg(p.accent_subtle)
                                 .px(px(6.))
                                 .py(px(2.))
-                                .text_color(p.link)
+                                .text_color(p.accent_ink)
                                 .text_size(CAPTION)
                                 .child("匹配已连接设备"),
                         )
@@ -1379,6 +1533,7 @@ impl PluginManagement {
                     "添加插件源"
                 },
                 SECTION_TITLE,
+                cx,
             ))
             .child(label(
                 "plugin-source-url-label",
@@ -1390,6 +1545,10 @@ impl PluginManagement {
                     .aria_label("HTTPS 索引或 GitHub 仓库地址")
                     .disabled(disabled),
             )
+            .child(help(
+                "示例：https://example.com/index.json 或 GitHub 仓库地址",
+                p,
+            ))
             .child(checkbox(
                 "plugin-source-official-mirror",
                 "作为官方镜像（必须通过官方签名验证）",
@@ -1429,6 +1588,7 @@ impl PluginManagement {
                 "plugin-source-remove-title",
                 "移除插件源？",
                 SECTION_TITLE,
+                cx,
             ))
             .child(label("plugin-source-remove-name", source_name(source)))
             .child(warning(
@@ -1475,23 +1635,51 @@ impl PluginManagement {
             .justify_between()
             .gap_2()
             .child(
-                label(
-                    "plugin-source-download-status",
-                    if pending {
-                        "正在检查所选制品…"
-                    } else {
-                        "已取消预览；正在结束上次下载…"
-                    },
-                )
-                .text_color(p.muted),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .rounded(RADIUS_SHARP)
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.well)
+                    .px_3()
+                    .py_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(busy_spinner(
+                                "plugin-source-download-spin",
+                                px(14.),
+                                p.muted,
+                            ))
+                            .child(
+                                label(
+                                    "plugin-source-download-status",
+                                    if pending {
+                                        "正在检查所选插件包…"
+                                    } else {
+                                        "已取消预览；正在结束上次下载…"
+                                    },
+                                )
+                                .text_color(p.muted),
+                            ),
+                    )
+                    .when(pending, |row| {
+                        row.child(
+                            button("plugin-source-download-cancel", "取消预览")
+                                .small()
+                                .on_click(
+                                    cx.listener(|view, _, _, cx| view.cancel_source_download(cx)),
+                                ),
+                        )
+                    }),
             )
-            .when(pending, |row| {
-                row.child(
-                    button("plugin-source-download-cancel", "取消预览")
-                        .small()
-                        .on_click(cx.listener(|view, _, _, cx| view.cancel_source_download(cx))),
-                )
-            })
     }
 }
 

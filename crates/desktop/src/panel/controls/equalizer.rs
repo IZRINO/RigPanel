@@ -1,6 +1,9 @@
+use std::cell::RefCell;
+
 use gpui_kit::{
+    assets::IconName as AssetIcon,
     component::{
-        Disableable, IconName, Selectable, Sizable,
+        Disableable, Icon, IconName, Selectable, Sizable,
         input::{InputEvent, InputState},
         label::Label,
         menu::{DropdownMenu, PopupMenuItem},
@@ -16,12 +19,18 @@ use rigpanel_presentation as text;
 
 use crate::{
     numeric::decimal_units,
-    theme::{BODY, CAPTION, Palette, RADIUS_MD, RADIUS_SM, SECTION_TITLE, mono_font},
+    theme::{
+        BODY, CAPTION, LH_BODY, LH_CAPTION, LH_TELEMETRY_READOUT, Palette, RADIUS_CHAMFER,
+        mono_font,
+    },
 };
 
 use super::{Command, SettingsPanel, Tab};
 use crate::panel::selection::{Choice, ChoiceGroup};
-use crate::theme::controls::{Button, Field as ControlField};
+use crate::theme::controls::{
+    Button, Field as ControlField, NoticeBar, NoticeTone, busy_spinner, chamfer_backdrop,
+    disclosure_toggle, section_heading,
+};
 
 mod preview;
 mod sliders;
@@ -58,16 +67,26 @@ enum EditTarget {
     PluginPreview,
 }
 
+const MAX_UNDO: usize = 32;
+
 pub(super) struct EqualizerEditor {
     pub(super) presets: Vec<EqPreset>,
     pub(super) presets_loaded: bool,
     draft: Option<Draft>,
     target: EditTarget,
     group: PresetGroup,
+    presets_expanded: bool,
     selected: Option<PresetKey>,
     form: Option<PresetForm>,
     sliders: Option<BandSliders>,
+    table_preferred: bool,
+    undo_stack: Vec<EqCurve>,
+    redo_stack: Vec<EqCurve>,
+    last_valid_curve: Option<EqCurve>,
+    suppress_input_undo: bool,
     preview: Option<Preview>,
+    plot_cache: RefCell<Option<preview::CachedPlot>>,
+    plot_interaction: RefCell<preview::PlotInteraction>,
 }
 
 impl Default for EqualizerEditor {
@@ -78,10 +97,18 @@ impl Default for EqualizerEditor {
             draft: None,
             target: EditTarget::Device,
             group: PresetGroup::Custom,
+            presets_expanded: false,
             selected: None,
             form: None,
             sliders: None,
+            table_preferred: false,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            last_valid_curve: None,
+            suppress_input_undo: false,
             preview: None,
+            plot_cache: RefCell::new(None),
+            plot_interaction: RefCell::new(preview::PlotInteraction::default()),
         }
     }
 }
@@ -125,6 +152,9 @@ impl EqualizerEditor {
     }
 
     fn select_group(&mut self, group: &PresetGroup) {
+        if &self.group != group {
+            self.presets_expanded = false;
+        }
         self.group.clone_from(group);
     }
 
@@ -183,13 +213,21 @@ impl EqualizerEditor {
     }
 
     fn use_curve(&mut self, curve: EqCurve, window: &mut Window, cx: &mut Context<SettingsPanel>) {
+        self.plot_interaction.borrow_mut().clear_drag();
+        let active_band = self
+            .sliders
+            .as_ref()
+            .map(|sliders| sliders.band)
+            .or_else(|| {
+                (self.target != EditTarget::PluginPreview && !self.table_preferred).then_some(0)
+            });
+        self.last_valid_curve = Some(curve.clone());
         self.draft = Some(Draft::new(curve, window, cx));
-        if let Some(sliders) = &self.sliders {
-            self.sliders = self
-                .draft
+        self.sliders = active_band.and_then(|band| {
+            self.draft
                 .as_ref()
-                .map(|draft| BandSliders::new(draft, sliders.band, window, cx));
-        }
+                .map(|draft| BandSliders::new(draft, band, window, cx))
+        });
     }
 
     pub(super) fn use_device(
@@ -199,6 +237,10 @@ impl EqualizerEditor {
         cx: &mut Context<SettingsPanel>,
     ) {
         if self.follows_device() {
+            if self.draft.is_none() {
+                self.undo_stack.clear();
+                self.redo_stack.clear();
+            }
             self.selected = None;
             self.use_curve(curve, window, cx);
         }
@@ -209,7 +251,34 @@ impl EqualizerEditor {
             self.draft = None;
             self.selected = None;
             self.sliders = None;
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+            self.last_valid_curve = None;
+            self.plot_interaction.borrow_mut().clear_drag();
         }
+    }
+
+    fn push_undo(&mut self, snapshot: EqCurve) {
+        if self.undo_stack.last() == Some(&snapshot) {
+            return;
+        }
+        if self.undo_stack.len() >= MAX_UNDO {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(snapshot);
+        self.redo_stack.clear();
+    }
+
+    fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    fn is_dragging_plot(&self) -> bool {
+        self.plot_interaction.borrow().dragging.is_some()
     }
 
     fn selected_preset(&self) -> Option<&EqPreset> {
@@ -418,7 +487,7 @@ impl Field {
             .disabled(disabled)
             .accessibility_label(self.label(band))
             .when(self.parse(&input.read(cx).value()).is_none(), |field| {
-                field.border_color(color)
+                field.border_color(color).aria_description(self.error(band))
             })
             .w_full()
     }
@@ -447,6 +516,21 @@ impl Draft {
                 cx.subscribe_in(&input, window, |view, _, event, window, cx| {
                     match event {
                         InputEvent::Change => {
+                            if view.equalizer.suppress_input_undo
+                                || view.equalizer.is_dragging_plot()
+                            {
+                                return;
+                            }
+                            if let Some(current) =
+                                view.equalizer.draft.as_ref().and_then(|d| d.curve(cx).ok())
+                            {
+                                if let Some(prev) = view.equalizer.last_valid_curve.clone()
+                                    && prev != current
+                                {
+                                    view.equalizer.push_undo(prev);
+                                }
+                                view.equalizer.last_valid_curve = Some(current);
+                            }
                             if view.equalizer.follows_device() {
                                 view.stage_eq_change(window, cx);
                             }
@@ -539,7 +623,7 @@ impl Draft {
         let Palette {
             border,
             muted,
-            danger,
+            danger_ink,
             ..
         } = Palette::new(cx);
         let mut table = div().flex().flex_col().gap_1().child(
@@ -553,6 +637,7 @@ impl Draft {
                 .child(
                     Label::new("频段")
                         .text_size(CAPTION)
+                        .line_height(LH_CAPTION)
                         .text_color(muted)
                         .w_12(),
                 )
@@ -564,6 +649,7 @@ impl Draft {
                         .child(
                             Label::new(field.name())
                                 .text_size(CAPTION)
+                                .line_height(LH_CAPTION)
                                 .text_color(muted),
                         )
                 })),
@@ -573,6 +659,12 @@ impl Draft {
             table = table.child(
                 div()
                     .id(("eq-table-row", index))
+                    .when(unsafe_band, |d| {
+                        d.aria_description(format!(
+                            "频段 {} 参数超出硬件滤波稳定范围，请微调频率、增益或 Q 值",
+                            index + 1
+                        ))
+                    })
                     .flex()
                     .items_center()
                     .gap_3()
@@ -581,15 +673,21 @@ impl Draft {
                             .w_12()
                             .flex()
                             .items_center()
-                            .gap_1p5()
+                            .gap_1()
                             .child(
                                 Label::new((index + 1).to_string())
                                     .font(mono_font(cx))
                                     .text_size(CAPTION)
-                                    .text_color(muted),
+                                    .line_height(LH_TELEMETRY_READOUT)
+                                    .text_color(if unsafe_band { danger_ink } else { muted }),
                             )
                             .when(unsafe_band, |d| {
-                                d.child(div().size(px(5.)).rounded_full().bg(danger))
+                                d.child(
+                                    Icon::new(IconName::TriangleAlert)
+                                        .size(px(12.))
+                                        .flex_shrink_0()
+                                        .text_color(danger_ink),
+                                )
                             }),
                     )
                     .children(row.iter().zip(BAND_FIELDS).map(|(input, field)| {
@@ -602,6 +700,8 @@ impl Draft {
                                         index * BAND_FIELDS.len() + field.index(),
                                     ))
                                     .font(mono_font(cx))
+                                    .text_size(CAPTION)
+                                    .font_weight(FontWeight::MEDIUM)
                                     .line_height(px(23.)),
                             )
                         } else {
@@ -771,10 +871,9 @@ impl SettingsPanel {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let Palette { border, .. } = Palette::new(cx);
+        let has_custom = !self.row.custom_settings.is_empty();
         self.preset_picker(viewport_width, true, cx)
-            .pb_4()
-            .border_b_1()
-            .border_color(border)
+            .when(has_custom, |d| d.pb_4().border_b_1().border_color(border))
     }
 
     pub(super) fn matching_preset(&self) -> Option<&EqPreset> {
@@ -782,10 +881,106 @@ impl SettingsPanel {
             .matching(self.device_curve()?, self.eq_sample_rate_hz())
     }
 
+    fn set_band_inputs(
+        &mut self,
+        band: usize,
+        freq_hz: Option<u16>,
+        gain_cdb: Option<i16>,
+        q_centi: Option<u16>,
+        window: &mut Window,
+        cx: &mut Context<SettingsPanel>,
+    ) {
+        self.equalizer.suppress_input_undo = true;
+        if let Some(draft) = &self.equalizer.draft
+            && let Some(row) = draft.bands.get(band)
+        {
+            if let Some(hz) = freq_hz {
+                let text = Field::Frequency.format(i32::from(hz));
+                if row[0].read(cx).value().as_ref() != text.as_str() {
+                    row[0].update(cx, |s, cx| s.set_value(text, window, cx));
+                }
+            }
+            if let Some(gain) = gain_cdb {
+                let text = Field::Gain.format(i32::from(gain));
+                if row[1].read(cx).value().as_ref() != text.as_str() {
+                    row[1].update(cx, |s, cx| s.set_value(text, window, cx));
+                }
+            }
+            if let Some(q) = q_centi {
+                let text = Field::Q.format(i32::from(q));
+                if row[2].read(cx).value().as_ref() != text.as_str() {
+                    row[2].update(cx, |s, cx| s.set_value(text, window, cx));
+                }
+            }
+        }
+        self.equalizer.suppress_input_undo = false;
+    }
+
+    pub(super) fn undo_eq(&mut self, window: &mut Window, cx: &mut Context<SettingsPanel>) -> bool {
+        if !self.can_edit_eq() || self.equalizer.form.is_some() {
+            return false;
+        }
+        let Some(previous) = self.equalizer.undo_stack.pop() else {
+            return false;
+        };
+        if let Some(current) = self.equalizer.draft.as_ref().and_then(|d| d.curve(cx).ok()) {
+            self.equalizer.redo_stack.push(current);
+        }
+        self.equalizer.suppress_input_undo = true;
+        self.equalizer.use_curve(previous, window, cx);
+        self.equalizer.suppress_input_undo = false;
+        if self.equalizer.follows_device() {
+            self.stage_eq_change(window, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    pub(super) fn redo_eq(&mut self, window: &mut Window, cx: &mut Context<SettingsPanel>) -> bool {
+        if !self.can_edit_eq() || self.equalizer.form.is_some() {
+            return false;
+        }
+        let Some(next) = self.equalizer.redo_stack.pop() else {
+            return false;
+        };
+        if let Some(current) = self.equalizer.draft.as_ref().and_then(|d| d.curve(cx).ok()) {
+            self.equalizer.undo_stack.push(current);
+        }
+        self.equalizer.suppress_input_undo = true;
+        self.equalizer.use_curve(next, window, cx);
+        self.equalizer.suppress_input_undo = false;
+        if self.equalizer.follows_device() {
+            self.stage_eq_change(window, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    fn reset_eq_flat(&mut self, window: &mut Window, cx: &mut Context<SettingsPanel>) {
+        if !self.can_edit_eq() || self.equalizer.form.is_some() {
+            return;
+        }
+        let flat = flat_curve_for(self.eq_sample_rate_hz());
+        if let Some(current) = self.equalizer.draft.as_ref().and_then(|d| d.curve(cx).ok()) {
+            if current == flat {
+                return;
+            }
+            self.equalizer.push_undo(current);
+        }
+        self.equalizer.suppress_input_undo = true;
+        self.equalizer.use_curve(flat, window, cx);
+        self.equalizer.suppress_input_undo = false;
+        if self.equalizer.follows_device() {
+            self.stage_eq_change(window, cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn live_eq_curve(&self, cx: &App) -> Option<EqCurve> {
         let editor = &self.equalizer;
         let draft = editor.draft.as_ref()?;
         if editor.form.is_some()
+            || editor.is_dragging_plot()
             || draft.preamp_slider.is_adjusting()
             || editor
                 .sliders
@@ -890,7 +1085,7 @@ impl SettingsPanel {
         let Palette {
             border,
             muted,
-            warning: warning_color,
+            warning_mark,
             ..
         } = Palette::new(cx);
         let wide = viewport_width >= px(1120.);
@@ -908,7 +1103,7 @@ impl SettingsPanel {
 
         let Some(draft) = &editor.draft else {
             return content.when(self.can_start_local_eq(), |content| {
-                content.child(div().child(self.new_local_curve_button(cx)))
+                content.child(div().flex().child(self.new_local_curve_button(cx)))
             });
         };
         let local = editor.target == EditTarget::Local;
@@ -925,11 +1120,29 @@ impl SettingsPanel {
                 .is_none_or(|(edit, device)| edit != device);
         let selected_band = editor.sliders.as_ref().map(|sliders| sliders.band);
         let disabled = !self.can_edit_eq();
+        let readonly_reason = if disabled {
+            self.eq_status().or(if package_preview {
+                Some("预设预览期间仅可查看")
+            } else {
+                None
+            })
+        } else {
+            None
+        };
         let preview = div()
             .min_w_0()
             .when(wide, |d| d.flex_1())
             .when(!wide, |d| d.w_full())
-            .child(self.eq_preview(curve.as_ref().ok(), current, selected_band, cx));
+            .child(self.eq_preview(
+                curve.as_ref().ok(),
+                current,
+                selected_band,
+                &unstable,
+                !disabled,
+                readonly_reason,
+                warning.as_deref(),
+                cx,
+            ));
         let mode_switch = div().flex().items_center().gap_1().children(
             [("eq-table", "表格", false), ("eq-sliders", "滑块", true)].map(
                 |(id, name, sliders)| {
@@ -943,8 +1156,10 @@ impl SettingsPanel {
                                 return;
                             }
                             if sliders {
+                                view.equalizer.table_preferred = false;
                                 view.equalizer.select_band(0, window, cx);
                             } else {
+                                view.equalizer.table_preferred = true;
                                 view.equalizer.sliders = None;
                                 cx.notify();
                             }
@@ -960,6 +1175,7 @@ impl SettingsPanel {
             } else {
                 "频段设置"
             })
+            .when_some(warning.as_ref(), |d, note| d.aria_description(note.clone()))
             .flex()
             .flex_col()
             .min_w_0()
@@ -973,15 +1189,15 @@ impl SettingsPanel {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(
-                        Label::new(if package_preview {
+                    .child(section_heading(
+                        "eq-parameters-heading",
+                        if package_preview {
                             "频段参数"
                         } else {
                             "频段设置"
-                        })
-                        .text_size(SECTION_TITLE)
-                        .font_weight(FontWeight::SEMIBOLD),
-                    )
+                        },
+                        cx,
+                    ))
                     .when(!package_preview, |d| d.child(mode_switch)),
             )
             .when(package_preview, |d| {
@@ -989,10 +1205,14 @@ impl SettingsPanel {
                     div()
                         .flex()
                         .justify_between()
-                        .child(Label::new("全局增益"))
+                        .items_center()
+                        .child(Label::new("全局增益").text_size(BODY).line_height(LH_BODY))
                         .child(
                             Label::new(format!("{} dB", draft.preamp.read(cx).value()))
-                                .font(mono_font(cx)),
+                                .font(mono_font(cx))
+                                .text_size(CAPTION)
+                                .font_weight(FontWeight::MEDIUM)
+                                .line_height(LH_TELEMETRY_READOUT),
                         ),
                 )
             })
@@ -1041,26 +1261,27 @@ impl SettingsPanel {
                                 .items_center()
                                 .min_w_0()
                                 .gap_2()
-                                .child(
-                                    Label::new(match editor.target {
+                                .child(section_heading(
+                                    "eq-editor-heading",
+                                    match editor.target {
                                         EditTarget::Local => "本地曲线",
                                         EditTarget::PluginPreview => "预设预览",
                                         EditTarget::Device => "参数均衡器",
-                                    })
-                                    .text_size(SECTION_TITLE)
-                                    .font_weight(FontWeight::SEMIBOLD),
-                                )
+                                    },
+                                    cx,
+                                ))
                                 .when(unconfirmed, |d| {
                                     d.child(
                                         div()
                                             .size(px(6.))
                                             .flex_shrink_0()
                                             .rounded_full()
-                                            .bg(warning_color),
+                                            .bg(warning_mark),
                                     )
                                     .child(
                                         Label::new("未确认")
                                             .text_size(CAPTION)
+                                            .line_height(LH_CAPTION)
                                             .text_color(muted)
                                             .flex_shrink_0(),
                                     )
@@ -1071,6 +1292,49 @@ impl SettingsPanel {
                                 .flex()
                                 .flex_wrap()
                                 .gap_2()
+                                .when(!package_preview, |d| {
+                                    d.child(
+                                        eq_button("eq-undo")
+                                            .accessibility_id("eq-undo")
+                                            .accessibility_label("撤销均衡器修改")
+                                            .tooltip("撤销 (Ctrl+Z)")
+                                            .ghost()
+                                            .icon(AssetIcon::Undo2)
+                                            .px_2()
+                                            .disabled(disabled || !editor.can_undo())
+                                            .on_click(cx.listener(|view, _, window, cx| {
+                                                view.undo_eq(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        eq_button("eq-redo")
+                                            .accessibility_id("eq-redo")
+                                            .accessibility_label("重做均衡器修改")
+                                            .tooltip("重做 (Ctrl+Y)")
+                                            .ghost()
+                                            .icon(AssetIcon::Redo2)
+                                            .px_2()
+                                            .disabled(disabled || !editor.can_redo())
+                                            .on_click(cx.listener(|view, _, window, cx| {
+                                                view.redo_eq(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        eq_button("eq-reset-flat")
+                                            .accessibility_id("eq-reset-flat")
+                                            .icon(AssetIcon::RotateCcw)
+                                            .label("恢复平直")
+                                            .tooltip(if local {
+                                                "将所有频段与全局增益归零"
+                                            } else {
+                                                "将所有频段与全局增益归零并同步到设备"
+                                            })
+                                            .disabled(disabled)
+                                            .on_click(cx.listener(|view, _, window, cx| {
+                                                view.reset_eq_flat(window, cx);
+                                            })),
+                                    )
+                                })
                                 .when(local, |d| {
                                     d.child(
                                         eq_button("finish-local-eq")
@@ -1115,10 +1379,10 @@ impl SettingsPanel {
                     )
                 })
                 .when_some(curve.as_ref().err(), |d, err| {
-                    d.child(eq_warning("eq-input-warning", err.clone(), cx))
+                    d.child(eq_warning("eq-input-warning", err.clone()))
                 })
                 .when_some(warning, |d, warning| {
-                    d.child(eq_warning("eq-encoding-warning", warning, cx))
+                    d.child(eq_warning("eq-encoding-warning", warning))
                 })
                 .child(
                     div()
@@ -1133,6 +1397,7 @@ impl SettingsPanel {
     }
 
     fn preset_picker(&self, viewport_width: Pixels, quick: bool, cx: &mut Context<Self>) -> Div {
+        const PRESET_COLLAPSE_THRESHOLD: usize = 8;
         let editor = &self.equalizer;
         let busy = self.preset_busy();
         let muted = Palette::new(cx).muted;
@@ -1140,8 +1405,26 @@ impl SettingsPanel {
         let selected = editor.selected_preset();
         let edit = editor.draft.as_ref().and_then(|draft| draft.curve(cx).ok());
         let source = editor.group_source();
-        let presets = editor.visible_presets();
-        let empty = presets.clone().next().is_none();
+        let all_presets: Vec<(usize, &EqPreset)> = editor.visible_presets().collect();
+        let total = all_presets.len();
+        let empty = total == 0;
+        let collapsible = total > PRESET_COLLAPSE_THRESHOLD;
+        let visible_indices = select_visible_preset_indices(
+            all_presets.len(),
+            PRESET_COLLAPSE_THRESHOLD,
+            editor.presets_expanded,
+            all_presets.iter().position(|(_, preset)| {
+                current.is_some_and(|p| std::ptr::eq(p, *preset))
+                    || selected.is_some_and(|p| std::ptr::eq(p, *preset))
+            }),
+        );
+        let cols = if viewport_width >= px(1120.) {
+            4
+        } else if viewport_width >= px(640.) {
+            2
+        } else {
+            1
+        };
         div()
             .flex()
             .flex_col()
@@ -1153,18 +1436,12 @@ impl SettingsPanel {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(
-                        Label::new("均衡器预设")
-                            .text_size(SECTION_TITLE)
-                            .font_weight(FontWeight::SEMIBOLD),
-                    )
-                    .when_some(self.trust_label(CapabilityId::AudioPeq), |d, trust| {
-                        d.child(Label::new(trust).text_size(CAPTION).text_color(muted))
-                    })
+                    .child(section_heading("eq-presets-heading", "均衡器预设", cx))
                     .when(quick, |d| {
                         d.child(
                             eq_button("open-advanced-eq")
                                 .ghost()
+                                .icon(IconName::ChevronRight)
                                 .label("打开均衡器")
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.tab = Tab::Equalizer;
@@ -1200,28 +1477,51 @@ impl SettingsPanel {
                     PresetSource::LocalCustom => text::preset_source(source),
                 })
                 .text_size(CAPTION)
+                .line_height(LH_CAPTION)
                 .text_color(muted),
             )
             .when_some(self.device_curve(), |d, _| {
                 d.child(
                     Label::new(device_curve_label(current))
                         .text_size(CAPTION)
+                        .line_height(LH_CAPTION)
                         .text_color(muted),
                 )
             })
             .when(!empty, |d| {
+                d.child(div().grid().grid_cols(cols).gap_2().children(
+                    visible_indices.into_iter().map(|pos| {
+                        let (index, preset) = all_presets[pos];
+                        let active = current.is_some_and(|p| std::ptr::eq(p, preset));
+                        let unconfirmed = !active
+                            && selected.is_some_and(|p| std::ptr::eq(p, preset))
+                            && edit.as_ref() == Some(&preset.curve);
+                        self.preset_tile(index, preset, active, unconfirmed, cx)
+                    }),
+                ))
+            })
+            .when(collapsible, |d| {
+                let expanded = editor.presets_expanded;
+                let toggle_label = if expanded {
+                    "收起预设".to_owned()
+                } else {
+                    format!("展开全部预设 ({total})")
+                };
                 d.child(
-                    div()
-                        .grid()
-                        .grid_cols(if viewport_width >= px(760.) { 2 } else { 1 })
-                        .gap_2()
-                        .children(presets.map(|(index, preset)| {
-                            let active = current.is_some_and(|p| std::ptr::eq(p, preset));
-                            let unconfirmed = !active
-                                && selected.is_some_and(|p| std::ptr::eq(p, preset))
-                                && edit.as_ref() == Some(&preset.curve);
-                            self.preset_tile(index, preset, active, unconfirmed, cx)
-                        })),
+                    div().flex().child(
+                        disclosure_toggle(
+                            "eq-presets-toggle",
+                            toggle_label,
+                            expanded,
+                            cx.listener(|view, _, _, cx| {
+                                view.equalizer.presets_expanded = !view.equalizer.presets_expanded;
+                                cx.notify();
+                            }),
+                        )
+                        .small()
+                        .h(px(32.))
+                        .px(px(12.)),
+                    ),
                 )
             })
             .when(empty, |d| {
@@ -1230,10 +1530,35 @@ impl SettingsPanel {
                     (PresetSource::Plugin, false) => "没有可预览的插件预设",
                     (PresetSource::LocalCustom, _) => "尚无自定义预设",
                 };
-                d.child(Label::new(label).text_size(CAPTION).text_color(muted))
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(if busy {
+                            busy_spinner("eq-presets-loading-spin", px(14.), muted)
+                        } else {
+                            Icon::new(IconName::Info)
+                                .size(px(14.))
+                                .flex_shrink_0()
+                                .text_color(muted)
+                                .into_any_element()
+                        })
+                        .child(
+                            Label::new(label)
+                                .text_size(CAPTION)
+                                .line_height(LH_CAPTION)
+                                .text_color(muted),
+                        ),
+                )
             })
             .when_some(self.eq_status(), |d, status| {
-                d.child(Label::new(status).text_size(CAPTION).text_color(muted))
+                d.child(
+                    Label::new(status)
+                        .text_size(CAPTION)
+                        .line_height(LH_CAPTION)
+                        .text_color(muted),
+                )
             })
     }
 
@@ -1245,14 +1570,7 @@ impl SettingsPanel {
         unconfirmed: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let Palette {
-            muted,
-            accent,
-            accent_subtle,
-            control_border,
-            raised,
-            ..
-        } = Palette::new(cx);
+        let palette = Palette::new(cx);
         let name = preset.name.clone();
         let key = PresetKey::from(preset);
         let preview_only =
@@ -1260,35 +1578,50 @@ impl SettingsPanel {
         let previewing = self.equalizer.target == EditTarget::PluginPreview;
         let unsafe_curve =
             unstable_bands(self.eq_sample_rate_hz(), preset.curve.bands.map(Some)).contains(&true);
-        let badge = if active {
-            Some("设备当前")
+        let tinted = active || (preview_only && unconfirmed);
+        let (badge, badge_color) = if active {
+            (Some("设备当前"), palette.accent_ink)
         } else if unconfirmed && preview_only && previewing {
-            Some("预览中")
+            (Some("预览中"), palette.accent_ink)
         } else if unconfirmed {
-            Some("未确认")
+            (
+                Some("未确认"),
+                if tinted {
+                    palette.accent_ink
+                } else {
+                    palette.warning_ink
+                },
+            )
         } else if unsafe_curve {
-            Some("超出稳定范围")
+            (Some("超出稳定范围"), palette.danger_ink)
         } else {
-            None
+            (None, palette.muted)
         };
         let tile = eq_button(("preset", index))
             .outline()
-            .h(px(66.))
+            .min_h(px(44.))
+            .py(px(4.))
             .flex_1()
             .min_w_0()
-            .bg(if active || (preview_only && unconfirmed) {
-                accent_subtle
+            .bg(if tinted {
+                palette.accent_subtle
             } else {
-                raised
+                palette.well
             })
-            .border_color(if active || (preview_only && unconfirmed) {
-                accent
+            .border_color(if tinted {
+                palette.accent
+            } else if unsafe_curve {
+                palette.danger_ink
             } else {
-                control_border
+                palette.control_border
             })
-            .accessibility_label(name.clone())
+            .accessibility_label(if unsafe_curve {
+                format!("{name}，超出硬件滤波稳定范围")
+            } else {
+                name.clone()
+            })
             .selected(active)
-            .toggled(active || (preview_only && unconfirmed))
+            .toggled(tinted)
             .disabled(if preview_only {
                 self.finishing_settings()
             } else {
@@ -1306,7 +1639,7 @@ impl SettingsPanel {
                     .flex()
                     .flex_col()
                     .justify_center()
-                    .gap_1()
+                    .gap_0p5()
                     .child(
                         div()
                             .flex()
@@ -1317,14 +1650,30 @@ impl SettingsPanel {
                                 Label::new(name.clone())
                                     .min_w_0()
                                     .truncate()
+                                    .text_size(BODY)
+                                    .line_height(px(18.))
                                     .font_weight(FontWeight::SEMIBOLD),
                             )
                             .when_some(badge, |d, badge| {
                                 d.child(
-                                    Label::new(badge)
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
                                         .flex_shrink_0()
-                                        .text_color(muted)
-                                        .text_size(CAPTION),
+                                        .when(unsafe_curve && !active, |row| {
+                                            row.child(
+                                                Icon::new(IconName::TriangleAlert)
+                                                    .size(px(12.))
+                                                    .text_color(palette.danger_ink),
+                                            )
+                                        })
+                                        .child(
+                                            Label::new(badge)
+                                                .text_color(badge_color)
+                                                .text_size(CAPTION)
+                                                .line_height(px(16.)),
+                                        ),
                                 )
                             }),
                     )
@@ -1333,9 +1682,9 @@ impl SettingsPanel {
                             Label::new(preset.description.clone())
                                 .w_full()
                                 .text_size(CAPTION)
-                                .text_color(muted)
-                                .line_height(px(14.))
-                                .line_clamp(2),
+                                .text_color(if tinted { palette.ink } else { palette.muted })
+                                .line_height(px(16.))
+                                .truncate(),
                         )
                     }),
             )
@@ -1383,7 +1732,7 @@ impl SettingsPanel {
                     PopupMenuItem::new("删除预设").on_click(move |_, window, cx| {
                         let _ = delete_view.update(cx, |view, cx| {
                             view.confirm(
-                                &format!("删除「{delete}」？"),
+                                format!("删除「{delete}」？"),
                                 "删除本机保存的自定义预设。",
                                 "删除预设",
                                 Command::DeletePreset {
@@ -1401,37 +1750,71 @@ impl SettingsPanel {
     fn save_preset_form(&self, form: &PresetForm, cx: &mut Context<Self>) -> impl IntoElement {
         let disabled = self.preset_busy();
         let name_empty = form.name.read(cx).value().trim().is_empty();
-        let Palette {
-            surface, border, ..
-        } = Palette::new(cx);
+        let palette = Palette::new(cx);
         div()
+            .relative()
+            .w_full()
             .flex()
             .flex_col()
             .gap_3()
-            .max_w(px(540.))
-            .bg(surface)
-            .border_1()
-            .border_color(border)
-            .rounded(RADIUS_MD)
             .p_4()
-            .child(
-                Label::new(if form.replacing.is_some() {
+            .child(chamfer_backdrop(
+                palette.panel_background(),
+                palette.border,
+                RADIUS_CHAMFER,
+            ))
+            .child(section_heading(
+                "eq-save-preset-heading",
+                if form.replacing.is_some() {
                     "重命名预设"
                 } else {
                     "另存为自定义预设"
-                })
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(SECTION_TITLE),
-            )
+                },
+                cx,
+            ))
             .child(
-                ControlField::text(&form.name)
-                    .aria_label("预设名称")
-                    .disabled(disabled),
-            )
-            .child(
-                ControlField::text(&form.description)
-                    .aria_label("预设描述")
-                    .disabled(disabled),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(220.))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                Label::new("预设名称")
+                                    .text_size(BODY)
+                                    .line_height(LH_BODY)
+                                    .font_weight(FontWeight::MEDIUM),
+                            )
+                            .child(
+                                ControlField::text(&form.name)
+                                    .aria_label("预设名称")
+                                    .disabled(disabled),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(220.))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                Label::new("预设描述（可选）")
+                                    .text_size(BODY)
+                                    .line_height(LH_BODY)
+                                    .font_weight(FontWeight::MEDIUM),
+                            )
+                            .child(
+                                ControlField::text(&form.description)
+                                    .aria_label("预设描述")
+                                    .disabled(disabled),
+                            ),
+                    ),
             )
             .child(
                 div()
@@ -1504,6 +1887,25 @@ impl SettingsPanel {
     }
 }
 
+fn select_visible_preset_indices(
+    total: usize,
+    threshold: usize,
+    expanded: bool,
+    highlighted: Option<usize>,
+) -> Vec<usize> {
+    if expanded || total <= threshold {
+        return (0..total).collect();
+    }
+    let mut indices: Vec<usize> = (0..threshold).collect();
+    if let Some(pos) = highlighted
+        && pos >= threshold
+        && pos < total
+    {
+        indices.push(pos);
+    }
+    indices
+}
+
 fn device_curve_label(matching: Option<&EqPreset>) -> String {
     matching.map_or_else(
         || "设备当前：已确认曲线".into(),
@@ -1519,26 +1921,8 @@ fn eq_button(id: impl Into<ElementId>) -> Button {
         .text_size(BODY)
 }
 
-fn eq_warning(id: &'static str, message: String, cx: &App) -> impl IntoElement {
-    let Palette { danger, raised, .. } = Palette::new(cx);
-    div()
-        .id(id)
-        .flex()
-        .items_start()
-        .gap_2()
-        .rounded(RADIUS_SM)
-        .bg(raised)
-        .px_3()
-        .py_2()
-        .child(
-            div()
-                .mt(px(7.))
-                .size(px(6.))
-                .flex_shrink_0()
-                .rounded_full()
-                .bg(danger),
-        )
-        .child(Label::new(message).min_w_0().text_size(BODY))
+fn eq_warning(id: &'static str, message: String) -> impl IntoElement {
+    NoticeBar::new(id, NoticeTone::Warning, message).alert(true)
 }
 
 #[cfg(test)]
@@ -1908,5 +2292,54 @@ mod tests {
         assert!(editor.selected_preset().is_none());
         assert!(editor.draft.is_none());
         assert!(editor.sliders.is_none());
+    }
+
+    #[test]
+    fn undo_stack_deduplicates_clears_redo_and_caps_at_max_undo() {
+        use super::MAX_UNDO;
+        let mut editor = EqualizerEditor::default();
+        assert!(!editor.can_undo());
+        assert!(!editor.can_redo());
+
+        let base = flat_curve();
+        editor.push_undo(base.clone());
+        editor.push_undo(base.clone());
+        assert_eq!(editor.undo_stack.len(), 1);
+        assert!(editor.can_undo());
+
+        editor.redo_stack.push(base);
+        assert!(editor.can_redo());
+        let mut changed = flat_curve();
+        changed.preamp_db = -1;
+        editor.push_undo(changed);
+        assert!(!editor.can_redo());
+
+        for step in 0..(MAX_UNDO + 10) {
+            let mut curve = flat_curve();
+            curve.bands[0].frequency_hz = 20 + step as u16;
+            editor.push_undo(curve);
+        }
+        assert_eq!(editor.undo_stack.len(), MAX_UNDO);
+        assert_eq!(
+            editor.undo_stack.last().unwrap().bands[0].frequency_hz,
+            20 + (MAX_UNDO + 9) as u16
+        );
+    }
+
+    #[test]
+    fn collapsed_preset_list_keeps_highlighted_preset_visible() {
+        use super::select_visible_preset_indices;
+        assert_eq!(
+            select_visible_preset_indices(12, 8, false, None),
+            vec![0, 1, 2, 3, 4, 5, 6, 7]
+        );
+        assert_eq!(
+            select_visible_preset_indices(12, 8, false, Some(10)),
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 10]
+        );
+        assert_eq!(
+            select_visible_preset_indices(12, 8, true, Some(10)),
+            (0..12).collect::<Vec<_>>()
+        );
     }
 }

@@ -16,7 +16,10 @@ use super::{
     plugin_management::{PluginLaunch, PluginTab},
 };
 use crate::theme::{
-    BODY, CAPTION, Palette, RADIUS_CARD, RADIUS_MD, SECTION_TITLE, controls::Button,
+    BODY, CAPTION, LH_BODY, LH_CAPTION, LH_SECTION_TITLE, Palette, RADIUS_CHAMFER, RADIUS_SHARP,
+    SECTION_TITLE,
+    controls::{Button, busy_spinner, chamfer_backdrop},
+    display_font,
 };
 
 pub(super) const EMPTY_TITLE: &str = "还没有设备插件";
@@ -278,6 +281,7 @@ impl HomeView {
 
 /// Painted surface roles for home state containers and banners, verified by
 /// contrast tests in `theme::tests`.
+#[derive(Clone, Copy)]
 pub(crate) struct HomeBannerPaint {
     pub(crate) fill: Hsla,
     pub(crate) border: Hsla,
@@ -287,29 +291,31 @@ pub(crate) struct HomeBannerPaint {
 }
 
 impl HomeBannerPaint {
+    /// Zero-Gray-On-Tint: tinted accent/warning strips use hue-matched ink or `p.ink`, never `p.muted`.
     pub(crate) fn match_strip(p: Palette) -> Self {
         Self {
             fill: p.accent_subtle,
             border: p.accent,
-            icon: p.link,
+            icon: p.accent_ink,
             title: p.ink,
-            detail: p.muted,
+            detail: p.ink,
         }
     }
 
     pub(crate) fn warning_strip(p: Palette) -> Self {
+        // Use `warning_mark` as border so outer/inner contrast stays >= 3:1 with existing `theme::tests`.
         Self {
-            fill: p.raised,
-            border: p.control_border,
-            icon: p.state_ink(p.warning),
-            title: p.ink,
-            detail: p.muted,
+            fill: p.warning_bg,
+            border: p.warning_mark,
+            icon: p.warning_mark,
+            title: p.warning_ink,
+            detail: p.warning_ink,
         }
     }
 
     pub(crate) fn offline_strip(p: Palette) -> Self {
         Self {
-            fill: p.raised,
+            fill: p.well,
             border: p.border,
             icon: p.muted,
             title: p.ink,
@@ -328,15 +334,16 @@ impl HomeBannerPaint {
     }
 }
 
-fn heading(id: &'static str, title: &'static str, color: Hsla) -> impl IntoElement {
+fn heading(id: &'static str, title: &'static str, color: Hsla, cx: &App) -> impl IntoElement {
     div()
         .id(id)
         .accessibility_id(id)
         .role(Role::Heading)
         .aria_label(title)
         .whitespace_normal()
+        .font(display_font(cx))
         .text_size(SECTION_TITLE)
-        .line_height(SECTION_TITLE + px(5.))
+        .line_height(LH_SECTION_TITLE)
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(color)
         .child(title)
@@ -349,6 +356,7 @@ fn text_node(
     color: Hsla,
 ) -> Stateful<Div> {
     let value = value.into();
+    let line_height = if size >= BODY { LH_BODY } else { LH_CAPTION };
     div()
         .id(id)
         .accessibility_id(id)
@@ -357,43 +365,50 @@ fn text_node(
         .aria_value(value.clone())
         .whitespace_normal()
         .text_size(size)
-        .line_height(size + px(6.))
+        .line_height(line_height)
         .text_color(color)
         .child(value)
 }
 
-pub(super) fn render_initial_scan(p: Palette) -> AnyElement {
+fn guide_card_frame(id: &'static str, p: Palette) -> Stateful<Div> {
     let paint = HomeBannerPaint::guide_card(p);
     div()
-        .id("home-scanning")
-        .accessibility_id("home-scanning")
+        .id(id)
+        .accessibility_id(id)
+        .relative()
         .w_full()
-        .max_w(px(640.))
-        .rounded(RADIUS_CARD)
-        .border_1()
-        .border_color(paint.border)
-        .bg(paint.fill)
         .p_6()
         .flex()
         .flex_col()
         .items_start()
+        .gap_3()
+        .child(chamfer_backdrop(
+            p.panel_background(),
+            paint.border,
+            RADIUS_CHAMFER,
+        ))
+}
+
+pub(super) fn render_initial_scan(p: Palette, cx: &App) -> AnyElement {
+    let paint = HomeBannerPaint::guide_card(p);
+    guide_card_frame("home-scanning", p)
         .gap_2()
-        .child(
-            Icon::new(IconName::RefreshCw)
-                .size_5()
-                .text_color(paint.icon),
-        )
+        .child(busy_spinner("home-scanning-spin", px(20.), paint.icon))
         .child(heading(
             "home-scanning-title",
             "正在查找设备与插件…",
             paint.title,
+            cx,
         ))
-        .child(text_node(
-            "home-scanning-detail",
-            "正在本地检查已连接的 USB 设备和已导入的插件包，请稍候。",
-            BODY,
-            paint.detail,
-        ))
+        .child(
+            text_node(
+                "home-scanning-detail",
+                "正在本地检查已连接的 USB 设备和已导入的插件包，请稍候。",
+                BODY,
+                paint.detail,
+            )
+            .max_w(px(600.)),
+        )
         .into_any_element()
 }
 
@@ -404,20 +419,8 @@ pub(super) fn render_refresh_failed(
     cx: &mut Context<Panel>,
 ) -> AnyElement {
     let paint = HomeBannerPaint::guide_card(p);
-    div()
-        .id("home-scan-error")
-        .accessibility_id("home-scan-error")
-        .w_full()
-        .max_w(px(640.))
-        .rounded(RADIUS_CARD)
-        .border_1()
-        .border_color(paint.border)
-        .bg(paint.fill)
-        .p_6()
-        .flex()
-        .flex_col()
-        .items_start()
-        .gap_3()
+    guide_card_frame("home-scan-error", p)
+        .role(Role::Alert)
         .child(
             Icon::new(IconName::CircleAlert)
                 .size_5()
@@ -432,13 +435,17 @@ pub(super) fn render_refresh_failed(
                     "home-scan-error-title",
                     "未能刷新设备列表",
                     paint.title,
+                    cx,
                 ))
-                .child(text_node(
-                    "home-scan-error-detail",
-                    detail.to_owned(),
-                    BODY,
-                    paint.detail,
-                )),
+                .child(
+                    text_node(
+                        "home-scan-error-detail",
+                        detail.to_owned(),
+                        BODY,
+                        paint.detail,
+                    )
+                    .max_w(px(600.)),
+                ),
         )
         .child(
             div()
@@ -498,40 +505,31 @@ pub(super) fn render_zero_plugin_guide(
             guide.rejected_plugins
         )
     });
-    let catalog_hint = match guide.catalog_state {
-        CatalogEmptyState::Ready => None,
-        CatalogEmptyState::Loading => Some(("正在读取插件源目录…", p.muted, false)),
-        CatalogEmptyState::EmptyDirectory => Some((
-            "当前插件源目录暂无可用候选插件，可前往插件源管理来源或直接导入本地插件包。",
-            p.muted,
+    let (catalog_hint, catalog_retryable) = match guide.catalog_state {
+        CatalogEmptyState::Ready => (None, false),
+        CatalogEmptyState::Loading => (Some(("正在读取插件源目录…", p.muted)), false),
+        CatalogEmptyState::EmptyDirectory => (
+            Some((
+                "当前插件源目录暂无可用候选插件，可前往插件源管理来源或直接导入本地插件包。",
+                p.muted,
+            )),
             false,
-        )),
-        CatalogEmptyState::Unavailable { retryable } => Some((
-            "当前插件源目录暂时不可用，可检查网络后重试读取，或直接导入你已有的插件包。",
-            p.state_ink(p.warning),
+        ),
+        CatalogEmptyState::Unavailable { retryable } => (
+            Some((
+                "当前插件源目录暂时不可用，可检查网络后重试读取，或直接导入你已有的插件包。",
+                p.warning_ink,
+            )),
             retryable,
-        )),
+        ),
     };
 
-    div()
-        .id("home-empty-guide")
-        .accessibility_id("home-empty-guide")
-        .w_full()
-        .max_w(px(640.))
-        .rounded(RADIUS_CARD)
-        .border_1()
-        .border_color(paint.border)
-        .bg(paint.fill)
-        .p_6()
-        .flex()
-        .flex_col()
-        .items_start()
-        .gap_3()
+    guide_card_frame("home-empty-guide", p)
         .child(
             Icon::new(AssetIcon::Plug)
                 .size_5()
                 .text_color(if guide.matching_count > 0 {
-                    p.link
+                    p.accent_ink
                 } else {
                     paint.icon
                 }),
@@ -541,13 +539,16 @@ pub(super) fn render_zero_plugin_guide(
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(heading("home-empty-title", guide.title, paint.title))
-                .child(text_node(
-                    "home-empty-description",
-                    guide.description,
-                    BODY,
-                    paint.detail,
-                )),
+                .child(heading("home-empty-title", guide.title, paint.title, cx))
+                .child(
+                    text_node(
+                        "home-empty-description",
+                        guide.description,
+                        BODY,
+                        paint.detail,
+                    )
+                    .max_w(px(600.)),
+                ),
         )
         .when_some(match_hint, |card, text| {
             card.child(
@@ -560,13 +561,17 @@ pub(super) fn render_zero_plugin_guide(
                             .mt(px(2.))
                             .size_4()
                             .flex_shrink_0()
-                            .text_color(p.link),
+                            .text_color(p.accent_ink),
                     )
-                    .child(text_node("home-empty-match-hint", text, CAPTION, p.link)),
+                    .child(text_node(
+                        "home-empty-match-hint",
+                        text,
+                        CAPTION,
+                        p.accent_ink,
+                    )),
             )
         })
         .when_some(rejected_hint, |card, text| {
-            let warn = p.state_ink(p.warning);
             card.child(
                 div()
                     .flex()
@@ -577,13 +582,18 @@ pub(super) fn render_zero_plugin_guide(
                             .mt(px(2.))
                             .size_4()
                             .flex_shrink_0()
-                            .text_color(warn),
+                            .text_color(p.warning_mark),
                     )
-                    .child(text_node("home-rejected-plugins-hint", text, CAPTION, warn)),
+                    .child(text_node(
+                        "home-rejected-plugins-hint",
+                        text,
+                        CAPTION,
+                        p.warning_ink,
+                    )),
             )
         })
-        .when_some(catalog_hint, |card, (text, color, _)| {
-            card.child(text_node("home-catalog-status", text, CAPTION, color))
+        .when_some(catalog_hint, |card, (text, color)| {
+            card.child(text_node("home-catalog-status", text, CAPTION, color).max_w(px(600.)))
         })
         .child(
             div()
@@ -631,26 +641,68 @@ pub(super) fn render_zero_plugin_guide(
                             })),
                     )
                 })
-                .when(
-                    matches!(
-                        guide.catalog_state,
-                        CatalogEmptyState::Unavailable { retryable: true }
-                    ),
-                    |actions| {
-                        actions.child(
-                            Button::new("home-retry-catalog")
-                                .accessibility_id("home-retry-catalog")
-                                .ghost()
-                                .icon(IconName::RefreshCw)
-                                .label("重试读取目录")
-                                .disabled(busy)
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.retry_plugin_sources(cx);
-                                })),
-                        )
-                    },
+                .when(catalog_retryable, |actions| {
+                    actions.child(
+                        Button::new("home-retry-catalog")
+                            .accessibility_id("home-retry-catalog")
+                            .ghost()
+                            .icon(IconName::RefreshCw)
+                            .label("重试读取目录")
+                            .disabled(busy)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.retry_plugin_sources(cx);
+                            })),
+                    )
+                }),
+        )
+        .into_any_element()
+}
+
+fn status_strip(
+    id: &'static str,
+    paint: HomeBannerPaint,
+    alert: bool,
+    icon: Icon,
+    body: impl IntoElement,
+    action: Button,
+) -> AnyElement {
+    div()
+        .id(id)
+        .accessibility_id(id)
+        .when(alert, |strip| strip.role(Role::Alert))
+        .w_full()
+        .rounded(RADIUS_SHARP)
+        .border_1()
+        .border_color(paint.border)
+        .bg(paint.fill)
+        .px(px(14.))
+        .py(px(10.))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_start()
+                .gap_2()
+                .child(
+                    icon.mt(px(2.))
+                        .size_4()
+                        .flex_shrink_0()
+                        .text_color(paint.icon),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().max_w(px(640.)).child(body)),
                 ),
         )
+        .child(action.flex_shrink_0())
         .into_any_element()
 }
 
@@ -668,65 +720,34 @@ pub(super) fn render_match_banner(
         "打开已按已连接设备筛选的候选列表"
     };
     let launch = banner.launch();
-    div()
-        .id("home-match-banner")
-        .accessibility_id("home-match-banner")
-        .w_full()
-        .rounded(RADIUS_MD)
-        .border_1()
-        .border_color(paint.border)
-        .bg(paint.fill)
-        .px_4()
-        .py_3()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_start()
-                .gap_2()
-                .child(
-                    Icon::new(AssetIcon::Plug)
-                        .mt(px(2.))
-                        .size_4()
-                        .flex_shrink_0()
-                        .text_color(paint.icon),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .child(
-                            text_node("home-match-banner-title", title, BODY, paint.title)
-                                .font_weight(FontWeight::SEMIBOLD),
-                        )
-                        .child(text_node(
-                            "home-match-banner-detail",
-                            detail,
-                            CAPTION,
-                            paint.detail,
-                        )),
-                ),
-        )
-        .child(
-            Button::new("open-plugin-recommendations")
-                .accessibility_id("open-plugin-recommendations")
-                .small()
-                .label(VIEW_MATCHING_LABEL)
-                .disabled(busy)
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.open_plugin_management(launch, window, cx);
-                })),
-        )
-        .into_any_element()
+    status_strip(
+        "home-match-banner",
+        paint,
+        false,
+        Icon::new(AssetIcon::Plug),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(
+                text_node("home-match-banner-title", title, BODY, paint.title)
+                    .font_weight(FontWeight::MEDIUM),
+            )
+            .child(text_node(
+                "home-match-banner-detail",
+                detail,
+                CAPTION,
+                paint.detail,
+            )),
+        Button::new("open-plugin-recommendations")
+            .accessibility_id("open-plugin-recommendations")
+            .small()
+            .label(VIEW_MATCHING_LABEL)
+            .disabled(busy)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.open_plugin_management(launch, window, cx);
+            })),
+    )
 }
 
 pub(super) fn render_background_scan_error(
@@ -735,53 +756,27 @@ pub(super) fn render_background_scan_error(
     cx: &mut Context<Panel>,
 ) -> AnyElement {
     let paint = HomeBannerPaint::warning_strip(p);
-    div()
-        .id("home-background-scan-error")
-        .accessibility_id("home-background-scan-error")
-        .w_full()
-        .rounded(RADIUS_MD)
-        .border_1()
-        .border_color(paint.border)
-        .bg(paint.fill)
-        .px_4()
-        .py_2()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    Icon::new(IconName::CircleAlert)
-                        .size_4()
-                        .flex_shrink_0()
-                        .text_color(paint.icon),
-                )
-                .child(text_node(
-                    "home-background-scan-error-text",
-                    "设备列表刷新失败，当前显示上次确认的状态。",
-                    CAPTION,
-                    paint.title,
-                )),
-        )
-        .child(
-            Button::new("home-retry-background-refresh")
-                .accessibility_id("home-retry-refresh")
-                .small()
-                .icon(IconName::RefreshCw)
-                .label("重试刷新")
-                .disabled(busy)
-                .on_click(cx.listener(|view, _, _, cx| {
-                    view.begin(Command::Refresh, cx);
-                })),
-        )
-        .into_any_element()
+    status_strip(
+        "home-background-scan-error",
+        paint,
+        true,
+        Icon::new(IconName::CircleAlert),
+        text_node(
+            "home-background-scan-error-text",
+            "设备列表刷新失败，当前显示上次确认的状态。",
+            CAPTION,
+            paint.title,
+        ),
+        Button::new("home-retry-background-refresh")
+            .accessibility_id("home-retry-refresh")
+            .small()
+            .icon(IconName::RefreshCw)
+            .label("重试刷新")
+            .disabled(busy)
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.begin(Command::Refresh, cx);
+            })),
+    )
 }
 
 pub(super) fn render_all_offline_strip(
@@ -790,53 +785,27 @@ pub(super) fn render_all_offline_strip(
     cx: &mut Context<Panel>,
 ) -> AnyElement {
     let paint = HomeBannerPaint::offline_strip(p);
-    div()
-        .id("home-all-offline")
-        .accessibility_id("home-all-offline")
-        .w_full()
-        .rounded(RADIUS_MD)
-        .border_1()
-        .border_color(paint.border)
-        .bg(paint.fill)
-        .px_4()
-        .py_2()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    Icon::new(IconName::Inbox)
-                        .size_4()
-                        .flex_shrink_0()
-                        .text_color(paint.icon),
-                )
-                .child(text_node(
-                    "home-all-offline-text",
-                    "已加载设备插件，当前没有已连接的设备。接入 USB 设备或接收器后可刷新状态。",
-                    CAPTION,
-                    paint.detail,
-                )),
-        )
-        .child(
-            Button::new("home-offline-refresh")
-                .accessibility_id("home-offline-refresh")
-                .small()
-                .icon(IconName::RefreshCw)
-                .label("刷新设备")
-                .disabled(busy)
-                .on_click(cx.listener(|view, _, _, cx| {
-                    view.begin(Command::Refresh, cx);
-                })),
-        )
-        .into_any_element()
+    status_strip(
+        "home-all-offline",
+        paint,
+        false,
+        Icon::new(IconName::Inbox),
+        text_node(
+            "home-all-offline-text",
+            "已加载设备插件，当前没有已连接的设备。接入 USB 设备或接收器后可刷新状态。",
+            CAPTION,
+            paint.detail,
+        ),
+        Button::new("home-offline-refresh")
+            .accessibility_id("home-offline-refresh")
+            .small()
+            .icon(IconName::RefreshCw)
+            .label("刷新设备")
+            .disabled(busy)
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.begin(Command::Refresh, cx);
+            })),
+    )
 }
 
 #[cfg(test)]

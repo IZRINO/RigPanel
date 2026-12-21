@@ -4,7 +4,7 @@ use std::{
     rc::Rc,
 };
 
-use gpui_kit::{App, Window};
+use gpui_kit::{App, Hsla, Window, component::ThemeMode};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
@@ -29,14 +29,19 @@ use windows_sys::Win32::{
             SW_SHOWNA, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TPM_NONOTIFY,
             TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, UnregisterClassW, WM_APP, WM_CLOSE,
             WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_NULL,
-            WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+            WM_SETTINGCHANGE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
         },
     },
+};
+use winreg::{
+    RegKey,
+    enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE},
 };
 
 use crate::{
     app_settings::{AppSettings, CloseAction},
     panel::battery::Readout,
+    theme::{Palette, battery_tone},
 };
 
 use super::{
@@ -151,6 +156,10 @@ impl Lifecycle {
         }
     }
 
+    pub(crate) fn set_on_hide(&self, callback: impl Fn() + 'static) {
+        self.0.state.on_hide.replace(Some(Box::new(callback)));
+    }
+
     pub(crate) fn set_battery(&self, readout: Option<&Readout>) {
         let state = &self.0.state;
         let readout = readout.filter(|reading| reading.percent <= 100);
@@ -177,6 +186,7 @@ impl Host {
             main_window: Cell::new(null_mut()),
             taskbar_created: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
             settings: Cell::new(settings),
+            taskbar_mode: Cell::new(taskbar_mode()),
             main_icon: Icon::application(module),
             readout: RefCell::new(None),
             tray_available: Cell::new(false),
@@ -186,6 +196,7 @@ impl Host {
             exiting: Cell::new(false),
             menu_open: Cell::new(false),
             first_reveal: RefCell::new(None),
+            on_hide: RefCell::new(None),
         });
         let mut host = Self {
             module,
@@ -252,6 +263,7 @@ struct State {
     main_window: Cell<HWND>,
     taskbar_created: u32,
     settings: Cell<AppSettings>,
+    taskbar_mode: Cell<ThemeMode>,
     main_icon: Option<Icon>,
     readout: RefCell<Option<Readout>>,
     tray_available: Cell<bool>,
@@ -261,6 +273,7 @@ struct State {
     exiting: Cell<bool>,
     menu_open: Cell<bool>,
     first_reveal: RefCell<Option<Box<dyn FnOnce()>>>,
+    on_hide: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 impl State {
@@ -281,7 +294,7 @@ impl State {
             .as_ref()
             .filter(|_| self.settings.get().show_battery_in_taskbar)
             .filter(|reading| reading.percent <= 100);
-        let icon = battery.and_then(Icon::battery);
+        let icon = battery.and_then(|reading| Icon::battery(reading, self.taskbar_mode.get()));
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         data.uCallbackMessage = TRAY_CALLBACK;
         data.hIcon = icon.as_ref().unwrap_or(base).0;
@@ -423,7 +436,11 @@ impl State {
                 }
             },
         );
-        if !hidden && still_open() {
+        if hidden {
+            if let Some(on_hide) = self.on_hide.borrow().as_ref() {
+                on_hide();
+            }
+        } else if still_open() {
             self.recover_hidden_window();
             unsafe {
                 MessageBoxW(
@@ -536,7 +553,20 @@ unsafe extern "system" fn window_proc(
             }
             return 0;
         }
+        (WM_SETTINGCHANGE, Some(state)) => {
+            if is_theme_setting_change(lparam) {
+                let next = taskbar_mode();
+                if state.taskbar_mode.replace(next) != next
+                    && state.settings.get().show_battery_in_taskbar
+                    && state.readout.borrow().is_some()
+                {
+                    state.update_tray();
+                }
+            }
+            return 0;
+        }
         (message, Some(state)) if message != 0 && message == state.taskbar_created => {
+            state.taskbar_mode.set(taskbar_mode());
             state.tray_available.set(false);
             state.register_tray();
             state.recover_hidden_window();
@@ -602,16 +632,84 @@ fn tooltip(battery: Option<&Readout>) -> [u16; 128] {
 
 struct Icon(HICON);
 
-fn battery_fill(percent: u8, charging: bool) -> u32 {
-    if charging {
-        0xff54_c78b
-    } else if percent <= 10 {
-        0xffe0_4f5f
-    } else if percent <= 20 {
-        0xffe5_9a24
+fn taskbar_mode() -> ThemeMode {
+    const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    let is_light = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(PERSONALIZE, KEY_QUERY_VALUE)
+        .and_then(|key| key.get_value::<u32, _>("SystemUsesLightTheme"))
+        .is_ok_and(|value| value == 1);
+    if is_light {
+        ThemeMode::Light
     } else {
-        0xff54_a6f6
+        ThemeMode::Dark
     }
+}
+
+fn is_theme_setting_change(lparam: LPARAM) -> bool {
+    if lparam == 0 {
+        return true;
+    }
+    let ptr = lparam as *const u16;
+    let mut len = 0usize;
+    unsafe {
+        while len < 64 && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        String::from_utf16_lossy(slice).eq_ignore_ascii_case("ImmersiveColorSet")
+    }
+}
+
+fn argb(color: Hsla) -> u32 {
+    let rgb = color.to_rgb();
+    let byte = |channel: f32| (channel * 255.).round() as u8;
+    0xff00_0000
+        | (u32::from(byte(rgb.r)) << 16)
+        | (u32::from(byte(rgb.g)) << 8)
+        | u32::from(byte(rgb.b))
+}
+
+#[cfg(test)]
+fn luminance(color: Hsla) -> f32 {
+    let rgb = color.to_rgb();
+    let linear = |component: f32| {
+        let c = (component * 255.).round() / 255.;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
+}
+
+#[cfg(test)]
+fn contrast_ratio(fg: Hsla, bg: Hsla) -> f32 {
+    let a = luminance(fg);
+    let b = luminance(bg);
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn battery_fill_hsla(percent: u8, charging: bool, mode: ThemeMode) -> Hsla {
+    let p = Palette::for_mode(mode);
+    let tone = battery_tone(percent, charging).unwrap_or(crate::theme::BatteryTone::Normal);
+    p.battery_color(tone)
+}
+
+#[cfg(test)]
+fn battery_fill(percent: u8, charging: bool, mode: ThemeMode) -> u32 {
+    argb(battery_fill_hsla(percent, charging, mode))
+}
+
+/// Uniform bolt glyph (`p.ink`) paired with a high-contrast 1px halo so the
+/// charging bolt never splits or vanishes around 50% fill (`fill_end ≈ 16`).
+fn charging_bolt_colors(p: Palette) -> (Hsla, Hsla) {
+    let halo = if p.mode.is_dark() {
+        p.frame
+    } else {
+        p.surface_top
+    };
+    (p.ink, halo)
 }
 
 impl Icon {
@@ -634,8 +732,9 @@ impl Icon {
         }
     }
 
-    fn battery(battery: &Readout) -> Option<Self> {
+    fn battery(battery: &Readout, mode: ThemeMode) -> Option<Self> {
         const SIZE: i32 = 32;
+        let p = Palette::for_mode(mode);
         let bitmap = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -666,19 +765,21 @@ impl Icon {
         let pixels = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u32>(), 32 * 32) };
         pixels.fill(0);
         let fill_end = 6 + (usize::from(battery.percent) * 19).div_ceil(100);
-        let fill = battery_fill(battery.percent, battery.charging);
+        let fill_hsla = battery_fill_hsla(battery.percent, battery.charging, mode);
+        let fill = argb(fill_hsla);
+        let plate = argb(p.surface);
         let outline = if battery.percent == 0 {
             fill
         } else {
-            0xffee_f1f5
+            argb(p.ink)
         };
         let rect = |x: usize, y: usize, w: usize, h: usize| (x..x + w, y..y + h);
         for (color, (xs, ys)) in [
-            (0xff18_1b20, rect(1, 6, 28, 20)),
-            (0xff18_1b20, rect(28, 10, 4, 12)),
+            (plate, rect(1, 6, 28, 20)),
+            (plate, rect(28, 10, 4, 12)),
             (outline, rect(3, 8, 24, 16)),
             (outline, rect(27, 12, 3, 8)),
-            (0xff18_1b20, rect(5, 10, 20, 12)),
+            (plate, rect(5, 10, 20, 12)),
             (fill, rect(6, 11, fill_end - 6, 10)),
         ] {
             for y in ys {
@@ -686,9 +787,21 @@ impl Icon {
             }
         }
         if battery.charging {
-            for (x, y, width) in [(16, 9, 3), (14, 12, 4), (12, 15, 8), (15, 18, 3)] {
+            let (bolt_hsla, halo_hsla) = charging_bolt_colors(p);
+            let bolt = argb(bolt_hsla);
+            let halo = argb(halo_hsla);
+            const BOLT_SEGMENTS: [(usize, usize, usize); 4] =
+                [(16, 9, 3), (14, 12, 4), (12, 15, 8), (15, 18, 3)];
+            for (x, y, width) in BOLT_SEGMENTS {
+                for row in y.saturating_sub(1)..(y + 4).min(32) {
+                    let start = x.saturating_sub(1);
+                    let end = (x + width + 1).min(32);
+                    pixels[row * 32 + start..row * 32 + end].fill(halo);
+                }
+            }
+            for (x, y, width) in BOLT_SEGMENTS {
                 for row in y..y + 3 {
-                    pixels[row * 32 + x..row * 32 + x + width].fill(0xffee_f1f5);
+                    pixels[row * 32 + x..row * 32 + x + width].fill(bolt);
                 }
             }
         }
@@ -734,12 +847,23 @@ mod tests {
 
     #[test]
     fn battery_colors_distinguish_warning_danger_and_charging() {
-        assert_eq!(battery_fill(0, false), 0xffe0_4f5f);
-        assert_eq!(battery_fill(10, false), 0xffe0_4f5f);
-        assert_eq!(battery_fill(11, false), 0xffe5_9a24);
-        assert_eq!(battery_fill(20, false), 0xffe5_9a24);
-        assert_eq!(battery_fill(21, false), 0xff54_a6f6);
-        assert_eq!(battery_fill(10, true), 0xff54_c78b);
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let p = Palette::for_mode(mode);
+            assert_eq!(battery_fill(0, false, mode), argb(p.danger));
+            assert_eq!(battery_fill(10, false, mode), argb(p.danger));
+            assert_eq!(battery_fill(10, true, mode), argb(p.danger));
+            assert_eq!(battery_fill(11, false, mode), argb(p.warning_mark));
+            assert_eq!(battery_fill(20, false, mode), argb(p.warning_mark));
+            assert_eq!(battery_fill(20, true, mode), argb(p.warning_mark));
+            assert_eq!(battery_fill(21, false, mode), argb(p.muted));
+            assert_eq!(battery_fill(21, true, mode), argb(p.online));
+            assert_eq!(battery_fill(82, true, mode), argb(p.online));
+            let (bolt, halo) = charging_bolt_colors(p);
+            assert!(
+                contrast_ratio(bolt, halo) >= 12.0,
+                "{mode:?} charging bolt/halo contrast too low"
+            );
+        }
     }
 
     #[test]

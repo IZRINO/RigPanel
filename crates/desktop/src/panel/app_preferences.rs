@@ -1,9 +1,7 @@
-use std::sync::{Arc, LazyLock};
-
 use gpui_kit::{
     IntoElement,
     component::{
-        Disableable, IconName, Sizable,
+        Disableable, Sizable,
         input::{Textarea, TextareaState},
         label::Label,
     },
@@ -17,8 +15,13 @@ use crate::{
         ThemePreference,
     },
     theme::{
-        self, BODY, CAPTION, PAGE_TITLE, Palette, RADIUS_MD, SECTION_TITLE,
-        controls::{Button, Switch, native_link},
+        self, BODY, CAPTION, LH_BODY, LH_CAPTION, Palette, RADIUS_CHAMFER, RADIUS_CONTROL,
+        controls::{
+            Button, NoticeBar, NoticeTone, Switch, brand_mark, busy_spinner, chamfer_backdrop,
+            disclosure_toggle, mixed_telemetry_text, native_link, page_heading, section_heading,
+            topbar_success_badge,
+        },
+        focus_outline,
     },
 };
 
@@ -27,7 +30,6 @@ use super::{
     Notice, Panel, battery,
     shell::{PageShell, back_button},
 };
-use crate::theme::{RADIUS_SM, focus_outline};
 
 const REPOSITORY: &str = "https://github.com/IZRINO/RigPanel";
 const SUMMARY: &str = include_str!("../../../../THIRD_PARTY_SUMMARY.tsv");
@@ -37,13 +39,6 @@ const THEME_CHOICES: [(ThemePreference, &str, &str); 3] = [
     (ThemePreference::Light, "app-theme-light", "浅色"),
     (ThemePreference::Dark, "app-theme-dark", "深色"),
 ];
-
-static MARK: LazyLock<Arc<Image>> = LazyLock::new(|| {
-    Arc::new(Image::from_bytes(
-        ImageFormat::Ico,
-        include_bytes!("../../assets/rigpanel.ico").to_vec(),
-    ))
-});
 
 actions!(rigpanel, [BackFromAppSettings]);
 
@@ -140,6 +135,9 @@ impl Panel {
                 if before.theme != confirmed.theme {
                     view.apply_preferred_theme(window, cx);
                 }
+                if before.developer_mode != confirmed.developer_mode {
+                    view.sync_developer_mode(confirmed.developer_mode, cx);
+                }
                 view.set_lifecycle_settings_saving(false);
                 cx.notify();
             });
@@ -166,60 +164,112 @@ impl Panel {
             .size_full()
             .flex()
             .flex_col()
-            .bg(p.canvas)
+            .bg(p.canvas_background())
             .text_color(p.ink)
             .font(theme::ui_font(cx))
             .text_size(BODY)
             .child(
-                shell
-                    .band()
-                    .pt_5()
-                    .pb_3()
-                    .flex()
+                div()
+                    .w_full()
                     .flex_shrink_0()
-                    .items_center()
-                    .gap_3()
+                    .bg(p.topbar_background())
+                    .border_b_1()
+                    .border_color(p.border)
                     .child(
-                        back_button("back-from-app-settings", "返回我的设备").on_click(
-                            cx.listener(|view, _, window, cx| {
-                                view.back_from_app_preferences(window, cx);
-                            }),
+                        shell
+                            .band()
+                            .min_h(px(48.))
+                            .py_2()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        back_button("back-from-app-settings", "返回我的设备")
+                                            .on_click(cx.listener(|view, _, window, cx| {
+                                                view.back_from_app_preferences(window, cx);
+                                            })),
+                                    )
+                                    .child(page_heading("app-settings-title", "应用设置", cx)),
+                            )
+                            // Fixed save-status slot prevents vertical form jump on every toggle.
+                            .child(
+                                div()
+                                    .min_w(px(124.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_1p5()
+                                    .when(preferences.saving, |slot| {
+                                        slot.child(busy_spinner(
+                                            "app-settings-saving-spin",
+                                            px(13.),
+                                            p.muted,
+                                        ))
+                                        .child(
+                                            Label::new("正在保存…")
+                                                .text_color(p.muted)
+                                                .text_size(CAPTION),
+                                        )
+                                    })
+                                    .when(
+                                        !preferences.saving
+                                            && preferences.notice.as_ref().is_some_and(|notice| {
+                                                !notice.error && notice.detail.is_empty()
+                                            }),
+                                        |slot| {
+                                            let title = preferences
+                                                .notice
+                                                .as_ref()
+                                                .map_or("", |notice| notice.title);
+                                            slot.child(topbar_success_badge(
+                                                "app-settings-saved",
+                                                title,
+                                                p,
+                                            ))
+                                        },
+                                    ),
+                            ),
+                    ),
+            )
+            .when_some(
+                preferences
+                    .notice
+                    .as_ref()
+                    .filter(|notice| notice.error || !notice.detail.is_empty()),
+                |root, notice| {
+                    root.child(
+                        shell.band().pt_2().pb_1().flex_shrink_0().child(
+                            notice.render(
+                                "app-settings-notice",
+                                Button::new("dismiss-app-settings-notice")
+                                    .accessibility_label("关闭应用设置提示")
+                                    .tooltip("关闭提示")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        if let Some(preferences) = &mut view.preferences {
+                                            preferences.notice = None;
+                                            cx.notify();
+                                        }
+                                    })),
+                                cx,
+                            ),
                         ),
                     )
-                    .child(heading("应用设置", PAGE_TITLE))
-                    .when(preferences.saving, |row| {
-                        row.child(
-                            Label::new("正在保存…")
-                                .text_color(p.muted)
-                                .text_size(CAPTION),
-                        )
-                    }),
+                },
             )
-            .when_some(preferences.notice.as_ref(), |root, notice| {
-                root.child(
-                    shell.band().pb_2().flex_shrink_0().child(
-                        notice.render(
-                            "app-settings-notice",
-                            Button::new("dismiss-app-settings-notice")
-                                .accessibility_label("关闭应用设置提示")
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    if let Some(preferences) = &mut view.preferences {
-                                        preferences.notice = None;
-                                        cx.notify();
-                                    }
-                                })),
-                            cx,
-                        ),
-                    ),
-                )
-            })
             .child(
                 shell.scroll(
                     "app-settings-scroll",
                     div()
                         .w_full()
-                        .max_w(px(780.))
-                        .pt_2()
+                        .pt_3()
                         .pb_6()
                         .flex()
                         .flex_col()
@@ -237,29 +287,54 @@ impl Panel {
             .flex()
             .flex_col()
             .gap_2()
-            .child(heading("外观", SECTION_TITLE))
+            .child(section_heading("app-appearance-heading", "外观", cx))
             .child(
-                section_surface(p)
-                    .id("app-appearance")
-                    .px_4()
-                    .py_3()
-                    .gap_3()
-                    .child(Label::new("主题").font_weight(FontWeight::SEMIBOLD))
-                    .children(
-                        ChoiceGroup::new(
-                            "app-theme",
-                            "主题",
-                            THEME_CHOICES.map(|(value, id, label)| Choice::new(id, label, value)),
-                            preference,
+                section_surface(p).id("app-appearance").child(
+                    div()
+                        .px_4()
+                        .py_3()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w(px(200.))
+                                .gap_1()
+                                .child(Label::new("主题").font_weight(FontWeight::SEMIBOLD))
+                                .child(
+                                    div()
+                                        .max_w(px(580.))
+                                        .text_color(p.muted)
+                                        .text_size(CAPTION)
+                                        .line_height(LH_CAPTION)
+                                        .whitespace_normal()
+                                        .child("选择深色、浅色或跟随 Windows 外观。"),
+                                ),
                         )
-                        .disabled(self.app_settings_saving())
-                        .radio(
-                            Arrows::Select,
-                            cx.listener(|view, &value, window, cx| {
-                                view.change_app_setting(Change::Theme(value), window, cx);
-                            }),
+                        .child(
+                            div().flex_shrink_0().children(
+                                ChoiceGroup::new(
+                                    "app-theme",
+                                    "主题",
+                                    THEME_CHOICES
+                                        .map(|(value, id, label)| Choice::new(id, label, value)),
+                                    preference,
+                                )
+                                .disabled(self.app_settings_saving())
+                                .radio(
+                                    Arrows::Select,
+                                    cx.listener(|view, &value, window, cx| {
+                                        view.change_app_setting(Change::Theme(value), window, cx);
+                                    }),
+                                ),
+                            ),
                         ),
-                    ),
+                ),
             )
     }
 
@@ -276,20 +351,20 @@ impl Panel {
             .flex()
             .flex_col()
             .gap_2()
-            .child(heading("系统", SECTION_TITLE))
+            .child(section_heading("app-system-heading", "系统", cx))
             .when(preferences.loaded.file_error, |section| {
-                section.child(
-                    Label::new("未能读取应用设置文件，已使用默认偏好。可在此重新保存。")
-                        .text_color(p.state_ink(p.warning))
-                        .text_size(CAPTION),
-                )
+                section.child(NoticeBar::new(
+                    "app-settings-file-warning",
+                    NoticeTone::Warning,
+                    "未能读取应用设置文件，已使用默认设置。可在此重新保存。",
+                ))
             })
             .when(self.tray_unavailable(), |section| {
-                section.child(
-                    Label::new("系统托盘暂不可用。RigPanel 会保留主窗口，此时关闭窗口将退出。")
-                        .text_color(p.state_ink(p.warning))
-                        .text_size(CAPTION),
-                )
+                section.child(NoticeBar::new(
+                    "app-settings-tray-warning",
+                    NoticeTone::Warning,
+                    "系统托盘暂不可用。RigPanel 会保留主窗口，此时关闭窗口将退出；请检查通知区域设置后重试。",
+                ))
             })
             .child(
                 section_surface(p)
@@ -361,39 +436,80 @@ impl Panel {
                         p,
                         cx,
                     ))
+                    .child(setting_row(
+                        SettingRowCopy {
+                            label: "开发者模式",
+                            help_id: "developer-mode-help",
+                            explanation: "在插件管理中显示新建模板、离线校验测试与调试输出。".into(),
+                            disabled: preferences.saving,
+                            mono_numbers: false,
+                        },
+                        Switch::new("developer-mode")
+                            .accessibility_id("developer-mode")
+                            .accessibility_label("开发者模式")
+                            .aria_description("在插件管理中显示新建模板、离线校验测试与调试输出。")
+                            .checked(settings.developer_mode)
+                            .disabled(preferences.saving)
+                            .on_change(cx.listener(|view, &on, window, cx| {
+                                view.change_app_setting(Change::DeveloperMode(on), window, cx);
+                            })),
+                        p,
+                        cx,
+                    ))
                     .child(
                         div()
                             .px_4()
                             .py_3()
                             .flex()
-                            .flex_col()
-                            .gap_3()
-                            .child(Label::new("关闭窗口后").font_weight(FontWeight::SEMIBOLD))
-                            .children(
-                                ChoiceGroup::new(
-                                    "close-action",
-                                    "关闭窗口后",
-                                    [
-                                        Choice::new(
-                                            "close-to-tray",
-                                            "隐藏到任务栏托盘",
-                                            CloseAction::MinimizeToTray,
-                                        ),
-                                        Choice::new("close-exit", "退出程序", CloseAction::Exit),
-                                    ],
-                                    settings.close_action,
-                                )
-                                .vertical()
-                                .disabled(preferences.saving)
-                                .radio(
-                                    Arrows::Select,
-                                    cx.listener(|view, &action, window, cx| {
-                                        view.change_app_setting(
-                                            Change::CloseAction(action),
-                                            window,
-                                            cx,
-                                        );
-                                    }),
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w(px(200.))
+                                    .gap_1()
+                                    .child(Label::new("关闭窗口后").font_weight(FontWeight::SEMIBOLD))
+                                    .child(
+                                        div()
+                                            .max_w(px(580.))
+                                            .text_color(p.muted)
+                                            .text_size(CAPTION)
+                                            .line_height(LH_CAPTION)
+                                            .whitespace_normal()
+                                            .child("选择点击窗口关闭按钮时的默认行为。"),
+                                    ),
+                            )
+                            .child(
+                                div().flex_shrink_0().children(
+                                    ChoiceGroup::new(
+                                        "close-action",
+                                        "关闭窗口后",
+                                        [
+                                            Choice::new(
+                                                "close-to-tray",
+                                                "隐藏到任务栏托盘",
+                                                CloseAction::MinimizeToTray,
+                                            ),
+                                            Choice::new("close-exit", "退出程序", CloseAction::Exit),
+                                        ],
+                                        settings.close_action,
+                                    )
+                                    .vertical()
+                                    .disabled(preferences.saving)
+                                    .radio(
+                                        Arrows::Select,
+                                        cx.listener(|view, &action, window, cx| {
+                                            view.change_app_setting(
+                                                Change::CloseAction(action),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ),
                                 ),
                             ),
                     ),
@@ -406,7 +522,7 @@ impl Panel {
             .flex()
             .flex_col()
             .gap_2()
-            .child(heading("关于 RigPanel", SECTION_TITLE))
+            .child(section_heading("app-about-heading", "关于 RigPanel", cx))
             .child(
                 section_surface(p)
                     .px_4()
@@ -419,31 +535,46 @@ impl Panel {
                             .items_center()
                             .gap_3()
                             .child(
-                                img(MARK.clone())
+                                div()
+                                    .id("app-brand-mark")
+                                    .role(Role::Image)
+                                    .aria_label("RigPanel 标志")
                                     .size(px(44.))
                                     .flex_shrink_0()
-                                    .object_fit(ObjectFit::Contain),
+                                    .child(brand_mark(px(44.), p)),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
                                     .gap_1()
-                                    .child(heading("RigPanel", SECTION_TITLE))
-                                    .child(
-                                        Label::new(concat!(
+                                    .child(section_heading("app-brand-name", "RigPanel", cx))
+                                    .child({
+                                        const VERSION_TEXT: &str = concat!(
                                             "版本 ",
                                             env!("CARGO_PKG_VERSION"),
                                             " · Windows 11 x64"
-                                        ))
-                                        .text_color(p.muted)
-                                        .text_size(CAPTION),
-                                    ),
+                                        );
+                                        div()
+                                            .id("app-version")
+                                            .accessibility_id("app-version")
+                                            .role(Role::Label)
+                                            .aria_value(VERSION_TEXT)
+                                            .text_size(CAPTION)
+                                            .line_height(LH_CAPTION)
+                                            .child(mixed_telemetry_text(VERSION_TEXT, p.muted, cx))
+                                    }),
                             ),
                     )
-                    .child(div().line_height(px(20.)).whitespace_normal().child(
-                        "RigPanel 由社区独立开发，未获设备厂商背书，未内置厂商专有软件或驱动。",
-                    ))
+                    .child(
+                        div()
+                            .max_w(px(560.))
+                            .line_height(LH_BODY)
+                            .whitespace_normal()
+                            .child(
+                                "RigPanel 由社区独立开发，未获设备厂商背书，未内置厂商专有软件或驱动。",
+                            ),
+                    )
                     .child(
                         div().flex().items_center().gap_2().flex_wrap().child(
                             super::reveal_on_focus(
@@ -464,20 +595,16 @@ impl Panel {
                             env!("CARGO_PKG_LICENSE")
                         ))
                         .text_color(p.muted)
-                        .text_size(CAPTION),
+                        .text_size(CAPTION)
+                        .line_height(LH_CAPTION),
                     )
                     .child(
                         div().border_t_1().border_color(p.border).pt_3().child(
-                            Button::new("third-party-licenses")
-                                .accessibility_id("third-party-licenses")
-                                .label("第三方许可")
-                                .icon(if expanded {
-                                    IconName::ChevronDown
-                                } else {
-                                    IconName::ChevronRight
-                                })
-                                .small()
-                                .on_click(cx.listener(|view, _, window, cx| {
+                            disclosure_toggle(
+                                "third-party-licenses",
+                                "第三方许可",
+                                expanded,
+                                cx.listener(|view, _, window, cx| {
                                     view.license_details = if view.license_details.is_some() {
                                         None
                                     } else {
@@ -486,12 +613,15 @@ impl Panel {
                                         }))
                                     };
                                     cx.notify();
-                                })),
+                                }),
+                            )
+                            .accessibility_id("third-party-licenses")
+                            .small(),
                         ),
                     )
                     .when_some(self.license_details.as_ref(), |section, text| {
                         section
-                            .child(dependency_summary(p))
+                            .child(dependency_summary(p, cx))
                             .child(LicenseDocument(text.clone()))
                     }),
             )
@@ -516,8 +646,8 @@ impl RenderOnce for LicenseDocument {
                 .h(px(216.))
                 .border_1()
                 .border_color(p.control_border)
-                .rounded(RADIUS_SM)
-                .bg(p.raised)
+                .rounded(RADIUS_CONTROL)
+                .bg(p.well)
                 .when(focused, |s| focus_outline(s, p))
                 .child(
                     Textarea::new(&self.0)
@@ -535,25 +665,12 @@ impl RenderOnce for LicenseDocument {
     }
 }
 
-fn heading(title: &'static str, size: Pixels) -> impl IntoElement {
-    div()
-        .id(title)
-        .role(Role::Heading)
-        .aria_label(title)
-        .text_size(size)
-        .line_height(size + px(6.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(title)
-}
-
 fn section_surface(p: Palette) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .rounded(RADIUS_MD)
-        .border_1()
-        .border_color(p.border)
-        .bg(p.surface)
+    div().relative().flex().flex_col().child(chamfer_backdrop(
+        p.panel_background(),
+        p.border,
+        RADIUS_CHAMFER,
+    ))
 }
 
 fn should_persist_change(loaded: &LoadedSettings, change: Change) -> bool {
@@ -584,7 +701,7 @@ fn system_switch_presentation(
         StartupStatus::DifferentCommand => "当前自启动项指向其他命令。关闭后可为此版本重新开启。",
         StartupStatus::Unavailable => "无法确认 Windows 自启动状态。请检查账户权限后重试。",
         StartupStatus::Minimized if !minimized => {
-            "Windows 自启动项请求隐藏窗口。请重新保存应用偏好后启用。"
+            "Windows 自启动项请求隐藏窗口。请重新保存应用设置后启用。"
         }
         _ => "登录当前 Windows 账户后启动 RigPanel。",
     };
@@ -614,7 +731,7 @@ pub(super) fn battery_help_text(enabled: bool, status: &battery::Status) -> Shar
         }
         battery::Status::DiscoveryUnavailable => "暂时无法检测设备连接，稍后自动重试。".into(),
         battery::Status::NeedsAuthorization => {
-            "缺少授权：支持电量读取的设备已连接，请先在对应插件的直通权限中允许读取及后台电量。"
+            "缺少授权：支持电量读取的设备已连接，请先在对应插件的设备控制权限中允许读取及后台电量。"
                 .into()
         }
         battery::Status::AwaitingReading => {
@@ -643,31 +760,7 @@ fn setting_row(copy: SettingRowCopy, control: Switch, p: Palette, cx: &App) -> i
         mono_numbers,
     } = copy;
     let help_content = if mono_numbers {
-        let ui = theme::ui_font(cx);
-        let mono = theme::mono_font(cx);
-        let mut runs = Vec::<TextRun>::new();
-        for character in explanation.chars() {
-            let font = if character.is_ascii_digit() || character == '%' {
-                &mono
-            } else {
-                &ui
-            };
-            if let Some(last) = runs.last_mut()
-                && last.font == *font
-            {
-                last.len += character.len_utf8();
-            } else {
-                runs.push(TextRun {
-                    len: character.len_utf8(),
-                    font: font.clone(),
-                    color: p.muted,
-                    ..Default::default()
-                });
-            }
-        }
-        StyledText::new(explanation.clone())
-            .with_runs(runs)
-            .into_any_element()
+        mixed_telemetry_text(explanation.clone(), p.muted, cx).into_any_element()
     } else {
         explanation.clone().into_any_element()
     };
@@ -679,6 +772,7 @@ fn setting_row(copy: SettingRowCopy, control: Switch, p: Palette, cx: &App) -> i
         .border_color(p.border)
         .flex()
         .items_center()
+        .justify_between()
         .gap_4()
         .child(
             div()
@@ -700,25 +794,41 @@ fn setting_row(copy: SettingRowCopy, control: Switch, p: Palette, cx: &App) -> i
                         .role(Role::Label)
                         .aria_label(explanation.clone())
                         .aria_value(explanation)
+                        .max_w(px(580.))
                         .text_color(p.muted)
                         .text_size(CAPTION)
                         .whitespace_normal()
-                        .line_height(px(16.))
+                        .line_height(LH_CAPTION)
                         .child(help_content),
                 ),
         )
         .child(control.flex_shrink_0())
 }
 
-fn dependency_summary(p: Palette) -> impl IntoElement {
+fn dependency_summary(p: Palette, cx: &App) -> impl IntoElement {
+    let subheading = |id: &'static str, title: &'static str| {
+        div()
+            .id(id)
+            .role(Role::Heading)
+            .aria_label(title)
+            .text_size(BODY)
+            .line_height(LH_BODY)
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(title)
+    };
     div()
         .flex()
         .flex_col()
         .gap_1()
         .text_size(CAPTION)
-        .line_height(px(18.))
-        .child(heading("主要依赖", BODY))
-        .child(dependency_row("依赖", "版本", "SPDX 许可", p.muted))
+        .line_height(LH_CAPTION)
+        .child(subheading("licenses-deps-heading", "主要依赖"))
+        .child(
+            dependency_row("依赖", "版本", "SPDX 许可", p.muted, false, cx)
+                .pb_1()
+                .border_b_1()
+                .border_color(p.border),
+        )
         .children(SUMMARY.lines().filter_map(|line| {
             let mut fields = line.split('\t');
             Some(dependency_row(
@@ -726,9 +836,15 @@ fn dependency_summary(p: Palette) -> impl IntoElement {
                 fields.next()?,
                 fields.next()?,
                 p.ink,
+                true,
+                cx,
             ))
         }))
-        .child(heading("声明全文", BODY))
+        .child(
+            div()
+                .pt_2()
+                .child(subheading("licenses-full-heading", "声明全文")),
+        )
 }
 
 fn dependency_row(
@@ -736,13 +852,21 @@ fn dependency_row(
     version: &'static str,
     license: &'static str,
     ink: Hsla,
+    mono_version: bool,
+    cx: &App,
 ) -> Div {
     div()
         .flex()
         .gap_3()
         .text_color(ink)
         .child(div().min_w_0().flex_1().child(name))
-        .child(div().w(px(112.)).flex_shrink_0().child(version))
+        .child(
+            div()
+                .w(px(112.))
+                .flex_shrink_0()
+                .when(mono_version, |cell| cell.font(theme::mono_font(cx)))
+                .child(version),
+        )
         .child(div().min_w_0().flex_1().child(license))
 }
 

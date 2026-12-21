@@ -1,8 +1,12 @@
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use gpui_kit::{
     component::{
-        Selectable, Sizable,
+        Icon, IconName, Selectable, Sizable,
         input::InputState,
         label::Label,
         slider::{SliderEvent, SliderState, SliderValue, ValueMapping},
@@ -13,7 +17,7 @@ use gpui_kit::{
 
 use crate::panel::slider::Slider;
 use crate::theme::controls::Button;
-use crate::theme::{BODY, CAPTION, Palette, mono_font};
+use crate::theme::{BODY, CAPTION, LH_BODY, LH_TELEMETRY_READOUT, Palette, mono_font};
 use rigpanel_platform::CapabilityId;
 
 use super::{BAND_FIELDS, Draft, Field, SettingsPanel};
@@ -22,6 +26,7 @@ pub(super) struct SliderField {
     input: Entity<InputState>,
     slider: Entity<SliderState>,
     adjusting: Rc<Cell<bool>>,
+    recent_gesture_before: Rc<RefCell<Option<(Instant, rigpanel_platform::EqCurve)>>>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -51,25 +56,45 @@ impl SliderField {
         let linked_input = input.clone();
         let adjusting = Rc::new(Cell::new(false));
         let gesture = adjusting.clone();
+        let undo_snapshot = Rc::new(RefCell::new(None::<rigpanel_platform::EqCurve>));
+        let undo_on_drag = undo_snapshot.clone();
+        let recent_gesture_before =
+            Rc::new(RefCell::new(None::<(Instant, rigpanel_platform::EqCurve)>));
+        let recent_on_release = recent_gesture_before.clone();
         let track_slider =
             cx.subscribe_in(
                 &slider,
                 window,
                 move |view, _, event, window, cx| match event {
                     SliderEvent::Change(SliderValue::Single(value)) if view.can_edit_eq() => {
+                        if !gesture.get() {
+                            *undo_on_drag.borrow_mut() =
+                                view.equalizer.draft.as_ref().and_then(|d| d.curve(cx).ok());
+                        }
                         if view.equalizer.follows_device() {
                             view.cancel_staged_change(CapabilityId::AudioPeq, window, cx);
                         }
                         let units = slider_units(field, *value);
                         if field.parse(&linked_input.read(cx).value()) != Some(units) {
                             gesture.set(true);
+                            view.equalizer.suppress_input_undo = true;
                             linked_input.update(cx, |state, cx| {
                                 state.set_value(field.format(units), window, cx);
                             });
+                            view.equalizer.suppress_input_undo = false;
                             cx.notify();
                         }
                     }
                     SliderEvent::Release(_) if gesture.replace(false) => {
+                        if let Some(before) = undo_on_drag.borrow_mut().take() {
+                            let after =
+                                view.equalizer.draft.as_ref().and_then(|d| d.curve(cx).ok());
+                            if after.as_ref() != Some(&before) {
+                                view.equalizer.push_undo(before.clone());
+                                *recent_on_release.borrow_mut() = Some((Instant::now(), before));
+                            }
+                            view.equalizer.last_valid_curve = after;
+                        }
                         if view.equalizer.follows_device() {
                             view.stage_eq_change(window, cx);
                         }
@@ -92,6 +117,7 @@ impl SliderField {
             input: input.clone(),
             slider,
             adjusting,
+            recent_gesture_before,
             _subscriptions: [track_slider, track_input],
         }
     }
@@ -105,8 +131,84 @@ impl SliderField {
         field: Field,
         band: Option<usize>,
         disabled: bool,
-        cx: &App,
+        cx: &mut Context<SettingsPanel>,
     ) -> impl IntoElement {
+        let raw_val = self.input.read(cx).value();
+        let unit_text = match field {
+            Field::Frequency => format!("{raw_val} Hz"),
+            Field::Gain | Field::Preamp => format!("{raw_val} dB"),
+            Field::Q => format!("Q {raw_val}"),
+        };
+        let mut control = Slider::new(&self.slider, format!("{}滑块", field.label(band)), disabled)
+            .value_text(unit_text);
+        if matches!(field, Field::Gain | Field::Preamp) {
+            let (min, max) = field.limits();
+            let zero = (0. - min as f32) / (max - min) as f32;
+            control = control.bipolar_zero(zero);
+        }
+        let reset_val = match field {
+            Field::Gain | Field::Preamp => Some(0.),
+            Field::Q => Some(1.0),
+            Field::Frequency => None,
+        };
+        if let Some(target) = reset_val {
+            let panel = cx.entity().downgrade();
+            let slider = self.slider.clone();
+            let input = self.input.clone();
+            let recent_before = self.recent_gesture_before.clone();
+            control = control.on_reset(move |window, cx| {
+                let _ = panel.update(cx, |view, cx| {
+                    if !view.can_edit_eq() {
+                        return;
+                    }
+                    let Some(before) = view.equalizer.draft.as_ref().and_then(|d| d.curve(cx).ok())
+                    else {
+                        return;
+                    };
+                    let units = slider_units(field, target);
+                    let mut next = before.clone();
+                    match (field, band) {
+                        (Field::Preamp, None) => next.preamp_db = units as i8,
+                        (Field::Gain, Some(index)) => next.bands[index].gain_cdb = units as i16,
+                        (Field::Q, Some(index)) => next.bands[index].q_centi = units as u16,
+                        _ => return,
+                    }
+                    if next == before {
+                        return;
+                    }
+                    // If double-click's first click just moved the slider, collapse that
+                    // transient step so Undo returns to the pre-double-click curve.
+                    let collapsed_first_click = recent_before
+                        .borrow_mut()
+                        .take()
+                        .filter(|(at, _)| at.elapsed() <= Duration::from_millis(600))
+                        .map(|(_, original)| original);
+                    if let Some(original) = collapsed_first_click
+                        && view.equalizer.undo_stack.last() == Some(&original)
+                    {
+                        if next == original {
+                            view.equalizer.undo_stack.pop();
+                        }
+                    } else {
+                        view.equalizer.push_undo(before);
+                    }
+                    if view.equalizer.follows_device() {
+                        view.cancel_staged_change(CapabilityId::AudioPeq, window, cx);
+                    }
+                    view.equalizer.suppress_input_undo = true;
+                    slider.update(cx, |s, cx| {
+                        s.set_value(SliderValue::Single(target), window, cx)
+                    });
+                    input.update(cx, |s, cx| s.set_value(field.format(units), window, cx));
+                    view.equalizer.suppress_input_undo = false;
+                    view.equalizer.last_valid_curve = Some(next);
+                    if view.equalizer.follows_device() {
+                        view.stage_eq_change(window, cx);
+                    }
+                    cx.notify();
+                });
+            });
+        }
         div()
             .id(("eq-slider-row", field.index()))
             .flex()
@@ -114,16 +216,13 @@ impl SliderField {
             .gap(px(12.))
             .child(
                 Label::new(field.name())
-                    .w(px(96.))
+                    .w(px(108.))
                     .text_size(BODY)
+                    .line_height(LH_BODY)
                     .flex_shrink_0(),
             )
-            .child(Slider::new(
-                &self.slider,
-                format!("{}滑块", field.label(band)),
-                disabled,
-            ))
-            .child(div().w(px(80.)).flex_shrink_0().child(field.render(
+            .child(control)
+            .child(div().w(px(88.)).flex_shrink_0().child(field.render(
                 band,
                 &self.input,
                 disabled,
@@ -198,7 +297,7 @@ impl BandSliders {
             accent_subtle,
             control_border,
             danger_ink,
-            raised,
+            well,
             ..
         } = Palette::new(cx);
         div()
@@ -233,10 +332,10 @@ impl BandSliders {
                     Button::new(("eq-band", index))
                         .small()
                         .outline()
-                        .h(px(64.))
+                        .h(px(68.))
                         .min_w_0()
                         .px(px(4.))
-                        .bg(if active { accent_subtle } else { raised })
+                        .bg(if active { accent_subtle } else { well })
                         .border_color(if unsafe_band {
                             danger_ink
                         } else if active {
@@ -263,11 +362,21 @@ impl BandSliders {
                                 .gap_0p5()
                                 .font(mono_font(cx))
                                 .text_size(CAPTION)
-                                .line_height(px(14.))
+                                .line_height(LH_TELEMETRY_READOUT)
                                 .child(
                                     div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .child((index + 1).to_string()),
+                                        .child((index + 1).to_string())
+                                        .when(unsafe_band, |row| {
+                                            row.child(
+                                                Icon::new(IconName::TriangleAlert)
+                                                    .size(px(12.))
+                                                    .text_color(danger_ink),
+                                            )
+                                        }),
                                 )
                                 .child(frequency_note)
                                 .child(div().font_weight(FontWeight::SEMIBOLD).child(gain_note)),
@@ -279,22 +388,21 @@ impl BandSliders {
             ))
     }
 
-    pub(super) fn render(&self, disabled: bool, cx: &App) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                Label::new(format!("频段 {} 精调", self.band + 1))
-                    .text_size(BODY)
-                    .font_weight(FontWeight::SEMIBOLD),
-            )
-            .children(
-                BAND_FIELDS
-                    .into_iter()
-                    .zip(&self.sliders)
-                    .map(|(field, slider)| slider.render(field, Some(self.band), disabled, cx)),
-            )
+    pub(super) fn render(
+        &self,
+        disabled: bool,
+        cx: &mut Context<SettingsPanel>,
+    ) -> impl IntoElement {
+        let mut column = div().flex().flex_col().gap_2().child(
+            Label::new(format!("频段 {} 精调", self.band + 1))
+                .text_size(BODY)
+                .line_height(LH_BODY)
+                .font_weight(FontWeight::SEMIBOLD),
+        );
+        for (field, slider) in BAND_FIELDS.into_iter().zip(&self.sliders) {
+            column = column.child(slider.render(field, Some(self.band), disabled, cx));
+        }
+        column
     }
 }
 

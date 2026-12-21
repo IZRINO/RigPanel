@@ -108,7 +108,7 @@ impl PluginManagement {
                     self.focus.focus(window, cx);
                 }
                 self.feedback = Some(Feedback::error(
-                    "所选制品已不可用",
+                    "所选插件包已不可用",
                     "插件源目录已变更，请从当前目录重新选择。",
                 ));
             }
@@ -168,7 +168,7 @@ impl PluginManagement {
                         cx,
                     ),
                     Err(error) => {
-                        view.feedback = Some(Feedback::error("未能预览制品", error.to_string()));
+                        view.feedback = Some(Feedback::error("未能预览插件包", error.to_string()));
                     }
                 }
                 cx.notify();

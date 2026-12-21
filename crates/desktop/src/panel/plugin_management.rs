@@ -176,6 +176,7 @@ pub(super) struct PluginManagement {
     sources: Entity<SourceService>,
     source_page: SourcesPage,
     tab: PluginTab,
+    developer_mode: bool,
 }
 
 #[derive(Default)]
@@ -400,12 +401,14 @@ impl Selection {
 }
 
 impl PluginManagement {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         debug_output: Entity<DebugOutput>,
         fixture_paths: Entity<FixturePaths>,
         sources: Entity<SourceService>,
         connected: Vec<(u16, u16)>,
         launch: PluginLaunch,
+        developer_mode: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -431,9 +434,30 @@ impl PluginManagement {
             sources,
             source_page: SourcesPage::for_launch(connected, launch),
             tab: launch.tab,
+            developer_mode,
         };
         page.reload_local(window, cx);
         page
+    }
+
+    pub(super) fn set_developer_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.developer_mode != enabled {
+            self.developer_mode = enabled;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn blocks_exit(&self) -> bool {
+        self.busy.is_some()
+            || self
+                .source_page
+                .download
+                .as_ref()
+                .is_some_and(|download| !download.cancelled)
+    }
+
+    pub(super) fn cancel_before_leave(&mut self, cx: &mut Context<Self>) {
+        self.cancel_source_download(cx);
     }
 
     pub(super) fn target_focus(&self, target: FocusTarget, cx: &mut Context<Self>) -> FocusHandle {
@@ -821,8 +845,8 @@ impl PluginManagement {
         let id = plugin.info.plugin_id.clone();
         let hash = plugin.info.content_sha256.clone();
         self.start(
-            "正在核对直通授权范围…",
-            "未能核对直通授权",
+            "正在核对控制权限范围…",
+            "未能核对控制权限",
             move || {
                 plugins::preview_direct_grant(&id, &hash)
                     .map(|preview| Outcome::DirectPreview(Box::new(preview)))
@@ -855,12 +879,12 @@ impl PluginManagement {
                 let grant = grant.clone();
                 let _ = page.update(cx, |view, cx| {
                     view.start(
-                        "正在更新社区直通权限…",
-                        "未能更新社区直通权限",
+                        "正在更新设备控制权限…",
+                        "未能更新设备控制权限",
                         move || {
                             plugins::set_direct_permissions(&grant, selected).map_err(message)?;
                             Ok(Outcome::changed(Feedback::success(
-                                "社区直通权限已更新",
+                                "设备控制权限已更新",
                                 "",
                             )))
                         },
@@ -1080,7 +1104,7 @@ impl OfflineRun {
                         Feedback::success(
                             "离线校验通过",
                             format!(
-                                "{} 的脚本已通过检查。声明功能为{capabilities}。",
+                                "{} 的脚本已通过检查。支持的功能为{capabilities}。",
                                 result.plugin_id
                             ),
                         )

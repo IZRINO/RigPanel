@@ -252,9 +252,9 @@ impl Monitor {
                 && let Some(row) = current
                 && connected_battery(row)
             {
-                let next = if pollable_target(row, recovery_required).is_some() {
-                    Status::AwaitingReading
-                } else if !has_battery_consent(row) {
+                let next = if pollable_target(row, recovery_required).is_none()
+                    && !has_battery_consent(row)
+                {
                     Status::NeedsAuthorization
                 } else {
                     Status::AwaitingReading
@@ -272,9 +272,8 @@ impl Monitor {
             }
             let next = if !connected_battery(row) {
                 Status::NoSupportedDevice
-            } else if pollable_target(row, recovery_required).is_some() {
-                Status::AwaitingReading
-            } else if !has_battery_consent(row) {
+            } else if pollable_target(row, recovery_required).is_none() && !has_battery_consent(row)
+            {
                 Status::NeedsAuthorization
             } else {
                 Status::AwaitingReading

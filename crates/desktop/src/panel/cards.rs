@@ -3,15 +3,17 @@ use gpui_kit::component::{
     label::Label,
     menu::{DropdownMenu, PopupMenuItem},
 };
-use gpui_kit::{prelude::*, *};
-use rigpanel_platform::ModelRow;
+use gpui_kit::{assets::IconName as AssetIcon, prelude::*, *};
+use rigpanel_platform::{ModelRow, plugin_management::PluginPermissions};
 use rigpanel_presentation as text;
 use std::sync::Arc;
 
 use super::{Panel, illustrations, readbacks::can_inspect_now};
 use crate::theme::{
-    BODY, CAPTION, CARD_TITLE, Palette, RADIUS_CARD, RADIUS_PILL, RADIUS_XS, controls::Button,
-    focus_outline, mono_font, ui_font,
+    BODY, CAPTION, CARD_TITLE, LH_CAPTION, LH_CARD_TITLE, Palette, RADIUS_CHAMFER, RADIUS_PILL,
+    RADIUS_SHARP,
+    controls::{Button, chamfer_backdrop, chamfer_focus_ring},
+    display_font, mono_font, ui_font,
 };
 
 mod telemetry;
@@ -64,6 +66,7 @@ pub(super) fn card(
     telemetry: Option<&CardTelemetry>,
     battery: Option<&super::battery::Readout>,
     busy: bool,
+    window: &mut Window,
     cx: &mut Context<Panel>,
 ) -> impl IntoElement + use<> {
     let p = Palette::new(cx);
@@ -74,62 +77,93 @@ pub(super) fn card(
     } else {
         None
     };
+    let card_focus = window
+        .use_keyed_state(
+            format!("device-card-focus:{}", row.plugin_id),
+            cx,
+            |_, cx| cx.focus_handle(),
+        )
+        .read(cx)
+        .clone();
+    let hover_state = window.use_keyed_state(
+        format!("device-card-hover:{}", row.plugin_id),
+        cx,
+        |_, _| false,
+    );
+    if (busy || action.is_none()) && *hover_state.read(cx) {
+        hover_state.update(cx, |hovered, _| *hovered = false);
+    }
+    let hovered = *hover_state.read(cx) && action.is_some() && !busy;
+    let focused = action.is_some()
+        && !busy
+        && card_focus.is_focused(window)
+        && window.last_input_was_keyboard();
+    let (card_fill, card_border): (Background, Hsla) = if hovered {
+        (p.hover.into(), p.border_strong)
+    } else if focused {
+        (p.panel_background(), p.accent)
+    } else {
+        (p.panel_background(), p.border)
+    };
     let card_body = div()
         .id("card-body")
+        .relative()
         .size_full()
         .flex()
         .flex_col()
         .gap_3()
         .p_4()
-        .rounded(RADIUS_CARD)
-        .bg(p.surface)
-        .border_1()
-        .border_color(p.border)
         .text_color(p.ink)
         .font(ui_font(cx))
+        .child(chamfer_backdrop(card_fill, card_border, RADIUS_CHAMFER))
+        .when(focused, |body| {
+            body.child(chamfer_focus_ring(RADIUS_CHAMFER, p))
+        })
         .when_some(action.filter(|_| !busy), |body, action| {
             let body_id = row.plugin_id.clone();
-            let key_id = row.plugin_id.clone();
             let body_hash = row.content_sha256.clone();
-            let key_hash = row.content_sha256.clone();
+            let hover_state_on_hover = hover_state.clone();
+            let hover_state_on_click = hover_state.clone();
             body.role(Role::Button)
                 .aria_label(action.label(&row.name))
                 .aria_keyshortcuts("Enter Space")
                 .accessibility_id(format!("device-card-{}", row.plugin_id))
-                .tab_index(0)
+                .track_focus(&card_focus.tab_stop(true))
                 .cursor_pointer()
-                .hover(move |style| style.bg(p.hover).border_color(p.border_strong))
-                .focus_visible(move |style| focus_outline(style, p))
-                .on_click(cx.listener(move |panel, _, window, cx| {
-                    action.run(&body_id, body_hash.clone(), panel, window, cx);
-                }))
-                .on_key_down(cx.listener(move |panel, event: &KeyDownEvent, window, cx| {
-                    if !event.is_held
-                        && !event.keystroke.modifiers.modified()
-                        && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                    {
-                        cx.stop_propagation();
-                        action.run(&key_id, key_hash.clone(), panel, window, cx);
+                .on_hover(move |&is_hovered, window, cx| {
+                    if *hover_state_on_hover.read(cx) != is_hovered {
+                        hover_state_on_hover.update(cx, |hovered, _| *hovered = is_hovered);
+                        window.refresh();
                     }
+                })
+                // `div().on_click` natively handles pointer clicks, Enter/Space keyboard
+                // activation, and UIA Invoke without double-firing.
+                .on_click(cx.listener(move |panel, _, window, cx| {
+                    if *hover_state_on_click.read(cx) {
+                        hover_state_on_click.update(cx, |hovered, _| *hovered = false);
+                    }
+                    action.run(&body_id, body_hash.clone(), panel, window, cx);
                 }))
         })
         .child(header(row, p, cx))
-        .child(illustrations::stage(row, image, p.muted))
+        .child(illustrations::stage(row, image, p))
         .child(footer(row, summary(row, telemetry, battery), busy, p, cx));
 
+    let has_card_menu = row.direct_permissions != PluginPermissions::default();
     div()
         .id(format!("device-{}", row.plugin_id))
         .relative()
         .w_full()
-        .h(px(256.))
+        .h(px(276.))
         .flex_shrink_0()
         .child(super::reveal_on_focus(card_body))
-        .when(row.direct_permissions.inspect, |tile| {
+        .when(has_card_menu, |tile| {
             // The overlay is a sibling of the click target, not its descendant.
+            // Align the 28px menu button center (14px) with the 1px-bordered, 16px-padded 21px status row (27.5px).
             tile.child(
                 div()
                     .absolute()
-                    .top_4()
+                    .top(px(13.))
                     .right_4()
                     .block_mouse_except_scroll()
                     .child(actions(row, busy, cx)),
@@ -138,13 +172,14 @@ pub(super) fn card(
 }
 
 fn header(row: &ModelRow, p: Palette, cx: &App) -> impl IntoElement + use<> {
+    let has_card_menu = row.direct_permissions != PluginPermissions::default();
     div()
-        .h(px(43.))
+        .min_h(px(43.))
         .flex_shrink_0()
         .flex()
         .items_start()
         .gap_2()
-        .when(row.direct_permissions.inspect, |header| header.pr(px(34.)))
+        .when(has_card_menu, |header| header.pr(px(34.)))
         .child(
             div()
                 .flex()
@@ -157,27 +192,12 @@ fn header(row: &ModelRow, p: Palette, cx: &App) -> impl IntoElement + use<> {
                     Label::new(row.name.clone())
                         .w_full()
                         .truncate()
+                        .font(display_font(cx))
                         .text_size(CARD_TITLE)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .line_height(px(19.)),
+                        .line_height(LH_CARD_TITLE),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(RADIUS_XS)
-                        .bg(p.raised)
-                        .child(caption(connection_label(row), p.muted))
-                        .when(row.connected_count > 1, |pill| {
-                            pill.child(
-                                caption(format!("×{}", row.connected_count), p.muted)
-                                    .font(mono_font(cx)),
-                            )
-                        }),
-                ),
+                .child(transport_pill(row, p, cx)),
         )
         .child(
             div()
@@ -194,15 +214,43 @@ fn header(row: &ModelRow, p: Palette, cx: &App) -> impl IntoElement + use<> {
                 )
                 .child(caption(
                     if row.connected { "已连接" } else { "离线" },
-                    p.muted,
+                    if row.connected { p.online_ink } else { p.muted },
                 )),
         )
+}
+
+fn transport_pill(row: &ModelRow, p: Palette, cx: &App) -> impl IntoElement + use<> {
+    let label = connection_label(row);
+    let aria = if row.connected_count > 1 {
+        format!("{label} ×{}", row.connected_count)
+    } else {
+        label.to_owned()
+    };
+    div()
+        .id("card-transport")
+        .role(Role::Label)
+        .aria_value(aria)
+        .flex()
+        .items_center()
+        .gap_1()
+        .px(px(6.))
+        .py(px(2.))
+        .rounded(RADIUS_SHARP)
+        .bg(p.well)
+        .child(caption(label, p.muted))
+        .when(row.connected_count > 1, |pill| {
+            pill.child(caption(format!("×{}", row.connected_count), p.muted).font(mono_font(cx)))
+        })
 }
 
 fn actions(row: &ModelRow, busy: bool, cx: &Context<Panel>) -> impl IntoElement + use<> {
     let id = row.plugin_id.clone();
     let panel = cx.entity().downgrade();
+    let show_inspect = row.direct_available.inspect || row.direct_permissions.inspect;
     let can_inspect = can_inspect_now(row);
+    let can_manage_permissions = row.connected
+        && row.content_sha256.is_some()
+        && row.direct_available != PluginPermissions::default();
     let hash = row.content_sha256.clone();
     Button::new("card-menu")
         .accessibility_id(format!("device-actions-{id}"))
@@ -217,17 +265,36 @@ fn actions(row: &ModelRow, busy: bool, cx: &Context<Panel>) -> impl IntoElement 
             let inspect = panel.clone();
             let inspect_id = id.clone();
             let expected_sha256 = hash.clone();
-            menu.item(
-                PopupMenuItem::new("检测状态")
-                    .icon(IconName::Eye)
-                    .disabled(!can_inspect)
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        let _ = inspect.update(cx, |panel, cx| {
-                            panel.inspect_device(&inspect_id, expected_sha256.as_deref(), cx);
-                        });
-                    }),
-            )
+            let perms_panel = panel.clone();
+            let perms_id = id.clone();
+            let perms_hash = hash.clone();
+            menu.when(show_inspect, |menu| {
+                menu.item(
+                    PopupMenuItem::new("检测状态")
+                        .icon(IconName::Eye)
+                        .disabled(!can_inspect)
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            let _ = inspect.update(cx, |panel, cx| {
+                                panel.inspect_device(&inspect_id, expected_sha256.as_deref(), cx);
+                            });
+                        }),
+                )
+            })
+            .when(can_manage_permissions, |menu| {
+                menu.item(
+                    PopupMenuItem::new("管理权限")
+                        .icon(AssetIcon::Shield)
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            if let Some(hash) = perms_hash.as_deref() {
+                                let _ = perms_panel.update(cx, |panel, cx| {
+                                    panel.ask_direct(&perms_id, hash, window, cx);
+                                });
+                            }
+                        }),
+                )
+            })
         })
 }
 
@@ -253,11 +320,11 @@ fn uninstalled_footer_state(row: &ModelRow, busy: bool) -> (&'static str, &'stat
     let offline_settings = offline_equalizer_available(row);
     if !row_has_controls && row.direct_available.inspect {
         let hint = if row.connected {
-            "已连接，可授权直通检查"
+            "已连接，授权后可检测状态"
         } else {
-            "连接后可授权直通检查"
+            "连接后可授权检测状态"
         };
-        return (hint, "授权社区直通", busy || !row.connected);
+        return (hint, "允许操控设备", busy || !row.connected);
     }
     let hint = if offline_settings && !row.connected {
         if row.package_presets_declared {
@@ -345,27 +412,66 @@ fn footer(
     }
 }
 
+fn split_primary_metrics(metrics: Vec<Metric>) -> (Vec<Metric>, Vec<Metric>) {
+    const MAX_PRIMARY_METRICS: usize = 3;
+    let mut visible = metrics.into_iter();
+    let primary: Vec<Metric> = visible.by_ref().take(MAX_PRIMARY_METRICS).collect();
+    let overflow: Vec<Metric> = visible.collect();
+    (primary, overflow)
+}
+
 fn readouts(data: CardSummary, p: Palette, cx: &App) -> impl IntoElement + use<> {
     let has_metrics = !data.metrics.is_empty();
+    let total_metrics = data.metrics.len();
+    let (primary, overflow) = split_primary_metrics(data.metrics);
     let mut metrics = div()
         .id("card-metrics")
         .flex()
+        .flex_nowrap()
         .min_w_0()
+        .overflow_hidden()
         .items_center()
-        .gap_1();
-    for (index, item) in data.metrics.into_iter().enumerate() {
+        .gap_x_1();
+    for (index, item) in primary.into_iter().enumerate() {
         if index != 0 {
             metrics = metrics.child(
                 div()
                     .px(px(1.))
+                    .flex_shrink_0()
                     .text_size(CAPTION)
+                    .line_height(LH_CAPTION)
                     .text_color(p.muted)
                     .child("·"),
             );
         }
         metrics = metrics.child(metric(item, p, cx));
     }
+    if !overflow.is_empty() {
+        let overflow_count = overflow.len();
+        let summary_text = overflow
+            .iter()
+            .map(|m| format!("{} {}", m.label, m.value))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        metrics = metrics.child(
+            div()
+                .id("card-metrics-overflow")
+                .accessibility_id(format!("card-metrics-overflow-{total_metrics}"))
+                .role(Role::Label)
+                .aria_label(format!("其余指标：{summary_text}"))
+                .flex_shrink_0()
+                .px(px(4.))
+                .rounded(RADIUS_SHARP)
+                .bg(p.well)
+                .font(mono_font(cx))
+                .text_size(CAPTION)
+                .line_height(LH_CAPTION)
+                .text_color(p.muted)
+                .child(format!("+{overflow_count}")),
+        );
+    }
     div()
+        .min_w_0()
         .flex()
         .flex_col()
         .gap_1()
@@ -375,14 +481,22 @@ fn readouts(data: CardSummary, p: Palette, cx: &App) -> impl IntoElement + use<>
                 div()
                     .id("card-secondary-metrics")
                     .flex()
+                    .min_w_0()
+                    .overflow_hidden()
                     .items_center()
                     .justify_between()
                     .gap_2()
                     .child(match data.detail {
-                        Some(CardDetail::Metric(value)) => metric(value, p, cx).into_any_element(),
-                        Some(CardDetail::Status(value)) => {
-                            caption(value, p.muted).into_any_element()
-                        }
+                        Some(CardDetail::Metric(value)) => div()
+                            .min_w_0()
+                            .flex_1()
+                            .child(metric(value, p, cx))
+                            .into_any_element(),
+                        Some(CardDetail::Status(value)) => caption(value, p.muted)
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .into_any_element(),
                         None => div().into_any_element(),
                     })
                     .when_some(data.battery, |secondary, battery| {
@@ -402,46 +516,92 @@ fn metric(metric: Metric, p: Palette, cx: &App) -> impl IntoElement + use<> {
         .child(caption(metric.label, p.muted).flex_shrink_0())
         .child(
             caption(metric.value, p.ink)
+                .min_w_0()
                 .truncate()
                 .when(metric.numeric, |value| value.font(mono_font(cx))),
         )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BatteryVisual {
+    state: &'static str,
+    visible_label: Option<&'static str>,
+    icon: AssetIcon,
+    show_charging_icon: bool,
+}
+
+fn battery_visual(battery: BatteryReadout) -> BatteryVisual {
+    match battery.tone {
+        BatteryTone::Critical => BatteryVisual {
+            state: "电量过低",
+            visible_label: Some(if battery.charging {
+                "电量过低 · 充电中"
+            } else {
+                "电量过低"
+            }),
+            icon: AssetIcon::BatteryWarning,
+            show_charging_icon: battery.charging,
+        },
+        BatteryTone::Low => BatteryVisual {
+            state: "低电量",
+            visible_label: Some(if battery.charging {
+                "低电量 · 充电中"
+            } else {
+                "低电量"
+            }),
+            icon: AssetIcon::BatteryLow,
+            show_charging_icon: battery.charging,
+        },
+        BatteryTone::Charging => BatteryVisual {
+            state: "充电中",
+            visible_label: Some("充电中"),
+            icon: AssetIcon::BatteryCharging,
+            show_charging_icon: false,
+        },
+        BatteryTone::Normal => BatteryVisual {
+            state: "电量正常",
+            visible_label: None,
+            icon: AssetIcon::Battery,
+            show_charging_icon: false,
+        },
+    }
+}
+
 fn battery_readout(battery: BatteryReadout, p: Palette, cx: &App) -> impl IntoElement + use<> {
-    use gpui_kit::assets::IconName as AssetIcon;
-    let (state, tone, icon) = match battery.tone {
-        BatteryTone::Critical => ("电量过低", p.danger, AssetIcon::BatteryWarning),
-        BatteryTone::Low => ("低电量", p.warning, AssetIcon::BatteryLow),
-        BatteryTone::Charging => ("充电中", p.online, AssetIcon::BatteryCharging),
-        BatteryTone::Normal => ("电量正常", p.muted, AssetIcon::Battery),
+    let visual = battery_visual(battery);
+    let icon_color = p.battery_color(battery.tone);
+    let text_color = p.state_ink(icon_color);
+    let aria = if battery.charging && !matches!(battery.tone, BatteryTone::Charging) {
+        format!("电池 · {} · 充电中", visual.state)
+    } else {
+        format!("电池 · {}", visual.state)
     };
-    let color = p.state_ink(tone);
     div()
         .id("card-battery")
         .role(Role::Group)
-        .aria_label(
-            if battery.charging && !matches!(battery.tone, BatteryTone::Charging) {
-                format!("电池 · {state} · 充电中")
-            } else {
-                format!("电池 · {state}")
-            },
-        )
+        .aria_label(aria)
         .flex()
         .flex_shrink_0()
         .items_center()
         .gap_1()
-        .child(
-            Icon::new(if battery.charging {
-                AssetIcon::BatteryCharging
-            } else {
-                icon
-            })
-            .size(px(15.))
-            .text_color(color),
-        )
-        .child(caption(format!("{}%", battery.percent), color).font(mono_font(cx)))
-        .when(battery.charging, |line| {
-            line.child(caption("充电中", p.muted))
+        .child(Icon::new(visual.icon).size(px(15.)).text_color(icon_color))
+        .when(visual.show_charging_icon, |line| {
+            line.child(
+                Icon::new(AssetIcon::BatteryCharging)
+                    .size(px(14.))
+                    .text_color(p.online_ink),
+            )
+        })
+        .child(caption(format!("{}%", battery.percent), text_color).font(mono_font(cx)))
+        .when_some(visual.visible_label, |line, label| {
+            line.child(caption(
+                label,
+                if matches!(battery.tone, BatteryTone::Critical | BatteryTone::Low) {
+                    text_color
+                } else {
+                    p.muted
+                },
+            ))
         })
 }
 
@@ -450,7 +610,7 @@ fn caption(value: impl Into<SharedString>, color: Hsla) -> Label {
     Label::new(value)
         .text_size(CAPTION)
         .text_color(color)
-        .line_height(px(16.))
+        .line_height(LH_CAPTION)
 }
 
 #[cfg(test)]
@@ -520,5 +680,29 @@ mod tests {
             uninstalled_footer_state(&volume_only, false),
             ("连接设备后即可打开设置", "打开设置", true)
         );
+    }
+
+    #[test]
+    fn primary_metrics_cap_at_three_and_report_overflow() {
+        use super::{Metric, split_primary_metrics};
+        let make = |n: usize| {
+            (0..n)
+                .map(|i| Metric {
+                    label: "项",
+                    value: i.to_string(),
+                    numeric: true,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let (p3, o3) = split_primary_metrics(make(3));
+        assert_eq!(p3.len(), 3);
+        assert!(o3.is_empty());
+
+        let (p5, o5) = split_primary_metrics(make(5));
+        assert_eq!(p5.len(), 3);
+        assert_eq!(o5.len(), 2);
+        assert_eq!(o5[0].value, "3");
+        assert_eq!(o5[1].value, "4");
     }
 }

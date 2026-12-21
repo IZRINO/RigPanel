@@ -220,12 +220,14 @@ public static class RigPanelWindow {
             Rect frame;
             if (!GetWindowRect(w, out frame)) throw new InvalidOperationException("GetWindowRect failed");
             using (var bitmap = new Bitmap(file)) {
+                bool isDark = CanvasPixel(w, frame, bitmap).GetBrightness() < 0.5;
+                int er = isDark ? 212 : 214, eg = isDark ? 243 : 69, eb = isDark ? 59 : 21;
                 int count = 0;
                 for (var dy = 1; dy <= (int)Math.Ceiling(5 * scale); dy++) {
                     var c = bitmap.GetPixel((int)Math.Round(center) - frame.Left,
                         (int)Math.Round(top) - frame.Top - dy);
-                    // The two opaque focus pixels are #2f7cf6 in both palettes.
-                    if (Math.Abs(c.R - 47) <= 3 && Math.Abs(c.G - 124) <= 3 && Math.Abs(c.B - 246) <= 3) count++;
+                    // RigPanel 2.0 focus ring: dark #d4f33b / light #d64515.
+                    if (Math.Abs(c.R - er) <= 3 && Math.Abs(c.G - eg) <= 3 && Math.Abs(c.B - eb) <= 3) count++;
                 }
                 return count;
             }
@@ -378,10 +380,12 @@ function Wait-PluginResult([string]$Title) {
     try {
         Wait-Condition {
             $result = @(Find-SmokeId 'plugin-result-title')
-            $result.Count -eq 1 -and ([string]$result[0].Current.Name).Trim() -ceq $Title
+            $saved = @(Find-SmokeId 'plugin-status-saved')
+            ($result.Count -eq 1 -and ([string]$result[0].Current.Name).Trim() -ceq $Title) -or
+                ($saved.Count -eq 1 -and ([string]$saved[0].Current.Name).Trim() -ceq $Title)
         } "Plugin operation did not report '$Title'" 16000
     } catch {
-        $actual = @(Find-SmokeId 'plugin-result-title'; Find-SmokeId 'plugin-result-detail') |
+        $actual = @(Find-SmokeId 'plugin-result-title'; Find-SmokeId 'plugin-result-detail'; Find-SmokeId 'plugin-status-saved') |
             ForEach-Object { $_.Current.Name }
         throw "Plugin operation did not report '$Title'. Current result: $($actual -join ' / ')"
     }
@@ -417,15 +421,33 @@ function Set-SharedViewport([int]$Width, [int]$Height) {
 
 function Assert-SharedLeft($Node, $Client) {
     $width = $Client.Width / $uiScale
+    $rail = if ($width -lt 640) { 0 } else { 58 }
+    $contentWidth = $width - $rail
     $gutter = if ($width -lt 640) { 16 } else { 24 }
-    $inset = $gutter + [Math]::Max(0, ($width - 1200) / 2)
+    $inset = $rail + $gutter + [Math]::Max(0, ($contentWidth - 1200) / 2)
     $actual = ($Node.Current.BoundingRectangle.Left - $Client.Left) / $uiScale
     if ([Math]::Abs($actual - $inset) -gt 1) {
         throw "At $width DIP '$($Node.Current.Name)' starts at $actual DIP (expected $inset)"
     }
 }
 
+function Assert-TitlebarControls {
+    [void](Wait-SmokeId 'window-titlebar')
+    foreach ($pair in @(
+        @('window-minimize', '最小化'),
+        @('window-maximize', '最大化'),
+        @('window-close', '关闭')
+    )) {
+        $btn = Wait-SmokeId $pair[0] -Enabled
+        if ($btn.Current.ControlType -ne [System.Windows.Automation.ControlType]::Button -or
+            $btn.Current.Name -cne $pair[1]) {
+            throw "Titlebar control '$($pair[0])' expected Button '$($pair[1])', got '$($btn.Current.ControlType.ProgrammaticName)' '$($btn.Current.Name)'"
+        }
+    }
+}
+
 function Test-SharedHome {
+    Assert-TitlebarControls
     $initial = [RigPanelWindow]::ClientBounds($handle)
     if (!$RenderDpi -and ($initial.Width -ne [Math]::Round(960 * $uiScale) -or
                           $initial.Height -ne [Math]::Round(700 * $uiScale))) {
@@ -569,9 +591,11 @@ function Test-SharedTheme {
         $border = [RigPanelWindow]::ColorAt($handle, $file, $x, $y)
         $fill = [RigPanelWindow]::ColorAt($handle, $file, $x, ($y + 3))
         $ring = [RigPanelWindow]::FocusPixelsAbove($handle, $file, $x, $y, 1)
-        $subtle = if ([RigPanelWindow]::ReadCanvasPixel($handle, $file).GetBrightness() -lt 0.5) { '192840' } else { 'e8f1fe' }
-        if ($border -ne '2f7cf6' -or $fill -ne $subtle -or $ring -ne 2) {
-            throw "Focused, selected theme radio: edge $border, fill $fill, outer ring $ring px (expected 2f7cf6, $subtle, 2 px)"
+        $isDark = [RigPanelWindow]::ReadCanvasPixel($handle, $file).GetBrightness() -lt 0.5
+        $expectedBorder = if ($isDark) { 'd4f33b' } else { 'd64515' }
+        $subtle = if ($isDark) { '1e2614' } else { 'fcece6' }
+        if ($border -ne $expectedBorder -or $fill -ne $subtle -or $ring -ne 2) {
+            throw "Focused, selected theme radio: edge $border, fill $fill, outer ring $ring px (expected $expectedBorder, $subtle, 2 px)"
         }
     }
     [RigPanelWindow]::Key($handle, 0x27) # Right: system -> light
@@ -651,6 +675,24 @@ function Assert-NoHomeExternalCapsule {
     if (@(Find-Node '外部插件').Count -ne 0) {
         throw 'Home device card must not display the retired 外部插件 capsule'
     }
+}
+
+function Set-DeveloperMode([bool]$Enabled) {
+    Click-Element (Wait-SmokeId 'nav-app-settings' -Enabled)
+    [void](Wait-Node '应用设置')
+    $toggle = Wait-SmokeId 'developer-mode' -Enabled
+    $pattern = $toggle.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+    $expected = if ($Enabled) { 'On' } else { 'Off' }
+    if ($pattern.Current.ToggleState.ToString() -cne $expected) {
+        Click-Element $toggle
+        Wait-Condition {
+            $node = @(Find-SmokeId 'developer-mode')
+            $node.Count -eq 1 -and
+                $node[0].GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Current.ToggleState.ToString() -ceq $expected
+        } "Developer mode toggle did not switch to $expected"
+    }
+    Click-Element (Wait-SmokeId 'nav-devices' -Enabled)
+    [void](Wait-Node '我的设备')
 }
 
 function Test-SharedPluginPages {
@@ -1289,7 +1331,7 @@ function Read-DebugClipboard {
 
 function Assert-LivePluginDebug([string]$Operation, [string]$ErrorCode = '无') {
     [RigPanelWindow]::Scroll($handle, 20)
-    Click-Element (Wait-SmokeId 'open-plugin-management' -Enabled)
+    Click-Element (Wait-SmokeId 'nav-plugins' -Enabled)
     # Wait for the list load and confirm the bottom drawer starts collapsed.
     [void](Wait-SmokeId 'plugin-list-refresh' -Enabled)
     Assert-NoBundledPluginUi
@@ -1318,6 +1360,10 @@ function Assert-LivePluginDebug([string]$Operation, [string]$ErrorCode = '无') 
 }
 
 function Assert-DirectConsentPreview([string]$ExpectedHash) {
+    if (@(Find-SmokeId 'direct-consent-sha256').Count -eq 0) {
+        Click-Element (Wait-SmokeId 'direct-consent-tech-details' -Enabled)
+        [void](Wait-SmokeId 'direct-consent-sha256')
+    }
     $fields = @{
         'direct-consent-plugin' = 'smoke.webp'
         'direct-consent-model' = '合成 WebP 耳放'
@@ -1326,7 +1372,7 @@ function Assert-DirectConsentPreview([string]$ExpectedHash) {
         'direct-consent-input' = '0x01 · 64 字节'
         'direct-consent-output' = '0x01 · 64 字节'
         'direct-consent-settings' = 'audio.eq.peq'
-        'direct-consent-risk' = 'hid.query'
+        'direct-consent-risk' = '查询指令也会向设备发送数据'
         'direct-consent-auto-read' = '自动读取'
     }
     foreach ($id in $fields.Keys) {
@@ -1378,19 +1424,17 @@ function Copy-AndVerifyAbbreviatedSha256([string]$DisplayId, [string]$CopyId) {
     if (!$full.StartsWith($prefix) -or !$full.EndsWith($suffix)) {
         throw "Copied full digest '$full' does not match abbreviated '$short'"
     }
-    Click-Element (Wait-SmokeId 'dismiss-plugin-result' -Enabled)
-    Wait-Condition { @(Find-SmokeId 'plugin-result-title').Count -eq 0 } 'Copy feedback banner did not dismiss'
     return $full
 }
 
 function Test-DirectConsentCancellation {
     Move-LocalPluginListToStart
     $scope = Scroll-ToPluginNode 'plugin-direct-scope:smoke.webp' -AutomationId
-    if ($scope.Current.Name -cne '社区直通 · 可授权操作：读取设备设置、保存设置到设备') {
+    if ($scope.Current.Name -cne '可授权操作：读取设备设置、保存设置到设备') {
         throw "Unexpected direct scope summary: $($scope.Current.Name)"
     }
     $items = Scroll-ToPluginNode 'plugin-direct-items:smoke.webp' -AutomationId
-    if ($items.Current.Name -cne '直通范围：均衡器 (audio.eq.peq) · 读取、板载保存') {
+    if ($items.Current.Name -cne '适用范围：均衡器 (audio.eq.peq) · 读取、板载保存') {
         throw "Unexpected direct scope items: $($items.Current.Name)"
     }
     $hash = Copy-AndVerifyAbbreviatedSha256 'plugin-sha256:smoke.webp' 'plugin-copy-sha256:smoke.webp'
@@ -1410,7 +1454,7 @@ function Test-DirectConsentCancellation {
 
 function Test-DirectForeground {
     [RigPanelWindow]::Scroll($handle, 30)
-    Click-Element (Wait-SmokeId 'open-plugin-management' -Enabled)
+    Click-Element (Wait-SmokeId 'nav-plugins' -Enabled)
     [void](Wait-SmokeId 'plugin-external')
     $hash = Copy-AndVerifyAbbreviatedSha256 'plugin-sha256:smoke.webp' 'plugin-copy-sha256:smoke.webp'
     Click-Element (Scroll-ToPluginNode 'plugin-direct:smoke.webp' -AutomationId)
@@ -1423,9 +1467,9 @@ function Test-DirectForeground {
     Invoke-NodeKey (Wait-SmokeId 'direct-consent-read' -Enabled) 0x20
     [void](Wait-SmokeId 'direct-consent-onboard' -Enabled)
     Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
-    Wait-PluginResult '社区直通权限已更新'
+    Wait-PluginResult '设备控制权限已更新'
     $grant = Scroll-ToPluginNode 'plugin-direct-granted:smoke.webp' -AutomationId
-    if ($grant.Current.Name -cne '社区直通 · 已允许：读取设备设置') {
+    if ($grant.Current.Name -cne '已允许：读取设备设置') {
         throw "Read-only authorization had unexpected scope: $($grant.Current.Name)"
     }
     Assert-NoLegacyVerifiedPluginUi 'smoke.webp'
@@ -1448,7 +1492,7 @@ function Test-DirectForeground {
     Assert-DirectConsentPreview $hash
     Click-Element (Wait-SmokeId 'direct-consent-onboard' -Enabled)
     Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
-    [void](Wait-Node '社区直通权限已更新')
+    [void](Wait-Node '设备控制权限已更新')
     Assert-DirectIo @('read')
     Click-Node '重新读取设备设置'
     [void](Wait-Node '设备当前：已确认曲线')
@@ -1480,7 +1524,7 @@ function Test-DirectForeground {
         $onboard.Count -eq 1 -and !$onboard[0].Current.IsEnabled
     } 'Board writes remained available after read was withdrawn'
     Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
-    [void](Wait-Node '社区直通权限已更新')
+    [void](Wait-Node '设备控制权限已更新')
     if ((Wait-Node '重新读取设备设置').Current.IsEnabled) {
         throw 'Read remained enabled after revocation'
     }
@@ -1608,7 +1652,7 @@ function Test-CustomReadOnly([string]$PluginDirectory) {
     if ($footer.Current.Name -cne '打开设置' -or !$footer.Current.IsEnabled) {
         throw 'The pure custom card footer did not offer settings'
     }
-    Click-Element (Wait-SmokeId 'open-plugin-management' -Enabled)
+    Click-Element (Wait-SmokeId 'nav-plugins' -Enabled)
     [void](Wait-SmokeId 'plugin-external')
     Click-Element (Scroll-ToPluginNode 'plugin-direct:smoke.custom-read' -AutomationId)
     if (@(Find-SmokeId 'direct-consent-inspect').Count -ne 0 -or
@@ -1618,7 +1662,7 @@ function Test-CustomReadOnly([string]$PluginDirectory) {
     }
     Invoke-NodeKey (Wait-SmokeId 'direct-consent-read' -Enabled) 0x20
     Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
-    Wait-PluginResult '社区直通权限已更新'
+    Wait-PluginResult '设备控制权限已更新'
     Assert-DirectIo @('read', 'read', 'apply', 'read')
     [RigPanelWindow]::Key($handle, 0x1b)
     [void](Wait-Node '我的设备')
@@ -1706,7 +1750,7 @@ function Test-MicrophoneGain {
     Set-CustomConsentOption 'read' $true
     Set-CustomConsentOption 'adjust' $true
     Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
-    [void](Wait-Node '社区直通权限已更新')
+    [void](Wait-Node '设备控制权限已更新')
     Click-Node '重新读取设备设置'
     [void](Wait-Node '-0.5 dB' $text)
     $blocked = Wait-Node '麦克风增益' $slider
@@ -1738,7 +1782,7 @@ function Test-CustomMixed([string]$PluginDirectory) {
     New-SmokeCustomPackage $PluginDirectory -Mixed
     $journal = @('read', 'read', 'apply', 'read', 'custom-read')
     [RigPanelWindow]::Resize($handle, 1150, 960)
-    Click-Element (Wait-SmokeId 'open-plugin-management' -Enabled)
+    Click-Element (Wait-SmokeId 'nav-plugins' -Enabled)
     [void](Wait-SmokeId 'plugin-external')
     Click-Element (Scroll-ToPluginNode 'plugin-direct:smoke.custom-mixed' -AutomationId)
     if (!(Wait-SmokeId 'direct-consent-settings').Current.Name.Contains('setting.offset')) {
@@ -1746,7 +1790,7 @@ function Test-CustomMixed([string]$PluginDirectory) {
     }
     Set-CustomConsentOption 'read' $true
     Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
-    Wait-PluginResult '社区直通权限已更新'
+    Wait-PluginResult '设备控制权限已更新'
     [RigPanelWindow]::Key($handle, 0x1b)
     [void](Wait-Node '我的设备')
     $card = '打开 合成混合设置设备 的设置'
@@ -1772,7 +1816,7 @@ function Test-CustomMixed([string]$PluginDirectory) {
     Set-CustomConsentOption 'adjust' $true
     Set-CustomConsentOption 'onboard' $true
     Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
-    [void](Wait-Node '社区直通权限已更新')
+    [void](Wait-Node '设备控制权限已更新')
     Wait-Condition {
         $adjust = @(Find-SmokeId 'custom-access:standby')
         $onboard = @(Find-SmokeId 'custom-access:mode')
@@ -1866,7 +1910,7 @@ function Test-CustomMixed([string]$PluginDirectory) {
     Click-Element (Wait-SmokeId 'settings-direct' -Enabled)
     Set-CustomConsentOption 'read' $false
     Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
-    [void](Wait-Node '社区直通权限已更新')
+    [void](Wait-Node '设备控制权限已更新')
     Assert-CustomValue 'offset' '设备值未确认'
     if (@(Find-SmokeId 'custom-edit:offset').Count -ne 0 -or
         (Wait-SmokeId 'custom-access:offset').Current.Name -cne '未授权读取') {
@@ -1898,7 +1942,7 @@ function Test-PluginSources {
     $mirrorOffline = Join-Path $sources 'mirror-offline'
     $ioBefore = if ([IO.File]::Exists($directIoFile)) { [IO.File]::ReadAllText($directIoFile) } else { '' }
     [RigPanelWindow]::Resize($handle, 1100, 830)
-    Click-Element (Wait-SmokeId 'open-plugin-management' -Enabled)
+    Click-Element (Wait-SmokeId 'nav-plugins' -Enabled)
     Click-Element (Wait-SmokeId 'plugin-sources-tab' -Enabled)
     Click-Element (Wait-SmokeId 'plugin-source-settings-tab' -Enabled)
     $toggle = Wait-SmokeId 'plugin-source-toggle:official' -Enabled
@@ -1945,7 +1989,9 @@ function Test-PluginSources {
     }
     $hash = Copy-AndVerifyAbbreviatedSha256 "plugin-candidate-sha256:$snapshot" "plugin-candidate-copy:$snapshot"
     Save-Shot 'plugin-sources-snapshot'
-    Assert-ButtonColor (Wait-SmokeId "plugin-candidate-preview:$snapshot" -Enabled) 'plugin-sources-snapshot' @(44, 114, 224) 'primary candidate CTA'
+    $snapshotDark = [RigPanelWindow]::ReadCanvasPixel($handle, (Join-Path $OutputDir 'plugin-sources-snapshot.png')).GetBrightness() -lt 0.5
+    $primaryRgb = if ($snapshotDark) { @(212, 243, 59) } else { @(197, 60, 14) }
+    Assert-ButtonColor (Wait-SmokeId "plugin-candidate-preview:$snapshot" -Enabled) 'plugin-sources-snapshot' $primaryRgb 'primary candidate CTA'
     [RigPanelWindow]::Resize($handle, 540, 700)
     [void](Wait-SmokeId "plugin-candidate-preview:$snapshot" -Enabled)
     Save-Shot 'plugin-sources-snapshot-narrow'
@@ -2073,7 +2119,7 @@ function Test-PluginSources {
     Click-Element (Wait-SmokeId "plugin-candidate-preview:$official" -Enabled)
     [void](Wait-SmokeId 'plugin-already-imported')
     [IO.File]::WriteAllText($withdrawn, '')
-    Wait-PluginResult '所选制品已不可用'
+    Wait-PluginResult '所选插件包已不可用'
     if (@(Find-SmokeId 'plugin-import-confirm').Count) { throw 'Withdrawn official content left a confirm button' }
     Click-Element (Scroll-ToPluginNode "plugin-candidate-preview:$snapshot" -AutomationId)
     [void](Wait-SmokeId 'plugin-replacement-warning')
@@ -2159,7 +2205,7 @@ function Grant-SmokeSourceRead {
     Click-Element (Scroll-ToPluginNode 'plugin-direct:smoke.sources' -AutomationId)
     Invoke-NodeKey (Wait-SmokeId 'direct-consent-read' -Enabled) 0x20
     Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
-    Wait-PluginResult '社区直通权限已更新'
+    Wait-PluginResult '设备控制权限已更新'
     [void](Scroll-ToPluginNode 'plugin-direct-granted:smoke.sources' -AutomationId)
 }
 
@@ -2187,7 +2233,7 @@ function Assert-SmokeInstalledSource([string]$Expected) {
 }
 
 function Test-PluginSourceRestart {
-    Click-Element (Wait-SmokeId 'open-plugin-management' -Enabled)
+    Click-Element (Wait-SmokeId 'nav-plugins' -Enabled)
     Assert-SmokeInstalledSource '安装包离线快照'
     if (!(Scroll-ToPluginNode 'plugin-direct-granted:smoke.sources' -AutomationId).Current.Name.Contains('读取')) {
         throw 'Restart did not preserve the independent read grant'
@@ -2244,7 +2290,7 @@ function Test-PluginSourcesNoSnapshotStates {
         $script:process = $subProcess
         $script:handle = Wait-VisibleSmokeWindow $subProcess 'sources no-snapshot states sub-launch'
         [void](Wait-Node '我的设备')
-        Click-Element (Wait-SmokeId 'open-plugin-management' -Enabled)
+        Click-Element (Wait-SmokeId 'nav-plugins' -Enabled)
         Click-Element (Wait-SmokeId 'plugin-sources-tab' -Enabled)
         Wait-Condition {
             $title = @(Find-SmokeId 'plugin-catalog-status-title')
@@ -2337,7 +2383,7 @@ function Open-SmokePresetPackage([string]$Id, [string]$Name, [switch]$GroupedPre
     New-SmokePackage $package $Id $Name 'png' (Get-SmokeDevicePng) -GroupedPresets:$GroupedPresets
     [IO.File]::WriteAllText($importPathFile, $package, [Text.UTF8Encoding]::new($false))
     [RigPanelWindow]::Resize($handle, 1250, 830)
-    Click-Element (Wait-SmokeId 'open-plugin-management' -Enabled)
+    Click-Element (Wait-SmokeId 'nav-plugins' -Enabled)
     Click-Element (Wait-SmokeId 'plugin-import' -Enabled)
     Click-Element (Wait-SmokeId 'plugin-import-confirm' -Enabled)
     Wait-PluginResult '插件已导入'
@@ -2478,7 +2524,7 @@ function Test-SystemAppearanceFollow([string]$StartupTheme) {
     $bandHeight = [int][Math]::Ceiling(6 * $uiScale)
     if (![RigPanelWindow]::HasColorInRect(
             $handle, $followLightFile, [int]$rectLight.X, [int]$rectLight.Y - $bandHeight,
-            [int]$rectLight.Width, $bandHeight, 47, 124, 246, 4)) {
+            [int]$rectLight.Width, $bandHeight, 214, 69, 21, 4)) {
         throw 'Focus outline was lost on follow-system light'
     }
     if ($uiScale -eq 1) {
@@ -2498,7 +2544,7 @@ function Test-SystemAppearanceFollow([string]$StartupTheme) {
     $followDarkFile = Join-Path $OutputDir 'app-theme-system-follow-dark.png'
     if (![RigPanelWindow]::HasColorInRect(
             $handle, $followDarkFile, [int]$rectDark.X, [int]$rectDark.Y - $bandHeight,
-            [int]$rectDark.Width, $bandHeight, 47, 124, 246, 4)) {
+            [int]$rectDark.Width, $bandHeight, 212, 243, 59, 4)) {
         throw 'Focus outline was lost on follow-system dark'
     }
     if ($uiScale -eq 1) {
@@ -2576,7 +2622,7 @@ function Test-AppSettingsDisabledSwitchAndBreakpoints {
         $script:process = $subProcess
         $script:handle = Wait-VisibleSmokeWindow $subProcess 'disabled switch sub-launch'
         [void](Wait-Node '我的设备')
-        Click-Node '打开应用设置'
+        Click-Element (Wait-SmokeId 'nav-app-settings' -Enabled)
         [void](Wait-Node '应用设置')
 
         foreach ($viewport in @(@(520, 400), @(960, 700), @(1280, 700))) {
@@ -2617,12 +2663,12 @@ function Test-AppSettingsDisabledSwitchAndBreakpoints {
         $shotFile = Join-Path $OutputDir 'app-settings-switch-states.png'
         $isDark = [RigPanelWindow]::ReadCanvasPixel($handle, $shotFile).GetBrightness() -lt 0.5
         $checks = @(
-            @{ Node = $batterySwitch; Label = 'OFF track'; Color = $(if ($isDark) { @(120, 132, 151) } else { @(108, 119, 135) }) }
-            @{ Node = $batterySwitch; Label = 'OFF thumb'; Color = @(255, 255, 255) }
-            @{ Node = $startupSwitch; Label = 'ON track'; Color = @(44, 114, 224) }
-            @{ Node = $startupSwitch; Label = 'ON thumb'; Color = @(255, 255, 255) }
-            @{ Node = $minimizedSwitch; Label = 'Disabled track'; Color = $(if ($isDark) { @(17, 19, 22) } else { @(244, 245, 247) }) }
-            @{ Node = $minimizedSwitch; Label = 'Disabled thumb'; Color = $(if ($isDark) { @(154, 163, 178) } else { @(85, 94, 110) }) }
+            @{ Node = $batterySwitch; Label = 'OFF track'; Color = $(if ($isDark) { @(106, 128, 144) } else { @(93, 110, 124) }) }
+            @{ Node = $batterySwitch; Label = 'OFF thumb'; Color = $(if ($isDark) { @(12, 16, 18) } else { @(255, 255, 255) }) }
+            @{ Node = $startupSwitch; Label = 'ON track'; Color = $(if ($isDark) { @(212, 243, 59) } else { @(197, 60, 14) }) }
+            @{ Node = $startupSwitch; Label = 'ON thumb'; Color = $(if ($isDark) { @(12, 16, 18) } else { @(255, 255, 255) }) }
+            @{ Node = $minimizedSwitch; Label = 'Disabled track'; Color = $(if ($isDark) { @(13, 17, 20) } else { @(231, 235, 239) }) }
+            @{ Node = $minimizedSwitch; Label = 'Disabled thumb'; Color = $(if ($isDark) { @(136, 155, 169) } else { @(78, 94, 108) }) }
         )
         foreach ($check in $checks) {
             $r = $check.Node.Current.BoundingRectangle
@@ -2764,7 +2810,7 @@ return {
 
         # 1. Global taskbar battery switch OFF -> normal RigPanel tray icon.
         Wait-TrayState $trayStateFile $false 'RigPanel'
-        Click-Node '打开应用设置'
+        Click-Element (Wait-SmokeId 'nav-app-settings' -Enabled)
         Wait-BatteryHelp '启用后可在托盘查看支持设备的电量和充电状态。'
 
         # 2. Switch ON without grants -> NeedsAuthorization, normal tray icon.
@@ -2776,7 +2822,7 @@ return {
         # 3. Grant ONLY read -> still NeedsAuthorization, normal tray icon.
         Click-Element (Wait-SmokeId 'back-from-app-settings' -Enabled)
         [void](Wait-Node '我的设备')
-        Click-Element (Wait-SmokeId 'open-plugin-management' -Enabled)
+        Click-Element (Wait-SmokeId 'nav-plugins' -Enabled)
         [void](Wait-SmokeId 'plugin-external')
         Click-Element (Scroll-ToPluginNode 'plugin-direct:smoke.battery' -AutomationId)
         [void](Wait-SmokeId 'direct-consent-title')
@@ -2787,10 +2833,10 @@ return {
         [void](Wait-SmokeId 'direct-consent-background-battery' -Enabled)
         Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
         Wait-Condition { @(Find-SmokeId 'direct-consent-title').Count -eq 0 } 'Direct consent dialog did not close on confirm'
-        Wait-PluginResult '社区直通权限已更新'
+        Wait-PluginResult '设备控制权限已更新'
         [RigPanelWindow]::Key($handle, 0x1b)
         [void](Wait-Node '我的设备')
-        Click-Node '打开应用设置'
+        Click-Element (Wait-SmokeId 'nav-app-settings' -Enabled)
         Wait-BatteryHelp '缺少授权'
         Wait-TrayState $trayStateFile $false 'RigPanel'
 
@@ -2798,17 +2844,17 @@ return {
         [IO.File]::WriteAllText($fixtureFile, "connected=1`nepoch=1`nreading=none", $utf8)
         Click-Element (Wait-SmokeId 'back-from-app-settings' -Enabled)
         [void](Wait-Node '我的设备')
-        Click-Element (Wait-SmokeId 'open-plugin-management' -Enabled)
+        Click-Element (Wait-SmokeId 'nav-plugins' -Enabled)
         [void](Wait-SmokeId 'plugin-external')
         Click-Element (Scroll-ToPluginNode 'plugin-direct:smoke.battery' -AutomationId)
         [void](Wait-SmokeId 'direct-consent-title')
         Set-ConsentCheckbox 'direct-consent-background-battery' $true
         Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
         Wait-Condition { @(Find-SmokeId 'direct-consent-title').Count -eq 0 } 'Direct consent dialog did not close on confirm'
-        Wait-PluginResult '社区直通权限已更新'
+        Wait-PluginResult '设备控制权限已更新'
         [RigPanelWindow]::Key($handle, 0x1b)
         [void](Wait-Node '我的设备')
-        Click-Node '打开应用设置'
+        Click-Element (Wait-SmokeId 'nav-app-settings' -Enabled)
         Wait-BatteryHelp '等待读数'
         Wait-TrayState $trayStateFile $false 'RigPanel'
         Save-Shot 'app-settings-battery-awaiting'
@@ -2839,14 +2885,14 @@ return {
         Click-Node '刷新'
         Wait-TrayState $trayStateFile $false 'RigPanel'
         [void](Wait-Node '刷新' -Enabled)
-        Click-Node '打开应用设置'
+        Click-Element (Wait-SmokeId 'nav-app-settings' -Enabled)
         Wait-BatteryHelp '缺少授权'
 
         # 9. Re-grant under new sha256, then revoke ONLY background_battery (advances grant_generation).
         [IO.File]::WriteAllText($fixtureFile, "connected=1`nepoch=2`nreading=55,charging", $utf8)
         Click-Element (Wait-SmokeId 'back-from-app-settings' -Enabled)
         [void](Wait-Node '我的设备')
-        Click-Element (Wait-SmokeId 'open-plugin-management' -Enabled)
+        Click-Element (Wait-SmokeId 'nav-plugins' -Enabled)
         [void](Wait-SmokeId 'plugin-external')
         Click-Element (Scroll-ToPluginNode 'plugin-direct:smoke.battery' -AutomationId)
         [void](Wait-SmokeId 'direct-consent-title')
@@ -2855,10 +2901,8 @@ return {
         Set-ConsentCheckbox 'direct-consent-background-battery' $true
         Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
         Wait-Condition { @(Find-SmokeId 'direct-consent-title').Count -eq 0 } 'Direct consent dialog did not close on confirm'
-        Wait-PluginResult '社区直通权限已更新'
+        Wait-PluginResult '设备控制权限已更新'
         Wait-TrayState $trayStateFile $true '合成无线鼠标 · 55% · 充电中'
-        Click-Element (Wait-SmokeId 'dismiss-plugin-result' -Enabled)
-        Wait-Condition { @(Find-SmokeId 'plugin-result-title').Count -eq 0 } 'Direct consent result banner did not dismiss'
         Start-Sleep -Milliseconds 150
 
         Click-Element (Scroll-ToPluginNode 'plugin-direct:smoke.battery' -AutomationId)
@@ -2866,27 +2910,27 @@ return {
         Set-ConsentCheckbox 'direct-consent-background-battery' $false
         Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
         Wait-Condition { @(Find-SmokeId 'direct-consent-title').Count -eq 0 } 'Direct consent dialog did not close on confirm'
-        Wait-PluginResult '社区直通权限已更新'
+        Wait-PluginResult '设备控制权限已更新'
         Wait-TrayState $trayStateFile $false 'RigPanel'
         [RigPanelWindow]::Key($handle, 0x1b)
         [void](Wait-Node '我的设备')
-        Click-Node '打开应用设置'
+        Click-Element (Wait-SmokeId 'nav-app-settings' -Enabled)
         Wait-BatteryHelp '缺少授权'
 
         # 10. Re-grant background_battery, then disable global taskbar battery switch -> normal tray icon.
         Click-Element (Wait-SmokeId 'back-from-app-settings' -Enabled)
         [void](Wait-Node '我的设备')
-        Click-Element (Wait-SmokeId 'open-plugin-management' -Enabled)
+        Click-Element (Wait-SmokeId 'nav-plugins' -Enabled)
         [void](Wait-SmokeId 'plugin-external')
         Click-Element (Scroll-ToPluginNode 'plugin-direct:smoke.battery' -AutomationId)
         [void](Wait-SmokeId 'direct-consent-title')
         Set-ConsentCheckbox 'direct-consent-background-battery' $true
         Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
         Wait-Condition { @(Find-SmokeId 'direct-consent-title').Count -eq 0 } 'Direct consent dialog did not close on confirm'
-        Wait-PluginResult '社区直通权限已更新'
+        Wait-PluginResult '设备控制权限已更新'
         [RigPanelWindow]::Key($handle, 0x1b)
         [void](Wait-Node '我的设备')
-        Click-Node '打开应用设置'
+        Click-Element (Wait-SmokeId 'nav-app-settings' -Enabled)
         Wait-BatteryHelp '托盘显示 合成无线鼠标 · 55% · 充电中'
         Wait-TrayState $trayStateFile $true '合成无线鼠标 · 55% · 充电中'
         Click-Element (Wait-SmokeId 'show-battery-in-taskbar' -Enabled)
@@ -2983,8 +3027,6 @@ function Test-GroupedPluginPresets {
     [void](Wait-Node '另存为自定义预设')
     Click-Node '保存到本机'
     [void](Wait-Node '自定义预设已保存到本机')
-    Click-Node '关闭预设提示'
-    Wait-NodeGone '关闭预设提示'
 
     [RigPanelWindow]::Scroll($handle, 12)
     Click-Element (Scroll-ToPluginNode '烟测音乐乙示例 副本 的更多操作')
@@ -2996,19 +3038,17 @@ function Test-GroupedPluginPresets {
     Wait-Condition { $nameValue.Current.Value -ceq 'smoke-renamed' } 'Rename form did not accept the new preset name'
     Click-Node '保存到本机'
     [void](Wait-Node '自定义预设已保存到本机')
-    Click-Node '关闭预设提示'
-    Wait-NodeGone '关闭预设提示'
 
     [RigPanelWindow]::Scroll($handle, 12)
     Assert-OfflinePresetPreview 'smoke-renamed'
     [RigPanelWindow]::Scroll($handle, 12)
     Click-Element (Scroll-ToPluginNode 'smoke-renamed 的更多操作')
     Click-Element (Wait-Node '删除预设' ([System.Windows.Automation.ControlType]::MenuItem) -Enabled)
-    Invoke-PromptButton '删除预设'
+    Wait-FocusedId 'settings-confirm-cancel'
+    Click-Element (Wait-SmokeId 'settings-confirm-accept' -Enabled)
+    Wait-Condition { @(Find-SmokeId 'settings-confirm-title').Count -eq 0 } 'Delete preset dialog did not close'
     [void](Wait-Node '自定义预设已删除')
     [void](Wait-Node '尚无自定义预设')
-    Click-Node '关闭预设提示'
-    Wait-NodeGone '关闭预设提示'
 
     Assert-DirectIo $ioBefore
     if (![IO.File]::Exists($legacyOfficial) -or
@@ -3058,7 +3098,7 @@ for i = 1, 40 do rigpanel.log("debug", "budget-" .. i) end
     [IO.File]::WriteAllText($fixturePathFile, $fixture, $utf8)
 
     [RigPanelWindow]::Resize($handle, 1100, 830)
-    Click-Element (Wait-SmokeId 'open-plugin-management' -Enabled)
+    Click-Element (Wait-SmokeId 'nav-plugins' -Enabled)
     [void](Wait-Node '插件管理')
     [void](Wait-SmokeId 'plugin-external')
     Test-SharedPluginPages
@@ -3101,12 +3141,15 @@ for i = 1, 40 do rigpanel.log("debug", "budget-" .. i) end
     $deleteLoaded = Wait-SmokeId 'plugin-delete:example.pureaural-demo' -Enabled
     Save-Shot 'plugins-local-loaded'
     $loadedCanvas = [RigPanelWindow]::ReadCanvasPixel($handle, (Join-Path $OutputDir 'plugins-local-loaded.png'))
-    $dangerOutlineRgb = if ($loadedCanvas.GetBrightness() -lt 0.5) { @(255, 142, 155) } else { @(169, 39, 66) }
+    $loadedDark = $loadedCanvas.GetBrightness() -lt 0.5
+    $dangerOutlineRgb = if ($loadedDark) { @(255, 122, 144) } else { @(184, 38, 51) }
     Assert-ButtonColor $deleteLoaded 'plugins-local-loaded' $dangerOutlineRgb 'destructive outline'
     Invoke-NodeKey $deleteLoaded 0x20
     Wait-FocusedId 'plugin-delete-cancel'
     Save-Shot 'plugins-delete-loaded-confirm'
-    Assert-ButtonColor (Wait-SmokeId 'plugin-delete-confirm' -Enabled) 'plugins-delete-loaded-confirm' @(183, 53, 71) 'destructive solid fill'
+    $confirmDark = [RigPanelWindow]::ReadCanvasPixel($handle, (Join-Path $OutputDir 'plugins-delete-loaded-confirm.png')).GetBrightness() -lt 0.5
+    $dangerFillRgb = if ($confirmDark) { @(200, 30, 62) } else { @(184, 38, 51) }
+    Assert-ButtonColor (Wait-SmokeId 'plugin-delete-confirm' -Enabled) 'plugins-delete-loaded-confirm' $dangerFillRgb 'destructive solid fill'
     [RigPanelWindow]::Key($handle, 0x0d)
     Wait-Condition { @(Find-SmokeId 'plugin-delete-preview').Count -eq 0 } 'Enter did not cancel loaded plugin deletion'
     if ($null -eq (Get-ChildItem -LiteralPath $plugins -Filter '*.rgp.luau' -File | Where-Object {
@@ -3219,7 +3262,7 @@ for i = 1, 40 do rigpanel.log("debug", "budget-" .. i) end
 
     [RigPanelWindow]::Key($handle, 0x1b)
     [void](Wait-Node '我的设备')
-    Click-Element (Wait-SmokeId 'open-plugin-management' -Enabled)
+    Click-Element (Wait-SmokeId 'nav-plugins' -Enabled)
     [void](Wait-SmokeId 'plugin-list-refresh' -Enabled)
     Assert-NoBundledPluginUi
     [void](Scroll-ToPluginNode 'plugin-debug-summary' -AutomationId)
@@ -3528,7 +3571,7 @@ function Test-ZeroPluginsHome([string]$SourcesDir, [string]$PluginsDir, [string]
     Click-Element (Scroll-ToPluginNode 'plugin-direct:smoke.sources' -AutomationId)
     Set-ConsentCheckbox 'direct-consent-read' $true
     Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
-    Wait-PluginResult '社区直通权限已更新'
+    Wait-PluginResult '设备控制权限已更新'
     [RigPanelWindow]::Key($handle, 0x1b)
     [void](Wait-SmokeId 'device-card-smoke.sources')
     if ((Wait-SmokeId 'home-connected-count').Current.Name -cne '已连接 1 台') {
@@ -3789,7 +3832,7 @@ try {
     $quotedExe = '"{0}"' -f $process.MainModule.FileName
     [void](Wait-Node '我的设备')
     if ($AppSettingsOnly) {
-        Click-Node '打开应用设置'
+        Click-Element (Wait-SmokeId 'nav-app-settings' -Enabled)
         [void](Wait-Node '应用设置')
         Save-Shot 'app-settings-defaults'
         $startupCanvas = [RigPanelWindow]::ReadCanvasPixel($handle, (Join-Path $OutputDir 'app-settings-defaults.png'))
@@ -3838,7 +3881,7 @@ try {
     }
     Test-SharedHome
     if ($SharedUiOnly) {
-        Click-Node '打开应用设置'
+        Click-Element (Wait-SmokeId 'nav-app-settings' -Enabled)
         Test-SharedTheme
         Click-Element (Wait-SmokeId 'back-from-app-settings')
         Click-Node '打开 测试耳放 的设置'
@@ -3849,7 +3892,8 @@ try {
         }
         Test-SharedDetail
         Click-Element (Wait-SmokeId 'settings-back')
-        Click-Element (Wait-SmokeId 'open-plugin-management' -Enabled)
+        Set-DeveloperMode $true
+        Click-Element (Wait-SmokeId 'nav-plugins' -Enabled)
         Test-SharedPluginPages
         Write-Output "Shared UI native smoke passed: $OutputDir"
         return
@@ -3863,7 +3907,7 @@ try {
     [void](Wait-Node '18%')
     Save-Shot 'home-narrow'
     [RigPanelWindow]::Scroll($handle, -8)
-    [void](Wait-Node '授权社区直通')
+    [void](Wait-Node '允许操控设备')
     [void](Wait-Node '离线')
     Save-Shot 'home-narrow-scrolled'
     [RigPanelWindow]::Scroll($handle, 12)
@@ -3887,14 +3931,9 @@ try {
     $button = [System.Windows.Automation.ControlType]::Button
     $text = [System.Windows.Automation.ControlType]::Text
     $radio = [System.Windows.Automation.ControlType]::RadioButton
-    $gear = Wait-Node '打开应用设置' $button -Enabled
-    $refresh = Wait-Node '刷新' $button -Enabled
-    if ($gear.Current.BoundingRectangle.Left -lt $refresh.Current.BoundingRectangle.Right) {
-        throw 'The settings gear is not to the right of Refresh'
-    }
-    [RigPanelWindow]::Key($handle, 0x09) # Tab to Refresh
-    Start-Sleep -Milliseconds 100
-    [RigPanelWindow]::Key($handle, 0x09) # Tab to Settings
+    $gear = Wait-SmokeId 'nav-app-settings' -Enabled
+    [void](Wait-Node '刷新' $button -Enabled)
+    Focus-SmokeNode $gear
     Save-Shot 'home-settings-focus'
     [RigPanelWindow]::Key($handle, 0x0d) # Enter
     [void](Wait-Node '应用设置')
@@ -3909,7 +3948,7 @@ try {
     Test-SharedTheme
     Click-Element (Wait-SmokeId 'back-from-app-settings' -Enabled)
     [void](Wait-Node '我的设备')
-    Click-Element (Wait-Node '打开应用设置' $button -Enabled)
+    Click-Element (Wait-SmokeId 'nav-app-settings' -Enabled)
     Invoke-NodeKey (Wait-Node '开机自启动' $button -Enabled) 0x20 # Space
     Assert-SavedSettings $true $false $false 'exit'
     Click-Element (Wait-Node '自启动时最小化到托盘' $button -Enabled)
@@ -4000,11 +4039,11 @@ try {
     $keyboardActions = '测试磁轴键盘 的更多操作'
     Assert-NoHomeExternalCapsule
     $enableKeyboard = Wait-SmokeId "enable-device-$keyboardPlugin" -Enabled
-    if ($enableKeyboard.Current.Name -cne '授权社区直通') {
+    if ($enableKeyboard.Current.Name -cne '允许操控设备') {
         throw "Unexpected home action label for external keyboard: $($enableKeyboard.Current.Name)"
     }
     Click-Element $enableKeyboard
-    if ((Wait-SmokeId 'direct-consent-title').Current.Name -cne '确认社区直通权限') {
+    if ((Wait-SmokeId 'direct-consent-title').Current.Name -cne '允许操控设备') {
         throw 'Home direct consent modal had unexpected title'
     }
     $wrappedId = "插件 ID  fixture.keyboard.mmmmmmmmmmmmmmm`n$('m' * 32)`n$('m' * 16)"
@@ -4012,6 +4051,7 @@ try {
     if ($actualPlugin -cne $wrappedId) {
         throw "Home direct consent wrapped plugin ID unexpectedly: $actualPlugin"
     }
+    Click-Element (Wait-SmokeId 'direct-consent-tech-details' -Enabled)
     if (((Wait-SmokeId 'direct-consent-sha256').Current.Name -replace '\s', '') -cne 'a536c2f759e1bc84367a3d5b9dfe8434a8bc012c3b458a27cc8fd5d9f5e11976') {
         throw 'Home direct consent did not display the complete plugin SHA-256'
     }
@@ -4026,7 +4066,7 @@ try {
     Click-Element (Wait-SmokeId 'direct-consent-cancel' -Enabled)
     Wait-Condition { @(Find-SmokeId 'direct-consent-title').Count -eq 0 } 'Direct consent dialog did not close on cancel'
     [void](Wait-SmokeId "enable-device-$keyboardPlugin" -Enabled)
-    if (@(Find-Node $keyboardActions).Count -ne 0 -or @(Find-Node '社区直通权限已更新').Count -ne 0) {
+    if (@(Find-Node $keyboardActions).Count -ne 0 -or @(Find-Node '设备控制权限已更新').Count -ne 0) {
         throw 'Cancel authorized the external plugin'
     }
     Click-Element (Wait-SmokeId "enable-device-$keyboardPlugin" -Enabled)
@@ -4039,11 +4079,8 @@ try {
             $box[0].GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Current.ToggleState.ToString() -ceq 'On'
     } 'Keyboard Space did not toggle direct-consent-inspect'
     Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
-    [void](Wait-Node '社区直通权限已更新')
+    [void](Wait-Node '设备控制权限已更新')
     [void](Wait-Node $keyboardActions)
-    Click-Node '关闭设备列表提示'
-    # Dismissing the notice moves the device cards up. Use the new bounds.
-    Wait-NodeGone '关闭设备列表提示'
     Click-Node $keyboardActions
     Click-Element (Wait-Node '检测状态' ([System.Windows.Automation.ControlType]::MenuItem) -Enabled)
     [void](Wait-Node '检测结果')
@@ -4058,6 +4095,7 @@ try {
     [void](Wait-Node '麦克风')
     Click-Node '关闭设备列表提示'
     Wait-NodeGone '关闭设备列表提示'
+    Set-DeveloperMode $true
     Assert-LivePluginDebug '检查设备'
     Click-Element (Wait-Node '刷新' -Enabled)
     [void](Wait-Node $amp -Enabled)
@@ -4084,7 +4122,10 @@ try {
     [void](Wait-Node '· 固件' $text)
     [void](Wait-Node '0.5' $text)
     [void](Wait-Node '尚未读取设备设置')
-    [void](Wait-SmokeId 'settings-direct' -Enabled)
+    $directBtn = Wait-SmokeId 'settings-direct' -Enabled
+    if ($directBtn.Current.Name -cne '管理权限') {
+        throw "Expected authorized device settings permission action '管理权限', got '$($directBtn.Current.Name)'"
+    }
     if (@(Find-Node '允许操控设备' $button).Count -ne 0) {
         throw 'Legacy bundled control prompt button remained visible'
     }
@@ -4134,7 +4175,7 @@ try {
     Set-ConsentCheckbox 'direct-consent-onboard' $true
     Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
     Wait-Condition { @(Find-SmokeId 'direct-consent-title').Count -eq 0 } 'Direct consent dialog did not close on confirm'
-    [void](Wait-Node '社区直通权限已更新')
+    [void](Wait-Node '设备控制权限已更新')
     Click-Node '重新读取设备设置'
     [void](Wait-Node '设备当前预设：烟测曲线' $text)
     [void](Wait-Node '本地曲线' $text)
@@ -4222,7 +4263,7 @@ try {
     Set-ConsentCheckbox 'direct-consent-read' $false
     Click-Element (Wait-SmokeId 'direct-consent-confirm' -Enabled)
     Wait-Condition { @(Find-SmokeId 'direct-consent-title').Count -eq 0 } 'Direct consent dialog did not close on revoke'
-    [void](Wait-Node '社区直通权限已更新')
+    [void](Wait-Node '设备控制权限已更新')
     if (@(Find-Node '设备音量' $slider).Count -ne 0) {
         throw 'Revoking Direct HID read left device volume controls visible'
     }
@@ -4234,7 +4275,7 @@ try {
     Assert-QuietWindow $process $handle
     Assert-SmokeExit (Start-Smoke) 'normal duplicate launch'
     if ((Wait-VisibleSmokeWindow $process 'normal duplicate launch') -ne $handle) { throw 'Duplicate launch created a replacement window' }
-    [void](Wait-Node '社区直通权限已更新')
+    [void](Wait-Node '设备控制权限已更新')
 
     Hide-SmokeWindow $trayHost
     [RigPanelWindow]::TrayClick($trayHost, $process.Id, 0x202)
@@ -4260,7 +4301,7 @@ try {
     [RigPanelWindow]::Resize($handle, 1250, 800)
     Save-Shot 'app-theme-after-restart' -ExpectedTheme $restartCanvasTheme
     Test-PluginSourceRestart
-    Click-Element (Wait-Node '打开应用设置' $button -Enabled)
+    Click-Element (Wait-SmokeId 'nav-app-settings' -Enabled)
     Assert-SettingsControls $true $true $true $false
     Assert-ThemeChoices $restartTheme
     Click-Element (Wait-Node '退出程序' $radio -Enabled)

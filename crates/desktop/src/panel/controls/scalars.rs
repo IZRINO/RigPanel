@@ -1,5 +1,6 @@
 use gpui_kit::{
     component::{
+        Icon, IconName,
         label::Label,
         slider::{SliderEvent, SliderState, SliderValue},
     },
@@ -12,7 +13,11 @@ use rigpanel_platform::{
 };
 use rigpanel_presentation as text;
 
-use crate::theme::{BODY, CAPTION, Palette, RADIUS_CARD, SECTION_TITLE, mono_font};
+use crate::theme::controls::{busy_spinner, chamfer_backdrop, section_heading};
+use crate::theme::{
+    BODY, CAPTION, LH_BODY, LH_CAPTION, LH_TELEMETRY_HERO, LH_TELEMETRY_READOUT, Palette,
+    RADIUS_CHAMFER, TELEMETRY_HERO, mono_font, ui_font,
+};
 
 use super::{SettingsPanel, StagedEdits};
 use crate::panel::selection::{Arrows, Choice, ChoiceGroup};
@@ -21,12 +26,15 @@ use crate::panel::slider::Slider;
 struct ScalarSlider {
     id: CapabilityId,
     confirmed: f32,
+    draft: Option<f32>,
+    spec: ValueSpecView<'static>,
     state: Entity<SliderState>,
     _subscription: Subscription,
 }
 
 impl ScalarSlider {
-    fn reset(&self, window: &mut Window, cx: &mut App) {
+    fn reset(&mut self, window: &mut Window, cx: &mut App) {
+        self.draft = None;
         let value = SliderValue::Single(self.confirmed);
         if self.state.read(cx).value() != value {
             // Programmatic updates in GPUI Kit do not emit slider events.
@@ -67,25 +75,46 @@ impl ScalarDrafts {
             };
             let state = cx.new(|_| slider);
             let spec = descriptor.value.clone();
+            let ValueSpecView::Integer {
+                unit,
+                min,
+                max,
+                step,
+            } = descriptor.value.view()
+            else {
+                continue;
+            };
+            let owned_unit = ValueSpecView::Integer {
+                unit,
+                min,
+                max,
+                step,
+            };
             let subscription = cx.subscribe_in(
                 &state,
                 window,
                 move |view, _, event, window, cx| match event {
-                    SliderEvent::Change(_) => view.cancel_staged_change(id, window, cx),
-                    SliderEvent::Release(_) => {
+                    SliderEvent::Change(SliderValue::Single(value)) => {
+                        view.scalars.set_draft(id, Some(*value));
+                        view.cancel_staged_change(id, window, cx);
+                    }
+                    SliderEvent::Release(SliderValue::Single(value)) => {
                         let setting = released_slider_setting(id, &spec.view(), event);
-                        if setting.is_none()
-                            && let Some(slider) = view.scalars.slider(id)
-                        {
+                        if setting.is_some() {
+                            view.scalars.set_draft(id, Some(*value));
+                        } else if let Some(slider) = view.scalars.slider_mut(id) {
                             slider.reset(window, cx);
                         }
                         view.stage_change(id, setting, window, cx);
                     }
+                    _ => {}
                 },
             );
             self.sliders.push(ScalarSlider {
                 id,
                 confirmed,
+                draft: None,
+                spec: owned_unit,
                 state,
                 _subscription: subscription,
             });
@@ -96,16 +125,31 @@ impl ScalarDrafts {
         self.sliders.iter().find(|slider| slider.id == id)
     }
 
-    pub(super) fn reset_unapplied(&self, window: &mut Window, cx: &mut App) {
-        for slider in &self.sliders {
+    fn slider_mut(&mut self, id: CapabilityId) -> Option<&mut ScalarSlider> {
+        self.sliders.iter_mut().find(|slider| slider.id == id)
+    }
+
+    fn set_draft(&mut self, id: CapabilityId, value: Option<f32>) {
+        if let Some(slider) = self.slider_mut(id) {
+            slider.draft = value.filter(|v| v.is_finite() && *v != slider.confirmed);
+        }
+    }
+
+    pub(super) fn reset_unapplied(&mut self, window: &mut Window, cx: &mut App) {
+        for slider in &mut self.sliders {
             slider.reset(window, cx);
         }
     }
 
-    pub(super) fn reset_unstaged(&self, staged: &StagedEdits, window: &mut Window, cx: &mut App) {
+    pub(super) fn reset_unstaged(
+        &mut self,
+        staged: &StagedEdits,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         // A write can disable a different slider before its gesture releases.
         // Keep previews only for completed gestures still awaiting a write.
-        for slider in &self.sliders {
+        for slider in &mut self.sliders {
             if !staged.contains(slider.id) {
                 slider.reset(window, cx);
             }
@@ -120,6 +164,7 @@ impl ScalarDrafts {
             && let Some(value) = numeric_value(setting)
         {
             slider.confirmed = value;
+            slider.draft = None;
         }
     }
 }
@@ -203,19 +248,19 @@ impl SettingsPanel {
         let palette = Palette::new(cx);
         let list = div()
             .id("scalar-settings")
+            .relative()
             .flex()
             .flex_col()
-            .rounded(RADIUS_CARD)
-            .bg(palette.surface)
-            .border_1()
-            .border_color(palette.border)
-            .child(
-                div().px_4().pt_4().pb_3().child(
-                    Label::new("设备设置")
-                        .text_size(SECTION_TITLE)
-                        .font_weight(FontWeight::SEMIBOLD),
-                ),
-            );
+            .child(chamfer_backdrop(
+                palette.panel_background(),
+                palette.border,
+                RADIUS_CHAMFER,
+            ))
+            .child(div().px_4().pt_4().pb_3().child(section_heading(
+                "scalar-settings-heading",
+                "设备设置",
+                cx,
+            )));
         let mut descriptors = self
             .controls
             .iter()
@@ -224,7 +269,7 @@ impl SettingsPanel {
             .peekable();
         if descriptors.peek().is_none() {
             let status = if !self.can_read() {
-                "尚未读取设备设置"
+                "尚未读取设备设置，请先授予读取权限或点击「重新读取」。"
             } else if self.device_busy() {
                 "等待读取设备设置…"
             } else {
@@ -236,7 +281,25 @@ impl SettingsPanel {
                     .border_color(palette.border)
                     .px_4()
                     .py_3()
-                    .child(Label::new(status).text_size(BODY).text_color(palette.muted)),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(if self.device_busy() {
+                        busy_spinner("scalar-waiting-spin", px(16.), palette.muted)
+                    } else {
+                        Icon::new(IconName::Info)
+                            .size_4()
+                            .flex_shrink_0()
+                            .text_color(palette.muted)
+                            .into_any_element()
+                    })
+                    .child(
+                        Label::new(status)
+                            .text_size(BODY)
+                            .line_height(LH_BODY)
+                            .text_color(palette.muted)
+                            .whitespace_normal(),
+                    ),
             )
         } else {
             list.children(
@@ -254,33 +317,110 @@ impl SettingsPanel {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let id = descriptor.id;
+        let id_str = id.as_str();
         let name = scalar_name(id);
         let palette = Palette::new(cx);
         let current = self.reading(id);
         let can_edit = self.can_apply(id);
+        let draft_setting = self.scalars.slider(id).and_then(|slider| {
+            let draft = slider.draft?;
+            preview_slider_setting(id, &slider.spec, draft)
+        });
         let readout = match current {
-            Some(Ok(value)) => div()
+            Some(Ok(value)) => {
+                let has_draft = draft_setting.as_ref().is_some_and(|draft| draft != value);
+                let slider_row = self.scalars.slider(id).is_some();
+                let confirmed_hero = !has_draft && is_hero_numeric(value);
+                let confirmed_size = if confirmed_hero {
+                    TELEMETRY_HERO
+                } else if has_draft {
+                    CAPTION
+                } else {
+                    BODY
+                };
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_baseline()
+                    .when(slider_row, |area| area.min_h(LH_TELEMETRY_HERO))
+                    .gap_x_3()
+                    .gap_y_1()
+                    .when_some(
+                        draft_setting.as_ref().filter(|_| has_draft),
+                        |area, draft| {
+                            let draft_hero = is_hero_numeric(draft);
+                            area.child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap_1p5()
+                                    .child(
+                                        Label::new("待确认")
+                                            .id(format!("device-draft-label:{id_str}"))
+                                            .text_size(CAPTION)
+                                            .line_height(LH_CAPTION)
+                                            .text_color(palette.accent_ink),
+                                    )
+                                    .child(setting_label(
+                                        format!("setting-draft:{id_str}"),
+                                        draft,
+                                        if draft_hero { TELEMETRY_HERO } else { BODY },
+                                        palette.accent_ink,
+                                        draft_hero,
+                                        cx,
+                                    )),
+                            )
+                        },
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap_1p5()
+                            .child(
+                                Label::new("设备值")
+                                    .id(format!("device-value-label:{id_str}"))
+                                    .text_size(CAPTION)
+                                    .line_height(LH_CAPTION)
+                                    .text_color(palette.muted),
+                            )
+                            .child(setting_label(
+                                format!("setting-readout:{id_str}"),
+                                value,
+                                confirmed_size,
+                                if has_draft {
+                                    palette.muted
+                                } else {
+                                    palette.ink
+                                },
+                                confirmed_hero,
+                                cx,
+                            )),
+                    )
+            }
+            Some(Err(err)) => div()
                 .flex()
                 .items_center()
-                .gap_1()
+                .gap_1p5()
                 .child(
-                    Label::new("设备值")
-                        .id("device-value-label")
-                        .text_size(CAPTION)
-                        .text_color(palette.muted),
+                    Icon::new(IconName::CircleAlert)
+                        .size(px(14.))
+                        .flex_shrink_0()
+                        .text_color(palette.danger_ink),
                 )
-                .child(setting_label(value, CAPTION, palette.ink, cx)),
-            Some(Err(err)) => div().child(
-                Label::new(text::error(*err))
-                    .id("device-value-unavailable")
-                    .text_size(CAPTION)
-                    .text_color(palette.muted)
-                    .whitespace_normal(),
-            ),
+                .child(
+                    Label::new(text::error(*err))
+                        .id(format!("device-value-unavailable:{id_str}"))
+                        .text_size(CAPTION)
+                        .line_height(LH_CAPTION)
+                        .text_color(palette.danger_ink)
+                        .whitespace_normal(),
+                ),
             None => div().child(
                 Label::new("设备值未确认")
-                    .id("device-value-unverified")
+                    .id(format!("device-value-unverified:{id_str}"))
                     .text_size(CAPTION)
+                    .line_height(LH_CAPTION)
                     .text_color(palette.muted),
             ),
         };
@@ -302,35 +442,61 @@ impl SettingsPanel {
                     .justify_between()
                     .gap_2()
                     .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Label::new(name)
-                                    .text_size(BODY)
-                                    .font_weight(FontWeight::MEDIUM),
-                            )
-                            .when_some(self.trust_label(id), |area, trust| {
-                                area.child(
-                                    Label::new(trust)
-                                        .text_size(CAPTION)
-                                        .text_color(palette.muted),
-                                )
-                            }),
+                        Label::new(name)
+                            .text_size(BODY)
+                            .line_height(LH_BODY)
+                            .font_weight(FontWeight::MEDIUM),
                     )
                     .child(readout),
             );
 
         if let Some(Ok(confirmed)) = current {
-            let input = div().flex().flex_wrap().gap_2().items_center().flex_1();
+            let input = div().flex().flex_wrap().gap_2().items_center().w_full();
             if let Some(slider) = self.scalars.slider(id) {
-                row = row.child(input.min_w(px(164.)).child(Slider::new(
-                    &slider.state,
-                    name,
-                    !can_edit,
-                )));
+                let shown_setting = draft_setting.as_ref().unwrap_or(confirmed);
+                let unit_text = setting_value(shown_setting);
+                let zero_fraction = match slider.spec {
+                    ValueSpecView::Integer { min, max, unit, .. } if min < 0 && max > 0 => {
+                        let scale = if unit == Unit::HalfDecibel { 0.5 } else { 1.0 };
+                        let min_f = min as f32 * scale;
+                        let max_f = max as f32 * scale;
+                        Some((0. - min_f) / (max_f - min_f))
+                    }
+                    _ => None,
+                };
+                let reset_setting = match id {
+                    CapabilityId::AudioMicGain => match slider.spec {
+                        ValueSpecView::Integer {
+                            unit: Unit::HalfDecibel,
+                            ..
+                        } => Some(Setting::MicGainHalfDb(0)),
+                        _ => Some(Setting::MicGain(0)),
+                    },
+                    CapabilityId::AudioChannelBalance => Some(Setting::ChannelBalance(0)),
+                    _ => None,
+                }
+                .filter(|value| descriptor.value.validate(&value.to_value()).is_ok());
+                let mut control = Slider::new(&slider.state, name, !can_edit).value_text(unit_text);
+                if let Some(zero) = zero_fraction {
+                    control = control.bipolar_zero(zero);
+                }
+                if let Some(reset_value) = reset_setting {
+                    let panel = cx.entity().downgrade();
+                    let reset_state = slider.state.clone();
+                    control = control.on_reset(move |window, cx| {
+                        let _ = panel.update(cx, |view, cx| {
+                            if !view.can_apply(id) {
+                                return;
+                            }
+                            reset_state.update(cx, |s, cx| {
+                                s.set_value(SliderValue::Single(0.), window, cx)
+                            });
+                            view.scalars.set_draft(id, Some(0.));
+                            view.stage_change(id, Some(reset_value.clone()), window, cx);
+                        });
+                    });
+                }
+                row = row.child(input.min_w(px(164.)).child(control));
             } else if !choices(id).is_empty() {
                 let group = format!("scalar-choice:{}", id.as_str());
                 row = row.child(
@@ -364,13 +530,42 @@ impl SettingsPanel {
                 );
             }
         }
+        let readonly_reason = if !self.permissions_for(id).adjust
+            && self.write_grant(id) == Some(rigpanel_platform::GrantClass::Adjust)
+        {
+            Some("（未授权调节）")
+        } else if current.is_some_and(|r| {
+            r.as_ref()
+                .is_ok_and(|value| descriptor.value.validate(&value.to_value()).is_err())
+        }) {
+            Some("（当前值不在可写步进上）")
+        } else if !self.writable(id) {
+            Some("（当前固件只读）")
+        } else {
+            None
+        };
         row.when(
             !can_edit && !self.device_busy() && current.is_some_and(Result::is_ok),
             |row| {
                 row.child(
-                    Label::new("当前项仅支持查看")
-                        .text_size(CAPTION)
-                        .text_color(palette.muted),
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .child(
+                            Label::new("当前项仅支持查看")
+                                .text_size(CAPTION)
+                                .line_height(LH_CAPTION)
+                                .text_color(palette.muted),
+                        )
+                        .when_some(readonly_reason, |area, reason| {
+                            area.child(
+                                Label::new(reason)
+                                    .text_size(CAPTION)
+                                    .line_height(LH_CAPTION)
+                                    .text_color(palette.muted),
+                            )
+                        }),
                 )
             },
         )
@@ -390,14 +585,92 @@ pub(super) fn scalar_name(id: CapabilityId) -> &'static str {
     }
 }
 
-fn setting_label(setting: &Setting, size: Pixels, color: Hsla, cx: &App) -> Label {
+fn preview_slider_setting(
+    id: CapabilityId,
+    spec: &ValueSpecView<'_>,
+    value: f32,
+) -> Option<Setting> {
+    if !value.is_finite() {
+        return None;
+    }
+    if id == CapabilityId::AudioMicGain
+        && matches!(
+            spec,
+            ValueSpecView::Integer {
+                unit: Unit::HalfDecibel,
+                ..
+            }
+        )
+    {
+        let ticks = (value * 2.0).round() as i64;
+        return i8::try_from(ticks).ok().map(Setting::MicGainHalfDb);
+    }
+    slider_setting(id, value)
+}
+
+fn is_hero_numeric(setting: &Setting) -> bool {
+    match *setting {
+        Setting::DeviceVolume(_) | Setting::MicGain(_) | Setting::MicGainHalfDb(_) => true,
+        Setting::ChannelBalance(value) => value != 0,
+        _ => false,
+    }
+}
+
+fn setting_label(
+    id: String,
+    setting: &Setting,
+    size: Pixels,
+    color: Hsla,
+    hero: bool,
+    cx: &App,
+) -> AnyElement {
+    let lh = if hero {
+        LH_TELEMETRY_HERO
+    } else if size == BODY {
+        LH_BODY
+    } else {
+        LH_TELEMETRY_READOUT
+    };
+    let weight = if hero {
+        FontWeight::SEMIBOLD
+    } else {
+        FontWeight::MEDIUM
+    };
+    if let Setting::ChannelBalance(value) = *setting
+        && value != 0
+    {
+        let side = if value < 0 { "左" } else { "右" };
+        let number = value.unsigned_abs().to_string();
+        let full_text = setting_value(setting);
+        return div()
+            .id(id.clone())
+            .accessibility_id(id)
+            .role(Role::Label)
+            .aria_value(full_text)
+            .flex()
+            .items_baseline()
+            .gap_1()
+            .text_size(size)
+            .line_height(lh)
+            .text_color(color)
+            .child(div().font(ui_font(cx)).child(side))
+            .child(div().font(mono_font(cx)).font_weight(weight).child(number))
+            .into_any_element();
+    }
+    let use_mono = is_hero_numeric(setting)
+        || matches!(
+            setting,
+            Setting::AmplifierMode(_) | Setting::DigitalFilter(_)
+        );
     Label::new(setting_value(setting))
-        .id("setting-readout")
+        .id(id)
         .text_size(size)
+        .line_height(lh)
         .text_color(color)
-        .when(numeric_value(setting).is_some(), |label| {
-            label.font(mono_font(cx))
+        .when(use_mono, |label| {
+            label.font(mono_font(cx)).font_weight(weight)
         })
+        .into_any_element()
 }
 
 fn numeric_value(setting: &Setting) -> Option<f32> {

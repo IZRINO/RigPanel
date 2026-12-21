@@ -1,7 +1,8 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::{
-    component::{Disableable, Icon, IconName, WindowExt},
+    assets::IconName as AssetIcon,
+    component::{Disableable, Icon, Sizable, WindowExt},
     prelude::*,
     *,
 };
@@ -11,8 +12,10 @@ use rigpanel_platform::{
 };
 use rigpanel_presentation as text;
 
-use crate::theme::controls::Button;
-use crate::theme::{BODY, CAPTION, Palette, RADIUS_MD, SECTION_TITLE, mono_font, ui_font};
+use crate::theme::controls::{
+    Button, NoticeTone, disclosure_toggle, mixed_telemetry_text, section_heading,
+};
+use crate::theme::{BODY, CAPTION, LH_BODY, Palette, RADIUS_SHARP, mono_font, ui_font};
 
 pub(super) fn open(
     preview: DirectGrantPreview,
@@ -22,42 +25,79 @@ pub(super) fn open(
 ) {
     let initial = preview.selected;
     let selected = Rc::new(Cell::new(initial));
+    let tech_expanded = Rc::new(Cell::new(false));
+    let cancel_focus = cx.focus_handle();
+    let did_focus = Rc::new(Cell::new(false));
     let on_finish = Rc::new(on_finish);
-    window.open_dialog(cx, move |dialog, _, cx| {
+    window.open_dialog(cx, move |dialog, window, cx| {
         let p = Palette::new(cx);
+        let warn = NoticeTone::Warning.paint(p);
         let state = selected.get();
+        let viewport = window.viewport_size();
+        let dialog_width = (viewport.width - px(32.)).max(px(280.)).min(px(624.));
+        let max_body_height = (viewport.height - px(160.)).max(px(120.)).min(px(460.));
+        if !did_focus.replace(true) {
+            window.focus(&cancel_focus, cx);
+        }
         let cancel = Rc::clone(&on_finish);
         let escape = Rc::clone(&on_finish);
         let confirm = Rc::clone(&on_finish);
         let plugin = &preview.plugin;
         let hid = plugin.hid;
         let hash = &plugin.content_sha256;
-        let action = if state == PluginPermissions::default() && state != initial {
-            "撤销社区直通权限"
+        let revoking_all = state == PluginPermissions::default() && state != initial;
+        let action = if revoking_all {
+            "撤销全部权限"
         } else {
             "保存所选权限"
         };
-        let option = |id, title, checked, disabled, update: fn(&mut PluginPermissions, bool)| {
+        let dependency_note = match (
+            preview.available.background_battery,
+            preview.available.settings.adjust || preview.available.settings.onboard,
+        ) {
+            (true, true) => "调节、板载保存与后台电量读取都需要读取权限。",
+            (true, false) => "后台读取设备电量需要读取权限，并须在应用设置中开启任务栏电量显示。",
+            (false, _) => "调节与板载保存都需要读取权限。",
+        };
+        let option = |id,
+                      title,
+                      checked,
+                      disabled,
+                      description: Option<&'static str>,
+                      update: fn(&mut PluginPermissions, bool)| {
             let selected = Rc::clone(&selected);
-            super::checkbox::checkbox(id, title, checked, disabled, p, move |checked, window, _| {
+            super::checkbox::checkbox_described(
+                id,
+                title,
+                checked,
+                disabled,
+                description,
+                p,
+                move |checked, window, _| {
                     let mut state = selected.get();
                     update(&mut state, *checked);
                     selected.set(state);
                     window.refresh();
-                })
+                },
+            )
+        };
+        let toggle_tech = Rc::clone(&tech_expanded);
+        let expanded = tech_expanded.get();
+        let plugin_prefix = "插件 ID  ";
+        let plugin_id_text = format!("{plugin_prefix}{}", wrap_ascii(&plugin.plugin_id));
+        let dialog_title = if initial == PluginPermissions::default() {
+            "允许操控设备"
+        } else {
+            "管理设备控制权限"
         };
         dialog
-            .width(px(624.))
+            .width(dialog_width)
             .centered()
             .overlay_closable(false)
             .close_button(false)
             .font(ui_font(cx))
             .text_color(p.ink)
-            .title(
-                value("direct-consent-title", "确认社区直通权限")
-                    .text_size(SECTION_TITLE)
-                    .font_weight(FontWeight::SEMIBOLD),
-            )
+            .title(section_heading("direct-consent-title", dialog_title, cx))
             .on_cancel(move |_, window, cx| {
                 escape(None, window, cx);
                 true
@@ -65,24 +105,32 @@ pub(super) fn open(
             .on_ok(|_, _, _| false)
             .child(
                 div()
+                    .id("direct-consent-body")
+                    .max_h(max_body_height)
+                    .overflow_y_scroll()
+                    .pr_1()
                     .flex()
                     .flex_col()
                     .gap_3()
                     .text_size(BODY)
                     .child(
                         div()
+                            .id("direct-consent-warning")
+                            .role(Role::Alert)
                             .flex()
                             .gap_2()
                             .p_3()
-                            .rounded(RADIUS_MD)
+                            .rounded(RADIUS_SHARP)
                             .border_1()
-                            .border_color(p.border)
-                            .bg(p.raised)
+                            .border_color(warn.border)
+                            .bg(warn.fill)
+                            .text_color(warn.detail)
                             .child(
-                                Icon::new(IconName::CircleAlert)
+                                Icon::new(AssetIcon::TriangleAlert)
+                                    .mt(px(2.))
                                     .size_4()
                                     .flex_shrink_0()
-                                    .text_color(p.state_ink(p.warning)),
+                                    .text_color(warn.icon),
                             )
                             .child(
                                 div()
@@ -93,11 +141,11 @@ pub(super) fn open(
                                     .gap_1()
                                     .child(value(
                                         "direct-consent-risk",
-                                        "hid.query 也会发送输出报告。即使只授权读取，插件也可能改变此设备的设置或板载状态。",
+                                        "即使只允许读取，查询指令也会向设备发送数据，可能改变此设备的设置或板载状态。",
                                     ))
                                     .child(value(
                                         "direct-consent-auto-read",
-                                        "插件负责解释设备命令和回应。允许读取后，进入设备设置页会自动读取直通设置。",
+                                        "插件负责解释设备命令和回应。允许读取后，进入设备设置页会自动读取设置。",
                                     ))
                                     .when(preview.available.background_battery, |notes| {
                                         notes.child(value(
@@ -116,57 +164,85 @@ pub(super) fn open(
                                 "direct-consent-model",
                                 format!("型号  {}", plugin.name),
                             ))
+                            .child(value_with_prefix_split(
+                                "direct-consent-plugin",
+                                plugin_id_text,
+                                plugin_prefix.len(),
+                                p.ink,
+                                cx,
+                            ))
                             .child(
-                                value(
-                                    "direct-consent-plugin",
-                                    format!("插件 ID  {}", wrap_ascii(&plugin.plugin_id)),
-                                )
-                                .font(mono_font(cx)),
+                                div().pt_1().child(
+                                    disclosure_toggle(
+                                        "direct-consent-tech-details",
+                                        "技术端点与完整指纹",
+                                        expanded,
+                                        move |_, window, _| {
+                                            toggle_tech.set(!toggle_tech.get());
+                                            window.refresh();
+                                        },
+                                    )
+                                    .small(),
+                                ),
                             )
-                            .child(value(
-                                "direct-consent-target",
-                                format!(
-                                    "VID:PID  {:04X}:{:04X} · 接口 MI_{:02X} · {}",
-                                    plugin.vendor_id,
-                                    plugin.product_id,
-                                    hid.interface,
-                                    text::connection_label(plugin.connection)
-                                ),
-                            ))
-                            .child(value(
-                                "direct-consent-usage",
-                                format!(
-                                    "UsagePage / Usage  0x{:04X} / 0x{:04X}",
-                                    hid.usage_page, hid.usage,
-                                ),
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap_x_4()
-                                    .gap_y_1()
-                                    .child(value(
-                                        "direct-consent-input",
+                            .when(expanded, |section| {
+                                section
+                                    .child(value_telemetry(
+                                        "direct-consent-target",
                                         format!(
-                                            "输入 Report ID  0x{:02X} · {} 字节",
-                                            hid.input_report_id, hid.input_bytes,
+                                            "VID:PID  {:04X}:{:04X} · 接口 MI_{:02X} · {}",
+                                            plugin.vendor_id,
+                                            plugin.product_id,
+                                            hid.interface,
+                                            text::connection_label(plugin.connection)
                                         ),
+                                        p.ink,
+                                        cx,
                                     ))
-                                    .child(value(
-                                        "direct-consent-output",
+                                    .child(value_telemetry(
+                                        "direct-consent-usage",
                                         format!(
-                                            "输出 Report ID  0x{:02X} · {} 字节",
-                                            hid.output_report_id, hid.output_bytes,
+                                            "UsagePage / Usage  0x{:04X} / 0x{:04X}",
+                                            hid.usage_page, hid.usage,
                                         ),
-                                    )),
-                            )
-                            .child(value("direct-consent-sha-heading", "SHA-256").text_color(p.muted))
-                            .child(
-                                value("direct-consent-sha256", wrap_ascii(hash))
-                                    .font(mono_font(cx))
-                                    .text_size(CAPTION),
-                            ),
+                                        p.ink,
+                                        cx,
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap_x_4()
+                                            .gap_y_1()
+                                            .child(value_telemetry(
+                                                "direct-consent-input",
+                                                format!(
+                                                    "输入 Report ID  0x{:02X} · {} 字节",
+                                                    hid.input_report_id, hid.input_bytes,
+                                                ),
+                                                p.ink,
+                                                cx,
+                                            ))
+                                            .child(value_telemetry(
+                                                "direct-consent-output",
+                                                format!(
+                                                    "输出 Report ID  0x{:02X} · {} 字节",
+                                                    hid.output_report_id, hid.output_bytes,
+                                                ),
+                                                p.ink,
+                                                cx,
+                                            )),
+                                    )
+                                    .child(
+                                        value("direct-consent-sha-heading", "SHA-256")
+                                            .text_color(p.muted),
+                                    )
+                                    .child(
+                                        value("direct-consent-sha256", wrap_ascii(hash))
+                                            .font(mono_font(cx))
+                                            .text_size(CAPTION),
+                                    )
+                            }),
                     )
                     .child(
                         div()
@@ -174,7 +250,7 @@ pub(super) fn open(
                             .flex_col()
                             .gap_1()
                             .child(
-                                value("direct-consent-settings-heading", "适用的直通范围")
+                                value("direct-consent-settings-heading", "适用的控制范围")
                                     .font_weight(FontWeight::SEMIBOLD),
                             )
                             .child(settings(&preview)),
@@ -194,6 +270,7 @@ pub(super) fn open(
                                     "检查设备状态",
                                     state.inspect,
                                     false,
+                                    None,
                                     |selected, checked| selected.inspect = checked,
                                 ))
                             })
@@ -203,6 +280,7 @@ pub(super) fn open(
                                     "读取设备设置",
                                     state.settings.read,
                                     false,
+                                    None,
                                     |selected, checked| {
                                         selected.settings.read = checked;
                                         if !checked {
@@ -219,6 +297,7 @@ pub(super) fn open(
                                     "允许在后台读取设备电量",
                                     state.background_battery,
                                     !state.settings.read,
+                                    (!state.settings.read).then_some(dependency_note),
                                     |selected, checked| selected.background_battery = checked,
                                 ))
                             })
@@ -228,6 +307,7 @@ pub(super) fn open(
                                     "调节设备设置",
                                     state.settings.adjust,
                                     !state.settings.read,
+                                    (!state.settings.read).then_some(dependency_note),
                                     |selected, checked| selected.settings.adjust = checked,
                                 ))
                             })
@@ -237,6 +317,7 @@ pub(super) fn open(
                                     "将设置保存到设备",
                                     state.settings.onboard,
                                     !state.settings.read,
+                                    (!state.settings.read).then_some(dependency_note),
                                     |selected, checked| selected.settings.onboard = checked,
                                 ))
                             })
@@ -245,21 +326,8 @@ pub(super) fn open(
                                     || preview.available.settings.onboard
                                     || preview.available.background_battery,
                                 |options| {
-                                    let note = match (
-                                        preview.available.background_battery,
-                                        preview.available.settings.adjust
-                                            || preview.available.settings.onboard,
-                                    ) {
-                                        (true, true) => {
-                                            "调节、板载保存与后台电量读取都需要读取权限。"
-                                        }
-                                        (true, false) => {
-                                            "后台读取设备电量需要读取权限，并须在应用设置中开启任务栏电量显示。"
-                                        }
-                                        (false, _) => "调节与板载保存都需要读取权限。",
-                                    };
                                     options.child(
-                                        value("direct-consent-dependency", note)
+                                        value("direct-consent-dependency", dependency_note)
                                             .text_size(CAPTION)
                                             .text_color(p.muted),
                                     )
@@ -275,6 +343,7 @@ pub(super) fn open(
                     .child(
                         Button::new("direct-consent-cancel")
                             .accessibility_id("direct-consent-cancel")
+                            .track_focus(&cancel_focus)
                             .label("取消")
                             .on_click(move |_, window, cx| {
                                 window.close_dialog(cx);
@@ -285,7 +354,8 @@ pub(super) fn open(
                         Button::new("direct-consent-confirm")
                             .accessibility_id("direct-consent-confirm")
                             .label(action)
-                            .primary()
+                            .when(revoking_all, Button::danger)
+                            .when(!revoking_all, Button::primary)
                             .disabled(state == initial)
                             .on_click(move |_, window, cx| {
                                 window.close_dialog(cx);
@@ -351,7 +421,7 @@ fn direct_scope_text(preview: &DirectGrantPreview) -> String {
         "后台只读（需单独勾选）",
     );
     if items.is_empty() {
-        "此插件没有可授权的实机直通操作。".to_owned()
+        "此插件没有可授权的实机控制操作。".to_owned()
     } else {
         items.join("\n")
     }
@@ -379,8 +449,72 @@ fn value(id: &'static str, text: impl Into<SharedString>) -> Stateful<Div> {
         .aria_label(text.clone())
         .aria_value(text.clone())
         .whitespace_normal()
-        .line_height(px(19.))
+        .line_height(LH_BODY)
         .child(div().min_w_0().w_full().whitespace_normal().child(text))
+}
+
+fn value_telemetry(
+    id: &'static str,
+    text: impl Into<SharedString>,
+    color: Hsla,
+    cx: &App,
+) -> Stateful<Div> {
+    let text = text.into();
+    div()
+        .id(id)
+        .accessibility_id(id)
+        .role(Role::Label)
+        .aria_label(text.clone())
+        .aria_value(text.clone())
+        .whitespace_normal()
+        .line_height(LH_BODY)
+        .child(
+            div()
+                .min_w_0()
+                .w_full()
+                .whitespace_normal()
+                .child(mixed_telemetry_text(text, color, cx)),
+        )
+}
+
+fn value_with_prefix_split(
+    id: &'static str,
+    text: impl Into<SharedString>,
+    prefix_bytes: usize,
+    color: Hsla,
+    cx: &App,
+) -> Stateful<Div> {
+    let text = text.into();
+    let len = text.len();
+    let runs = vec![
+        TextRun {
+            len: prefix_bytes.min(len),
+            font: ui_font(cx),
+            color,
+            ..Default::default()
+        },
+        TextRun {
+            len: len.saturating_sub(prefix_bytes),
+            font: mono_font(cx),
+            color,
+            ..Default::default()
+        },
+    ];
+    div()
+        .id(id)
+        .accessibility_id(id)
+        .role(Role::Label)
+        .aria_label(text.clone())
+        .aria_value(text.clone())
+        .whitespace_normal()
+        .line_height(LH_BODY)
+        .child(
+            div()
+                .min_w_0()
+                .w_full()
+                .whitespace_normal()
+                .child(StyledText::new(text).with_runs(runs)),
+        )
 }
 
 #[cfg(test)]

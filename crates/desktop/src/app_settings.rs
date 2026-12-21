@@ -25,6 +25,8 @@ pub(crate) struct AppSettings {
     pub(crate) close_action: CloseAction,
     #[serde(default)]
     pub(crate) theme: ThemePreference,
+    #[serde(default)]
+    pub(crate) developer_mode: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -190,6 +192,7 @@ pub(crate) enum Change {
     ShowBatteryInTaskbar(bool),
     CloseAction(CloseAction),
     Theme(ThemePreference),
+    DeveloperMode(bool),
 }
 
 pub(crate) struct SaveResult {
@@ -269,8 +272,9 @@ impl AppSettingsStore {
 
     pub(crate) fn apply(&self, change: Change, current_startup: StartupStatus) -> SaveResult {
         let error = self.commit(change).err();
-        // Theme changes never consult the Run key, even when reloading the saved file.
-        let known_startup = matches!(change, Change::Theme(_)).then_some(current_startup);
+        // Theme and developer-mode changes never consult the Run key, even when reloading the saved file.
+        let known_startup = matches!(change, Change::Theme(_) | Change::DeveloperMode(_))
+            .then_some(current_startup);
         SaveResult {
             loaded: self.load_with_startup(known_startup),
             error,
@@ -325,6 +329,7 @@ impl AppSettingsStore {
             Change::ShowBatteryInTaskbar(on) => settings.show_battery_in_taskbar = on,
             Change::CloseAction(action) => settings.close_action = action,
             Change::Theme(theme) => settings.theme = theme,
+            Change::DeveloperMode(on) => settings.developer_mode = on,
         }
 
         let pending = prepare_settings(path, settings)

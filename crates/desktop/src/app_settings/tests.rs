@@ -13,6 +13,7 @@ fn absent_and_damaged_preferences_start_with_safe_defaults() {
         show_battery_in_taskbar: false,
         close_action: CloseAction::Exit,
         theme: ThemePreference::System,
+        developer_mode: false,
     };
     assert_eq!(read_settings(&path).unwrap(), defaults);
     for damaged in [
@@ -41,6 +42,7 @@ fn version_one_without_a_theme_keeps_its_settings_and_follows_system() {
             show_battery_in_taskbar: true,
             close_action: CloseAction::MinimizeToTray,
             theme: ThemePreference::System,
+            developer_mode: false,
         }
     );
     assert_eq!(fs::read_to_string(path).unwrap(), old);
@@ -69,6 +71,7 @@ fn each_theme_round_trips_as_version_one_without_accessing_the_registry() {
         show_battery_in_taskbar: true,
         close_action: CloseAction::MinimizeToTray,
         theme: ThemePreference::System,
+        developer_mode: false,
     };
     prepare_settings(&path, initial)
         .unwrap()
@@ -89,6 +92,10 @@ fn each_theme_round_trips_as_version_one_without_accessing_the_registry() {
         assert_eq!(json["version"], 1);
         assert_eq!(json["theme"], name);
     }
+    let enabled = store.apply(Change::DeveloperMode(true), StartupStatus::Minimized);
+    assert!(enabled.error.is_none());
+    assert!(enabled.loaded.settings.developer_mode);
+    assert!(read_settings(&path).unwrap().developer_mode);
 }
 
 #[derive(Default)]
@@ -180,6 +187,7 @@ fn startup_and_window_preferences_survive_reopening_the_settings_file() {
             show_battery_in_taskbar: true,
             close_action: CloseAction::MinimizeToTray,
             theme: ThemePreference::System,
+            developer_mode: false,
         },
     );
 

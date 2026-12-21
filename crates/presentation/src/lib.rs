@@ -114,8 +114,8 @@ pub fn setting(value: &Setting) -> String {
             DigitalFilter::NonOversampling => "NON-OS",
         }
         .into(),
-        Setting::MicGain(db) => microphone_gain(i16::from(*db) * 2),
-        Setting::MicGainHalfDb(ticks) => microphone_gain(i16::from(*ticks)),
+        Setting::MicGain(db) => half_decibel(i64::from(*db) * 2),
+        Setting::MicGainHalfDb(ticks) => half_decibel(i64::from(*ticks)),
         Setting::ChannelBalance(0) => "居中".into(),
         Setting::ChannelBalance(position) => {
             let side = if *position < 0 { "左" } else { "右" };
@@ -125,7 +125,7 @@ pub fn setting(value: &Setting) -> String {
     }
 }
 
-fn microphone_gain(ticks: i16) -> String {
+fn half_decibel(ticks: i64) -> String {
     if ticks == 0 {
         return "0 dB".into();
     }
@@ -150,6 +150,13 @@ pub fn custom_setting(descriptor: &ExternalSetting, value: &CustomValue) -> Stri
             .find(|option| option.id == *id)
             .map_or_else(|| "未知档位".into(), |option| option.label.clone()),
         CustomValue::Integer(value) => {
+            if let ValueSpecView::Integer {
+                unit: Unit::HalfDecibel,
+                ..
+            } = descriptor.value_spec()
+            {
+                return half_decibel(i64::from(*value));
+            }
             let suffix = match descriptor.value_spec() {
                 ValueSpecView::Integer { unit, .. } => match unit {
                     Unit::Percent => "%",
@@ -384,6 +391,14 @@ mod tests {
             error(Error::PermissionDenied),
             error(Error::UnsupportedFirmware)
         );
+    }
+
+    #[test]
+    fn custom_half_decibel_setting_formats_signed_physical_db() {
+        assert_eq!(half_decibel(0), "0 dB");
+        assert_eq!(half_decibel(-3), "-1.5 dB");
+        assert_eq!(half_decibel(3), "+1.5 dB");
+        assert_eq!(half_decibel(6), "+3 dB");
     }
 
     #[test]

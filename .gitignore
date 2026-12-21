@@ -5,5 +5,6 @@
 /.lingtu/
 /.scratch/
 /.vs/
+/.agents/
 *.pdb
 *.dmp

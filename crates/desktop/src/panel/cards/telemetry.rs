@@ -287,13 +287,7 @@ impl SettingsTelemetry {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BatteryTone {
-    Critical,
-    Low,
-    Charging,
-    Normal,
-}
+pub(super) use crate::theme::BatteryTone;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct BatteryReadout {
@@ -304,13 +298,7 @@ pub(super) struct BatteryReadout {
 
 impl BatteryReadout {
     fn new(battery: BatteryTelemetry) -> Option<Self> {
-        let tone = match battery.percent {
-            0..=10 => BatteryTone::Critical,
-            11..=20 => BatteryTone::Low,
-            21..=100 if battery.charging => BatteryTone::Charging,
-            21..=100 => BatteryTone::Normal,
-            _ => return None,
-        };
+        let tone = crate::theme::battery_tone(battery.percent, battery.charging)?;
         Some(Self {
             percent: battery.percent,
             charging: battery.charging,

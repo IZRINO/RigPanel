@@ -13,7 +13,7 @@ use gpui_kit::{
     *,
 };
 
-use crate::theme::{BODY, Palette, RADIUS_SM, focus_outline};
+use crate::theme::{BODY, Palette, RADIUS_CONTROL, focus_outline};
 
 mod policy;
 pub(super) use policy::Arrows;
@@ -114,20 +114,30 @@ impl<V: PartialEq + 'static> ChoiceGroup<V> {
                         .h(px(32.))
                         .px_3()
                         .max_w_full()
-                        .rounded(RADIUS_SM)
+                        .rounded(RADIUS_CONTROL)
                         .border_1()
-                        .border_color(if selected { p.accent } else { p.control_border })
-                        .bg(if selected {
-                            p.accent_subtle
-                        } else if self.disabled {
-                            p.canvas
+                        .border_color(if self.disabled {
+                            p.control_border
+                        } else if selected {
+                            p.accent
                         } else {
-                            p.raised
+                            p.control_border
+                        })
+                        .bg(if self.disabled {
+                            p.canvas
+                        } else if selected {
+                            p.accent_subtle
+                        } else {
+                            p.well
                         })
                         .text_size(BODY)
                         .text_color(if self.disabled { p.muted } else { p.ink })
+                        .when(self.disabled, |tab| {
+                            tab.border_dashed().cursor_not_allowed()
+                        })
                         .when(!self.disabled && !selected, |tab| {
-                            tab.cursor_pointer().hover(move |s| s.bg(p.hover))
+                            tab.cursor_pointer()
+                                .hover(move |s| s.bg(p.hover).border_color(p.ink))
                         })
                         .focus_visible(move |s| focus_outline(s, p))
                         .child(div().truncate().child(item.label))
@@ -238,8 +248,10 @@ impl RenderOnce for SegmentedRadio {
                 .h(px(32.))
                 .flex_shrink_0()
                 .focus_visible(move |s| focus_outline(s, p))
+                .when(disabled, |s| s.cursor_not_allowed())
                 .when(!disabled && !checked, |s| {
-                    s.cursor_pointer().hover(move |s| s.text_color(p.link))
+                    s.cursor_pointer()
+                        .hover(move |s| s.bg(p.hover).text_color(p.ink))
                 })
                 .text_size(BODY)
                 .text_color(if disabled { p.muted } else { p.ink })
@@ -248,20 +260,29 @@ impl RenderOnce for SegmentedRadio {
                 radio
                     .px_1()
                     .gap_2()
-                    .rounded(RADIUS_SM)
+                    .rounded(RADIUS_CONTROL)
                     .child(
                         div()
                             .size(px(16.))
                             .flex_shrink_0()
                             .rounded_full()
                             .border_1()
-                            .border_color(if checked { p.accent } else { p.control_border })
-                            .bg(if disabled { p.canvas } else { p.raised })
+                            .border_color(if checked && !disabled {
+                                p.accent
+                            } else {
+                                p.control_border
+                            })
+                            .when(disabled, |d| d.border_dashed())
+                            .bg(if disabled { p.canvas } else { p.well })
                             .flex()
                             .items_center()
                             .justify_center()
                             .when(checked, |d| {
-                                d.child(div().size(px(8.)).rounded_full().bg(p.accent))
+                                d.child(div().size(px(8.)).rounded_full().bg(if disabled {
+                                    p.muted
+                                } else {
+                                    p.accent
+                                }))
                             }),
                     )
                     .child(div().truncate().child(label))
@@ -276,13 +297,17 @@ impl RenderOnce for SegmentedRadio {
                     None,
                 );
                 let width = (line.width.ceil() + px(24.)).max(px(44.));
-                let edge = if checked { p.accent } else { p.control_border };
-                let face = if checked {
-                    p.accent_subtle
-                } else if disabled {
-                    p.canvas
+                let edge = if checked && !disabled {
+                    p.accent
                 } else {
-                    p.raised
+                    p.control_border
+                };
+                let face = if disabled {
+                    p.canvas
+                } else if checked {
+                    p.accent_subtle
+                } else {
+                    p.well
                 };
                 skin = skin.child(
                     Toggle::new(("segment-face", index))
@@ -291,7 +316,7 @@ impl RenderOnce for SegmentedRadio {
                         .max_w_full()
                         .h(px(32.))
                         .flex_shrink_0()
-                        .when(checked, |s| s.border_1())
+                        .when(checked && !disabled, |s| s.border_1())
                         .border_color(edge)
                         .bg(face),
                 );
@@ -299,8 +324,11 @@ impl RenderOnce for SegmentedRadio {
                     .w(width)
                     .justify_center()
                     .px_2()
-                    .when(index == 0, |s| s.rounded_l(RADIUS_SM))
-                    .when(index + 1 == count, |s| s.rounded_r(RADIUS_SM))
+                    .when(disabled, |s| {
+                        s.border_1().border_dashed().border_color(p.control_border)
+                    })
+                    .when(index == 0, |s| s.rounded_l(RADIUS_CONTROL))
+                    .when(index + 1 == count, |s| s.rounded_r(RADIUS_CONTROL))
                     // GPUI paints an outset shadow across the face of a transparent
                     // node. Repaint the segment above the focus ring and its gap.
                     .focus_visible(move |s| {

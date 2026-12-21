@@ -1,16 +1,154 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::{
-    component::{Selectable, Sizable, input::InputState, label::Label},
+    component::{Icon, IconName, Selectable, Sizable, input::InputState, label::Label},
     prelude::*,
     *,
 };
 use rigpanel_platform::EqCurve;
 
-use crate::theme::controls::Field as ControlField;
-use crate::theme::{BODY, CAPTION, Palette, RADIUS_CARD, RADIUS_MD, SECTION_TITLE, mono_font};
+use crate::theme::controls::{
+    Field as ControlField, NoticeTone, chamfer_backdrop, disclosure_toggle, mixed_telemetry_text,
+    section_heading,
+};
+use crate::theme::{
+    BODY, CAPTION, LH_BODY, LH_CAPTION, LH_TELEMETRY_READOUT, Palette, RADIUS_CHAMFER,
+    RADIUS_CONTROL, RADIUS_SHARP, mono_font,
+};
 
 use super::{Field, SettingsPanel, decimal_units, eq_button};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DragAxis {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone)]
+pub(super) struct DragState {
+    pub(super) band: usize,
+    last_pos: Point<Pixels>,
+    log_x: f64,
+    gain_cdb_f: f64,
+    locked_axis: Option<DragAxis>,
+    undo_snapshot: EqCurve,
+    changed: bool,
+}
+
+#[derive(Default)]
+pub(super) struct PlotInteraction {
+    pub(super) hovered_band: Option<usize>,
+    pub(super) dragging: Option<DragState>,
+    pub(super) last_plot_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+}
+
+impl PlotInteraction {
+    pub(super) fn clear_drag(&mut self) {
+        self.dragging = None;
+    }
+}
+
+fn finish_plot_drag(
+    view: &mut SettingsPanel,
+    window: &mut Window,
+    cx: &mut Context<SettingsPanel>,
+) {
+    let finished = view.equalizer.plot_interaction.borrow_mut().dragging.take();
+    if let Some(drag) = finished {
+        if drag.changed {
+            view.equalizer.push_undo(drag.undo_snapshot);
+            if let Some(current) = view.equalizer.draft.as_ref().and_then(|d| d.curve(cx).ok()) {
+                view.equalizer.last_valid_curve = Some(current);
+            }
+            if view.equalizer.follows_device() {
+                view.stage_eq_change(window, cx);
+            }
+        }
+        cx.notify();
+    }
+}
+
+pub(super) fn freq_from_log_pos(log_pos: f64, max_hz: f64) -> u16 {
+    let clamped = log_pos.clamp(0., 1.);
+    let hz = (20. * 1000_f64.powf(clamped)).round();
+    hz.clamp(20., max_hz.min(20_000.)) as u16
+}
+
+pub(super) fn gain_cdb_from_delta(current_cdb: f64, dy_px: f32, plot_h: f32, span_db: f64) -> f64 {
+    if plot_h <= 0. {
+        return current_cdb;
+    }
+    let db_per_px = (2. * span_db) / f64::from(plot_h);
+    (current_cdb - f64::from(dy_px) * db_per_px * 100.).clamp(-1200., 1200.)
+}
+
+pub(super) fn step_q_centi(current: u16, scroll_y_px: f32, fine: bool) -> u16 {
+    let step = if fine { 5_i32 } else { 25_i32 };
+    let direction = if scroll_y_px > 0. {
+        1
+    } else if scroll_y_px < 0. {
+        -1
+    } else {
+        0
+    };
+    (i32::from(current) + direction * step).clamp(20, 1200) as u16
+}
+
+pub(super) fn floating_readout_origin(
+    node: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    pill_w: Pixels,
+    pill_h: Pixels,
+) -> Point<Pixels> {
+    let gap = px(12.);
+    let x = (node.x - pill_w * 0.5)
+        .max(bounds.origin.x + px(4.))
+        .min((bounds.origin.x + bounds.size.width - pill_w - px(4.)).max(bounds.origin.x + px(4.)));
+    let above_y = node.y - pill_h - gap;
+    let y = if above_y >= bounds.origin.y + px(4.) {
+        above_y
+    } else {
+        (node.y + gap).min(
+            (bounds.origin.y + bounds.size.height - pill_h - px(4.)).max(bounds.origin.y + px(4.)),
+        )
+    };
+    point(x, y)
+}
+
+type PlotCacheKey = (Option<EqCurve>, Option<EqCurve>, u32, Option<(u64, u64)>);
+
+pub(super) struct CachedPlot {
+    key: PlotCacheKey,
+    plot: Rc<Plot>,
+}
+
+impl CachedPlot {
+    fn get_or_compute(
+        slot: &std::cell::RefCell<Option<Self>>,
+        draft: Option<&EqCurve>,
+        current: Option<&EqCurve>,
+        rate: u32,
+        anchor: Option<(f64, f64)>,
+    ) -> Rc<Plot> {
+        let key = (
+            draft.cloned(),
+            current.cloned(),
+            rate,
+            anchor.map(|(f, db)| (f.to_bits(), db.to_bits())),
+        );
+        if let Some(cached) = slot.borrow().as_ref()
+            && cached.key == key
+        {
+            return Rc::clone(&cached.plot);
+        }
+        let plot = Rc::new(Plot::sample(draft, current, rate, anchor));
+        *slot.borrow_mut() = Some(Self {
+            key,
+            plot: Rc::clone(&plot),
+        });
+        plot
+    }
+}
 
 pub(super) struct Preview {
     frequency: Entity<InputState>,
@@ -41,18 +179,13 @@ impl Preview {
     }
 
     fn controls(&self, anchor_valid: bool, cx: &mut Context<SettingsPanel>) -> impl IntoElement {
-        let Palette {
-            muted,
-            raised,
-            border,
-            danger,
-            ..
-        } = Palette::new(cx);
+        let palette = Palette::new(cx);
+        let warning_paint = NoticeTone::Warning.paint(palette);
         div()
             .border_1()
-            .border_color(border)
-            .rounded(RADIUS_MD)
-            .bg(raised)
+            .border_color(palette.border)
+            .rounded(RADIUS_CONTROL)
+            .bg(palette.well)
             .px_3()
             .py_2()
             .flex()
@@ -69,12 +202,15 @@ impl Preview {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(Label::new("参考频率 (Hz)").text_size(BODY))
+                            .child(
+                                Label::new("参考频率 (Hz)")
+                                    .text_size(BODY)
+                                    .line_height(LH_BODY),
+                            )
                             .child(
                                 div().w(px(80.)).child(
                                     ControlField::number(&self.frequency)
                                         .small()
-                                        .font(mono_font(cx))
                                         .accessibility_label("标准化参考频率，赫兹"),
                                 ),
                             ),
@@ -84,12 +220,15 @@ impl Preview {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(Label::new("参考频响 (dB)").text_size(BODY))
+                            .child(
+                                Label::new("参考频响 (dB)")
+                                    .text_size(BODY)
+                                    .line_height(LH_BODY),
+                            )
                             .child(
                                 div().w(px(80.)).child(
                                     ControlField::number(&self.response)
                                         .small()
-                                        .font(mono_font(cx))
                                         .accessibility_label("标准化参考频响，分贝"),
                                 ),
                             ),
@@ -113,21 +252,43 @@ impl Preview {
             .child(
                 Label::new("参考值仅影响频响预览。")
                     .text_size(CAPTION)
-                    .text_color(muted),
+                    .line_height(LH_CAPTION)
+                    .text_color(palette.muted),
             )
             .when(!anchor_valid, |d| {
                 d.child(
                     div()
+                        .id("eq-normalization-error")
+                        .role(Role::Alert)
                         .flex()
                         .flex_wrap()
                         .items_center()
                         .gap_2()
-                        .child(div().size(px(5.)).rounded_full().bg(danger))
-                        .child(Label::new("未标准化，请将参考值设在").text_size(CAPTION))
+                        .rounded(RADIUS_SHARP)
+                        .border_1()
+                        .border_color(warning_paint.border)
+                        .bg(warning_paint.fill)
+                        .px_3()
+                        .py_1p5()
+                        .text_color(warning_paint.detail)
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .size(px(14.))
+                                .flex_shrink_0()
+                                .text_color(warning_paint.icon),
+                        )
+                        .child(
+                            Label::new("未标准化，请将参考值设在")
+                                .text_size(CAPTION)
+                                .line_height(LH_CAPTION)
+                                .text_color(warning_paint.detail),
+                        )
                         .child(
                             Label::new("20–20 000 Hz · −120–120 dB")
                                 .font(mono_font(cx))
-                                .text_size(CAPTION),
+                                .text_size(CAPTION)
+                                .line_height(LH_TELEMETRY_READOUT)
+                                .text_color(warning_paint.detail),
                         ),
                 )
             })
@@ -135,11 +296,16 @@ impl Preview {
 }
 
 impl SettingsPanel {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn eq_preview(
         &self,
         draft: Option<&EqCurve>,
         current: Option<&EqCurve>,
         selected_band: Option<usize>,
+        unstable: &[bool; 10],
+        interactive: bool,
+        readonly_reason: Option<&'static str>,
+        unstable_note: Option<&str>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let has_preview = self.equalizer.preview.is_some();
@@ -151,6 +317,8 @@ impl SettingsPanel {
             .or(self.row.eq_sample_rate_hz);
         let rate = sample_rate.unwrap_or(48_000);
         let anchor = anchor.filter(|(frequency, _)| *frequency <= preview_max_frequency(rate));
+        let plot =
+            CachedPlot::get_or_compute(&self.equalizer.plot_cache, draft, current, rate, anchor);
         let muted = Palette::new(cx).muted;
         div()
             .flex()
@@ -168,11 +336,7 @@ impl SettingsPanel {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(
-                                Label::new("频响预览")
-                                    .text_size(SECTION_TITLE)
-                                    .font_weight(FontWeight::SEMIBOLD),
-                            )
+                            .child(section_heading("eq-preview-heading", "频响预览", cx))
                             .child(
                                 div()
                                     .flex()
@@ -186,40 +350,60 @@ impl SettingsPanel {
                                             "预览采样率"
                                         })
                                         .text_size(CAPTION)
+                                        .line_height(LH_CAPTION)
                                         .text_color(muted),
                                     )
                                     .child(
                                         Label::new(format!("{rate} Hz"))
                                             .font(mono_font(cx))
                                             .text_size(CAPTION)
+                                            .line_height(LH_TELEMETRY_READOUT)
                                             .text_color(muted),
                                     ),
                             ),
                     )
                     .child(
-                        eq_button("eq-normalization")
-                            .ghost()
-                            .label("标准化")
-                            .selected(has_preview)
-                            .toggled(has_preview)
-                            .on_click(cx.listener(|view, _, window, cx| {
+                        disclosure_toggle(
+                            "eq-normalization",
+                            "标准化",
+                            has_preview,
+                            cx.listener(|view, _, window, cx| {
                                 view.equalizer.preview = if view.equalizer.preview.is_some() {
                                     None
                                 } else {
                                     Some(Preview::new(window, cx))
                                 };
                                 cx.notify();
-                            })),
+                            }),
+                        )
+                        .small()
+                        .h(px(32.))
+                        .px(px(12.))
+                        .selected(has_preview)
+                        .toggled(has_preview),
                     ),
             )
             .when(draft.is_none(), |d| {
                 d.child(
                     Label::new("修正参数后可查看整条编辑曲线。")
                         .text_size(BODY)
+                        .line_height(LH_BODY)
                         .text_color(muted),
                 )
             })
-            .child(graph(draft, current, rate, anchor, selected_band, cx))
+            .child(graph(
+                plot,
+                draft,
+                current,
+                rate,
+                anchor,
+                selected_band,
+                *unstable,
+                interactive,
+                readonly_reason,
+                unstable_note,
+                cx,
+            ))
             .when_some(self.equalizer.preview.as_ref(), |d, preview| {
                 d.child(preview.controls(anchor.is_some(), cx))
             })
@@ -348,12 +532,18 @@ const PLOT_HEIGHT: Pixels = px(200.);
 const PLOT_INSET: Pixels = px(10.);
 const AXIS_WIDTH: Pixels = px(80.);
 
+#[allow(clippy::too_many_arguments)]
 fn graph(
+    plot: Rc<Plot>,
     draft: Option<&EqCurve>,
     current: Option<&EqCurve>,
     rate: u32,
     anchor: Option<(f64, f64)>,
     selected_band: Option<usize>,
+    unstable: [bool; 10],
+    interactive: bool,
+    readonly_reason: Option<&'static str>,
+    unstable_note: Option<&str>,
     cx: &mut Context<SettingsPanel>,
 ) -> impl IntoElement {
     const TICKS: [(f64, &str); 5] = [
@@ -368,7 +558,6 @@ fn graph(
             .and_then(|curve| curve.bands.get(index))
             .map(|band| (index, band.frequency_hz))
     });
-    let plot = Plot::sample(draft, current, rate, anchor);
     let axis_y = plot.axis_labels();
     let anchor_x = anchor.map(|(frequency, _)| log_position(frequency));
     let palette = Palette::new(cx);
@@ -376,7 +565,9 @@ fn graph(
         border,
         muted: neutral,
         accent,
-        canvas: chart_bg,
+        danger,
+        danger_ink,
+        eq_canvas_bottom: marker_bg,
         ..
     } = palette;
     let guide = palette.chart_guide();
@@ -384,7 +575,36 @@ fn graph(
         .draft
         .as_ref()
         .map(|curve| curve.nodes.map(|(x, db)| (x, plot.vertical_fraction(db))));
+    let interaction = cx.entity().read(cx).equalizer.plot_interaction.borrow();
+    let hovered_band = interaction.hovered_band;
+    let dragging_band = interaction.dragging.as_ref().map(|d| d.band);
+    let last_plot_bounds = Rc::clone(&interaction.last_plot_bounds);
+    drop(interaction);
+    let active_overlay_band = dragging_band.or(hovered_band).filter(|_| interactive);
+    let overlay_label = active_overlay_band.and_then(|index| {
+        let band = draft?.bands.get(index)?;
+        let gain_sign = if band.gain_cdb > 0 { "+" } else { "" };
+        let gain_abs = band.gain_cdb.abs();
+        let gain_str = format!(
+            "{}{}.{:02} dB",
+            if band.gain_cdb < 0 { "-" } else { gain_sign },
+            gain_abs / 100,
+            gain_abs % 100
+        );
+        Some(format!(
+            "频段 {} · {} Hz · {} · Q {}.{:02}",
+            index + 1,
+            band.frequency_hz,
+            gain_str,
+            band.q_centi / 100,
+            band.q_centi % 100
+        ))
+    });
     let click_nodes = Rc::new(Cell::new(None));
+    let plot_rect = Rc::new(Cell::new(Bounds::default()));
+    let plot_rect_layout = Rc::clone(&plot_rect);
+    let persisted_bounds_layout = Rc::clone(&last_plot_bounds);
+    let paint_plot = Rc::clone(&plot);
     let plot_canvas = canvas(
         {
             let click_nodes = Rc::clone(&click_nodes);
@@ -399,6 +619,8 @@ fn graph(
                 let nodes =
                     draft_nodes.map(|nodes| nodes.map(|(x, y)| plot_position(plot_bounds, x, y)));
                 click_nodes.set(nodes);
+                plot_rect_layout.set(plot_bounds);
+                persisted_bounds_layout.set(Some(plot_bounds));
                 (plot_bounds, nodes)
             }
         },
@@ -406,17 +628,26 @@ fn graph(
             let width = bounds.size.width;
             let height = bounds.size.height;
             for (frequency, _) in TICKS {
+                let pos = plot_position(bounds, log_position(frequency), 0.);
+                let x = if frequency == 20_000. {
+                    (pos.x - px(1.)).max(bounds.origin.x)
+                } else {
+                    pos.x
+                };
                 window.paint_quad(fill(
-                    Bounds::new(
-                        plot_position(bounds, log_position(frequency), 0.),
-                        size(px(1.), height),
-                    ),
+                    Bounds::new(point(x, pos.y), size(px(1.), height)),
                     border,
                 ));
             }
             for fraction in [0., 0.25, 0.75, 1.] {
+                let pos = plot_position(bounds, 0., fraction);
+                let y = if fraction == 1. {
+                    (pos.y - px(1.)).max(bounds.origin.y)
+                } else {
+                    pos.y
+                };
                 window.paint_quad(fill(
-                    Bounds::new(plot_position(bounds, 0., fraction), size(width, px(1.))),
+                    Bounds::new(point(pos.x, y), size(width, px(1.))),
                     border,
                 ));
             }
@@ -427,13 +658,13 @@ fn graph(
                 window.paint_path(path, guide);
             }
             for (curve, color, stroke) in [
-                (plot.current.as_ref(), neutral, px(1.5)),
-                (plot.draft.as_ref(), accent, px(2.)),
+                (paint_plot.current.as_ref(), neutral, px(1.5)),
+                (paint_plot.draft.as_ref(), accent, px(2.)),
             ] {
                 if let Some(samples) = curve {
                     let mut path = PathBuilder::stroke(stroke);
                     for (i, &(x, db)) in samples.line.iter().enumerate() {
-                        let position = plot_position(bounds, x, plot.vertical_fraction(db));
+                        let position = plot_position(bounds, x, paint_plot.vertical_fraction(db));
                         if i == 0 {
                             path.move_to(position);
                         } else {
@@ -449,25 +680,38 @@ fn graph(
                 window.paint_quad(
                     fill(
                         centered_marker(plot_position(bounds, anchor_x, 0.5), px(5.)),
-                        chart_bg,
+                        marker_bg,
                     )
                     .border_color(guide)
                     .border_widths(Edges::all(px(1.))),
                 );
             }
             if let Some(nodes) = nodes {
-                for node in nodes {
+                if let Some(h_idx) = active_overlay_band
+                    && let Some(&node) = nodes.get(h_idx)
+                {
+                    let ring_color = if unstable[h_idx] { danger_ink } else { accent };
                     window.paint_quad(
-                        fill(centered_marker(node, px(5.)), accent)
+                        fill(centered_marker(node, px(12.)), transparent_black())
+                            .corner_radii(Corners::all(px(6.)))
+                            .border_color(ring_color)
+                            .border_widths(Edges::all(px(1.))),
+                    );
+                }
+                for (index, node) in nodes.into_iter().enumerate() {
+                    let dot_color = if unstable[index] { danger } else { accent };
+                    window.paint_quad(
+                        fill(centered_marker(node, px(5.)), dot_color)
                             .corner_radii(Corners::all(px(2.5))),
                     );
                 }
                 if let Some((index, _)) = selected {
+                    let ring_color = if unstable[index] { danger_ink } else { accent };
                     for (diameter, stroke) in [(14., 1.), (8., 1.5)] {
                         window.paint_quad(
-                            fill(centered_marker(nodes[index], px(diameter)), chart_bg)
+                            fill(centered_marker(nodes[index], px(diameter)), marker_bg)
                                 .corner_radii(Corners::all(px(diameter / 2.)))
-                                .border_color(accent)
+                                .border_color(ring_color)
                                 .border_widths(Edges::all(px(stroke))),
                         );
                     }
@@ -475,24 +719,235 @@ fn graph(
             }
         },
     );
+    let max_hz = preview_max_frequency(rate);
+    let span_db = plot.span;
+    let can_interact = interactive && draft.is_some();
+    let down_nodes = Rc::clone(&click_nodes);
+    let move_nodes = Rc::clone(&click_nodes);
+    let move_bounds = Rc::clone(&plot_rect);
+    let wheel_nodes = Rc::clone(&click_nodes);
+    let overlay_node = active_overlay_band
+        .zip(draft_nodes)
+        .and_then(|(i, nodes)| nodes.get(i).copied());
     let plot_area = div()
         .id("eq-response-plot")
+        .relative()
         .role(accesskit::Role::Image)
         .aria_label("均衡器频响曲线")
-        .when(draft.is_some(), |d| {
-            d.cursor_crosshair().on_click(cx.listener(
-                move |view, event: &ClickEvent, window, cx| {
-                    if !matches!(event, ClickEvent::Keyboard(_))
-                        && let Some(band) = click_nodes
-                            .get()
-                            .and_then(|nodes| hit_band(&nodes, event.position()))
+        .when(can_interact, |d| {
+            d.cursor(if dragging_band.is_some() {
+                CursorStyle::ClosedHand
+            } else if hovered_band.is_some() {
+                CursorStyle::PointingHand
+            } else {
+                CursorStyle::Crosshair
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                    let Some(band) = down_nodes
+                        .get()
+                        .and_then(|nodes| hit_band(&nodes, event.position))
+                    else {
+                        return;
+                    };
+                    if let Some(curve) =
+                        view.equalizer.draft.as_ref().and_then(|d| d.curve(cx).ok())
                     {
+                        let target = &curve.bands[band];
+                        view.equalizer.plot_interaction.borrow_mut().dragging = Some(DragState {
+                            band,
+                            last_pos: event.position,
+                            log_x: f64::from(log_position(f64::from(target.frequency_hz))),
+                            gain_cdb_f: f64::from(target.gain_cdb),
+                            locked_axis: None,
+                            undo_snapshot: curve,
+                            changed: false,
+                        });
                         view.equalizer.select_band(band, window, cx);
+                        cx.stop_propagation();
+                        cx.notify();
                     }
-                },
-            ))
+                }),
+            )
+            .on_mouse_move(
+                cx.listener(move |view, event: &MouseMoveEvent, window, cx| {
+                    let is_dragging = view.equalizer.plot_interaction.borrow().dragging.is_some();
+                    if is_dragging && !event.dragging() {
+                        finish_plot_drag(view, window, cx);
+                        return;
+                    }
+                    if is_dragging && event.dragging() {
+                        let rect = move_bounds.get();
+                        let w = f32::from(rect.size.width).max(1.);
+                        let h = f32::from(rect.size.height).max(1.);
+                        let scale = if event.modifiers.shift { 0.15 } else { 1.0 };
+                        let (first_move, update) = {
+                            let mut state = view.equalizer.plot_interaction.borrow_mut();
+                            let Some(drag) = state.dragging.as_mut() else {
+                                return;
+                            };
+                            let dx = f32::from(event.position.x - drag.last_pos.x);
+                            let dy = f32::from(event.position.y - drag.last_pos.y);
+                            if dx == 0. && dy == 0. {
+                                return;
+                            }
+                            drag.last_pos = event.position;
+                            if event.modifiers.alt {
+                                if drag.locked_axis.is_none() && (dx.abs() > 2. || dy.abs() > 2.) {
+                                    drag.locked_axis = Some(if dx.abs() >= dy.abs() {
+                                        DragAxis::Horizontal
+                                    } else {
+                                        DragAxis::Vertical
+                                    });
+                                }
+                            } else {
+                                drag.locked_axis = None;
+                            }
+                            let (eff_dx, eff_dy) = match drag.locked_axis {
+                                Some(DragAxis::Horizontal) => (dx, 0.),
+                                Some(DragAxis::Vertical) => (0., dy),
+                                None => (dx, dy),
+                            };
+                            drag.log_x = (drag.log_x + f64::from(eff_dx * scale) / f64::from(w))
+                                .clamp(0., 1.);
+                            drag.gain_cdb_f =
+                                gain_cdb_from_delta(drag.gain_cdb_f, eff_dy * scale, h, span_db);
+                            let first_move = !drag.changed;
+                            drag.changed = true;
+                            (
+                                first_move,
+                                (
+                                    drag.band,
+                                    freq_from_log_pos(drag.log_x, max_hz),
+                                    drag.gain_cdb_f.round().clamp(-1200., 1200.) as i16,
+                                ),
+                            )
+                        };
+                        if first_move && view.equalizer.follows_device() {
+                            view.cancel_staged_change(
+                                rigpanel_platform::CapabilityId::AudioPeq,
+                                window,
+                                cx,
+                            );
+                        }
+                        view.set_band_inputs(
+                            update.0,
+                            Some(update.1),
+                            Some(update.2),
+                            None,
+                            window,
+                            cx,
+                        );
+                        cx.notify();
+                    } else {
+                        let next = move_nodes
+                            .get()
+                            .and_then(|nodes| hit_band(&nodes, event.position));
+                        let mut state = view.equalizer.plot_interaction.borrow_mut();
+                        if state.hovered_band != next {
+                            state.hovered_band = next;
+                            drop(state);
+                            cx.notify();
+                        }
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|view, _, window, cx| {
+                    finish_plot_drag(view, window, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|view, _, window, cx| {
+                    finish_plot_drag(view, window, cx);
+                }),
+            )
+            .on_hover(cx.listener(|view, inside: &bool, _, cx| {
+                if !*inside {
+                    let mut state = view.equalizer.plot_interaction.borrow_mut();
+                    if state.hovered_band.is_some() {
+                        state.hovered_band = None;
+                        drop(state);
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_scroll(cx.listener(move |view, event: &ScrollEvent, window, cx| {
+                if view.equalizer.is_dragging_plot() {
+                    return;
+                }
+                let Some(band) = wheel_nodes
+                    .get()
+                    .and_then(|nodes| hit_band(&nodes, event.position))
+                else {
+                    return;
+                };
+                let delta_y = f32::from(event.delta.pixel_delta(px(16.)).y);
+                if delta_y == 0. {
+                    return;
+                }
+                if let Some(curve) = view.equalizer.draft.as_ref().and_then(|d| d.curve(cx).ok()) {
+                    let next_q =
+                        step_q_centi(curve.bands[band].q_centi, delta_y, event.modifiers.shift);
+                    if next_q != curve.bands[band].q_centi {
+                        view.equalizer.push_undo(curve);
+                        view.set_band_inputs(band, None, None, Some(next_q), window, cx);
+                        view.equalizer.last_valid_curve =
+                            view.equalizer.draft.as_ref().and_then(|d| d.curve(cx).ok());
+                        view.equalizer.select_band(band, window, cx);
+                        if view.equalizer.follows_device() {
+                            view.stage_eq_change(window, cx);
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }
+            }))
         })
-        .child(plot_canvas.h(PLOT_HEIGHT + PLOT_INSET * 2.).w_full());
+        .when(!can_interact && draft.is_some(), |d| d.cursor_not_allowed())
+        .child(plot_canvas.h(PLOT_HEIGHT + PLOT_INSET * 2.).w_full())
+        .when_some(
+            overlay_label
+                .zip(overlay_node)
+                .zip(last_plot_bounds.get().filter(|b| b.size.width > px(0.))),
+            |container, ((text, (nx, ny)), bounds)| {
+                let pill_w = px(236.);
+                let pill_h = px(22.);
+                let node_pt = plot_position(bounds, nx, ny);
+                let origin = floating_readout_origin(node_pt, bounds, pill_w, pill_h);
+                container.child(
+                    div()
+                        .id("eq-plot-floating-readout")
+                        .absolute()
+                        .left(origin.x - bounds.origin.x + PLOT_INSET)
+                        .top(origin.y - bounds.origin.y + PLOT_INSET)
+                        .px(px(6.))
+                        .h(pill_h)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(RADIUS_SHARP)
+                        .border_1()
+                        .border_color(palette.border_strong)
+                        .bg(palette.surface)
+                        .text_size(CAPTION)
+                        .line_height(px(16.))
+                        .whitespace_nowrap()
+                        .child(mixed_telemetry_text(text, palette.ink, cx)),
+                )
+            },
+        );
+    let mut description = String::from(if can_interact {
+        "横轴为 20 至 20 000 Hz 的对数刻度，纵轴为 dB。拖拽圆点调节频率与增益（Shift 精调，Alt 锁轴），滚轮调节 Q 值，或切到滑块精调。"
+    } else {
+        "横轴为 20 至 20 000 Hz 的对数刻度，纵轴为 dB。当前为只读或预览态，已禁用曲线画布操作。"
+    });
+    if let Some(note) = unstable_note {
+        description.push_str(note);
+    }
     let line_key = |color, stroke| div().w(px(18.)).h(stroke).rounded_full().bg(color);
     let draft_key = div()
         .relative()
@@ -516,19 +971,19 @@ fn graph(
         .children((0..2).map(|_| div().w(px(7.)).h(px(1.)).bg(guide)));
     div()
         .id("eq-response-chart")
+        .relative()
         .role(accesskit::Role::Group)
         .aria_label("频响图")
-        .aria_description(
-            "横轴为 20 至 20 000 Hz 的对数刻度，纵轴为 dB。点击曲线圆点，或切到滑块后用频段按钮选择。",
-        )
+        .aria_description(description)
         .flex()
         .flex_col()
         .gap(px(12.))
-        .border_1()
-        .border_color(border)
-        .rounded(RADIUS_CARD)
-        .bg(chart_bg)
         .p(px(12.))
+        .child(chamfer_backdrop(
+            palette.eq_canvas_background(),
+            border,
+            RADIUS_CHAMFER,
+        ))
         .child(
             div()
                 .flex()
@@ -565,15 +1020,21 @@ fn graph(
                 .flex()
                 .child(div().relative().w(AXIS_WIDTH).flex_shrink_0().children(
                     axis_y.into_iter().enumerate().map(|(index, db)| {
+                        let text = if db.abs() < 0.05 {
+                            "0.0 dB".to_owned()
+                        } else {
+                            format!("{db:+.1} dB")
+                        };
                         div()
                             .id(("eq-response-tick", index))
                             .absolute()
                             .right_0()
                             .top(PLOT_INSET + PLOT_HEIGHT * (index as f32 * 0.5) - px(8.))
                             .child(
-                                Label::new(format!("{db:.1} dB"))
+                                Label::new(text)
                                     .font(mono_font(cx))
                                     .text_size(CAPTION)
+                                    .font_weight(FontWeight::MEDIUM)
                                     .line_height(px(16.))
                                     .text_color(neutral),
                             )
@@ -587,47 +1048,78 @@ fn graph(
                         .flex_col()
                         .child(plot_area)
                         .child(
-                            div()
-                                .px(PLOT_INSET)
-                                .child(div().relative().h(px(16.)).children(
-                                    TICKS.into_iter().enumerate().map(|(index, (frequency, label))| {
-                                        let tick = div()
-                                            .id(("eq-frequency-tick", index))
-                                            .absolute()
-                                            .top_0()
-                                            .child(
-                                                Label::new(label)
-                                                    .font(mono_font(cx))
-                                                    .text_size(CAPTION)
-                                                    .line_height(px(16.))
-                                                    .text_color(neutral),
-                                            );
-                                        if frequency == 20_000. {
-                                            tick.right_0()
-                                        } else if frequency == 20. {
-                                            tick.left_0()
-                                        } else {
-                                            tick.left(relative(log_position(frequency)))
-                                                .ml(px(-14.))
-                                                .w(px(28.))
-                                                .text_center()
-                                        }
-                                    }),
-                                )),
+                            div().px(PLOT_INSET).child(
+                                div().relative().h(px(16.)).children(
+                                    TICKS.into_iter().enumerate().map(
+                                        |(index, (frequency, label))| {
+                                            let tick = div()
+                                                .id(("eq-frequency-tick", index))
+                                                .absolute()
+                                                .top_0()
+                                                .child(
+                                                    Label::new(label)
+                                                        .font(mono_font(cx))
+                                                        .text_size(CAPTION)
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .line_height(px(16.))
+                                                        .text_color(neutral),
+                                                );
+                                            if frequency == 20_000. {
+                                                tick.right_0()
+                                            } else if frequency == 20. {
+                                                tick.left_0()
+                                            } else {
+                                                tick.left(relative(log_position(frequency)))
+                                                    .ml(px(-20.))
+                                                    .w(px(40.))
+                                                    .text_center()
+                                            }
+                                        },
+                                    ),
+                                ),
+                            ),
                         ),
                 ),
         )
+        .when(!interactive && draft.is_some(), |d| {
+            let reason = readonly_reason.unwrap_or("当前为只读或预览态");
+            d.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        Icon::new(IconName::Info)
+                            .size(px(14.))
+                            .flex_shrink_0()
+                            .text_color(neutral),
+                    )
+                    .child(
+                        Label::new(format!("{reason}，已禁用曲线画布操作。"))
+                            .text_size(CAPTION)
+                            .line_height(LH_CAPTION)
+                            .text_color(neutral)
+                            .whitespace_normal(),
+                    ),
+            )
+        })
         .when_some(selected, |d, (index, frequency)| {
             d.child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(Label::new(format!("选中频段 {}", index + 1)).text_size(CAPTION))
+                    .child(
+                        Label::new(format!("选中频段 {}", index + 1))
+                            .text_size(CAPTION)
+                            .line_height(LH_CAPTION),
+                    )
                     .child(
                         Label::new(format!("{frequency} Hz"))
                             .font(mono_font(cx))
                             .text_size(CAPTION)
+                            .font_weight(FontWeight::MEDIUM)
+                            .line_height(LH_TELEMETRY_READOUT)
                             .text_color(neutral),
                     ),
             )
@@ -714,5 +1206,38 @@ mod tests {
             centered_marker(plot_position(bounds, log_position(200.), 0.5), px(5.)),
             Bounds::new(point(px(112.5), px(117.5)), size(px(5.), px(5.)))
         );
+    }
+
+    #[test]
+    fn direct_plot_math_clamps_frequency_gain_q_and_floating_readout() {
+        use super::{
+            floating_readout_origin, freq_from_log_pos, gain_cdb_from_delta, step_q_centi,
+        };
+        assert_eq!(freq_from_log_pos(0., 20_000.), 20);
+        assert_eq!(freq_from_log_pos(1., 20_000.), 20_000);
+        assert_eq!(freq_from_log_pos(1., 11_025.), 11_025);
+        assert!(
+            (freq_from_log_pos(super::log_position(1_000.) as f64, 20_000.) as i32 - 1_000).abs()
+                <= 2
+        );
+
+        // Moving mouse up (negative dy) increases gain, down decreases gain, clamped to ±12 dB.
+        assert_eq!(gain_cdb_from_delta(0., -50., 200., 12.), 600.);
+        assert_eq!(gain_cdb_from_delta(0., 500., 200., 12.), -1200.);
+        assert_eq!(gain_cdb_from_delta(1100., -50., 200., 12.), 1200.);
+
+        assert_eq!(step_q_centi(100, 12., false), 125);
+        assert_eq!(step_q_centi(100, -12., true), 95);
+        assert_eq!(step_q_centi(20, -12., false), 20);
+        assert_eq!(step_q_centi(1200, 12., false), 1200);
+
+        let bounds = Bounds::new(point(px(10.), px(10.)), size(px(400.), px(200.)));
+        let top_origin =
+            floating_readout_origin(point(px(200.), px(12.)), bounds, px(200.), px(22.));
+        assert!(top_origin.y >= point(px(10.), px(10.)).y);
+        assert!(top_origin.x >= bounds.origin.x);
+        let right_origin =
+            floating_readout_origin(point(px(405.), px(120.)), bounds, px(200.), px(22.));
+        assert!(right_origin.x + px(200.) <= bounds.origin.x + bounds.size.width);
     }
 }

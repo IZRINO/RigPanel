@@ -1,5 +1,5 @@
 use gpui_kit::{
-    component::{Disableable, IconName, Sizable, label::Label},
+    component::{Disableable, IconName, Sizable, WindowExt, label::Label},
     prelude::*,
     *,
 };
@@ -17,19 +17,24 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::theme::{BODY, CAPTION, PAGE_TITLE, Palette, RADIUS_MD, RADIUS_XS, mono_font, ui_font};
+use crate::theme::{
+    CAPTION, LH_CAPTION, LH_PAGE_TITLE, PAGE_TITLE, Palette, RADIUS_SHARP, display_font, mono_font,
+    ui_font,
+};
 
 use super::{
     Notice,
     cards::{CardTelemetry, connection_label},
     debug_output::{DebugOutput, LiveFailure, LiveOperation, LiveOutcome},
-    direct_consent, finish_live_debug,
+    direct_consent, finish_live_debug, rail,
     readbacks::{FirmwareReadback, ReadEvidence, Scope},
     selection::{Choice, ChoiceGroup},
     shell::{PageShell, back_button},
     start_live_debug,
 };
-use crate::theme::controls::Button;
+use crate::theme::controls::{
+    Button, NoticeBar, NoticeTone, busy_spinner, section_heading, topbar_success_badge,
+};
 
 mod custom;
 mod equalizer;
@@ -45,7 +50,7 @@ pub(super) use smoke::record_direct_operation;
 
 actions!(
     rigpanel_settings,
-    [RereadSettings, ExitSettings, SaveEqPreset]
+    [RereadSettings, ExitSettings, SaveEqPreset, UndoEq, RedoEq]
 );
 
 pub(super) fn bind_keys(cx: &mut App) {
@@ -55,6 +60,8 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-r", RereadSettings, context),
         KeyBinding::new("escape", ExitSettings, context),
         KeyBinding::new("ctrl-s", SaveEqPreset, context),
+        KeyBinding::new("ctrl-z", UndoEq, context),
+        KeyBinding::new("ctrl-y", RedoEq, context),
     ]);
 }
 
@@ -284,8 +291,8 @@ impl Command {
         match self {
             Self::ReadForeground { .. } => "正在读取设备设置…",
             Self::Inspect => "正在检查固件…",
-            Self::PreviewDirect => "正在核对直通授权范围…",
-            Self::SetDirectPermission { .. } => "正在更新社区直通权限…",
+            Self::PreviewDirect => "正在核对控制权限范围…",
+            Self::SetDirectPermission { .. } => "正在更新设备控制权限…",
             Self::Apply { .. } | Self::ApplyCustom { .. } => "正在同步设备…",
             Self::LoadPresets => "正在读取本地预设…",
             Self::SavePreset { .. } => "正在保存自定义预设…",
@@ -888,6 +895,14 @@ impl SettingsPanel {
         }
     }
 
+    pub(super) fn plugin_id(&self) -> &str {
+        &self.row.plugin_id
+    }
+
+    pub(super) fn blocks_exit(&self) -> bool {
+        self.finishing_settings() || self.preset_status.saving_presets
+    }
+
     pub(super) fn firmware_readback(&self) -> Option<FirmwareReadback> {
         self.inspected_firmware
             .as_ref()
@@ -1024,7 +1039,7 @@ impl SettingsPanel {
                 Ok(preview) => self.confirm_direct(*preview, window, cx),
                 Err(err) => {
                     self.device_status.notice =
-                        Some(Notice::error("未能核对直通授权", err.to_string()));
+                        Some(Notice::error("未能核对控制权限", err.to_string()));
                 }
             },
             Update::DirectPermission { result, current } => {
@@ -1034,9 +1049,9 @@ impl SettingsPanel {
                 match result {
                     Ok(()) => {
                         self.device_status.notice = Some(Notice::info(
-                            "社区直通权限已更新",
+                            "设备控制权限已更新",
                             if self.can_read_direct_settings() {
-                                "重新读取可更新直通设置的设备值。".into()
+                                "重新读取可更新设备当前值。".into()
                             } else {
                                 String::new()
                             },
@@ -1044,7 +1059,7 @@ impl SettingsPanel {
                     }
                     Err(err) => {
                         self.device_status.notice =
-                            Some(Notice::error("未能更新社区直通权限", err.to_string()));
+                            Some(Notice::error("未能更新设备控制权限", err.to_string()));
                     }
                 }
                 if !self.row.custom_settings.is_empty() {
@@ -1310,10 +1325,6 @@ impl SettingsPanel {
         self.row.direct_permissions.settings
     }
 
-    fn trust_label(&self, _capability: CapabilityId) -> Option<&'static str> {
-        self.row.content_sha256.as_ref().map(|_| "社区直通")
-    }
-
     fn can_apply(&self, capability: CapabilityId) -> bool {
         let permissions = self.permissions_for(capability);
         !self.device_busy()
@@ -1458,51 +1469,100 @@ impl SettingsPanel {
     }
 
     fn confirm(
-        &self,
-        title: &str,
-        detail: &str,
+        &mut self,
+        title: String,
+        detail: &'static str,
         action: &'static str,
         command: Command,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_start(&command) {
+        if !self.can_start(&command) || self.consent_open {
             return;
         }
-        self.confirm_action(
-            title,
-            detail,
-            action,
-            window,
-            cx,
-            move |view, window, cx| {
-                view.begin(command, window, cx);
-            },
-        );
-    }
-
-    fn confirm_action(
-        &self,
-        title: &str,
-        detail: &str,
-        action: &'static str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        on_accept: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) {
-        let response = window.prompt(
-            PromptLevel::Warning,
-            title,
-            Some(detail),
-            &[PromptButton::cancel("取消"), PromptButton::new(action)],
-            cx,
-        );
-        cx.spawn_in(window, async move |view, cx| {
-            if response.await == Ok(1) {
-                let _ = view.update_in(cx, on_accept);
+        self.consent_open = true;
+        let view = cx.weak_entity();
+        let command = std::rc::Rc::new(std::cell::RefCell::new(Some(command)));
+        let cancel_focus = cx.focus_handle();
+        let did_focus = std::rc::Rc::new(std::cell::Cell::new(false));
+        let cancel_view = view.clone();
+        let escape_view = view.clone();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let p = Palette::new(cx);
+            let viewport = window.viewport_size();
+            let dialog_width = (viewport.width - px(32.)).max(px(280.)).min(px(624.));
+            let max_body_height = (viewport.height - px(160.)).max(px(120.)).min(px(460.));
+            if !did_focus.replace(true) {
+                window.focus(&cancel_focus, cx);
             }
-        })
-        .detach();
+            let cancel_view = cancel_view.clone();
+            let escape_view = escape_view.clone();
+            let confirm_view = view.clone();
+            let confirm_cmd = std::rc::Rc::clone(&command);
+            dialog
+                .width(dialog_width)
+                .centered()
+                .overlay_closable(false)
+                .close_button(false)
+                .font(ui_font(cx))
+                .text_color(p.ink)
+                .title(section_heading("settings-confirm-title", title.clone(), cx))
+                .on_cancel(move |_, _, cx| {
+                    let _ = escape_view.update(cx, |view, cx| {
+                        view.consent_open = false;
+                        cx.notify();
+                    });
+                    true
+                })
+                .on_ok(|_, _, _| false)
+                .child(
+                    div()
+                        .id("settings-confirm-body")
+                        .max_h(max_body_height)
+                        .overflow_y_scroll()
+                        .pr_1()
+                        .child(
+                            NoticeBar::new("settings-confirm-warning", NoticeTone::Warning, detail)
+                                .alert(true),
+                        ),
+                )
+                .footer(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("settings-confirm-cancel")
+                                .accessibility_id("settings-confirm-cancel")
+                                .track_focus(&cancel_focus)
+                                .label("取消")
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let _ = cancel_view.update(cx, |view, cx| {
+                                        view.consent_open = false;
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("settings-confirm-accept")
+                                .accessibility_id("settings-confirm-accept")
+                                .danger()
+                                .label(action)
+                                .on_click(move |_, window, cx| {
+                                    let next = confirm_cmd.borrow_mut().take();
+                                    window.close_dialog(cx);
+                                    let _ = confirm_view.update(cx, |view, cx| {
+                                        view.consent_open = false;
+                                        if let Some(cmd) = next {
+                                            view.begin(cmd, window, cx);
+                                        }
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                )
+        });
     }
 
     fn ask_direct(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1580,58 +1640,30 @@ impl SettingsPanel {
         }
     }
 
-    fn direct_permission_hint(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = Palette::new(cx);
+    fn direct_permission_action(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.row.direct_permissions;
         let operations = text::plugin_permissions(selected);
-        let action = if operations.is_empty() {
-            "授权社区直通"
+        let label = if operations.is_empty() {
+            "允许操控设备"
         } else {
-            "管理社区直通权限"
+            "管理权限"
         };
-        div()
-            .id("settings-direct-access")
-            .bg(p.raised)
-            .rounded(RADIUS_MD)
-            .border_1()
-            .border_color(p.border)
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .p_3()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w(px(150.))
-                    .gap_1()
-                    .child(
-                        Label::new("社区直通")
-                            .text_size(BODY)
-                            .font_weight(FontWeight::MEDIUM),
-                    )
-                    .child(
-                        Label::new(if operations.is_empty() {
-                            "尚未授权此插件通过社区直通访问设备。".into()
-                        } else {
-                            format!("已允许：{}", operations.join("、"))
-                        })
-                        .text_size(CAPTION)
-                        .text_color(p.muted)
-                        .whitespace_normal(),
-                    ),
-            )
-            .child(
-                Button::new("settings-direct")
-                    .accessibility_id("settings-direct")
-                    .small()
-                    .label(action)
-                    .disabled(self.finishing_settings())
-                    .on_click(cx.listener(|view, _, window, cx| view.ask_direct(window, cx))),
-            )
+        let description = if operations.is_empty() {
+            "尚未授权此插件访问设备。".into()
+        } else {
+            format!("已允许：{}", operations.join("、"))
+        };
+        div().id("settings-direct-slot").child(
+            Button::new("settings-direct")
+                .accessibility_id("settings-direct")
+                .aria_description(description.clone())
+                .tooltip(description)
+                .small()
+                .outline()
+                .label(label)
+                .disabled(self.finishing_settings())
+                .on_click(cx.listener(|view, _, window, cx| view.ask_direct(window, cx))),
+        )
     }
 
     fn connection_summary(&self, cx: &App) -> impl IntoElement {
@@ -1652,12 +1684,13 @@ impl SettingsPanel {
             .gap_y_1()
             .px_2()
             .py_1()
-            .rounded(RADIUS_XS)
-            .bg(palette.raised)
+            .rounded(RADIUS_SHARP)
+            .bg(palette.well)
             .text_color(palette.muted)
             .child(
                 Label::new(self.connection)
                     .text_size(CAPTION)
+                    .line_height(LH_CAPTION)
                     .when(self.connection.is_ascii(), |label| {
                         label.font(mono_font(cx))
                     }),
@@ -1668,11 +1701,16 @@ impl SettingsPanel {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(Label::new("· 固件").text_size(CAPTION))
+                    .child(
+                        Label::new("· 固件")
+                            .text_size(CAPTION)
+                            .line_height(LH_CAPTION),
+                    )
                     .child(
                         Label::new(version.as_str().to_owned())
                             .font(mono_font(cx))
-                            .text_size(CAPTION),
+                            .text_size(CAPTION)
+                            .line_height(LH_CAPTION),
                     )
             }))
             .child(
@@ -1681,7 +1719,11 @@ impl SettingsPanel {
                     .items_center()
                     .gap_1()
                     .child(div().size(px(6.)).rounded_full().bg(color))
-                    .child(Label::new(status).text_size(CAPTION)),
+                    .child(
+                        Label::new(status)
+                            .text_size(CAPTION)
+                            .line_height(LH_CAPTION),
+                    ),
             )
     }
 }
@@ -1689,7 +1731,8 @@ impl SettingsPanel {
 impl Render for SettingsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::new(cx);
-        let shell = PageShell::for_width(window.viewport_size().width);
+        let full_width = window.viewport_size().width;
+        let shell = PageShell::for_viewport(full_width, rail::rail_width(full_width));
         let active = self.tab;
         let mut body = div()
             .id("detail-body")
@@ -1704,16 +1747,13 @@ impl Render for SettingsPanel {
             .gap_4()
             .py_4()
             .w_full();
-        if self.row.direct_available.settings.read || self.row.direct_available.inspect {
-            body = body.child(self.direct_permission_hint(cx));
-        }
         body = match active {
             Tab::Adjust => body
                 .when(self.has_standard_scalars(), |body| {
                     body.child(self.render_scalars(cx))
                 })
                 .when(self.shows_quick_eq(), |body| {
-                    body.child(self.render_quick_eq(window.viewport_size().width, cx))
+                    body.child(self.render_quick_eq(full_width, cx))
                 })
                 .when(!self.row.custom_settings.is_empty(), |body| {
                     body.child(self.render_custom_settings(cx))
@@ -1723,14 +1763,19 @@ impl Render for SettingsPanel {
                     self.row.package_presets_declared && !self.peq_write_available(),
                     |body| {
                         body.child(
-                            Label::new("此插件的均衡器预设当前仅供本机预览。")
-                                .text_size(CAPTION)
-                                .text_color(palette.muted),
+                            NoticeBar::new(
+                                "eq-preview-only-notice",
+                                NoticeTone::Info,
+                                "此插件的均衡器预设当前仅供本机预览。",
+                            )
+                            .alert(false),
                         )
                     },
                 )
-                .child(self.render_equalizer(window.viewport_size().width, cx)),
+                .child(self.render_equalizer(full_width, cx)),
         };
+        let has_direct_access =
+            self.row.direct_available.settings.read || self.row.direct_available.inspect;
         div()
             .id("settings-page")
             .track_focus(&self.focus)
@@ -1753,79 +1798,104 @@ impl Render for SettingsPanel {
                     cx.stop_propagation();
                 }
             }))
+            .on_action(cx.listener(|view, _: &UndoEq, window, cx| {
+                if view.tab == Tab::Equalizer && view.undo_eq(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(cx.listener(|view, _: &RedoEq, window, cx| {
+                if view.tab == Tab::Equalizer && view.redo_eq(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .size_full()
             .flex()
             .flex_col()
-            .bg(palette.canvas)
+            .bg(palette.canvas_background())
             .text_color(palette.ink)
             .font(ui_font(cx))
             .child(
-                shell
-                    .band()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
+                div()
+                    .w_full()
                     .flex_shrink_0()
-                    .gap_3()
-                    .py_4()
+                    .bg(palette.topbar_background())
+                    .border_b_1()
+                    .border_color(palette.border)
                     .child(
-                        back_button("settings-back", "返回我的设备")
-                            .disabled(
-                                self.finishing_settings() || self.preset_status.saving_presets,
-                            )
-                            .on_click(cx.listener(|view, _, _, cx| view.back(cx))),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
+                        shell
+                            .band()
+                            .min_h(px(48.))
+                            .py_2()
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap_x_3()
-                            .gap_y_1()
+                            .gap_3()
                             .child(
-                                Label::new(self.row.name.clone())
-                                    .text_size(PAGE_TITLE)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .max_w_full()
-                                    .whitespace_normal(),
+                                back_button("settings-back", "返回我的设备")
+                                    .disabled(
+                                        self.finishing_settings()
+                                            || self.preset_status.saving_presets,
+                                    )
+                                    .on_click(cx.listener(|view, _, _, cx| view.back(cx))),
                             )
-                            .child(self.connection_summary(cx)),
-                    )
-                    .when(self.has_live_settings(), |bar| {
-                        bar.child(
-                            Button::new("read-device-settings")
-                                .icon(IconName::RefreshCw)
-                                .label("重新读取")
-                                .accessibility_label("重新读取设备设置")
-                                .tooltip("重新读取设备设置（F5 / Ctrl+R）")
-                                .disabled(self.finishing_settings() || !self.can_read())
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.read_settings(window, cx);
-                                })),
-                        )
-                    })
-                    .when(self.row.direct_available.inspect, |bar| {
-                        bar.child(
-                            Button::new("inspect-device-firmware")
-                                .label("检查固件")
-                                .disabled(self.finishing_settings() || !self.can_inspect())
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.begin(Command::Inspect, window, cx);
-                                })),
-                        )
-                    }),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_x_3()
+                                    .gap_y_1()
+                                    .child(
+                                        Label::new(self.row.name.clone())
+                                            .font(display_font(cx))
+                                            .text_size(PAGE_TITLE)
+                                            .line_height(LH_PAGE_TITLE)
+                                            .font_weight(FontWeight::BOLD)
+                                            .max_w_full()
+                                            .whitespace_normal(),
+                                    )
+                                    .child(self.connection_summary(cx)),
+                            )
+                            .when(self.has_live_settings(), |bar| {
+                                bar.child(
+                                    Button::new("read-device-settings")
+                                        .accessibility_id("read-device-settings")
+                                        .icon(IconName::RefreshCw)
+                                        .label("重新读取")
+                                        .accessibility_label("重新读取设备设置")
+                                        .tooltip("重新读取设备设置 (F5 / Ctrl+R)")
+                                        .disabled(self.finishing_settings() || !self.can_read())
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.read_settings(window, cx);
+                                        })),
+                                )
+                            })
+                            .when(self.row.direct_available.inspect, |bar| {
+                                bar.child(
+                                    Button::new("inspect-device-firmware")
+                                        .accessibility_id("inspect-device-firmware")
+                                        .label("检查固件")
+                                        .disabled(self.finishing_settings() || !self.can_inspect())
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.begin(Command::Inspect, window, cx);
+                                        })),
+                                )
+                            }),
+                    ),
             )
             .child(
                 shell
                     .band()
+                    .min_h(px(44.))
                     .flex()
                     .flex_wrap()
                     .items_center()
+                    .justify_between()
                     .flex_shrink_0()
                     .gap_2()
-                    .pb_3()
+                    .py_2()
                     .border_b_1()
                     .border_color(palette.border)
                     .child(
@@ -1851,35 +1921,72 @@ impl Render for SettingsPanel {
                                 cx.notify();
                             }),
                         ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w(px(168.))
+                                    .min_h(px(24.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child({
+                                        let pending = [
+                                            self.device_status.pending,
+                                            self.preset_status.pending,
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .find_map(|(i, p)| p.map(|text| (i, text)));
+                                        let saved = [
+                                            &self.device_status.notice,
+                                            &self.preset_status.notice,
+                                        ]
+                                        .into_iter()
+                                        .filter_map(Option::as_ref)
+                                        .find(|n| !n.error && n.detail.is_empty());
+                                        if let Some((index, pending)) = pending {
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(busy_spinner(
+                                                    ("settings-pending-spin", index),
+                                                    px(13.),
+                                                    palette.muted,
+                                                ))
+                                                .child(
+                                                    Label::new(pending.to_owned())
+                                                        .id(("settings-pending", index))
+                                                        .text_size(CAPTION)
+                                                        .line_height(LH_CAPTION)
+                                                        .text_color(palette.muted),
+                                                )
+                                                .into_any_element()
+                                        } else if let Some(saved) = saved {
+                                            topbar_success_badge(
+                                                "settings-status-saved",
+                                                saved.title,
+                                                palette,
+                                            )
+                                        } else {
+                                            div().into_any_element()
+                                        }
+                                    }),
+                            )
+                            .when(has_direct_access, |bar| {
+                                bar.child(self.direct_permission_action(cx))
+                            }),
                     ),
             )
-            .when(self.device_busy() || self.preset_busy(), |root| {
-                root.child(
-                    shell
-                        .band()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap_3()
-                        .flex_shrink_0()
-                        .py_2()
-                        .border_b_1()
-                        .border_color(palette.border)
-                        .children(
-                            [self.device_status.pending, self.preset_status.pending]
-                                .into_iter()
-                                .enumerate()
-                                .filter_map(|(index, pending)| {
-                                    pending.map(|pending| {
-                                        Label::new(pending.to_owned())
-                                            .id(("settings-pending", index))
-                                            .text_size(BODY)
-                                            .text_color(palette.muted)
-                                    })
-                                }),
-                        ),
-                )
-            })
             .children(
                 [
                     (
@@ -1897,9 +2004,12 @@ impl Render for SettingsPanel {
                 ]
                 .into_iter()
                 .filter_map(|(channel, id, label, status)| {
-                    let notice = status.notice.as_ref()?;
+                    let notice = status
+                        .notice
+                        .as_ref()
+                        .filter(|n| n.error || !n.detail.is_empty())?;
                     Some(
-                        shell.band().pb_2().flex_shrink_0().child(
+                        shell.band().pt_2().flex_shrink_0().child(
                             notice.render(
                                 id,
                                 Button::new(format!("settings-dismiss-{id}"))

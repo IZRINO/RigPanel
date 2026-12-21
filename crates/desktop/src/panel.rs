@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use gpui_kit::component::{Disableable, Icon, IconName, Sizable, Theme, ThemeMode, label::Label};
+use gpui_kit::component::{Disableable, IconName, Theme, ThemeMode, WindowExt as _, label::Label};
 use gpui_kit::{prelude::*, *};
 use rigpanel_platform::{
     CapabilityError, Dashboard, EqPreset, Inspection, ModelRow, Observation, PlatformError, Reason,
@@ -17,7 +17,7 @@ use rigpanel_presentation as text;
 use crate::{
     app_settings::{AppSettings, AppSettingsStore, ThemePreference},
     lifecycle::{Lifecycle, PrimaryInstance},
-    theme::{self, BODY, CAPTION, PAGE_TITLE, Palette, RADIUS_MD},
+    theme::{self, BODY, CAPTION, Palette},
 };
 
 pub(crate) mod app_preferences;
@@ -28,9 +28,10 @@ mod controls;
 mod debug_output;
 mod direct_consent;
 pub(crate) mod home;
-mod illustrations;
+pub(crate) mod illustrations;
 pub(crate) mod plugin_management;
 mod plugin_sources;
+mod rail;
 mod readbacks;
 mod selection;
 mod shell;
@@ -38,6 +39,7 @@ pub(crate) use shell::reveal_on_focus;
 mod slider;
 #[cfg(test)]
 mod smoke;
+mod titlebar;
 
 use app_preferences::Preferences;
 use cards::CardTelemetry;
@@ -48,9 +50,10 @@ use debug_output::{DebugOutput, DebugTicket, LiveOperation, LiveOutcome};
 use home::{CatalogSummary, HeaderInventory, HomeBody, HomeInputs, HomeView};
 use plugin_management::{FixturePaths, PluginLaunch, PluginManagement, PluginManagementEvent};
 use plugin_sources::SourceService;
+use rail::{ActiveRoute, RailDestination};
 use readbacks::{ReadEvidence, Scope};
 use shell::PageShell;
-use theme::controls::Button;
+use theme::controls::{Button, NoticeBar, NoticeTone, page_heading, topbar_success_badge};
 
 actions!(rigpanel, [RefreshDevices]);
 
@@ -97,10 +100,7 @@ fn run(
         let options = WindowOptions {
             show: !starts_hidden,
             focus: !starts_hidden,
-            titlebar: Some(TitlebarOptions {
-                title: Some("RigPanel".into()),
-                ..Default::default()
-            }),
+            titlebar: Some(titlebar::titlebar_options()),
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
                 size(px(960.), px(700.)),
@@ -117,19 +117,41 @@ fn run(
         .detach();
         let open = gpui_kit::open_window(options, cx, move |window, cx| {
             window_lifecycle.attach_window(window, cx, starts_hidden);
+            let hide_lifecycle = window_lifecycle.clone();
             let panel = cx.new(|cx| {
                 let mut panel = make_panel(window, cx);
+                panel.window_hidden = starts_hidden;
+                if starts_hidden && panel.device_images.release_all(cx) {
+                    panel.device_images_released = true;
+                }
                 if window_lifecycle.tray_unavailable() {
-                    panel.notice = Some(Notice::error(
-                        "系统托盘不可用",
-                        "Windows 未能显示 RigPanel 托盘图标。应用保留在任务栏，关闭窗口将退出。"
-                            .into(),
-                    ));
+                    panel.set_notice(
+                        Some(Notice::error(
+                            "系统托盘不可用",
+                            "Windows 未能显示 RigPanel 托盘图标。应用保留在任务栏，关闭窗口将退出；请检查系统通知区域设置或重启资源管理器后重试。"
+                                .into(),
+                        )),
+                        cx,
+                    );
                 }
                 panel.lifecycle = Some(window_lifecycle);
                 panel.forced_theme = forced_theme;
                 panel.sync_tray_battery(cx);
                 panel
+            });
+            let hide_weak = panel.downgrade();
+            let hide_executor = cx.foreground_executor().clone();
+            let hide_app = cx.to_async();
+            hide_lifecycle.set_on_hide(move || {
+                let weak = hide_weak.clone();
+                let mut app = hide_app.clone();
+                hide_executor
+                    .spawn(async move {
+                        let _ = weak.update(&mut app, |panel, cx| {
+                            panel.handle_window_hidden(cx);
+                        });
+                    })
+                    .detach();
             });
             let weak = panel.downgrade();
             window
@@ -204,7 +226,7 @@ impl Command {
     fn pending(&self) -> &'static str {
         match self {
             Self::Refresh => "正在查找设备…",
-            Self::SetDirectPermission { .. } => "正在更新社区直通权限…",
+            Self::SetDirectPermission { .. } => "正在更新设备控制权限…",
             Self::Inspect(_) => "正在检测设备状态…",
         }
     }
@@ -219,10 +241,10 @@ impl Command {
                 match plugins::set_direct_permissions(&preview, selected) {
                     Ok(()) => {
                         let (dashboard, rejected_plugins) = refresh_home_snapshot();
-                        Update::Snapshot(dashboard, rejected_plugins, Some("社区直通权限已更新"))
+                        Update::Snapshot(dashboard, rejected_plugins, Some("设备控制权限已更新"))
                     }
                     Err(err) => {
-                        Update::Notice(Notice::error("未能更新社区直通权限", err.to_string()))
+                        Update::Notice(Notice::error("未能更新设备控制权限", err.to_string()))
                     }
                 }
             }
@@ -279,80 +301,15 @@ impl Notice {
         }
     }
 
-    fn detail_label(&self, color: Hsla, cx: &App) -> impl IntoElement {
-        let ui = theme::ui_font(cx);
-        let mono = theme::mono_font(cx);
-        let mut runs = Vec::<TextRun>::new();
-        for character in self.detail.chars() {
-            let font = if character.is_ascii_digit() || matches!(character, '.' | '%') {
-                &mono
-            } else {
-                &ui
-            };
-            if let Some(last) = runs.last_mut()
-                && last.font == *font
-            {
-                last.len += character.len_utf8();
-            } else {
-                runs.push(TextRun {
-                    len: character.len_utf8(),
-                    font: font.clone(),
-                    color,
-                    ..Default::default()
-                });
-            }
-        }
-        div()
-            .id("notice-detail")
-            .role(Role::Label)
-            .aria_value(self.detail.clone())
-            .text_size(CAPTION)
-            .line_height(px(18.))
-            .whitespace_normal()
-            .child(StyledText::new(self.detail.clone()).with_runs(runs))
-    }
-
-    fn render(&self, id: &'static str, dismiss: Button, cx: &App) -> impl IntoElement {
-        let p = Palette::new(cx);
-        div()
-            .id(id)
-            .flex()
-            .items_start()
-            .gap_3()
-            .flex_shrink_0()
-            .rounded(RADIUS_MD)
-            .border_1()
-            .border_color(p.border)
-            .bg(p.raised)
-            .px_3()
-            .py_2()
-            .child(
-                Icon::new(if self.error {
-                    IconName::CircleAlert
-                } else {
-                    IconName::CircleCheck
-                })
-                .mt_1()
-                .size_4()
-                .flex_shrink_0()
-                .text_color(if self.error { p.danger } else { p.online }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        Label::new(self.title)
-                            .text_size(BODY)
-                            .font_weight(FontWeight::SEMIBOLD),
-                    )
-                    .when(!self.detail.is_empty(), |column| {
-                        column.child(self.detail_label(p.muted, cx))
-                    }),
-            )
-            .child(dismiss.ghost().small().icon(IconName::Close))
+    fn render(&self, id: &'static str, dismiss: Button, _cx: &App) -> impl IntoElement {
+        let tone = if self.error {
+            NoticeTone::Danger
+        } else {
+            NoticeTone::Online
+        };
+        NoticeBar::new(id, tone, self.title)
+            .detail(self.detail.clone())
+            .dismiss(dismiss)
     }
 }
 
@@ -494,6 +451,7 @@ struct Panel {
     dashboard: Option<Dashboard>,
     busy: Option<&'static str>,
     notice: Option<Notice>,
+    notice_clear_task: Option<Task<()>>,
     scan_error: Option<String>,
     rejected_plugins: usize,
     telemetry: HashMap<String, CardTelemetry>,
@@ -501,6 +459,8 @@ struct Panel {
     home_readback_watch: Option<Task<()>>,
     home_scan_failed: bool,
     device_images: illustrations::DeviceImages,
+    device_images_released: bool,
+    window_hidden: bool,
     battery: battery::Monitor,
     prompted_controls: HashSet<(String, Option<String>)>,
     read_recovery: ReadRecovery,
@@ -579,6 +539,40 @@ fn inspection_debug_result(
 }
 
 impl Panel {
+    fn set_notice(&mut self, notice: Option<Notice>, cx: &mut Context<Self>) {
+        self.notice_clear_task = None;
+        let transient_success = notice
+            .as_ref()
+            .is_some_and(|n| !n.error && n.detail.is_empty());
+        self.notice = notice;
+        if transient_success {
+            let executor = cx.background_executor().clone();
+            self.notice_clear_task = Some(cx.spawn(async move |view, cx| {
+                executor.timer(Duration::from_secs(5)).await;
+                let _ = view.update(cx, |panel, cx| {
+                    if panel
+                        .notice
+                        .as_ref()
+                        .is_some_and(|n| !n.error && n.detail.is_empty())
+                    {
+                        panel.notice = None;
+                        panel.notice_clear_task = None;
+                        cx.notify();
+                    }
+                });
+            }));
+        }
+    }
+
+    fn handle_window_hidden(&mut self, cx: &mut Context<Self>) {
+        self.window_hidden = true;
+        self.home_readback_watch = None;
+        if self.device_images.release_all(cx) {
+            self.device_images_released = true;
+        }
+        cx.notify();
+    }
+
     fn set_lifecycle_settings(&self, settings: AppSettings) {
         if let Some(lifecycle) = &self.lifecycle {
             lifecycle.set_settings(settings);
@@ -620,7 +614,7 @@ impl Panel {
             .filter(|row| {
                 row.content_sha256.as_deref() == Some(expected_sha256)
                     && row.connected
-                    && row.direct_available.inspect
+                    && row.direct_available != PluginPermissions::default()
             })
         else {
             return;
@@ -632,7 +626,7 @@ impl Panel {
             return;
         }
         self.home_readback_watch = None;
-        self.busy = Some("正在核对直通授权范围…");
+        self.busy = Some("正在核对控制权限范围…");
         let id = id.to_owned();
         let hash = expected_sha256.to_owned();
         let work = cx
@@ -645,7 +639,10 @@ impl Panel {
                 match preview {
                     Ok(preview) => view.confirm_direct(preview, window, cx),
                     Err(err) => {
-                        view.notice = Some(Notice::error("未能核对直通授权", err.to_string()));
+                        view.set_notice(
+                            Some(Notice::error("未能核对控制权限", err.to_string())),
+                            cx,
+                        );
                         view.refresh_plugin_catalog_when_idle(cx);
                     }
                 }
@@ -693,6 +690,7 @@ impl Panel {
             dashboard: None,
             busy: None,
             notice: None,
+            notice_clear_task: None,
             scan_error: None,
             rejected_plugins: 0,
             telemetry: HashMap::new(),
@@ -700,6 +698,8 @@ impl Panel {
             home_readback_watch: None,
             home_scan_failed: false,
             device_images: illustrations::DeviceImages::default(),
+            device_images_released: false,
+            window_hidden: false,
             battery: battery::Monitor::default(),
             prompted_controls: HashSet::new(),
             read_recovery: ReadRecovery::default(),
@@ -743,7 +743,10 @@ impl Panel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.app_settings_open = false;
+        self.license_details = None;
         let connected = self.connected_models().to_vec();
+        let developer_mode = self.app_settings().developer_mode;
         let page = cx.new(|cx| {
             PluginManagement::new(
                 self.debug_output.clone(),
@@ -751,6 +754,7 @@ impl Panel {
                 self.plugin_sources.clone(),
                 connected,
                 launch,
+                developer_mode,
                 window,
                 cx,
             )
@@ -780,6 +784,131 @@ impl Panel {
             },
         ));
         self.plugin_management = Some(page);
+        cx.notify();
+    }
+
+    fn sync_developer_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if let Some(page) = &self.plugin_management {
+            page.update(cx, |page, cx| page.set_developer_mode(enabled, cx));
+        }
+    }
+
+    fn rail_navigation_blocked(&self, window: &mut Window, cx: &mut App) -> bool {
+        window.has_active_dialog(cx)
+            || window.has_active_sheet(cx)
+            || self.busy.is_some()
+            || self.app_settings_saving()
+            || self
+                .settings
+                .as_ref()
+                .is_some_and(|s| s.read(cx).blocks_exit())
+            || self
+                .plugin_management
+                .as_ref()
+                .is_some_and(|p| p.read(cx).blocks_exit())
+    }
+
+    fn active_route(&self) -> ActiveRoute {
+        if self.settings.is_some() {
+            ActiveRoute::DeviceSettings
+        } else if self.app_settings_open {
+            ActiveRoute::AppSettings
+        } else if self.plugin_management.is_some() {
+            ActiveRoute::Plugins
+        } else {
+            ActiveRoute::Devices
+        }
+    }
+
+    fn commit_leaving_settings(
+        &mut self,
+        settings: &Entity<SettingsPanel>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = settings.read(cx).plugin_id().to_owned();
+        #[cfg(test)]
+        if self.synthetic && id.starts_with("fixture.") {
+            let (permissions, auth, inspect_auth, read_auth) =
+                settings.read(cx).smoke_direct_state();
+            self.sync_smoke_permissions(&id, permissions, auth, inspect_auth, read_auth);
+        }
+        if self
+            .dashboard
+            .as_ref()
+            .and_then(|dashboard| model(dashboard, &id))
+            .is_some_and(|row| !self.read_recovery.required(row))
+        {
+            let detail = settings.read(cx);
+            let cache = self.telemetry.entry(id).or_default();
+            match detail.firmware_readback() {
+                Some((version, evidence)) => cache.record_firmware(version, evidence),
+                None => cache.clear_inspection(),
+            }
+            cache.replace_settings(detail.card_telemetry());
+        } else {
+            self.telemetry.remove(&id);
+        }
+    }
+
+    fn navigate_rail(
+        &mut self,
+        target: RailDestination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.rail_navigation_blocked(window, cx) {
+            return;
+        }
+        let next = match target {
+            RailDestination::Devices => ActiveRoute::Devices,
+            RailDestination::Plugins => ActiveRoute::Plugins,
+            RailDestination::AppSettings => ActiveRoute::AppSettings,
+        };
+        if next == self.active_route() {
+            return;
+        }
+        if next == ActiveRoute::AppSettings && self.preferences.is_none() {
+            return;
+        }
+        // Leave current route cleanly, mirroring its explicit close/back path.
+        let mut needs_refresh = false;
+        if let Some(settings) = self.settings.take() {
+            self._settings_events = None;
+            self.commit_leaving_settings(&settings, cx);
+            needs_refresh = true;
+        }
+        if let Some(page) = self.plugin_management.take() {
+            self._plugin_management_events = None;
+            page.update(cx, |page, cx| page.cancel_before_leave(cx));
+            needs_refresh = true;
+        }
+        if self.app_settings_open {
+            self.app_settings_open = false;
+            self.license_details = None;
+        }
+        match next {
+            ActiveRoute::Devices => {
+                self.focus.focus(window, cx);
+                if needs_refresh {
+                    self.request_plugin_catalog_refresh(cx);
+                } else {
+                    self.refresh_plugin_catalog_when_idle(cx);
+                }
+            }
+            ActiveRoute::Plugins => {
+                if needs_refresh {
+                    self.plugin_refresh_pending = true;
+                }
+                self.open_plugin_management(PluginLaunch::local(), window, cx);
+            }
+            ActiveRoute::AppSettings => {
+                if needs_refresh {
+                    self.plugin_refresh_pending = true;
+                }
+                self.open_app_preferences(window, cx);
+            }
+            ActiveRoute::DeviceSettings => unreachable!(),
+        }
         cx.notify();
     }
 
@@ -900,7 +1029,7 @@ impl Panel {
         if self.synthetic {
             return;
         }
-        if !self.home_readbacks_visible() {
+        if self.window_hidden || !window.is_visible() || !self.home_readbacks_visible() {
             self.home_readback_watch = None;
             return;
         }
@@ -911,8 +1040,12 @@ impl Panel {
         self.home_readback_watch = Some(cx.spawn_in(window, async move |view, cx| {
             loop {
                 executor.timer(Duration::from_secs(2)).await;
-                let Ok(visible) = view.update_in(cx, |view, window, _| {
-                    window.is_visible() && view.home_readbacks_visible()
+                let Ok(visible) = view.update_in(cx, |view, window, cx| {
+                    let visible = window.is_visible();
+                    if !visible && view.device_images.release_all(cx) {
+                        view.device_images_released = true;
+                    }
+                    visible && view.home_readbacks_visible()
                 }) else {
                     break;
                 };
@@ -971,7 +1104,11 @@ impl Panel {
         self.scan_error = None;
         self.home_scan_failed = false;
         self.update_plugin_source_matches(cx);
-        self.load_device_images(cx);
+        if self.window_hidden {
+            self.device_images_released = true;
+        } else {
+            self.load_device_images(cx);
+        }
         self.refresh_telemetry_presets(cx);
     }
 
@@ -1049,7 +1186,7 @@ impl Panel {
                 self.rejected_plugins = rejected_plugins;
                 self.accept_dashboard(dashboard, cx);
                 if let Some(title) = done {
-                    self.notice = Some(Notice::info(title, String::new()));
+                    self.set_notice(Some(Notice::info(title, String::new())), cx);
                 }
             }
             Update::Snapshot(Err(err), _, done) => {
@@ -1057,7 +1194,11 @@ impl Panel {
                 self.rejected_plugins = 0;
                 self.home_scan_failed = false;
                 self.update_plugin_source_matches(cx);
-                self.load_device_images(cx);
+                if self.window_hidden {
+                    self.device_images_released = true;
+                } else {
+                    self.load_device_images(cx);
+                }
                 self.telemetry.clear();
                 self.telemetry_presets_revision = self.telemetry_presets_revision.wrapping_add(1);
                 self.battery_dashboard_changed(None, cx);
@@ -1067,7 +1208,7 @@ impl Panel {
                     None => err.into(),
                 };
                 self.scan_error = Some(detail.clone());
-                self.notice = Some(Notice::error("设备列表不可用", detail));
+                self.set_notice(Some(Notice::error("设备列表不可用", detail)), cx);
             }
             Update::Inspection {
                 row,
@@ -1092,9 +1233,9 @@ impl Panel {
                     );
                 }
                 self.receive(Update::Snapshot(dashboard, rejected_plugins, None), cx);
-                self.record_inspection(row.plugin_id, result, evidence);
+                self.record_inspection(row.plugin_id, result, evidence, cx);
             }
-            Update::Notice(notice) => self.notice = Some(notice),
+            Update::Notice(notice) => self.set_notice(Some(notice), cx),
         }
     }
 
@@ -1103,8 +1244,9 @@ impl Panel {
         id: String,
         result: Result<(String, Inspection), rigpanel_platform::CapabilityError>,
         evidence: Option<ReadEvidence>,
+        cx: &mut Context<Self>,
     ) {
-        self.notice = Some(match (result, evidence) {
+        let notice = match (result, evidence) {
             (Ok((detail, report)), Some(evidence)) => {
                 self.telemetry
                     .entry(id)
@@ -1122,7 +1264,8 @@ impl Panel {
                 }
                 Notice::error("未能检测设备状态", text::error(err).into())
             }
-        });
+        };
+        self.set_notice(Some(notice), cx);
     }
 
     fn inspect_device(&mut self, id: &str, expected_sha256: Option<&str>, cx: &mut Context<Self>) {
@@ -1135,18 +1278,24 @@ impl Panel {
             return;
         };
         if self.read_recovery.required(row) {
-            self.notice = Some(Notice::error(
-                "设备状态待确认",
-                "请打开设备设置并手动重新读取。".into(),
-            ));
+            self.set_notice(
+                Some(Notice::error(
+                    "设备状态待确认",
+                    "请打开设备设置并手动重新读取。".into(),
+                )),
+                cx,
+            );
             cx.notify();
             return;
         }
         if self.home_scan_failed {
-            self.notice = Some(Notice::error(
-                "无法确认设备连接",
-                "请刷新设备列表后重新检测。".into(),
-            ));
+            self.set_notice(
+                Some(Notice::error(
+                    "无法确认设备连接",
+                    "请刷新设备列表后重新检测。".into(),
+                )),
+                cx,
+            );
             cx.notify();
             return;
         }
@@ -1207,10 +1356,13 @@ impl Panel {
                 row.settings_available() && row.content_sha256.as_deref() == expected_sha256
             })
         else {
-            self.notice = Some(Notice::error(
-                "无法打开设备设置",
-                "请从当前设备卡片重新打开。".into(),
-            ));
+            self.set_notice(
+                Some(Notice::error(
+                    "无法打开设备设置",
+                    "设备可能已断开或插件已变更，请刷新后从当前设备卡片重新打开。".into(),
+                )),
+                cx,
+            );
             return;
         };
         let firmware = self
@@ -1275,28 +1427,7 @@ impl Panel {
             &settings,
             window,
             move |view, source, _: &BackToDevices, window, cx| {
-                #[cfg(test)]
-                if view.synthetic && id.starts_with("fixture.") {
-                    let (permissions, auth, inspect_auth, read_auth) =
-                        source.read(cx).smoke_direct_state();
-                    view.sync_smoke_permissions(&id, permissions, auth, inspect_auth, read_auth);
-                }
-                if view
-                    .dashboard
-                    .as_ref()
-                    .and_then(|dashboard| model(dashboard, &id))
-                    .is_some_and(|row| !view.read_recovery.required(row))
-                {
-                    let detail = source.read(cx);
-                    let cache = view.telemetry.entry(id.clone()).or_default();
-                    match detail.firmware_readback() {
-                        Some((version, evidence)) => cache.record_firmware(version, evidence),
-                        None => cache.clear_inspection(),
-                    }
-                    cache.replace_settings(detail.card_telemetry());
-                } else {
-                    view.telemetry.remove(&id);
-                }
+                view.commit_leaving_settings(source, cx);
                 view.settings = None;
                 view._settings_events = None;
                 view.focus.focus(window, cx);
@@ -1314,13 +1445,14 @@ impl Panel {
         body: &HomeBody,
         columns: usize,
         p: Palette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let mut grid = div().w_full().py_2().pb_6().flex().flex_col().gap_4();
+        let mut grid = div().w_full().pt_3().pb_6().flex().flex_col().gap_4();
         let busy = self.busy.is_some();
         match body {
             HomeBody::InitialScan => {
-                grid = grid.child(home::render_initial_scan(p));
+                grid = grid.child(home::render_initial_scan(p, cx));
             }
             HomeBody::RefreshFailed { detail } => {
                 grid = grid.child(home::render_refresh_failed(detail, busy, p, cx));
@@ -1352,6 +1484,7 @@ impl Panel {
                                 self.card_readbacks(row).filter(|_| !busy),
                                 self.battery_readout_for(row).filter(|_| !busy),
                                 busy,
+                                window,
                                 cx,
                             )));
                         }
@@ -1369,19 +1502,96 @@ impl Panel {
 
 impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if window.is_visible() {
+            self.window_hidden = false;
+            if self.device_images_released {
+                self.device_images_released = false;
+                self.load_device_images(cx);
+            }
+        } else {
+            self.window_hidden = true;
+            if self.device_images.release_all(cx) {
+                self.device_images_released = true;
+            }
+        }
         self.sync_home_readback_watch(window, cx);
-        let width = window.viewport_size().width;
-        let shell = PageShell::for_width(width);
-        if let Some(settings) = &self.settings {
-            return settings.clone().into_any_element();
-        }
-        if self.app_settings_open {
-            return self.render_app_preferences(shell, cx).into_any_element();
-        }
-        if let Some(page) = &self.plugin_management {
-            return page.clone().into_any_element();
-        }
         let p = Palette::new(cx);
+        let width = window.viewport_size().width;
+        let compact = rail::is_compact(width);
+        let shell = PageShell::for_viewport(width, rail::rail_width(width));
+        let route = self.active_route();
+        let content: AnyElement = match route {
+            ActiveRoute::DeviceSettings => self
+                .settings
+                .as_ref()
+                .expect("settings route active")
+                .clone()
+                .into_any_element(),
+            ActiveRoute::AppSettings => self.render_app_preferences(shell, cx).into_any_element(),
+            ActiveRoute::Plugins => self
+                .plugin_management
+                .as_ref()
+                .expect("plugins route active")
+                .clone()
+                .into_any_element(),
+            ActiveRoute::Devices => self
+                .render_devices(shell, width, p, window, cx)
+                .into_any_element(),
+        };
+        let rail_disabled = self.rail_navigation_blocked(window, cx);
+        let view = cx.weak_entity();
+        let nav_rail = rail::render(
+            route,
+            width,
+            rail_disabled,
+            p,
+            window,
+            cx,
+            move |dest, window, cx| {
+                let _ = view.update(cx, |panel, cx| panel.navigate_rail(dest, window, cx));
+            },
+        );
+        let title_bar = titlebar::render("RigPanel", window, p, cx, |window, _| {
+            titlebar::request_close(window);
+        });
+        let workspace = if compact {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(nav_rail)
+                .child(div().flex_1().min_h_0().w_full().child(content))
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .child(nav_rail)
+                .child(div().flex_1().min_w_0().h_full().child(content))
+        };
+        div()
+            .id("rigpanel-root")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(p.canvas_background())
+            .child(title_bar)
+            .child(workspace)
+    }
+}
+
+impl Panel {
+    fn render_devices(
+        &self,
+        shell: PageShell,
+        width: Pixels,
+        p: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let columns = grid_columns(width);
         let connected = self.connected_models();
         let source_service = self.plugin_sources.read(cx);
@@ -1411,137 +1621,159 @@ impl Render for Panel {
             .size_full()
             .flex()
             .flex_col()
-            .bg(p.canvas)
+            .bg(p.canvas_background())
             .text_color(p.ink)
             .font(theme::ui_font(cx))
             .text_size(BODY)
             .child(
-                shell
-                    .band()
-                    .pt_5()
-                    .pb_3()
-                    .flex()
+                div()
+                    .w_full()
                     .flex_shrink_0()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
+                    .bg(p.topbar_background())
+                    .border_b_1()
+                    .border_color(p.border)
                     .child(
-                        Label::new("我的设备")
-                            .text_size(PAGE_TITLE)
-                            .line_height(px(25.))
-                            .font_weight(FontWeight::SEMIBOLD),
-                    )
-                    .child(
-                        div()
+                        shell
+                            .band()
+                            .min_h(px(48.))
+                            .py_2()
                             .flex()
                             .flex_wrap()
                             .items_center()
+                            .justify_between()
                             .gap_3()
-                            .child(match home_view.header {
-                                HeaderInventory::Busy(pending) => div()
-                                    .id("home-inventory-status")
-                                    .accessibility_id("home-inventory-status")
-                                    .role(Role::Label)
-                                    .aria_label(pending)
-                                    .aria_value(pending)
+                            .child(page_heading("home-title", "我的设备", cx))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    // Fixed slot stops action buttons jumping when busy/count/success toggles.
                                     .child(
-                                        Label::new(pending).text_size(CAPTION).text_color(p.muted),
+                                        div()
+                                            .min_w(px(168.))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_end()
+                                            .child(
+                                                match (
+                                                    home_view.header,
+                                                    self.notice.as_ref().filter(|n| {
+                                                        !n.error && n.detail.is_empty()
+                                                    }),
+                                                ) {
+                                                    (HeaderInventory::Busy(pending), _) => div()
+                                                        .id("home-inventory-status")
+                                                        .accessibility_id("home-inventory-status")
+                                                        .role(Role::Label)
+                                                        .aria_label(pending)
+                                                        .aria_value(pending)
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(theme::controls::busy_spinner(
+                                                            "home-busy-spin",
+                                                            px(13.),
+                                                            p.muted,
+                                                        ))
+                                                        .child(
+                                                            Label::new(pending)
+                                                                .text_size(CAPTION)
+                                                                .text_color(p.muted),
+                                                        )
+                                                        .into_any_element(),
+                                                    (_, Some(saved)) => topbar_success_badge(
+                                                        "home-status-feedback",
+                                                        saved.title,
+                                                        p,
+                                                    ),
+                                                    (HeaderInventory::Unconfirmed, None) => div()
+                                                        .id("home-inventory-status")
+                                                        .accessibility_id("home-inventory-status")
+                                                        .role(Role::Label)
+                                                        .aria_label("设备数量待确认")
+                                                        .aria_value("设备数量待确认")
+                                                        .child(
+                                                            Label::new("设备数量待确认")
+                                                                .text_size(CAPTION)
+                                                                .text_color(p.muted),
+                                                        )
+                                                        .into_any_element(),
+                                                    (HeaderInventory::Omitted, None) => {
+                                                        div().into_any_element()
+                                                    }
+                                                    (HeaderInventory::Connected(count), None) => {
+                                                        let label = format!("已连接 {count} 台");
+                                                        div()
+                                                            .id("home-connected-count")
+                                                            .accessibility_id(
+                                                                "home-connected-count",
+                                                            )
+                                                            .role(Role::Label)
+                                                            .aria_label(label.clone())
+                                                            .aria_value(label)
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .text_size(CAPTION)
+                                                            .child(
+                                                                Label::new("已连接")
+                                                                    .text_color(p.muted),
+                                                            )
+                                                            .child(
+                                                                Label::new(count.to_string())
+                                                                    .font(theme::mono_font(cx)),
+                                                            )
+                                                            .child(
+                                                                Label::new("台")
+                                                                    .text_color(p.muted),
+                                                            )
+                                                            .into_any_element()
+                                                    }
+                                                },
+                                            ),
                                     )
-                                    .into_any_element(),
-                                HeaderInventory::Unconfirmed => div()
-                                    .id("home-inventory-status")
-                                    .accessibility_id("home-inventory-status")
-                                    .role(Role::Label)
-                                    .aria_label("设备数量待确认")
-                                    .aria_value("设备数量待确认")
                                     .child(
-                                        Label::new("设备数量待确认")
-                                            .text_size(CAPTION)
-                                            .text_color(p.muted),
-                                    )
-                                    .into_any_element(),
-                                HeaderInventory::Omitted => div().into_any_element(),
-                                HeaderInventory::Connected(count) => {
-                                    let label = format!("已连接 {count} 台");
-                                    div()
-                                        .id("home-connected-count")
-                                        .accessibility_id("home-connected-count")
-                                        .role(Role::Label)
-                                        .aria_label(label.clone())
-                                        .aria_value(label)
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .text_size(CAPTION)
-                                        .child(Label::new("已连接").text_color(p.muted))
-                                        .child(
-                                            Label::new(count.to_string())
-                                                .font(theme::mono_font(cx)),
-                                        )
-                                        .child(Label::new("台").text_color(p.muted))
-                                        .into_any_element()
-                                }
-                            })
-                            .child(
-                                Button::new("refresh")
-                                    .icon(IconName::RefreshCw)
-                                    .label("刷新")
-                                    .tooltip("刷新设备 (F5 / Ctrl+R)")
-                                    .disabled(self.busy.is_some())
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.begin(Command::Refresh, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("open-app-settings")
-                                    .accessibility_id("open-app-settings")
-                                    .accessibility_label("打开应用设置")
-                                    .icon(IconName::Settings)
-                                    .label("设置")
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.open_app_preferences(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("open-plugin-management")
-                                    .accessibility_id("open-plugin-management")
-                                    .accessibility_label("打开插件管理")
-                                    .icon(gpui_kit::assets::IconName::Plug)
-                                    .label("插件")
-                                    .disabled(self.busy.is_some())
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.open_plugin_management(
-                                            PluginLaunch::local(),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
+                                        Button::new("refresh")
+                                            .icon(IconName::RefreshCw)
+                                            .label("刷新")
+                                            .tooltip("刷新设备 (F5 / Ctrl+R)")
+                                            .disabled(self.busy.is_some())
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.begin(Command::Refresh, cx)
+                                            })),
+                                    ),
                             ),
                     ),
             )
-            .when_some(self.notice.as_ref(), |root, notice| {
-                root.child(
-                    shell.band().pb_2().flex_shrink_0().child(
-                        notice.render(
-                            "panel-notice",
-                            Button::new("dismiss-panel-notice")
-                                .accessibility_label("关闭设备列表提示")
-                                .tooltip("关闭提示")
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.notice = None;
-                                    cx.notify();
-                                })),
-                            cx,
+            .when_some(
+                self.notice
+                    .as_ref()
+                    .filter(|notice| notice.error || !notice.detail.is_empty()),
+                |root, notice| {
+                    root.child(
+                        shell.band().pt_2().pb_1().flex_shrink_0().child(
+                            notice.render(
+                                "panel-notice",
+                                Button::new("dismiss-panel-notice")
+                                    .accessibility_label("关闭设备列表提示")
+                                    .tooltip("关闭提示")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.set_notice(None, cx);
+                                        cx.notify();
+                                    })),
+                                cx,
+                            ),
                         ),
-                    ),
-                )
-            })
+                    )
+                },
+            )
             .child(shell.scroll(
                 "device-grid-scroll",
-                self.device_grid(&home_view.body, columns, p, cx),
+                self.device_grid(&home_view.body, columns, p, window, cx),
             ))
-            .into_any_element()
     }
 }
 

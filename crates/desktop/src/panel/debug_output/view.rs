@@ -1,12 +1,19 @@
 use gpui_kit::{
     App, ClickEvent, ClipboardItem, Div, FontWeight, Role, SharedString, Stateful, Window,
-    component::{Disableable, IconName, Selectable, Sizable, WindowExt},
+    component::{Disableable, Icon, IconName, Selectable, Sizable, WindowExt},
     div,
     prelude::*,
     px,
 };
 
-use crate::theme::{self, CAPTION, Palette, RADIUS_MD, SECTION_TITLE, controls::Button};
+use crate::theme::{
+    self, CAPTION, LH_CAPTION, LH_SECTION_TITLE, Palette, RADIUS_CHAMFER, RADIUS_CONTROL,
+    RADIUS_SHARP, SECTION_TITLE,
+    controls::{
+        Button, NoticeBar, NoticeTone, busy_spinner, chamfer_backdrop, mixed_telemetry_text,
+        section_heading,
+    },
+};
 
 use super::*;
 
@@ -24,17 +31,21 @@ impl Render for DebugOutput {
         div()
             .id("plugin-debug-output")
             .accessibility_id("plugin-debug-output")
+            .relative()
             .flex()
             .flex_col()
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.border)
-            .rounded(RADIUS_MD)
+            .child(chamfer_backdrop(
+                p.panel_background(),
+                p.border,
+                RADIUS_CHAMFER,
+            ))
             .child(
                 div().flex().px_2().py_1().child(
                     button("plugin-debug-toggle", "调试输出")
                         .ghost()
+                        .font(theme::display_font(cx))
                         .text_size(SECTION_TITLE)
+                        .line_height(LH_SECTION_TITLE)
                         .font_weight(FontWeight::SEMIBOLD)
                         .icon(if self.expanded {
                             IconName::ChevronDown
@@ -125,7 +136,19 @@ impl DebugOutput {
                     ),
             )
             .when_some(self.copied, |root, copied| {
-                root.child(label("plugin-debug-copied", copied).text_color(p.muted))
+                root.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Icon::new(IconName::CircleCheck)
+                                .size(px(14.))
+                                .flex_shrink_0()
+                                .text_color(p.online_ink),
+                        )
+                        .child(label("plugin-debug-copied", copied).text_color(p.online_ink)),
+                )
             })
             .when_some(capture.filter(|_| hint.is_none()), |root, capture| {
                 root.child(
@@ -137,8 +160,32 @@ impl DebugOutput {
                 )
             })
             .when_some(hint, |root, hint| {
+                let paint = NoticeTone::Warning.paint(p);
                 root.child(
-                    label("plugin-debug-rerun-hint", hint).text_color(p.state_ink(p.warning)),
+                    div()
+                        .id("plugin-debug-rerun-alert")
+                        .role(Role::Alert)
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .rounded(RADIUS_SHARP)
+                        .border_1()
+                        .border_color(paint.border)
+                        .bg(paint.fill)
+                        .px_3()
+                        .py_1p5()
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .mt(px(2.))
+                                .size(px(14.))
+                                .flex_shrink_0()
+                                .text_color(paint.icon),
+                        )
+                        .child(
+                            label("plugin-debug-rerun-hint", hint)
+                                .max_w(px(680.))
+                                .text_color(paint.detail),
+                        ),
                 )
             })
             .when_some(summary, |root, summary| {
@@ -147,14 +194,56 @@ impl DebugOutput {
                     .map(|group| group.replace('\n', " · "))
                     .collect::<Vec<_>>()
                     .join("\n");
+                let text_color = if live_failed { p.danger_ink } else { p.ink };
                 root.child(
-                    label("plugin-debug-summary", visual)
-                        .aria_value(summary)
-                        .when(live_failed, |text| text.text_color(p.state_ink(p.warning))),
+                    div()
+                        .id("plugin-debug-summary-row")
+                        .when(live_failed, |d| d.role(Role::Alert))
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .when(live_failed, |d| {
+                            d.child(
+                                Icon::new(IconName::CircleAlert)
+                                    .mt(px(2.))
+                                    .size(px(14.))
+                                    .flex_shrink_0()
+                                    .text_color(p.danger_ink),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("plugin-debug-summary")
+                                .accessibility_id("plugin-debug-summary")
+                                .role(Role::Label)
+                                .aria_value(summary)
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .line_height(LH_CAPTION)
+                                .text_size(CAPTION)
+                                .child(
+                                    div()
+                                        .max_w(px(760.))
+                                        .child(mixed_telemetry_text(visual, text_color, cx)),
+                                ),
+                        ),
                 )
             })
             .when(self.record.is_none(), |root| {
-                root.child(label("plugin-debug-empty", "还没有调试记录").text_color(p.muted))
+                root.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Icon::new(IconName::Info)
+                                .size(px(14.))
+                                .flex_shrink_0()
+                                .text_color(p.muted),
+                        )
+                        .child(label("plugin-debug-empty", "还没有调试记录").text_color(p.muted)),
+                )
             })
             .when(
                 matches!(
@@ -168,7 +257,15 @@ impl DebugOutput {
                 ),
                 |root| {
                     root.child(
-                        label("plugin-debug-pending", "正在执行插件操作…").text_color(p.muted),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(busy_spinner("plugin-debug-pending-spin", px(14.), p.muted))
+                            .child(
+                                label("plugin-debug-pending", "正在执行插件操作…")
+                                    .text_color(p.muted),
+                            ),
                     )
                 },
             )
@@ -236,8 +333,10 @@ impl DebugOutput {
                 Some(text) => label(raw_id, text)
                     .max_h(px(144.))
                     .overflow_y_scroll()
-                    .bg(p.raised)
-                    .rounded(RADIUS_MD)
+                    .bg(p.well)
+                    .border_1()
+                    .border_color(p.border)
+                    .rounded(RADIUS_CONTROL)
                     .font(theme::mono_font(cx))
                     .p_2(),
             })
@@ -248,20 +347,36 @@ impl DebugOutput {
             return;
         };
         let view = cx.weak_entity();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        let cancel_focus = cx.focus_handle();
+        let did_focus = std::rc::Rc::new(std::cell::Cell::new(false));
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let viewport = window.viewport_size();
+            let dialog_width = (viewport.width - px(32.)).max(px(280.)).min(px(624.));
+            let max_body_height = (viewport.height - px(160.)).max(px(120.)).min(px(460.));
+            if !did_focus.replace(true) {
+                window.focus(&cancel_focus, cx);
+            }
             let view = view.clone();
-            let p = Palette::new(cx);
             dialog
+                .width(dialog_width)
                 .centered()
                 .overlay_closable(false)
                 .close_button(false)
-                .title(label("plugin-debug-copy-dialog", "复制离线原文").text_size(SECTION_TITLE))
+                .title(section_heading("plugin-debug-copy-dialog", "复制离线原文", cx))
                 .child(
-                    label(
-                        "plugin-debug-copy-risk",
-                        "离线日志、报文和源码详情可能包含本地敏感数据。分享前请先检查复制的内容。",
-                    )
-                    .text_color(p.ink),
+                    div()
+                        .id("plugin-debug-copy-body")
+                        .max_h(max_body_height)
+                        .overflow_y_scroll()
+                        .pr_1()
+                        .child(
+                            NoticeBar::new(
+                                "plugin-debug-copy-risk",
+                                NoticeTone::Warning,
+                                "离线日志、报文和源码详情可能包含本地敏感数据。分享前请先检查复制的内容。",
+                            )
+                            .alert(true),
+                        ),
                 )
                 .footer(
                     div()
@@ -270,6 +385,7 @@ impl DebugOutput {
                         .gap_2()
                         .child(
                             button("plugin-debug-copy-cancel", "取消")
+                                .track_focus(&cancel_focus)
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
                         .child(
@@ -330,7 +446,7 @@ fn label(id: &'static str, value: impl Into<SharedString>) -> Stateful<Div> {
         // AccessKit supplies static text names from the value (including on UIA).
         .aria_value(value.clone())
         .whitespace_normal()
-        .line_height(px(19.))
+        .line_height(LH_CAPTION)
         .text_size(CAPTION)
         .child(value)
 }

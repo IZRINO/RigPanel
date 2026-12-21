@@ -2,9 +2,10 @@ use std::collections::HashMap;
 
 use gpui_kit::{
     component::{
-        Disableable, Sizable,
+        Disableable, Icon, IconName, Sizable,
         input::{InputEvent, InputState},
         label::Label,
+        slider::{SliderEvent, SliderState, SliderValue},
     },
     prelude::*,
     *,
@@ -15,15 +16,36 @@ use rigpanel_platform::{
 
 use super::{ApplyResult, CapabilityError, Command, LiveOperation, SettingsPanel, apply_failure};
 use crate::panel::selection::{Arrows, Choice, ChoiceGroup};
-use crate::theme::controls::{Button, Field, Switch};
-use crate::theme::{BODY, CAPTION, Palette, RADIUS_MD, SECTION_TITLE, mono_font};
+use crate::panel::slider::Slider;
+use crate::theme::controls::{
+    Button, Field, Switch, busy_spinner, chamfer_backdrop, mixed_telemetry_text, section_heading,
+    status_pill,
+};
+use crate::theme::{
+    BODY, CAPTION, LH_BODY, LH_CAPTION, LH_TELEMETRY_READOUT, Palette, RADIUS_CHAMFER,
+    RADIUS_CONTROL, display_font, mono_font, ui_font,
+};
+
+/// Largest integer magnitude represented exactly in IEEE 754 `f32` (`2^24`).
+const MAX_EXACT_F32_INT: i64 = 16_777_216;
+
+fn snap_custom_slider(value: f32, min: i64, max: i64, step: i64) -> Option<i64> {
+    if !value.is_finite() || step <= 0 || min >= max {
+        return None;
+    }
+    let max_steps = (max - min) / step;
+    let steps =
+        (((f64::from(value) - min as f64) / step as f64).round() as i64).clamp(0, max_steps);
+    Some(min + steps * step)
+}
 
 #[derive(Default)]
 pub(super) struct CustomInputs(HashMap<CustomSettingKey, IntegerDraft>);
 
 struct IntegerDraft {
     input: Entity<InputState>,
-    _subscription: Subscription,
+    slider: Option<Entity<SliderState>>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl CustomInputs {
@@ -101,7 +123,7 @@ impl SettingsPanel {
             };
             let input = cx.new(|cx| InputState::new(window, cx).default_value(value.to_string()));
             let callback_key = key.clone();
-            let subscription = cx.subscribe_in(
+            let mut subscriptions = vec![cx.subscribe_in(
                 &input,
                 window,
                 move |view, _, event, window, cx| match event {
@@ -111,12 +133,64 @@ impl SettingsPanel {
                     }
                     _ => {}
                 },
-            );
+            )];
+            let slider = match descriptor.value_spec() {
+                ValueSpecView::Integer { min, max, step, .. }
+                    if min < max
+                        && step > 0
+                        && min >= -MAX_EXACT_F32_INT
+                        && max <= MAX_EXACT_F32_INT
+                        && (max - min) / step <= 200 =>
+                {
+                    let slider_max = min + ((max - min) / step) * step;
+                    let slider = cx.new(|_| {
+                        SliderState::new()
+                            .min(min as f32)
+                            .max(slider_max as f32)
+                            .step(step as f32)
+                            .default_value(*value as f32)
+                    });
+                    let linked_input = input.clone();
+                    subscriptions.push(cx.subscribe_in(
+                        &slider,
+                        window,
+                        move |_, _, event, window, cx| {
+                            if let SliderEvent::Change(SliderValue::Single(v)) = event
+                                && let Some(snapped) = snap_custom_slider(*v, min, max, step)
+                            {
+                                let text = snapped.to_string();
+                                if linked_input.read(cx).value().as_ref() != text.as_str() {
+                                    linked_input.update(cx, |s, cx| s.set_value(text, window, cx));
+                                    cx.notify();
+                                }
+                            }
+                        },
+                    ));
+                    let linked_slider = slider.clone();
+                    subscriptions.push(cx.observe_in(
+                        &input,
+                        window,
+                        move |_, input, window, cx| {
+                            if let Ok(parsed) = input.read(cx).value().parse::<i32>()
+                                && (min..=slider_max).contains(&i64::from(parsed))
+                            {
+                                let val = SliderValue::Single(parsed as f32);
+                                if linked_slider.read(cx).value() != val {
+                                    linked_slider.update(cx, |s, cx| s.set_value(val, window, cx));
+                                }
+                            }
+                        },
+                    ));
+                    Some(slider)
+                }
+                _ => None,
+            };
             inputs.insert(
                 key,
                 IntegerDraft {
                     input,
-                    _subscription: subscription,
+                    slider,
+                    _subscriptions: subscriptions,
                 },
             );
         }
@@ -228,19 +302,19 @@ impl SettingsPanel {
 
         div()
             .id("custom-settings")
+            .relative()
             .flex()
             .flex_col()
-            .rounded(RADIUS_MD)
-            .bg(palette.surface)
-            .border_1()
-            .border_color(palette.border)
-            .child(
-                div().px_4().pt_4().pb_3().child(
-                    Label::new("插件专属设置")
-                        .text_size(SECTION_TITLE)
-                        .font_weight(FontWeight::SEMIBOLD),
-                ),
-            )
+            .child(chamfer_backdrop(
+                palette.panel_background(),
+                palette.border,
+                RADIUS_CHAMFER,
+            ))
+            .child(div().px_4().pt_4().pb_3().child(section_heading(
+                "custom-settings-heading",
+                "插件专属设置",
+                cx,
+            )))
             .children(
                 groups
                     .into_iter()
@@ -252,14 +326,16 @@ impl SettingsPanel {
                             .flex_col()
                             .child(
                                 div()
-                                    .bg(palette.raised)
+                                    .bg(palette.well)
                                     .border_t_1()
                                     .border_color(palette.border)
                                     .px_4()
                                     .py_2()
                                     .child(
                                         Label::new(group.to_owned())
+                                            .font(display_font(cx))
                                             .text_size(BODY)
+                                            .line_height(LH_BODY)
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .whitespace_normal(),
                                     ),
@@ -285,16 +361,26 @@ impl SettingsPanel {
             .as_ref()
             .and_then(|controls| controls.custom_reading(&key));
         let current = reading.and_then(Result::ok);
-        let (device_value, numeric) = match reading {
-            Some(Ok(value)) => (
-                format!(
-                    "设备值 {}",
-                    rigpanel_presentation::custom_setting(descriptor, value)
-                ),
-                matches!(value, CustomValue::Integer(_)),
-            ),
-            Some(Err(error)) => (rigpanel_presentation::error(error).to_owned(), false),
-            None => ("设备值未确认".to_owned(), false),
+        let pending_this = self.pending_custom.as_ref() == Some(&key);
+        let draft_integer = if let (Some(CustomValue::Integer(_)), Some(draft)) =
+            (current, self.custom_integer(&key, cx))
+            && Some(&draft) != current
+        {
+            Some(draft)
+        } else {
+            None
+        };
+        let (confirmed_text, formatted_value, numeric) = match reading {
+            Some(Ok(value)) => {
+                let formatted = rigpanel_presentation::custom_setting(descriptor, value);
+                (
+                    format!("设备值 {formatted}"),
+                    Some(formatted),
+                    matches!(value, CustomValue::Integer(_)),
+                )
+            }
+            Some(Err(error)) => (rigpanel_presentation::error(error).to_owned(), None, false),
+            None => ("设备值未确认".to_owned(), None, false),
         };
         let permissions = self.row.direct_permissions.settings;
         let access = if !permissions.read {
@@ -306,6 +392,55 @@ impl SettingsPanel {
                 Some(GrantClass::Onboard) if permissions.onboard => "可保存到设备",
                 Some(GrantClass::Onboard) => "未授权板载保存",
                 _ => "未授权调节",
+            }
+        };
+        let has_draft = draft_integer.is_some();
+        let value_node = {
+            let id = format!("custom-value:{}", descriptor.id);
+            let container = div()
+                .id(id.clone())
+                .accessibility_id(id)
+                .role(Role::Label)
+                .aria_label(confirmed_text.clone())
+                .aria_value(confirmed_text.clone())
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .text_size(CAPTION)
+                .line_height(LH_CAPTION)
+                .max_w_full();
+            if let Some(formatted) = formatted_value {
+                container
+                    .child(
+                        div()
+                            .font(ui_font(cx))
+                            .text_color(palette.muted)
+                            .child("设备值"),
+                    )
+                    .child(
+                        div()
+                            .when(numeric, |d| {
+                                d.font(mono_font(cx))
+                                    .line_height(LH_TELEMETRY_READOUT)
+                                    .font_weight(FontWeight::MEDIUM)
+                            })
+                            .when(!numeric, |d| d.font(ui_font(cx)))
+                            .text_color(if has_draft {
+                                palette.muted
+                            } else {
+                                palette.ink
+                            })
+                            .child(formatted),
+                    )
+            } else {
+                container
+                    .text_color(if matches!(reading, Some(Err(_))) {
+                        palette.danger_ink
+                    } else {
+                        palette.muted
+                    })
+                    .child(confirmed_text)
             }
         };
 
@@ -329,17 +464,45 @@ impl SettingsPanel {
                     .child(
                         Label::new(descriptor.label.clone())
                             .text_size(BODY)
+                            .line_height(LH_BODY)
                             .font_weight(FontWeight::MEDIUM)
                             .max_w_full()
                             .whitespace_normal(),
                     )
                     .child(
-                        status_label(format!("custom-value:{}", descriptor.id), device_value)
-                            .text_size(CAPTION)
-                            .text_color(if numeric { palette.ink } else { palette.muted })
-                            .when(numeric, |label| label.font(mono_font(cx)))
-                            .max_w_full()
-                            .whitespace_normal(),
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_x_3()
+                            .gap_y_1()
+                            .when_some(draft_integer, |area, draft| {
+                                let draft_text =
+                                    rigpanel_presentation::custom_setting(descriptor, &draft);
+                                area.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_size(CAPTION)
+                                        .line_height(LH_CAPTION)
+                                        .child(
+                                            div()
+                                                .font(ui_font(cx))
+                                                .text_color(palette.accent_ink)
+                                                .child("待确认"),
+                                        )
+                                        .child(
+                                            div()
+                                                .font(mono_font(cx))
+                                                .line_height(LH_TELEMETRY_READOUT)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(palette.accent_ink)
+                                                .child(draft_text),
+                                        ),
+                                )
+                            })
+                            .child(value_node),
                     ),
             )
             .child(
@@ -349,16 +512,29 @@ impl SettingsPanel {
                     .flex_wrap()
                     .gap_x_3()
                     .gap_y_1()
-                    .child(
-                        status_label(format!("custom-access:{}", descriptor.id), access)
-                            .text_size(CAPTION)
-                            .text_color(palette.muted),
-                    )
-                    .when(self.pending_custom.as_ref() == Some(&key), |row| {
+                    .child(status_pill(
+                        format!("custom-access:{}", descriptor.id),
+                        access,
+                        palette.muted,
+                        palette,
+                    ))
+                    .when(pending_this, |row| {
                         row.child(
-                            Label::new("提交中…")
-                                .text_size(CAPTION)
-                                .text_color(palette.state_ink(palette.warning)),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(busy_spinner(
+                                    format!("custom-pending-spin:{}", descriptor.id),
+                                    px(12.),
+                                    palette.warning_mark,
+                                ))
+                                .child(
+                                    Label::new("提交中…")
+                                        .text_size(CAPTION)
+                                        .line_height(LH_CAPTION)
+                                        .text_color(palette.warning_ink),
+                                ),
                         )
                     }),
             )
@@ -392,7 +568,9 @@ impl SettingsPanel {
                 )
             }
             CustomValue::Integer(_) => {
-                let input = &self.custom_inputs.0.get(key)?.input;
+                let draft_entry = self.custom_inputs.0.get(key)?;
+                let input = &draft_entry.input;
+                let slider_entity = draft_entry.slider.as_ref();
                 let palette = Palette::new(cx);
                 let valid = self
                     .custom_integer(key, cx)
@@ -403,15 +581,25 @@ impl SettingsPanel {
                     return None;
                 };
                 let hint = format!("范围 {min} 至 {max} · 步长 {step}");
+                let error_text = format!("请输入有效整数 · {hint}");
+                let invalid_active = valid.is_none() && active;
+                let active_hint = if invalid_active {
+                    error_text.clone()
+                } else {
+                    hint.clone()
+                };
                 let key = key.clone();
+                let busy = self.device_busy();
+                let field_value = input.read(cx).value();
                 let field = if active {
                     Field::text(input)
                         .id(field_id.clone())
                         .accessibility_id(field_id)
                         .aria_label(label.clone())
+                        .aria_description(active_hint.clone())
+                        .mono()
                         .small()
                         .w(px(154.))
-                        .font(mono_font(cx))
                         .when(valid.is_none(), |input| {
                             input.border_color(palette.danger_ink)
                         })
@@ -419,19 +607,32 @@ impl SettingsPanel {
                 } else {
                     // Render the pending draft as text. Kit's disabled Input
                     // otherwise still exposes a writable UI Automation value.
+                    // Omit accessibility_id while a write is in flight so UIA
+                    // reflects that no second edit is available.
                     div()
+                        .id(format!("{field_id}:readonly"))
+                        .when(!busy, |d| d.accessibility_id(field_id))
+                        .role(Role::TextInput)
+                        .aria_label(label.clone())
+                        .aria_description(hint.clone())
+                        .aria_value(field_value.clone())
+                        .a11y_synthetic_children(|tree| {
+                            tree.parent_node().set_disabled();
+                            tree.parent_node().set_read_only();
+                        })
                         .w(px(154.))
-                        .h(px(24.))
+                        .h(px(28.))
                         .px_2()
                         .flex()
                         .items_center()
-                        .rounded(crate::theme::RADIUS_SM)
+                        .rounded(RADIUS_CONTROL)
                         .border_1()
                         .border_dashed()
                         .border_color(palette.control_border)
                         .bg(palette.canvas)
+                        .cursor_not_allowed()
                         .child(
-                            Label::new(input.read(cx).value())
+                            Label::new(field_value)
                                 .text_size(BODY)
                                 .text_color(palette.muted)
                                 .font(mono_font(cx))
@@ -442,36 +643,76 @@ impl SettingsPanel {
                 Some(
                     div()
                         .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_x_2()
-                        .gap_y_1()
-                        .child(field)
+                        .flex_col()
+                        .gap_1()
                         .child(
-                            Button::new(apply_id.clone())
-                                .accessibility_id(apply_id)
-                                .accessibility_label(format!("应用 {label}"))
-                                .label("应用")
-                                .small()
-                                .disabled(!enabled)
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.apply_custom_integer(&key, window, cx);
-                                })),
+                            div()
+                                .id(format!("custom-controls:{}", descriptor.id))
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_x_2()
+                                .gap_y_1()
+                                .when_some(slider_entity, |row, slider| {
+                                    row.child(
+                                        div().flex_1().min_w(px(140.)).child(
+                                            Slider::new(slider, label.clone(), !active)
+                                                .value_text(active_hint.clone()),
+                                        ),
+                                    )
+                                })
+                                .child(field)
+                                .child(
+                                    Button::new(apply_id.clone())
+                                        .accessibility_id(apply_id)
+                                        .accessibility_label(format!("应用 {label}"))
+                                        .label("应用")
+                                        .small()
+                                        .disabled(!enabled)
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            view.apply_custom_integer(&key, window, cx);
+                                        })),
+                                ),
                         )
                         .child(
-                            Label::new(if valid.is_none() && active {
-                                format!("请输入有效整数 · {hint}")
-                            } else {
-                                hint
-                            })
-                            .text_size(CAPTION)
-                            .text_color(if valid.is_none() && active {
-                                palette.state_ink(palette.danger)
-                            } else {
-                                palette.muted
-                            })
-                            .max_w_full()
-                            .whitespace_normal(),
+                            div()
+                                .id(format!("custom-hint:{}", descriptor.id))
+                                .when(invalid_active, |d| {
+                                    d.role(Role::Alert).aria_label(active_hint.clone())
+                                })
+                                .when(!invalid_active, |d| {
+                                    d.role(Role::Label).aria_value(active_hint.clone())
+                                })
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .max_w(px(640.))
+                                .text_size(CAPTION)
+                                .line_height(LH_CAPTION)
+                                .when(invalid_active, |d| {
+                                    d.child(
+                                        Icon::new(IconName::CircleAlert)
+                                            .size(px(14.))
+                                            .flex_shrink_0()
+                                            .text_color(palette.danger_ink),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id(format!("custom-hint-text:{}", descriptor.id))
+                                        .when(invalid_active, |d| {
+                                            d.role(Role::Label).aria_value(active_hint.clone())
+                                        })
+                                        .child(mixed_telemetry_text(
+                                            active_hint,
+                                            if invalid_active {
+                                                palette.danger_ink
+                                            } else {
+                                                palette.muted
+                                            },
+                                            cx,
+                                        )),
+                                ),
                         )
                         .into_any_element(),
                 )
@@ -505,13 +746,16 @@ impl SettingsPanel {
     }
 }
 
-fn status_label(id: String, text: impl Into<SharedString>) -> Stateful<Div> {
-    let text = text.into();
-    div()
-        .id(id.clone())
-        .accessibility_id(id)
-        .role(Role::Label)
-        .aria_label(text.clone())
-        .aria_value(text.clone())
-        .child(text)
+#[cfg(test)]
+mod tests {
+    use super::snap_custom_slider;
+
+    #[test]
+    fn custom_slider_snaps_to_min_plus_step_multiples_within_bounds() {
+        assert_eq!(snap_custom_slider(10.0, 10, 100, 15), Some(10));
+        assert_eq!(snap_custom_slider(18.0, 10, 100, 15), Some(25));
+        assert_eq!(snap_custom_slider(100.0, 10, 100, 15), Some(100));
+        assert_eq!(snap_custom_slider(100.0, 10, 99, 15), Some(85));
+        assert_eq!(snap_custom_slider(f32::NAN, 10, 100, 15), None);
+    }
 }

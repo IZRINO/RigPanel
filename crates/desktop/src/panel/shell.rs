@@ -12,13 +12,27 @@ pub(super) struct PageShell {
 }
 
 impl PageShell {
-    pub(super) fn for_width(client: Pixels) -> Self {
-        let width = client.min(px(1200.));
+    /// Measure a page band against the full client width (`viewport_width`) while
+    /// reserving `rail_width` for the persistent left channel rail. Breakpoint
+    /// gutters (`<640px -> 16px`, `>=640px -> 24px`) follow `viewport_width` so
+    /// the 58px rail never shifts responsive breakpoints.
+    pub(super) fn for_viewport(viewport_width: Pixels, rail_width: Pixels) -> Self {
+        let available = (viewport_width - rail_width).max(px(0.));
+        let width = available.min(px(1200.));
         Self {
-            left: (client - width) / 2.,
+            left: (available - width) / 2.,
             width,
-            padding: if client < px(640.) { px(16.) } else { px(24.) },
+            padding: if viewport_width < px(640.) {
+                px(16.)
+            } else {
+                px(24.)
+            },
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_width(client: Pixels) -> Self {
+        Self::for_viewport(client, px(0.))
     }
 
     pub(super) fn band(self) -> Div {
@@ -239,5 +253,20 @@ mod tests {
             assert_eq!(shell.left + shell.padding, px(expected_left));
             assert_eq!(shell.left + shell.width - shell.padding, px(expected_right));
         }
+
+        // With the 58px rail active at >=640px, padding still switches at 640px client width.
+        let narrow = PageShell::for_viewport(px(639.), px(0.));
+        assert_eq!(narrow.padding, px(16.));
+        assert_eq!(narrow.width, px(639.));
+
+        let at_640 = PageShell::for_viewport(px(640.), px(58.));
+        assert_eq!(at_640.padding, px(24.));
+        assert_eq!(at_640.width, px(582.));
+        assert_eq!(at_640.left, px(0.));
+
+        let wide = PageShell::for_viewport(px(1440.), px(58.));
+        assert_eq!(wide.padding, px(24.));
+        assert_eq!(wide.width, px(1200.));
+        assert_eq!(wide.left, px(91.));
     }
 }

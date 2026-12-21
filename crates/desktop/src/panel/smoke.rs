@@ -637,7 +637,7 @@ impl Panel {
                 {
                     self.notice = Some(
                         if row.content_sha256.as_deref() != Some(expected_sha256.as_str()) {
-                            Notice::error("未能更新社区直通权限", "烟测收到的内容指纹不符".into())
+                            Notice::error("未能更新设备控制权限", "烟测收到的内容指纹不符".into())
                         } else {
                             let granted = selected != Default::default();
                             row.direct_permissions = selected;
@@ -650,7 +650,7 @@ impl Panel {
                                 .settings
                                 .read
                                 .then(|| DirectAuthorizationEpoch::fixture(1));
-                            Notice::info("社区直通权限已更新", String::new())
+                            Notice::info("设备控制权限已更新", String::new())
                         },
                     );
                 }
@@ -676,7 +676,7 @@ impl Panel {
                         cx,
                     );
                 }
-                self.record_inspection(row.plugin_id, result, evidence);
+                self.record_inspection(row.plugin_id, result, evidence, cx);
             }
         }
         cx.notify();

@@ -8,8 +8,13 @@ use crate::{
     panel::selection::{Arrows, Choice, ChoiceGroup},
     panel::shell::{PageShell, back_button},
     theme::{
-        self, BODY, CAPTION, CARD_TITLE, PAGE_TITLE, Palette, RADIUS_MD, RADIUS_SM, SECTION_TITLE,
-        controls::{Button, Field, status_pill},
+        self, BODY, CAPTION, CARD_TITLE, LH_BODY, LH_CAPTION, LH_CARD_TITLE, LH_PAGE_TITLE,
+        LH_SECTION_TITLE, PAGE_TITLE, Palette, RADIUS_CHAMFER, RADIUS_CONTROL, RADIUS_SHARP,
+        SECTION_TITLE,
+        controls::{
+            Button, Field, NoticeTone, busy_spinner, chamfer_backdrop, mixed_telemetry_text,
+            status_pill, topbar_success_badge,
+        },
     },
 };
 
@@ -20,7 +25,8 @@ pub(super) mod source_view;
 impl Render for PluginManagement {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::new(cx);
-        let shell = PageShell::for_width(window.viewport_size().width);
+        let full_width = window.viewport_size().width;
+        let shell = PageShell::for_viewport(full_width, crate::panel::rail::rail_width(full_width));
         let disabled = self.busy.is_some();
         let listing = self.screen.is_none();
         div()
@@ -33,104 +39,164 @@ impl Render for PluginManagement {
             .size_full()
             .flex()
             .flex_col()
-            .bg(p.canvas)
+            .bg(p.canvas_background())
             .text_color(p.ink)
             .font(theme::ui_font(cx))
             .text_size(BODY)
             .child(
-                shell
-                    .band()
-                    .pt_5()
-                    .pb_3()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
+                div()
+                    .w_full()
                     .flex_shrink_0()
+                    .bg(p.topbar_background())
+                    .border_b_1()
+                    .border_color(p.border)
                     .child(
-                        div()
+                        shell
+                            .band()
+                            .min_h(px(48.))
+                            .py_2()
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .gap_3()
+                            .justify_between()
+                            .gap_2()
                             .child(
-                                back_button(
-                                    "back-from-plugin-management",
-                                    if listing {
-                                        "返回我的设备"
-                                    } else {
-                                        "返回插件列表"
-                                    },
-                                )
-                                .disabled(disabled)
-                                .on_click(cx.listener(|view, _, window, cx| view.back(window, cx))),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        back_button(
+                                            "back-from-plugin-management",
+                                            if listing {
+                                                "返回我的设备"
+                                            } else {
+                                                "返回插件列表"
+                                            },
+                                        )
+                                        .disabled(disabled)
+                                        .on_click(
+                                            cx.listener(|view, _, window, cx| {
+                                                view.back(window, cx)
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        heading(
+                                            "plugin-management-title",
+                                            "插件管理",
+                                            PAGE_TITLE,
+                                            cx,
+                                        )
+                                        .font_weight(FontWeight::BOLD),
+                                    ),
                             )
-                            .child(heading("plugin-management-title", "插件管理", PAGE_TITLE)),
-                    )
-                    .when(listing && self.tab == PluginTab::Local, |header| {
-                        header.child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    button("plugin-directory", "打开目录")
-                                        .icon(IconName::FolderOpen)
-                                        .disabled(disabled)
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            view.open_directory(window, cx)
-                                        })),
-                                )
-                                .child(
-                                    button("plugin-template", "新建模板")
-                                        .track_focus(
-                                            &self.target_focus(FocusTarget::TemplateButton, cx),
+                            .when(listing && self.tab == PluginTab::Local, |header| {
+                                header.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            button("plugin-directory", "打开目录")
+                                                .icon(IconName::FolderOpen)
+                                                .disabled(disabled)
+                                                .on_click(cx.listener(|view, _, window, cx| {
+                                                    view.open_directory(window, cx)
+                                                })),
                                         )
-                                        .disabled(disabled)
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            let form = TemplateForm::new(window, cx);
-                                            view.show(
-                                                Screen::Template(form),
-                                                FocusTarget::TemplateButton,
-                                                window,
-                                                cx,
-                                            );
-                                        })),
+                                        .when(self.developer_mode, |header| {
+                                            header.child(
+                                                button("plugin-template", "新建模板")
+                                                    .track_focus(&self.target_focus(
+                                                        FocusTarget::TemplateButton,
+                                                        cx,
+                                                    ))
+                                                    .disabled(disabled)
+                                                    .on_click(cx.listener(
+                                                        |view, _, window, cx| {
+                                                            let form =
+                                                                TemplateForm::new(window, cx);
+                                                            view.show(
+                                                                Screen::Template(form),
+                                                                FocusTarget::TemplateButton,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                        .child(
+                                            button("plugin-import", "导入插件")
+                                                .primary()
+                                                .track_focus(
+                                                    &self.target_focus(
+                                                        FocusTarget::ImportButton,
+                                                        cx,
+                                                    ),
+                                                )
+                                                .disabled(disabled)
+                                                .on_click(cx.listener(|view, _, window, cx| {
+                                                    view.choose_import(window, cx)
+                                                })),
+                                        ),
                                 )
-                                .child(
-                                    button("plugin-import", "导入插件")
-                                        .primary()
-                                        .track_focus(
-                                            &self.target_focus(FocusTarget::ImportButton, cx),
-                                        )
-                                        .disabled(disabled)
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            view.choose_import(window, cx)
-                                        })),
-                                ),
-                        )
-                    }),
+                            })
+                            .when(!listing, |header| {
+                                let saved = self
+                                    .feedback
+                                    .as_ref()
+                                    .filter(|f| !f.error && f.detail.is_empty());
+                                header.child(
+                                    div()
+                                        .min_h(px(24.))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .when_some(self.busy, |slot, pending| {
+                                            slot.child(busy_spinner(
+                                                "plugin-status-spin",
+                                                px(13.),
+                                                p.muted,
+                                            ))
+                                            .child(
+                                                label("plugin-status", pending)
+                                                    .text_color(p.muted)
+                                                    .text_size(CAPTION)
+                                                    .line_height(LH_CAPTION),
+                                            )
+                                        })
+                                        .when_some(
+                                            saved.filter(|_| self.busy.is_none()),
+                                            |slot, feedback| {
+                                                slot.child(topbar_success_badge(
+                                                    "plugin-status-saved",
+                                                    feedback.title,
+                                                    p,
+                                                ))
+                                            },
+                                        ),
+                                )
+                            }),
+                    ),
             )
             .when(listing, |root| root.child(self.plugin_tabs(shell, p, cx)))
-            .when_some(self.busy, |root, pending| {
-                root.child(
-                    shell.band().pb_2().flex_shrink_0().child(
-                        label("plugin-status", pending)
-                            .text_color(p.muted)
-                            .text_size(CAPTION),
-                    ),
-                )
-            })
-            .when_some(self.feedback.as_ref(), |root, feedback| {
-                root.child(
-                    shell
-                        .band()
-                        .pb_2()
-                        .flex_shrink_0()
-                        .child(feedback.render(p, cx)),
-                )
-            })
+            .when_some(
+                self.feedback
+                    .as_ref()
+                    .filter(|feedback| feedback.error || !feedback.detail.is_empty()),
+                |root, feedback| {
+                    root.child(
+                        shell
+                            .band()
+                            .pb_2()
+                            .flex_shrink_0()
+                            .child(feedback.render(p, cx)),
+                    )
+                },
+            )
             .when(
                 listing && self.tab == PluginTab::Sources && self.sources.read(cx).is_downloading(),
                 |root| root.child(self.source_download_status(shell, p, cx)),
@@ -188,22 +254,15 @@ pub(super) const LOCAL_LIST_SECTIONS: [LocalListSection; 2] =
 
 impl PluginManagement {
     fn list(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap_6()
-            .children(
-                LOCAL_LIST_SECTIONS
-                    .into_iter()
-                    .map(|section| match section {
-                        LocalListSection::External => {
-                            self.external_section(p, cx).into_any_element()
-                        }
-                        LocalListSection::DebugOutput => {
-                            self.debug_output.clone().into_any_element()
-                        }
-                    }),
-            )
+        div().flex().flex_col().gap_6().children(
+            LOCAL_LIST_SECTIONS
+                .into_iter()
+                .filter(|section| self.developer_mode || *section != LocalListSection::DebugOutput)
+                .map(|section| match section {
+                    LocalListSection::External => self.external_section(p, cx).into_any_element(),
+                    LocalListSection::DebugOutput => self.debug_output.clone().into_any_element(),
+                }),
+        )
     }
 
     fn external_section(&self, p: Palette, cx: &mut Context<Self>) -> Div {
@@ -213,24 +272,62 @@ impl PluginManagement {
         if let Some(list) = list {
             if let Some(error) = list.scan_error {
                 external = external.child(
-                    label(
-                        "plugin-scan-error",
-                        format!("未能扫描插件目录。{}", plugins::load_error_message(error)),
-                    )
-                    .px_4()
-                    .py_3()
-                    .text_color(p.state_ink(p.danger)),
+                    div()
+                        .id("plugin-scan-error-alert")
+                        .role(Role::Alert)
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .px_4()
+                        .py_3()
+                        .child(
+                            Icon::new(IconName::CircleAlert)
+                                .mt_1()
+                                .size_4()
+                                .flex_shrink_0()
+                                .text_color(p.danger_ink),
+                        )
+                        .child(
+                            label(
+                                "plugin-scan-error",
+                                format!("未能扫描插件目录。{}", plugins::load_error_message(error)),
+                            )
+                            .text_color(p.danger_ink),
+                        ),
                 );
             } else if list.external.is_empty() && list.rejected.is_empty() {
                 external = external.child(
                     div()
                         .px_4()
                         .py_4()
-                        .child(Label::new("还没有已导入的插件").font_weight(FontWeight::SEMIBOLD))
-                        .child(help(
-                            "可导入 .rgp.luau 或 .rgp 文件。操控设备需要另行授权。",
-                            p,
-                        )),
+                        .flex()
+                        .items_start()
+                        .gap_3()
+                        .child(
+                            Icon::new(IconName::FolderOpen)
+                                .mt(px(2.))
+                                .size_4()
+                                .flex_shrink_0()
+                                .text_color(p.muted),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .max_w(px(640.))
+                                .child(
+                                    Label::new("还没有已导入的插件")
+                                        .font(theme::display_font(cx))
+                                        .text_size(CARD_TITLE)
+                                        .line_height(LH_CARD_TITLE)
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                )
+                                .child(help(
+                                    "点击右上角「导入插件」加载 .rgp.luau 或 .rgp 文件，或切到「插件源」选装。操控设备需要另行授权。",
+                                    p,
+                                )),
+                        ),
                 );
             }
             let total = list.external.len() + list.rejected.len();
@@ -244,15 +341,40 @@ impl PluginManagement {
                 );
             }
         } else if disabled {
-            external = external.child(div().h(px(76.)).bg(p.raised));
+            external = external.child(
+                div()
+                    .h(px(76.))
+                    .px_4()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .bg(p.well)
+                    .child(busy_spinner("plugin-list-loading-spin", px(16.), p.muted))
+                    .child(
+                        Label::new("正在加载插件…")
+                            .text_size(BODY)
+                            .line_height(LH_BODY)
+                            .text_color(p.muted),
+                    ),
+            );
         } else {
             external = external.child(
-                label(
-                    "plugin-list-unavailable",
-                    "插件列表不可用，请刷新列表重试。",
-                )
-                .px_4()
-                .py_4(),
+                div()
+                    .px_4()
+                    .py_4()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Icon::new(IconName::CircleAlert)
+                            .size_4()
+                            .flex_shrink_0()
+                            .text_color(p.warning_mark),
+                    )
+                    .child(label(
+                        "plugin-list-unavailable",
+                        "插件列表不可用，请刷新列表重试。",
+                    )),
             );
         }
         div()
@@ -265,7 +387,7 @@ impl PluginManagement {
                     .justify_between()
                     .items_center()
                     .gap_2()
-                    .child(heading("plugin-external", "已导入插件", SECTION_TITLE))
+                    .child(heading("plugin-external", "已导入插件", SECTION_TITLE, cx))
                     .child(
                         button("plugin-list-refresh", "刷新列表")
                             .small()
@@ -323,11 +445,16 @@ impl PluginManagement {
                     .items_start()
                     .justify_between()
                     .gap_2()
-                    .child(heading(
-                        format!("plugin-name:{id}"),
-                        info.name.clone(),
-                        CARD_TITLE,
-                    ))
+                    .child(
+                        heading(
+                            format!("plugin-name:{id}"),
+                            info.name.clone(),
+                            CARD_TITLE,
+                            cx,
+                        )
+                        .flex_1()
+                        .min_w_0(),
+                    )
                     .child(
                         status_pill(
                             format!("plugin-permissions:{id}"),
@@ -338,24 +465,27 @@ impl PluginManagement {
                         .flex_shrink_0(),
                     ),
             )
-            .child(metadata(info, p))
+            .child(metadata(info, p, cx))
             .child(
                 label(
                     format!("plugin-installed-source:{id}"),
                     format!("分发来源：{distribution}"),
                 )
                 .text_size(CAPTION)
+                .line_height(LH_CAPTION)
                 .text_color(p.muted),
             )
             .child(
                 label(format!("plugin-direct-scope:{id}"), direct.scope_line)
                     .text_size(CAPTION)
+                    .line_height(LH_CAPTION)
                     .text_color(p.muted),
             )
             .when_some(direct.items_line, |row, items| {
                 row.child(
                     label(format!("plugin-direct-items:{id}"), items)
                         .text_size(CAPTION)
+                        .line_height(LH_CAPTION)
                         .text_color(p.muted),
                 )
             })
@@ -363,13 +493,34 @@ impl PluginManagement {
                 row.child(
                     label(format!("plugin-direct-granted:{id}"), granted)
                         .text_size(CAPTION)
+                        .line_height(LH_CAPTION)
                         .text_color(p.ink),
                 )
             })
             .when(plugin.authorization_error.is_some(), |row| {
-                row.child(help("无法读取权限记录，请刷新列表后重试。", p))
+                row.child(
+                    div()
+                        .id(format!("plugin-auth-error:{id}"))
+                        .role(Role::Alert)
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Icon::new(IconName::CircleAlert)
+                                .size(px(14.))
+                                .flex_shrink_0()
+                                .text_color(p.danger_ink),
+                        )
+                        .child(
+                            Label::new("无法读取权限记录，请刷新列表后重试。")
+                                .text_size(CAPTION)
+                                .line_height(LH_CAPTION)
+                                .text_color(p.danger_ink)
+                                .whitespace_normal(),
+                        ),
+                )
             })
-            .child(help(hid_description(info), p))
+            .when(self.developer_mode, |row| row.child(hid_line(info, p, cx)))
             .child(fingerprint_abbreviated(
                 &format!("plugin-sha256:{id}"),
                 &format!("plugin-copy-sha256:{id}"),
@@ -410,36 +561,39 @@ impl PluginManagement {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(
-                        button(format!("plugin-check:{id}"), "校验")
-                            .small()
-                            .disabled(disabled)
-                            .tooltip("离线检查插件与回调")
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.check(check_plugin.clone(), window, cx)
-                            })),
-                    )
-                    .child(
-                        button(format!("plugin-test:{id}"), "运行离线测试")
-                            .small()
-                            .disabled(disabled)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.test(test_plugin.clone(), window, cx)
-                            })),
-                    )
-                    .child(
-                        button(format!("plugin-rerun:{id}"), "重载并重跑上次测试")
-                            .small()
-                            .disabled(disabled || !remembered)
-                            .tooltip(if remembered {
-                                "校验当前包并使用上次选择的夹具测试"
-                            } else {
-                                "请先选择夹具运行一次离线测试"
-                            })
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.rerun(rerun_plugin.clone(), window, cx)
-                            })),
-                    )
+                    .when(self.developer_mode, |actions| {
+                        actions
+                            .child(
+                                button(format!("plugin-check:{id}"), "校验")
+                                    .small()
+                                    .disabled(disabled)
+                                    .tooltip("离线检查插件与回调")
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.check(check_plugin.clone(), window, cx)
+                                    })),
+                            )
+                            .child(
+                                button(format!("plugin-test:{id}"), "运行离线测试")
+                                    .small()
+                                    .disabled(disabled)
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.test(test_plugin.clone(), window, cx)
+                                    })),
+                            )
+                            .child(
+                                button(format!("plugin-rerun:{id}"), "重载并重跑上次测试")
+                                    .small()
+                                    .disabled(disabled || !remembered)
+                                    .tooltip(if remembered {
+                                        "校验当前包并使用上次选择的夹具测试"
+                                    } else {
+                                        "请先选择夹具运行一次离线测试"
+                                    })
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.rerun(rerun_plugin.clone(), window, cx)
+                                    })),
+                            )
+                    })
                     .when(direct.can_authorize, |row| {
                         row.child(
                             button(format!("plugin-direct:{id}"), direct.direct_button_label)
@@ -453,8 +607,9 @@ impl PluginManagement {
                     })
                     .when(direct.can_revoke, |row| {
                         row.child(
-                            button(format!("plugin-revoke-all:{id}"), "完整撤销")
+                            button(format!("plugin-revoke-all:{id}"), "撤销全部权限")
                                 .small()
+                                .danger_outline()
                                 .track_focus(&revoke_focus)
                                 .disabled(disabled)
                                 .on_click(cx.listener(move |view, _, window, cx| {
@@ -510,18 +665,34 @@ impl PluginManagement {
                 format!("plugin-rejected-name:{name}"),
                 name.clone(),
                 CARD_TITLE,
+                cx,
             ))
             .child(
-                label(
-                    format!("plugin-rejection:{name}"),
-                    format!("无法加载。{}", plugins::load_error_message(plugin.error)),
-                )
-                .role(Role::Group)
-                .text_color(p.state_ink(p.danger)),
+                div()
+                    .id(format!("plugin-rejection-alert:{name}"))
+                    .role(Role::Alert)
+                    .flex()
+                    .items_start()
+                    .gap_1p5()
+                    .child(
+                        Icon::new(IconName::CircleAlert)
+                            .mt(px(3.))
+                            .size(px(14.))
+                            .flex_shrink_0()
+                            .text_color(p.danger_ink),
+                    )
+                    .child(
+                        label(
+                            format!("plugin-rejection:{name}"),
+                            format!("无法加载。{}", plugins::load_error_message(plugin.error)),
+                        )
+                        .role(Role::Group)
+                        .text_color(p.danger_ink),
+                    ),
             )
             .when_some(plugin.info.as_ref(), |row, info| {
-                row.child(metadata(info, p))
-                    .child(help(hid_description(info), p))
+                row.child(metadata(info, p, cx))
+                    .when(self.developer_mode, |row| row.child(hid_line(info, p, cx)))
                     .child(fingerprint_abbreviated(
                         &format!("plugin-rejected-sha256:{name}"),
                         &format!("plugin-rejected-copy-sha256:{name}"),
@@ -584,7 +755,12 @@ impl PluginManagement {
             ImportReview::Local(_) => None,
         };
         decision(p)
-            .child(heading("plugin-import-preview", "导入预览", SECTION_TITLE))
+            .child(heading(
+                "plugin-import-preview",
+                "导入预览",
+                SECTION_TITLE,
+                cx,
+            ))
             .when_some(source, |section, source| {
                 section.child(label(
                     "plugin-preview-source",
@@ -610,7 +786,7 @@ impl PluginManagement {
                     if source.is_some() {
                         "可离线使用。发布身份与设备权限无关，操控设备需要另行授权。"
                     } else {
-                        "导入后可离线校验。操控设备需要另行授权。"
+                        "导入后可离线查看。操控设备需要另行授权。"
                     },
                     p,
                 ))
@@ -655,12 +831,17 @@ impl PluginManagement {
         let (title, action, detail) = match change {
             PermissionChange::RevokeAll => (
                 "撤销全部权限？",
-                "完整撤销",
+                "撤销全部权限",
                 "撤销后，此插件将无法检查设备状态或操控设备。",
             ),
         };
         decision(p)
-            .child(heading("plugin-permission-preview", title, SECTION_TITLE))
+            .child(heading(
+                "plugin-permission-preview",
+                title,
+                SECTION_TITLE,
+                cx,
+            ))
             .child(self.package_details(&plugin.info, "plugin-permission", p, cx))
             .child(warning("plugin-permission-scope", detail, p))
             .child(
@@ -668,7 +849,7 @@ impl PluginManagement {
                     .child(self.cancel("plugin-permission-cancel", "取消", cx))
                     .child(
                         button("plugin-permission-confirm", action)
-                            .primary()
+                            .danger()
                             .disabled(self.busy.is_some())
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.permission_change(plugin_to_change.clone(), change, window, cx)
@@ -691,6 +872,7 @@ impl PluginManagement {
                 "plugin-delete-preview",
                 "删除此插件？",
                 SECTION_TITLE,
+                cx,
             ))
             .child(label("plugin-delete-file", name))
             .child(warning(
@@ -738,6 +920,7 @@ impl PluginManagement {
                 "plugin-template-form",
                 "新建插件模板",
                 SECTION_TITLE,
+                cx,
             ))
             .child(help(
                 "在插件目录创建 .rgp.luau 模板和类型声明。生成后按注释填写 HID 字段及功能。",
@@ -748,16 +931,46 @@ impl PluginManagement {
                 div()
                     .flex()
                     .gap_3()
-                    .child(div().flex_1().min_w_0().child(field(
-                        "plugin-template-vid",
-                        "USB 厂商 ID (VID)",
-                        &form.vid,
-                    )))
-                    .child(div().flex_1().min_w_0().child(field(
-                        "plugin-template-pid",
-                        "USB 产品 ID (PID)",
-                        &form.pid,
-                    ))),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                Label::new("USB 厂商 ID (VID)")
+                                    .text_size(BODY)
+                                    .line_height(LH_BODY),
+                            )
+                            .child(
+                                Field::text(&form.vid)
+                                    .accessibility_id("plugin-template-vid")
+                                    .aria_label("USB 厂商 ID (VID)")
+                                    .mono()
+                                    .disabled(disabled),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                Label::new("USB 产品 ID (PID)")
+                                    .text_size(BODY)
+                                    .line_height(LH_BODY),
+                            )
+                            .child(
+                                Field::text(&form.pid)
+                                    .accessibility_id("plugin-template-pid")
+                                    .aria_label("USB 产品 ID (PID)")
+                                    .mono()
+                                    .disabled(disabled),
+                            ),
+                    ),
             )
             .child(help("VID 和 PID 各填四位十六进制字符。", p))
             .child(
@@ -862,12 +1075,23 @@ impl PluginManagement {
                 label(format!("{prefix}-name"), info.name.clone())
                     .font_weight(FontWeight::SEMIBOLD),
             )
-            .child(metadata(info, p))
-            .child(label(format!("{prefix}-target"), hid_description(info)).text_color(p.muted))
+            .child(metadata(info, p, cx))
+            .child(
+                div()
+                    .id(format!("{prefix}-target"))
+                    .accessibility_id(format!("{prefix}-target"))
+                    .role(Role::Label)
+                    .aria_label(hid_description(info))
+                    .aria_value(hid_description(info))
+                    .text_size(CAPTION)
+                    .line_height(LH_CAPTION)
+                    .whitespace_normal()
+                    .child(mixed_telemetry_text(hid_description(info), p.muted, cx)),
+            )
             .when(!features.is_empty(), |details| {
                 details.child(label(
                     format!("{prefix}-features"),
-                    format!("插件声明的功能：{}", features.join("、")),
+                    format!("支持的功能：{}", features.join("、")),
                 ))
             })
             .child(fingerprint_full(
@@ -881,23 +1105,71 @@ impl PluginManagement {
     }
 }
 
-fn metadata(info: &PluginInfo, p: Palette) -> impl IntoElement {
+fn metadata(info: &PluginInfo, p: Palette, cx: &App) -> impl IntoElement {
+    let pair = |id: String, prefix: &'static str, value: String| {
+        let spoken = format!("{prefix} {value}");
+        div()
+            .id(id)
+            .role(Role::Label)
+            .aria_value(spoken)
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_size(CAPTION)
+            .line_height(LH_CAPTION)
+            .text_color(p.muted)
+            .child(div().font(theme::ui_font(cx)).child(prefix))
+            .child(div().font(theme::mono_font(cx)).child(value))
+    };
+    let target_code = format!("{:04X}:{:04X}", info.vendor_id, info.product_id);
+    let target_conn = text::connection_label(info.connection);
+    let target_spoken = format!("目标设备 {target_code} · {target_conn}");
     div()
         .flex()
         .flex_wrap()
         .gap_x_4()
         .gap_y_1()
-        .child(help(format!("发行版本 {}", info.distribution_version), p))
-        .child(help(
-            format!(
-                "目标设备 {:04X}:{:04X} · {}",
-                info.vendor_id,
-                info.product_id,
-                text::connection_label(info.connection),
-            ),
-            p,
+        .child(pair(
+            format!("plugin-meta-version:{}", info.plugin_id),
+            "发行版本",
+            info.distribution_version.clone(),
         ))
-        .child(help(format!("插件 ID  {}", info.plugin_id), p))
+        .child(
+            div()
+                .id(format!("plugin-meta-target:{}", info.plugin_id))
+                .role(Role::Label)
+                .aria_value(target_spoken)
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_size(CAPTION)
+                .line_height(LH_CAPTION)
+                .text_color(p.muted)
+                .child(div().font(theme::ui_font(cx)).child("目标设备"))
+                .child(div().font(theme::mono_font(cx)).child(target_code))
+                .child(
+                    div()
+                        .font(theme::ui_font(cx))
+                        .child(format!("· {target_conn}")),
+                ),
+        )
+        .child(pair(
+            format!("plugin-meta-id:{}", info.plugin_id),
+            "插件 ID",
+            info.plugin_id.clone(),
+        ))
+}
+
+fn hid_line(info: &PluginInfo, p: Palette, cx: &App) -> impl IntoElement {
+    let text = hid_description(info);
+    div()
+        .id(format!("plugin-meta-hid:{}", info.plugin_id))
+        .role(Role::Label)
+        .aria_value(text.clone())
+        .text_size(CAPTION)
+        .line_height(LH_CAPTION)
+        .whitespace_normal()
+        .child(mixed_telemetry_text(text, p.muted, cx))
 }
 
 fn hid_description(info: &PluginInfo) -> String {
@@ -1006,10 +1278,10 @@ fn fingerprint_full(
                 .flex()
                 .flex_wrap()
                 .gap_x_1()
-                .rounded(RADIUS_SM)
+                .rounded(RADIUS_CONTROL)
                 .border_1()
                 .border_color(p.border)
-                .bg(p.raised)
+                .bg(p.well)
                 .px_2()
                 .py_1()
                 .font(theme::mono_font(cx))
@@ -1027,26 +1299,35 @@ fn fingerprint_full(
 
 impl Feedback {
     fn render(&self, p: Palette, cx: &mut Context<PluginManagement>) -> impl IntoElement {
+        let tone = if self.error {
+            NoticeTone::Danger
+        } else {
+            NoticeTone::Online
+        };
+        let paint = tone.paint(p);
         div()
+            .id("plugin-result-banner")
+            .when(self.error, |d| d.role(Role::Alert))
+            .w_full()
             .flex()
             .items_start()
             .gap_3()
-            .bg(p.raised)
-            .rounded(RADIUS_MD)
+            .bg(paint.fill)
+            .rounded(RADIUS_SHARP)
             .border_1()
-            .border_color(p.border)
-            .px_3()
-            .py_2()
+            .border_color(paint.border)
+            .px(px(14.))
+            .py(px(10.))
             .child(
                 Icon::new(if self.error {
                     IconName::CircleAlert
                 } else {
                     IconName::CircleCheck
                 })
-                .mt_1()
+                .mt(px(2.))
                 .size_4()
                 .flex_shrink_0()
-                .text_color(if self.error { p.danger } else { p.online }),
+                .text_color(paint.icon),
             )
             .child(
                 div()
@@ -1054,14 +1335,31 @@ impl Feedback {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .child(heading("plugin-result-title", self.title, BODY))
+                    .gap(px(2.))
+                    .child(
+                        heading("plugin-result-title", self.title, BODY, cx)
+                            .font(theme::ui_font(cx))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(paint.title)
+                            .line_height(LH_BODY)
+                            .max_w(px(680.)),
+                    )
                     .when(!self.detail.is_empty(), |column| {
+                        let detail: SharedString = self.detail.clone().into();
                         column.child(
-                            label("plugin-result-detail", self.detail.clone())
+                            div()
+                                .id("plugin-result-detail")
+                                .accessibility_id("plugin-result-detail")
+                                .role(Role::Label)
+                                .aria_label(detail.clone())
+                                .aria_value(detail.clone())
                                 .max_h(px(110.))
+                                .max_w(px(680.))
                                 .overflow_y_scroll()
-                                .text_color(p.muted)
-                                .text_size(CAPTION),
+                                .whitespace_normal()
+                                .text_size(CAPTION)
+                                .line_height(LH_CAPTION)
+                                .child(mixed_telemetry_text(detail, paint.detail, cx)),
                         )
                     }),
             )
@@ -1095,7 +1393,7 @@ fn label(id: impl Into<SharedString>, value: impl Into<SharedString>) -> Statefu
         .aria_label(value.clone())
         .aria_value(value.clone())
         .whitespace_normal()
-        .line_height(px(19.))
+        .line_height(LH_BODY)
         .child(value)
 }
 
@@ -1103,61 +1401,85 @@ fn heading(
     id: impl Into<SharedString>,
     title: impl Into<SharedString>,
     size: Pixels,
-) -> impl IntoElement {
+    cx: &App,
+) -> Stateful<Div> {
     let id = id.into();
     let title = title.into();
+    let line_height = if size == PAGE_TITLE {
+        LH_PAGE_TITLE
+    } else if size == SECTION_TITLE {
+        LH_SECTION_TITLE
+    } else if size == CARD_TITLE {
+        LH_CARD_TITLE
+    } else {
+        LH_BODY
+    };
     div()
         .id(id.clone())
         .accessibility_id(id)
         .role(Role::Heading)
         .aria_label(title.clone())
+        .font(theme::display_font(cx))
         .whitespace_normal()
         .text_size(size)
-        .line_height(size + px(5.))
+        .line_height(line_height)
         .font_weight(FontWeight::SEMIBOLD)
         .child(title)
 }
 
 fn help(value: impl Into<SharedString>, p: Palette) -> Div {
     div()
+        .max_w(px(680.))
         .text_color(p.muted)
         .text_size(CAPTION)
-        .line_height(px(18.))
+        .line_height(LH_CAPTION)
         .whitespace_normal()
         .child(value.into())
 }
 
 fn warning(id: &'static str, detail: impl Into<SharedString>, p: Palette) -> impl IntoElement {
+    let paint = NoticeTone::Warning.paint(p);
     div()
+        .id(format!("{id}-alert"))
+        .role(Role::Alert)
         .flex()
         .items_start()
         .gap_2()
-        .border_t_1()
-        .border_color(p.border)
-        .pt_3()
+        .rounded(RADIUS_SHARP)
+        .border_1()
+        .border_color(paint.border)
+        .bg(paint.fill)
+        .px(px(14.))
+        .py(px(10.))
         .child(
-            Icon::new(IconName::CircleAlert)
-                .mt_1()
+            Icon::new(IconName::TriangleAlert)
+                .mt(px(2.))
                 .size_4()
                 .flex_shrink_0()
-                .text_color(p.warning),
+                .text_color(paint.icon),
         )
         .child(
             label(id, detail)
                 .role(Role::Group)
-                .text_color(p.state_ink(p.warning))
+                .max_w(px(680.))
+                .text_size(BODY)
+                .line_height(LH_BODY)
+                .text_color(paint.detail)
                 .min_w_0(),
         )
 }
 
 fn surface(p: Palette) -> Div {
     div()
+        .relative()
+        .w_full()
         .flex()
         .flex_col()
-        .rounded(RADIUS_MD)
-        .border_1()
-        .border_color(p.border)
-        .bg(p.surface)
+        .child(chamfer_backdrop(
+            p.panel_background(),
+            p.border,
+            RADIUS_CHAMFER,
+        ))
 }
 
 fn row(divider: bool, p: Palette) -> Div {
@@ -1172,7 +1494,7 @@ fn row(divider: bool, p: Palette) -> Div {
 }
 
 fn decision(p: Palette) -> Div {
-    surface(p).max_w(px(720.)).px_4().py_4().gap_3()
+    surface(p).px_4().py_4().gap_3()
 }
 
 fn decision_actions() -> Div {
@@ -1226,9 +1548,9 @@ impl DirectCardSummary {
             ("部分已授权", DirectStatusTone::Accent)
         };
         let scope_line = if direct_available.is_empty() {
-            "社区直通 · 仅支持离线验证，无实机直通操作".to_owned()
+            "仅支持离线验证，无实机控制操作".to_owned()
         } else {
-            format!("社区直通 · 可授权操作：{}", direct_available.join("、"))
+            format!("可授权操作：{}", direct_available.join("、"))
         };
         let items = direct_consent::scope_items(
             plugin.direct_available,
@@ -1236,9 +1558,8 @@ impl DirectCardSummary {
             &plugin.direct_custom_settings,
             "后台只读",
         );
-        let items_line = (!items.is_empty()).then(|| format!("直通范围：{}", items.join("；")));
-        let granted_line =
-            has_direct.then(|| format!("社区直通 · 已允许：{}", direct_authorized.join("、")));
+        let items_line = (!items.is_empty()).then(|| format!("适用范围：{}", items.join("；")));
+        let granted_line = has_direct.then(|| format!("已允许：{}", direct_authorized.join("、")));
         Self {
             status,
             status_tone,
@@ -1248,9 +1569,9 @@ impl DirectCardSummary {
             can_authorize: !direct_available.is_empty(),
             can_revoke: has_direct,
             direct_button_label: if has_direct {
-                "管理社区直通权限"
+                "管理权限"
             } else {
-                "授权社区直通"
+                "允许操控设备"
             },
         }
     }
@@ -1309,10 +1630,7 @@ mod tests {
         offline.direct_settings.clear();
         let offline_summary = DirectCardSummary::from_plugin(&offline);
         assert_eq!(offline_summary.status, "仅供离线验证");
-        assert_eq!(
-            offline_summary.scope_line,
-            "社区直通 · 仅支持离线验证，无实机直通操作"
-        );
+        assert_eq!(offline_summary.scope_line, "仅支持离线验证，无实机控制操作");
         assert_eq!(offline_summary.items_line, None);
         assert_eq!(offline_summary.granted_line, None);
         assert!(!offline_summary.can_authorize);
@@ -1340,15 +1658,15 @@ mod tests {
         assert_eq!(pending_summary.status, "待授权");
         assert_eq!(
             pending_summary.scope_line,
-            "社区直通 · 可授权操作：检查设备状态、读取设备设置、后台读取电量、保存设置到设备"
+            "可授权操作：检查设备状态、读取设备设置、后台读取电量、保存设置到设备"
         );
         assert_eq!(
             pending_summary.items_line.as_deref(),
             Some(
-                "直通范围：固件版本 (device.firmware_version) · 状态检查；均衡器 (audio.eq.peq) · 读取、板载保存；灯光模式 (setting.led_mode) · 读取、调节；设备电量 (power.battery) · 后台只读"
+                "适用范围：固件版本 (device.firmware_version) · 状态检查；均衡器 (audio.eq.peq) · 读取、板载保存；灯光模式 (setting.led_mode) · 读取、调节；设备电量 (power.battery) · 后台只读"
             )
         );
-        assert_eq!(pending_summary.direct_button_label, "授权社区直通");
+        assert_eq!(pending_summary.direct_button_label, "允许操控设备");
         assert!(pending_summary.can_authorize);
         assert!(!pending_summary.can_revoke);
 
@@ -1368,9 +1686,9 @@ mod tests {
         assert_eq!(partial_summary.status, "部分已授权");
         assert_eq!(
             partial_summary.granted_line.as_deref(),
-            Some("社区直通 · 已允许：读取设备设置")
+            Some("已允许：读取设备设置")
         );
-        assert_eq!(partial_summary.direct_button_label, "管理社区直通权限");
+        assert_eq!(partial_summary.direct_button_label, "管理权限");
         assert!(partial_summary.can_revoke);
 
         let full = sample_plugin(available, available);

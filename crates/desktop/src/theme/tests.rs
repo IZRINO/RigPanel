@@ -1,11 +1,15 @@
 //! PR checks for the layers used at paint time, including the neighboring
 //! pixels. Alpha is composited in sRGB before computing relative luminance.
 
-use gpui_kit::{Hsla, Rgba, SharedString, StyleRefinement};
+use gpui_kit::{AssetSource, Bounds, Hsla, Rgba, SharedString, StyleRefinement, point, px, size};
 
 use super::{
-    Palette, ThemeMode, config,
-    controls::{ButtonKind, Field, SwitchPaint},
+    BatteryTone, Palette, RADIUS_CHAMFER, RADIUS_CONTROL, RADIUS_SHARP, ThemeMode, battery_tone,
+    config,
+    controls::{
+        ButtonKind, CHAMFER_NORMAL_FACTOR, Field, NoticeTone, SwitchPaint, build_chamfer_path,
+        slider_thumb_paint, split_telemetry_runs,
+    },
     focus_outline,
 };
 
@@ -13,8 +17,23 @@ const TEXT: f32 = 4.5;
 const OUTLINE: f32 = 3.;
 const MODES: [ThemeMode; 2] = [ThemeMode::Dark, ThemeMode::Light];
 
-fn surfaces(p: Palette) -> [Hsla; 5] {
-    [p.canvas, p.surface, p.raised, p.hover, p.accent_subtle]
+fn surfaces(p: Palette) -> [Hsla; 14] {
+    [
+        p.frame,
+        p.canvas,
+        p.canvas_top,
+        p.canvas_bottom,
+        p.rail,
+        p.topbar,
+        p.topbar_end,
+        p.topbar_start(),
+        p.surface,
+        p.surface_top,
+        p.surface_bottom,
+        p.hover,
+        p.well,
+        p.accent_subtle,
+    ]
 }
 
 fn luminance(color: Hsla) -> f32 {
@@ -50,6 +69,113 @@ fn kit(color: Option<SharedString>) -> Hsla {
 }
 
 #[test]
+fn design_system_radii_and_config_tokens_match_v2_spec() {
+    assert_eq!(RADIUS_SHARP, px(2.));
+    assert_eq!(RADIUS_CONTROL, px(3.));
+    assert_eq!(RADIUS_CHAMFER, px(6.));
+    for mode in MODES {
+        let p = Palette::for_mode(mode);
+        let cfg = config(mode, "Segoe UI".into(), "Consolas".into());
+        assert_eq!(cfg.radius, Some(3));
+        assert_eq!(cfg.radius_lg, Some(6));
+        assert_eq!(cfg.shadow, Some(false));
+        assert_eq!(kit(cfg.colors.button_danger_foreground), p.on_danger);
+        assert_eq!(kit(cfg.colors.link), p.accent_ink);
+        assert_eq!(kit(cfg.colors.title_bar), p.frame);
+    }
+}
+
+#[test]
+fn chamfer_geometry_uses_exact_45_degree_normal_factor_and_rejects_degenerate_bounds() {
+    assert!((CHAMFER_NORMAL_FACTOR - (2.0 - std::f32::consts::SQRT_2)).abs() < 1e-6);
+    assert!(
+        build_chamfer_path(
+            Bounds::new(point(px(0.), px(0.)), size(px(0.), px(40.))),
+            px(6.),
+            px(0.),
+            None,
+        )
+        .is_none()
+    );
+    assert!(
+        build_chamfer_path(
+            Bounds::new(point(px(0.), px(0.)), size(px(1.), px(1.))),
+            px(6.),
+            px(0.5),
+            Some(px(1.)),
+        )
+        .is_none()
+    );
+    assert!(
+        build_chamfer_path(
+            Bounds::new(point(px(0.), px(0.)), size(px(80.), px(40.))),
+            px(6.),
+            px(-2.),
+            Some(px(2.)),
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn desktop_icon_assets_resolve_every_used_svg() {
+    use crate::panel::illustrations::DeviceAssets;
+    use gpui_kit::{
+        assets::IconName as AssetIcon,
+        component::{IconName, IconNamed as _},
+    };
+
+    let assets = DeviceAssets;
+    for path in [
+        AssetIcon::Battery.path(),
+        AssetIcon::BatteryCharging.path(),
+        AssetIcon::BatteryLow.path(),
+        AssetIcon::BatteryWarning.path(),
+        AssetIcon::ChevronDown.path(),
+        AssetIcon::ChevronRight.path(),
+        AssetIcon::CircleAlert.path(),
+        AssetIcon::CircleCheck.path(),
+        AssetIcon::Info.path(),
+        AssetIcon::LayoutGrid.path(),
+        AssetIcon::Plug.path(),
+        AssetIcon::Redo2.path(),
+        AssetIcon::RotateCcw.path(),
+        AssetIcon::Shield.path(),
+        AssetIcon::TriangleAlert.path(),
+        AssetIcon::Undo2.path(),
+        IconName::ArrowLeft.path(),
+        IconName::Check.path(),
+        IconName::ChevronDown.path(),
+        IconName::ChevronRight.path(),
+        IconName::CircleAlert.path(),
+        IconName::CircleCheck.path(),
+        IconName::Close.path(),
+        IconName::Copy.path(),
+        IconName::Ellipsis.path(),
+        IconName::Eye.path(),
+        IconName::FolderOpen.path(),
+        IconName::Inbox.path(),
+        IconName::Info.path(),
+        IconName::Plus.path(),
+        IconName::RefreshCw.path(),
+        IconName::Settings.path(),
+        IconName::TriangleAlert.path(),
+        IconName::WindowClose.path(),
+        IconName::WindowMaximize.path(),
+        IconName::WindowMinimize.path(),
+        IconName::WindowRestore.path(),
+    ] {
+        let bytes = assets
+            .load(path.as_ref())
+            .expect("asset source load should not error");
+        assert!(
+            bytes.as_ref().is_some_and(|data| !data.is_empty()),
+            "missing icon asset: {path}"
+        );
+    }
+}
+
+#[test]
 fn input_outline_contrasts_with_every_form_surface() {
     for mode in MODES {
         let p = Palette::for_mode(mode);
@@ -59,7 +185,7 @@ fn input_outline_contrasts_with_every_form_surface() {
         for base in surfaces(p) {
             check(mode, "input outline", input, base, OUTLINE);
         }
-        for fill in [p.raised, p.canvas] {
+        for fill in [p.well, p.canvas] {
             check(mode, "input value", p.ink, fill, TEXT);
             check(
                 mode,
@@ -96,16 +222,91 @@ fn functional_text_and_semantic_status_ink_meet_the_small_text_threshold() {
     for mode in MODES {
         let p = Palette::for_mode(mode);
         for base in surfaces(p) {
-            for color in [p.ink, p.muted, p.link] {
-                check(mode, "text, reason, or link", color, base, TEXT);
+            for color in [p.ink, p.muted, p.online_ink, p.warning_ink, p.danger_ink] {
+                check(mode, "text, reason, or semantic ink", color, base, TEXT);
             }
-            for mark in [p.accent, p.online, p.warning, p.danger, p.offline] {
-                check(mode, "state label", p.state_ink(mark), base, TEXT);
+            // Outer chassis `frame` carries no links or accent small text; all 13
+            // content surfaces (including rail, well, and topbar_start) must pass.
+            if base != p.frame {
+                check(mode, "accent link ink", p.link, base, TEXT);
+                check(mode, "accent_ink", p.accent_ink, base, TEXT);
+                for mark in [
+                    p.accent,
+                    p.online,
+                    p.warning,
+                    p.warning_mark,
+                    p.danger,
+                    p.offline,
+                ] {
+                    check(mode, "state label", p.state_ink(mark), base, TEXT);
+                }
             }
         }
-        for mark in [p.online, p.warning, p.danger, p.offline] {
-            check(mode, "status icon", mark, p.raised, OUTLINE);
+        for base in [p.surface, p.well, p.warning_bg, p.canvas] {
+            check(mode, "warning_ink", p.warning_ink, base, TEXT);
+            check(mode, "warning_mark icon", p.warning_mark, base, OUTLINE);
         }
+        for mark in [p.online, p.warning, p.warning_mark, p.danger, p.offline] {
+            check(mode, "status icon", mark, p.well, OUTLINE);
+        }
+        // Fallback line-art strokes stay legible on both stage endpoints.
+        for backdrop in [p.stage, p.stage_glow] {
+            check(mode, "stage line-art", p.muted, backdrop, OUTLINE);
+        }
+        // Title bar & brand mark contrast on chassis frame and cards.
+        check(mode, "titlebar active ink", p.ink, p.frame, TEXT);
+        check(mode, "titlebar inactive ink", p.muted, p.frame, TEXT);
+        check(mode, "brand mark core on frame", p.accent, p.frame, OUTLINE);
+        check(
+            mode,
+            "brand mark core on surface",
+            p.accent,
+            p.surface,
+            OUTLINE,
+        );
+        check(
+            mode,
+            "titlebar button hover ink",
+            p.ink,
+            p.titlebar_button_hover(),
+            TEXT,
+        );
+        check(
+            mode,
+            "titlebar button active ink",
+            p.ink,
+            p.titlebar_button_active(),
+            TEXT,
+        );
+        check(
+            mode,
+            "titlebar close hover ink",
+            p.on_danger,
+            p.danger_fill,
+            TEXT,
+        );
+        check(
+            mode,
+            "titlebar close active ink",
+            p.on_danger,
+            p.danger_fill_hover,
+            TEXT,
+        );
+        // Solid danger buttons must never reuse dark `on_accent` (#0C1012).
+        check(
+            mode,
+            "on_danger on danger_fill",
+            p.on_danger,
+            p.danger_fill,
+            TEXT,
+        );
+        check(
+            mode,
+            "on_danger on danger_fill_hover",
+            p.on_danger,
+            p.danger_fill_hover,
+            TEXT,
+        );
     }
 }
 
@@ -142,6 +343,14 @@ fn painted_button_labels_edges_and_disabled_outlines_meet_contrast_at_rest_hover
                                     check(
                                         mode,
                                         "disabled interior edge",
+                                        painted_edge,
+                                        background,
+                                        OUTLINE,
+                                    );
+                                } else if matches!(kind, ButtonKind::DangerOutline) {
+                                    check(
+                                        mode,
+                                        "danger outline interior edge",
                                         painted_edge,
                                         background,
                                         OUTLINE,
@@ -222,6 +431,44 @@ fn switch_track_and_thumb_remain_visible_in_all_four_states() {
 }
 
 #[test]
+fn slider_thumb_paint_contrasts_with_every_neighbor() {
+    for mode in MODES {
+        let p = Palette::for_mode(mode);
+        let active = slider_thumb_paint(p, false);
+        check(
+            mode,
+            "active thumb internal ring",
+            active.fill,
+            active.border,
+            OUTLINE,
+        );
+        for neighbor in [p.accent, p.control_border, p.well, p.surface] {
+            let border_ratio = luminance_ratio(active.border, neighbor);
+            let fill_ratio = luminance_ratio(active.fill, neighbor);
+            assert!(
+                border_ratio.max(fill_ratio) >= OUTLINE,
+                "{mode:?} active slider thumb blends into neighbor: border={border_ratio:.2}, fill={fill_ratio:.2}"
+            );
+        }
+        let disabled = slider_thumb_paint(p, true);
+        for neighbor in [p.control_border, p.well, p.surface] {
+            let border_ratio = luminance_ratio(disabled.border, neighbor);
+            let fill_ratio = luminance_ratio(disabled.fill, neighbor);
+            assert!(
+                border_ratio.max(fill_ratio) >= OUTLINE,
+                "{mode:?} disabled slider thumb blends into neighbor: border={border_ratio:.2}, fill={fill_ratio:.2}"
+            );
+        }
+    }
+}
+
+fn luminance_ratio(fg: Hsla, bg: Hsla) -> f32 {
+    let a = luminance(bg.blend(fg));
+    let b = luminance(bg);
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+#[test]
 fn selection_focus_and_chart_and_slider_marks_contrast_with_their_neighbors() {
     for mode in MODES {
         let p = Palette::for_mode(mode);
@@ -246,19 +493,150 @@ fn selection_focus_and_chart_and_slider_marks_contrast_with_their_neighbors() {
             );
         }
         check(mode, "inner focus edge", outer.color, gap.color, OUTLINE);
-        for neighbor in [p.accent, p.control_border, p.raised] {
-            check(mode, "slider thumb", p.ink, neighbor, OUTLINE);
+        for chart_bg in [p.canvas, p.stage, p.eq_canvas_top, p.eq_canvas_bottom] {
+            check(mode, "current curve", p.muted, chart_bg, OUTLINE);
+            check(mode, "draft curve", p.accent, chart_bg, OUTLINE);
+            check(
+                mode,
+                "composited reference line",
+                p.chart_guide(),
+                chart_bg,
+                OUTLINE,
+            );
         }
-        check(mode, "current curve", p.muted, p.canvas, OUTLINE);
         let guide = check(
             mode,
-            "composited reference line",
+            "composited reference line on eq bottom",
             p.chart_guide(),
-            p.canvas,
+            p.eq_canvas_bottom,
             OUTLINE,
         );
-        println!("{mode:?} focus ≥{lowest_focus:.2}:1, reference line {guide:.2}:1");
+        println!("{mode:?} focus ≥{lowest_focus:.2}:1, eq reference line {guide:.2}:1");
     }
+}
+
+#[test]
+fn notice_bars_enforce_zero_gray_on_tint_and_contrast() {
+    for mode in MODES {
+        let p = Palette::for_mode(mode);
+        for (name, tone) in [
+            ("info", NoticeTone::Info),
+            ("warning", NoticeTone::Warning),
+            ("danger", NoticeTone::Danger),
+            ("online", NoticeTone::Online),
+        ] {
+            let paint = tone.paint(p);
+            if paint.is_tinted {
+                assert_ne!(
+                    paint.detail, p.muted,
+                    "{mode:?} {name} notice violates Zero-Gray-On-Tint"
+                );
+            }
+            check(
+                mode,
+                &format!("{name} title"),
+                paint.title,
+                paint.fill,
+                TEXT,
+            );
+            check(
+                mode,
+                &format!("{name} detail"),
+                paint.detail,
+                paint.fill,
+                TEXT,
+            );
+            check(
+                mode,
+                &format!("{name} icon"),
+                paint.icon,
+                paint.fill,
+                OUTLINE,
+            );
+            if !paint.decorative_border {
+                let edge = paint.fill.blend(paint.border);
+                check(
+                    mode,
+                    &format!("{name} outer border"),
+                    edge,
+                    p.canvas,
+                    OUTLINE,
+                );
+                check(
+                    mode,
+                    &format!("{name} inner border"),
+                    edge,
+                    paint.fill,
+                    OUTLINE,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn tray_battery_priority_and_colors_match_palette_in_both_modes() {
+    for mode in MODES {
+        let p = Palette::for_mode(mode);
+        for (percent, charging, expected_tone) in [
+            (0, false, BatteryTone::Critical),
+            (10, false, BatteryTone::Critical),
+            (10, true, BatteryTone::Critical),
+            (11, false, BatteryTone::Low),
+            (20, false, BatteryTone::Low),
+            (20, true, BatteryTone::Low),
+            (21, true, BatteryTone::Charging),
+            (55, true, BatteryTone::Charging),
+            (21, false, BatteryTone::Normal),
+            (100, false, BatteryTone::Normal),
+        ] {
+            assert_eq!(battery_tone(percent, charging), Some(expected_tone));
+            let expected_color = p.battery_color(expected_tone);
+            check(
+                mode,
+                "battery fill on surface",
+                expected_color,
+                p.surface,
+                OUTLINE,
+            );
+            check(
+                mode,
+                "card battery text ink on surface",
+                p.state_ink(expected_color),
+                p.surface,
+                TEXT,
+            );
+        }
+        assert_eq!(battery_tone(101, false), None);
+    }
+}
+
+#[test]
+fn mixed_telemetry_text_keeps_chinese_in_ui_and_measurements_in_mono() {
+    let sample = "音量 64%，麦克风 -1.5 dB，采样 48 kHz，地址 0x0411，设备 3302:0A11";
+    let runs = split_telemetry_runs(sample);
+    let mono_parts: Vec<&str> = runs
+        .iter()
+        .filter(|(mono, _, _)| *mono)
+        .map(|(_, s, e)| &sample[*s..*e])
+        .collect();
+    let ui_parts: Vec<&str> = runs
+        .iter()
+        .filter(|(mono, _, _)| !*mono)
+        .map(|(_, s, e)| &sample[*s..*e])
+        .collect();
+    assert_eq!(
+        mono_parts,
+        vec!["64%", "-1.5 dB", "48 kHz", "0x0411", "3302:0A11"]
+    );
+    assert!(ui_parts.iter().all(|part| part.contains([
+        '音', '量', '麦', '克', '风', '采', '样', '地', '址', '设', '备', '，', ' '
+    ])));
+    assert!(
+        mono_parts
+            .iter()
+            .all(|part| !part.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)))
+    );
 }
 
 #[test]
@@ -377,7 +755,6 @@ fn home_empty_guide_and_banners_meet_composited_text_and_non_text_contrast() {
 fn plugin_management_direct_scope_and_consent_meet_contrast_thresholds() {
     for mode in MODES {
         let p = Palette::for_mode(mode);
-        // Loaded external plugin card renders on `p.surface`; status pill renders on `p.raised`.
         let mut lowest_text = f32::INFINITY;
         let mut lowest_clue = f32::INFINITY;
 
@@ -385,16 +762,16 @@ fn plugin_management_direct_scope_and_consent_meet_contrast_thresholds() {
             ("plugin card granted label", p.ink, p.surface),
             ("plugin card scope summary", p.muted, p.surface),
             ("plugin card items line", p.muted, p.surface),
-            ("plugin status pill muted", p.muted, p.raised),
-            ("plugin status pill ink", p.ink, p.raised),
+            ("plugin status pill muted", p.muted, p.well),
+            ("plugin status pill ink", p.ink, p.well),
             (
                 "plugin card warning text",
                 p.state_ink(p.warning),
                 p.surface,
             ),
             ("direct consent body", p.ink, p.surface),
-            ("direct consent callout text", p.ink, p.raised),
-            ("direct consent note", p.muted, p.raised),
+            ("direct consent callout text", p.ink, p.well),
+            ("direct consent note", p.muted, p.well),
             ("direct consent disabled checkbox label", p.muted, p.surface),
         ] {
             lowest_text = lowest_text.min(check(mode, name, fg, bg, TEXT));
@@ -411,7 +788,7 @@ fn plugin_management_direct_scope_and_consent_meet_contrast_thresholds() {
             (
                 "direct consent warning icon",
                 p.state_ink(p.warning),
-                p.raised,
+                p.well,
             ),
             (
                 "direct consent unchecked border on surface",
@@ -419,14 +796,16 @@ fn plugin_management_direct_scope_and_consent_meet_contrast_thresholds() {
                 p.surface,
             ),
             (
-                "direct consent unchecked border on raised",
+                "direct consent unchecked border on well",
                 p.control_border,
-                p.raised,
+                p.well,
             ),
             ("direct consent checked border", p.accent, p.surface),
             ("direct consent checked fill", p.accent_fill, p.surface),
             ("direct consent checkmark", p.on_accent, p.accent_fill),
-            ("direct consent disabled checkmark", p.muted, p.raised),
+            ("direct consent disabled checkmark", p.muted, p.canvas),
+            ("choice tab hover border vs hover", p.ink, p.hover),
+            ("choice tab hover border vs surface", p.ink, p.surface),
             ("focus ring on surface", outer.color, p.surface),
             ("focus ring vs gap", outer.color, gap.color),
         ] {
@@ -445,8 +824,6 @@ fn app_settings_theme_segments_switches_and_copy_meet_composited_contrast() {
         let mut lowest_text = f32::INFINITY;
         let mut lowest_clue = f32::INFINITY;
 
-        // Text on App Settings surfaces: section/row titles, disabled reason, battery readout,
-        // warnings, and repository link.
         for (name, fg, bg) in [
             ("app settings section title on canvas", p.ink, p.canvas),
             ("app settings row title on surface", p.ink, p.surface),
@@ -473,8 +850,8 @@ fn app_settings_theme_segments_switches_and_copy_meet_composited_contrast() {
                 p.accent_subtle,
             ),
             ("segmented theme selected text", p.ink, p.accent_subtle),
-            ("segmented theme unselected text", p.ink, p.raised),
-            ("segmented theme unselected hover text", p.link, p.raised),
+            ("segmented theme unselected text", p.ink, p.well),
+            ("segmented theme unselected hover text", p.link, p.well),
             (
                 "segmented theme disabled unselected text",
                 p.muted,
@@ -495,8 +872,6 @@ fn app_settings_theme_segments_switches_and_copy_meet_composited_contrast() {
             lowest_text = lowest_text.min(check(mode, name, fg, bg, TEXT));
         }
 
-        // Non-text clues on App Settings surfaces: segmented borders, vertical radio indicators,
-        // and 2px focus outline.
         for (name, fg, bg) in [
             ("segmented selected border vs surface", p.accent, p.surface),
             (
@@ -510,9 +885,9 @@ fn app_settings_theme_segments_switches_and_copy_meet_composited_contrast() {
                 p.surface,
             ),
             (
-                "segmented unselected border vs raised",
+                "segmented unselected border vs well",
                 p.control_border,
-                p.raised,
+                p.well,
             ),
             (
                 "segmented disabled border vs surface",
@@ -530,17 +905,17 @@ fn app_settings_theme_segments_switches_and_copy_meet_composited_contrast() {
                 p.surface,
             ),
             (
-                "vertical radio unchecked ring vs raised",
+                "vertical radio unchecked ring vs well",
                 p.control_border,
-                p.raised,
+                p.well,
             ),
             (
                 "vertical radio checked ring vs surface",
                 p.accent,
                 p.surface,
             ),
-            ("vertical radio checked ring vs raised", p.accent, p.raised),
-            ("vertical radio checked dot vs raised", p.accent, p.raised),
+            ("vertical radio checked ring vs well", p.accent, p.well),
+            ("vertical radio checked dot vs well", p.accent, p.well),
             ("vertical radio checked dot vs canvas", p.accent, p.canvas),
         ] {
             lowest_clue = lowest_clue.min(check(mode, name, fg, bg, OUTLINE));
@@ -586,13 +961,12 @@ fn local_plugins_sources_and_template_meet_composited_contrast() {
             TEXT,
         );
         let full_sha_surface = check(mode, "full sha256 on surface", p.ink, p.surface, TEXT);
-        let full_sha_raised = check(mode, "full sha256 on raised", p.ink, p.raised, TEXT);
+        let full_sha_well = check(mode, "full sha256 on well", p.ink, p.well, TEXT);
         lowest_text = lowest_text
             .min(abbrev_sha)
             .min(full_sha_surface)
-            .min(full_sha_raised);
+            .min(full_sha_well);
 
-        // Status pills & match tag
         let mut lowest_pill = f32::INFINITY;
         for (name, ink) in [
             ("status pill neutral", p.muted),
@@ -601,7 +975,7 @@ fn local_plugins_sources_and_template_meet_composited_contrast() {
             ("status pill warning", p.state_ink(p.warning)),
             ("status pill danger", p.state_ink(p.danger)),
         ] {
-            let ratio = check(mode, name, ink, p.raised, TEXT);
+            let ratio = check(mode, name, ink, p.well, TEXT);
             lowest_pill = lowest_pill.min(ratio);
             lowest_text = lowest_text.min(ratio);
         }
@@ -626,12 +1000,10 @@ fn local_plugins_sources_and_template_meet_composited_contrast() {
             .min(match_tag_border_outer)
             .min(match_tag_border_inner);
 
-        // Native evidence link (rest & hover)
         let link_rest = check(mode, "evidence link rest", p.link, p.surface, TEXT);
         let link_hover = check(mode, "evidence link hover", p.link, p.accent_subtle, TEXT);
         lowest_text = lowest_text.min(link_rest).min(link_hover);
 
-        // Destructive outline, destructive solid, primary, secondary buttons (rest, hover, pressed)
         let mut danger_outline_text = f32::INFINITY;
         let mut danger_outline_edge = f32::INFINITY;
         let mut danger_solid_text = f32::INFINITY;
@@ -687,7 +1059,6 @@ fn local_plugins_sources_and_template_meet_composited_contrast() {
             }
         }
 
-        // Catalog directory state banners
         let mut lowest_banner_text = f32::INFINITY;
         let mut lowest_banner_clue = f32::INFINITY;
         for (name, banner) in [
@@ -714,14 +1085,13 @@ fn local_plugins_sources_and_template_meet_composited_contrast() {
             lowest_clue = lowest_clue.min(icon_r).min(outer_r).min(inner_r);
         }
 
-        // Template form labels, inputs, and 2px focus outline
         for (name, fg, bg) in [
             ("template label", p.ink, p.surface),
             ("template help", p.muted, p.surface),
-            ("template input value", p.ink, p.raised),
-            ("template input placeholder", p.muted, p.raised),
+            ("template input value", p.ink, p.well),
+            ("template input placeholder", p.muted, p.well),
             ("template radio active", p.ink, p.accent_subtle),
-            ("template radio inactive", p.ink, p.raised),
+            ("template radio inactive", p.ink, p.well),
         ] {
             lowest_text = lowest_text.min(check(mode, name, fg, bg, TEXT));
         }
@@ -731,11 +1101,7 @@ fn local_plugins_sources_and_template_meet_composited_contrast() {
                 p.control_border,
                 p.surface,
             ),
-            (
-                "template input border vs raised",
-                p.control_border,
-                p.raised,
-            ),
+            ("template input border vs well", p.control_border, p.well),
             ("template radio selected border", p.accent, p.surface),
             (
                 "template radio unselected border",
@@ -756,7 +1122,7 @@ fn local_plugins_sources_and_template_meet_composited_contrast() {
         let mut lowest_focus = f32::INFINITY;
         for (name, bg) in [
             ("focus vs surface", p.surface),
-            ("focus vs raised", p.raised),
+            ("focus vs well", p.well),
             ("focus vs canvas", p.canvas),
             ("focus vs accent_subtle", p.accent_subtle),
             ("focus vs gap", gap.color),
@@ -767,7 +1133,7 @@ fn local_plugins_sources_and_template_meet_composited_contrast() {
         }
 
         println!(
-            "{mode:?} #19 polish: abbrev_sha256={abbrev_sha:.2}:1, full_sha256_surface={full_sha_surface:.2}:1, full_sha256_raised={full_sha_raised:.2}:1, danger_outline_text={danger_outline_text:.2}:1, danger_outline_edge={danger_outline_edge:.2}:1, danger_solid_text={danger_solid_text:.2}:1, danger_solid_edge={danger_solid_edge:.2}:1, primary_text={primary_text:.2}:1, pill_min={lowest_pill:.2}:1, match_tag_text={match_tag_text:.2}:1, match_tag_border={:.2}:1, link_rest={link_rest:.2}:1, link_hover={link_hover:.2}:1, banner_text_min={lowest_banner_text:.2}:1, banner_clue_min={lowest_banner_clue:.2}:1, focus_2px_min={lowest_focus:.2}:1 (overall text ≥{lowest_text:.2}:1, non-text ≥{lowest_clue:.2}:1)",
+            "{mode:?} #19 polish: abbrev_sha256={abbrev_sha:.2}:1, full_sha256_surface={full_sha_surface:.2}:1, full_sha256_well={full_sha_well:.2}:1, danger_outline_text={danger_outline_text:.2}:1, danger_outline_edge={danger_outline_edge:.2}:1, danger_solid_text={danger_solid_text:.2}:1, danger_solid_edge={danger_solid_edge:.2}:1, primary_text={primary_text:.2}:1, pill_min={lowest_pill:.2}:1, match_tag_text={match_tag_text:.2}:1, match_tag_border={:.2}:1, link_rest={link_rest:.2}:1, link_hover={link_hover:.2}:1, banner_text_min={lowest_banner_text:.2}:1, banner_clue_min={lowest_banner_clue:.2}:1, focus_2px_min={lowest_focus:.2}:1 (overall text ≥{lowest_text:.2}:1, non-text ≥{lowest_clue:.2}:1)",
             match_tag_border_outer.min(match_tag_border_inner)
         );
     }

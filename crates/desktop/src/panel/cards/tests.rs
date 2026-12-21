@@ -267,12 +267,12 @@ fn external_inspect_only_footer_prompts_direct_consent_without_legacy_enable() {
     external.direct_available.settings = Default::default();
     assert_eq!(
         super::super::uninstalled_footer_state(&external, false),
-        ("已连接，可授权直通检查", "授权社区直通", false)
+        ("已连接，授权后可检测状态", "允许操控设备", false)
     );
     external.connected = false;
     assert_eq!(
         super::super::uninstalled_footer_state(&external, false),
-        ("连接后可授权直通检查", "授权社区直通", true)
+        ("连接后可授权检测状态", "允许操控设备", true)
     );
 }
 
@@ -598,4 +598,37 @@ fn direct_battery_only_card_shares_confirmed_readout_and_hides_when_cleared_or_w
     device.connected_count = 1;
     device.power_source = PowerSource::WiredOnly;
     assert!(summary(&device, None, Some(&shared)).is_none());
+}
+
+#[test]
+fn battery_visual_preserves_critical_and_low_warnings_while_charging() {
+    use super::super::battery_visual;
+    use gpui_kit::assets::IconName as AssetIcon;
+
+    let critical_charging = battery_visual(BatteryReadout {
+        percent: 8,
+        charging: true,
+        tone: BatteryTone::Critical,
+    });
+    assert_eq!(critical_charging.icon, AssetIcon::BatteryWarning);
+    assert!(critical_charging.show_charging_icon);
+    assert_eq!(critical_charging.visible_label, Some("电量过低 · 充电中"));
+
+    let low_charging = battery_visual(BatteryReadout {
+        percent: 18,
+        charging: true,
+        tone: BatteryTone::Low,
+    });
+    assert_eq!(low_charging.icon, AssetIcon::BatteryLow);
+    assert!(low_charging.show_charging_icon);
+    assert_eq!(low_charging.visible_label, Some("低电量 · 充电中"));
+
+    let normal_charging = battery_visual(BatteryReadout {
+        percent: 65,
+        charging: true,
+        tone: BatteryTone::Charging,
+    });
+    assert_eq!(normal_charging.icon, AssetIcon::BatteryCharging);
+    assert!(!normal_charging.show_charging_icon);
+    assert_eq!(normal_charging.visible_label, Some("充电中"));
 }
