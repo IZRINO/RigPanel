@@ -2,7 +2,7 @@
 
 本文定义 RigPanel 在 `0.2.0`（4B 外部插件单轨切换、`gpui-kit 1.0.0` / 官方 `gpui 0.3.0`）之上的架构演进设计、经过源码核验的基线事实、分阶段任务切片（`P0`–`P6` + 持续实机验证）与量化验收门禁。**核心路线为“保留现有仓库与安全红线、稳定核心层、可替换执行后端、按需持久化、证据驱动扩展与分阶段真机验证”**——既不推倒重写，也不一次性冻结未经实测的底层细节。
 
-配套架构决策：[ADR 0012（独立轻量 Worker、按需持久池、围栏与内核事件总线）](adr/0012-dedicated-persistent-worker-and-event-bus.md) · [ADR 0013（原生 Win11 任务栏多设备电量浮窗）](adr/0013-native-win11-taskbar-battery-widget.md) · [ADR 0014（Blender 透明预览图与分阶段 D3D11 3D 视口）](adr/0014-3d-product-preview-and-d3d11-viewport.md) · [ADR 0015（证据驱动 Manifest v4、五维身份与多传输引擎）](adr/0015-universal-peripheral-plugin-platform.md)。
+配套架构决策：[ADR 0012（独立轻量 Worker、按需持久池、围栏与内核事件总线）](adr/0012-dedicated-persistent-worker-and-event-bus.md) · [ADR 0013（原生 Win11 任务栏多设备电量浮窗）](adr/0013-native-win11-taskbar-battery-widget.md) · [ADR 0014（Blender 透明预览图与远期可选 D3D11 3D 视口）](adr/0014-3d-product-preview-and-d3d11-viewport.md) · [ADR 0015（证据驱动 Manifest v4、五维身份与多传输引擎）](adr/0015-universal-peripheral-plugin-platform.md) · [ADR 0016（设备与宏解耦、统一 Macro IR 与三层执行后端）](adr/0016-decoupled-macro-ir-and-execution-backends.md)。
 
 ## 一、经源码核验的现状基线与性能模型
 
@@ -40,33 +40,41 @@ $$T_{\text{total}} = T_{\text{software\_control\_plane}} + T_{\text{wire\_and\_p
 ```text
 1. 桌面交互与 CLI 呈现层 (rigpanel-desktop.exe / rigpanel-cli.exe)
    ├─ GPUI Kit 1.0 (官方 gpui 0.3.0)：主页透明建模预览大卡片（Manifest v3 即刻可用）
-   ├─ 纯 Rust 无头业务状态机（controls/equalizer/profiles，PR CI 直接全覆盖）
-   ├─ 分阶段原生 D3D11 交互 3D 视口（先最小桥接原型验收，再落地 PBR/热点；输出非预乘 BGRA）
-   └─ 原生 Win32 Layered Direct2D 任务栏多设备电量浮窗（输出预乘 BGRA，全屏自动隐藏）
+   │   └─ 近期可视化改键/宏映射主线：透明 preview.webp（可扩展多视角）+ 2D 归一化热点多边形直接绑定 CanonicalInputId
+   ├─ 纯 Rust 无头业务状态机（controls/equalizer/profiles/macros，PR CI 直接全覆盖）
+   ├─ 普通宏可视化编辑器 + Luau 宏脚本（*.macro.luau）导入管理（明确展示每条规则的实际后端徽标与缺键 Dormant 提示）
+   ├─ 原生 Win32 Layered Direct2D 任务栏多设备电量浮窗（输出预乘 BGRA，全屏自动隐藏）
+   └─ [远期可选实验项] 分阶段原生 D3D11 交互 3D 视口（先最小桥接原型验收，再落地 PBR/热点；输出非预乘 BGRA）
                     │ 显式 DataDir 上下文 + 事件订阅（零隐式 env::set_var）
 2. 平台状态与编排核心 (rigpanel-platform，依赖纯静态 rigpanel-plugin-package，零 mlua)
    ├─ Device Registry（内容寻址索引缓存 + 三摘要分离 + ReadDirectoryChangesW 溢出全扫兜底）
    ├─ Authorization & Five-Key Identity（GrantIdentity / LogicalDeviceId / PhysicalDeviceKey / SessionBinding / WorkerPoolKey）
-   ├─ Operation / Profile / Foreground Linkage Engine（SetWinEventHook 零轮询前景联动 + Macro IR）
+   ├─ Macro & Automation Core（CanonicalInputId / MacroProgram IR / BindingResolver 缺键降级 / ExecutionPlanner / 纯 Rust 事件驱动 IrRuntime，摒弃 on_tick() 轮询）
+   │   ├─ OnboardFirmwareBackend（可选：GrantClass::Onboard + v4 encode + WorkerFence + CompareAndCommit 烧录外设 MCU）
+   │   ├─ DeviceControlBackend（跨设备硬件联动：RawInputObserver / on_report → 控制面改外设能力，零 OS 注入，复用前景恢复契约）
+   │   └─ HostOSBackend（标准软件宏：RawInputObserver / on_report + IrRuntime + 标准 SendInput，结合 SetWinEventHook 自动切换/暂停）
+   ├─ Profile & Foreground Linkage Engine（SetWinEventHook 零轮询前景联动与退出按需恢复）
    └─ OS Kernel Event Coordinator（CM_Register_Notification / PowerSuspendResume / 目录变更）
                     │ Pluggable Worker Supervisor（执行后端接口与平台核心解耦）
 3. 可替换受监督执行层 (rigpanel-plugin-host + 独立微型 rigpanel-worker.exe)
    ├─ RGP0 离线短命后端（plugin check / test / --fault-inject，开启图像/资产预检）
    ├─ RGP2 兼容短命后端（CLI 单次调用与迁移期兼容）
-   └─ RGP3 按需持久后端（Overlapped 异步命名管道，16/20B 对齐帧头，空闲自动回收）
-       ├─ 持久复用层：Job Object 沙箱 + 预编译 Luau 字节码 + 按连接代次复用的 HID 会话
-       └─ 单次事务重置层：每次操作重建上下文、授权复核、预算、快照、写入计划，绝不携带上次可变脚本状态
-                    │ 白名单多传输抽象（零内核驱动、零 APO、零默认音频端点回退）
+   ├─ RGP3 按需持久后端（Overlapped 异步命名管道，16/20B 对齐帧头，空闲自动回收）
+   │   ├─ 持久复用层：Job Object 沙箱 + 预编译 Luau 字节码 + 按连接代次复用的 HID 会话
+   │   └─ 单次事务重置层：每次操作重建上下文、授权复核、预算、快照、写入计划，绝不携带上次可变脚本状态
+   └─ MacroCompiler（Compile-Once 纯计算沙盒：加载/保存时一次性求值 *.macro.luau → 产出不可变 MacroProgram IR，零设备/文件/网络 I/O）
+                    │ 白名单多传输抽象（零内核驱动、零 APO、零默认音频端点回退、不做反作弊对抗）
 4. 多传输系统抽象层 (rigpanel-devices v2)
-   ├─ DirectHid（热句柄 + 复用 OVERLAPPED + 原子代次核查 + 按证据设定的多集合/异步 Interrupt-IN 队列）
+   ├─ DirectHid（热句柄 + 复用 OVERLAPPED + 原子代次核查 + 按证据设定的多集合/异步 Interrupt-IN 队列；设备插件严禁拦截标准键鼠热路径）
+   ├─ RawInputObserver & Host Input（只读 Raw Input 按 PhysicalDeviceKey 区分多台同类设备；标准 Windows SendInput 软件宏输出，无反作弊安全保证）
    ├─ CoreAudio（windows 0.62，已证明归属端点的音量/静音，严禁打开/转发音频流）
    └─ BleGatt（可选 ble-gatt feature，MTA WinRT + 独立于 USB 的 BLE 断连超时模型）
 ```
 
 ### 架构 2.0 六条刚性设计约束（审计纠偏固化）
 
-1. **Crate 级真实依赖隔离**：拆分静态包解析 crate `crates/plugin-package`（零 `mlua`/`luau0-src`）与运行时 crate `crates/plugin-luau`（仅 `rigpanel-worker` 及离线工具依赖），并用独立 feature 隔离图像预检依赖，避免 Cargo 工作区 feature 合并把 `mlua` 或图片解码器反向带入错误产物。
-2. **持久进程 ≠ 持久可变脚本状态**：`rigpanel-worker` 按需启动（打开设置页 / 活跃电量订阅）并在空闲后回收；复用的仅是进程、Job、编译字节码与同代次物理会话，**单次操作必须重置可变 Luau 状态与操作上下文**（防止 `LuauControl` 缓存或 `batchCurveIndex` 跨事务污染）。
+1. **Crate 级真实依赖隔离**：拆分静态包解析 crate `crates/plugin-package`（零 `mlua`/`luau0-src`）与运行时 crate `crates/plugin-luau`（仅 `rigpanel-worker` 及离线工具依赖），并用独立 feature 隔离图像预检依赖，避免 Cargo 工作区 feature 合并把 `mlua` 或图片解码器反向带入错误产物；用户侧 `*.macro.luau` 同样遵循 Compile-Once 隔离在 `rigpanel-worker.exe` 内求值，`rigpanel-desktop` 与 `rigpanel-platform` 始终保持零 `mlua`（见 [ADR 0016](adr/0016-decoupled-macro-ir-and-execution-backends.md)）。
+2. **持久进程 ≠ 持久可变脚本状态**：`rigpanel-worker` 按需启动（打开设置页 / 活跃电量订阅 / 宏编译）并在空闲后回收；复用的仅是进程、Job、编译字节码与同代次物理会话，**单次操作必须重置可变 Luau 状态与操作上下文**（防止 `LuauControl` 缓存或 `batchCurveIndex` 跨事务污染）；宏运行期由 `rigpanel-platform` 内的纯 Rust 事件驱动 `IrRuntime` 执行，摒弃固定周期 `on_tick()` 轮询。
 3. **三摘要分离与五维身份解耦**：
    - `content_sha256` 永远是完整包授权身份（覆盖清单、脚本、资源与原始包字节），目录通知仅用于触发缓存失效（溢出必须全盘重扫），绝不能以 `(file_id, mtime, size)` 替代加密授权核验；`code_sha256` 仅索引字节码编译缓存；`asset_sha256` 仅索引图片/模型/预设缓存。
    - 严格区分 `WorkerPoolKey`（执行环境复用）、`PhysicalDeviceKey`（物理设备写入互斥，同物理设备多插件或 1 拖 N 接收器共用物理串行调度）、`SessionBinding`（本次连接证明）、`LogicalDeviceId`（三模统一卡片与 Profile 身份）、`GrantIdentity`（授权记录身份）。
@@ -88,11 +96,11 @@ $$T_{\text{total}} = T_{\text{software\_control\_plane}} + T_{\text{wire\_and\_p
 | **P2-A** | `#43` | 内容寻址插件索引缓存（三摘要分离 + O(1) `for_id`，先消除 12× 扫盘主瓶颈）、OS 内核事件总线（含 `ReadDirectoryChangesW` 溢出全扫兜底）、`DirectHidSession` 零分配 I/O 与原子代次核查 | 依赖 `#39` | **实机检查点 1**：PureAural `0.5` 热插拔/休眠隔离与读写复验 |
 | **P2-B** | `#42` | 独立微型 `rigpanel-worker.exe`、可替换 Worker Supervisor（`RGP0`/`RGP2`/`RGP3` 16/20B 对齐帧头）、按需持久池 + 单事务 Luau 状态重置 + 预派发持久化 `WorkerFence` + `CompareAndCommit` + 经评审的 `read_batch` 契约 + `THIRD_PARTY_NOTICES.md` 纳入 `rigpanel-worker` | 依赖 `#39`, `#43` | **实机检查点 2**：PureAural `0.5` 分协议延迟实测、崩溃围栏与音频连续性验收 |
 | **P3** | `#45` | 桌面设置页与均衡器纯无头状态机抽离（`H4`）、真实 `worker_fixture` 统一烟测、模块化 `smoke-desktop.ps1`、详情与均衡器 UI 打磨（`#18`）及 CLI/文档一致性修复 | 依赖 `#39`, `#42` | 原生桌面三主题与 DPI 烟测全绿 |
-| **P4** | `#46` | **证据驱动 Manifest v4**：先补齐至少一款真实鼠标或磁轴键盘的协议证据，再落定 64 能力/专属设置、五维身份模型、1 拖 N 接收器、多集合 + 按证据设定的 `on_report` 队列、`CoreAudio`（`windows 0.62`）与可选 `BleGatt`（`ble-gatt` feature） | 依赖 `#42`, `#43`（+ 实机协议证据准入） | **实机检查点 3**：首款新外设免编译 `.rgp` 只读/受控写入留证 |
+| **P4** | `#46` | **证据驱动 Manifest v4（前置统一输入与宏契约）**：先补齐至少一款真实鼠标或磁轴键盘的协议证据，落定 64 能力/专属设置、五维身份模型、1 拖 N 接收器、多集合 + 按证据设定的 `on_report` 队列、`CoreAudio`（`windows 0.62`）与可选 `BleGatt`（`ble-gatt` feature）；**前置整合 `CanonicalInputId`、强类型 `PatchSelector`（`Profile`/`Trigger`/`MacroSlot`）、`[input_surface]`（含多视角 2D 归一化热点多边形）与可选 `[onboard_macro]` 画像、基础 `MacroProgram`（Macro IR）定义、证据驱动 `ReadbackRule` 演进、按能力分级/分块写入计划预算及 v4 `encode` 选择器接口**（避免首款鼠键以临时 `setting.<id>` 堆砌导致返工） | 依赖 `#42`, `#43`（+ 实机协议证据准入） | **实机检查点 3**：首款新外设免编译 `.rgp` 只读/受控写入及输入面声明留证 |
 | **P5** | `#44` | 原生 Win11 任务栏多设备电量浮窗（`windows 0.62` Direct2D/DirectWrite **预乘 BGRA** `UpdateLayeredWindow`、全屏游戏隐藏、Explorer 自愈、优先 `on_report` + 非推送设备自适应低频回退） | 依赖 `#42`, `#43`, **`#46`** | **实机检查点 4**：无线设备任务栏电量 + 10 分钟 WPR/ETW 实测 |
-| **P6-A** | `#47` | 原生 D3D11 交互 3D 视口（**阶段 1 最小桥接原型门禁**：非预乘 BGRA `RenderImage`、8.33 ms 全链路分解、连续换帧 `drop_image`、托盘回收、核显/独显功耗实测；**阶段 2 完整落地**：`.rgp` v4 模型契约、`gltf 1.4` 无 `import`/无 Draco、`glam`、PBR/IBL、热点拾取与安全降级） | 依赖 `#41`, `#45` | 阶段 1 桥接原型实测通过后才解锁阶段 2 |
-| **P6-B** | `#48` | Schema 驱动模块化全外设工作台 UI（音频/鼠标 3D 改键/磁轴键盘 RT 行程/灯光/专属设置） | 依赖 `#45`, `#46`, `#47` | 多品类离线夹具与实机工作台验收 |
-| **P6-C** | `#49` | 全局 Profile、零轮询 `SetWinEventHook` 游戏前景联动、Macro IR 编辑器与安装器正式签名快照自动门禁（`#27`，安装器门禁可按发版需要提前独立交付） | 依赖 `#46`, `#48` | 隔离安装器签名快照原位升级回归 |
+| **P6-A（可选）** | `#47` | **[远期可选实验项 / Deferred & Optional]** 原生 D3D11 交互 3D 视口（保留原**阶段 1 最小桥接原型门禁**作为未来触发前提：非预乘 BGRA `RenderImage`、8.33 ms 全链路分解、连续换帧 `drop_image`、托盘回收、核显/独显功耗实测；**阶段 2 完整落地**：`.rgp` v4 模型契约、`gltf 1.4` 无 `import`/无 Draco、`glam`、PBR/IBL、热点拾取与安全降级）；**不阻塞 `#48` 与 `#49`** | 依赖 `#41`, `#45`（可选实验轨，非主线前置依赖） | 仅在未来启动该实验项时，阶段 1 桥接原型实测通过后才解锁阶段 2 |
+| **P6-B** | `#48` | Schema 驱动模块化全外设工作台 UI（音频/鼠标/磁轴键盘 RT 行程/灯光/专属设置），**可视化改键与宏映射主线基于 `P1-B` 透明 `preview.webp`（支持多视角）+ 2D 归一化热点多边形直接绑定 `CanonicalInputId`**（并保留纯键盘与列表等价控制路径） | 依赖 `#41`, `#45`, `#46`（不再依赖可选 `#47`） | 多品类离线夹具与实机 2D 热点工作台验收 |
+| **P6-C** | `#49` | 全局 Profile、零轮询 `SetWinEventHook` 前景应用联动（支持按前台自动切换/暂停规则）、**`MacroCompiler`（`rigpanel-worker` Compile-Once `*.macro.luau`）、纯 Rust 事件驱动 `IrRuntime`、`BindingResolver`（缺键 `Dormant` 优雅降级）、`ExecutionPlanner` 与三层执行后端（`OnboardFirmwareBackend` / `DeviceControlBackend` / `HostOSBackend`）、可视化普通宏编辑器、Luau 宏导入管理**与安装器正式签名快照自动门禁（`#27`，安装器门禁可按发版需要提前独立交付） | 依赖 `#46`, `#48` | 宏编排与三层后端回归、跨设备缺键降级验收与隔离安装器签名快照原位升级回归 |
 | **持续** | `#50` | 分阶段真机硬件验收辅助脚本（`H6-A` 脱敏采集）、PureAural `0.5` / 首款鼠键 / 无线电量 / 双机与休眠隔离 / 不可变制品与正式安装器发版总闭环 | 与 `P2`–`P6` 同步分检查点推进，不推迟至末尾 | 脱敏型号级真机证据归档 |
 
 ## 四、统一量化验收门禁（区分静态、基准、ETW 与分协议真机门禁）
@@ -114,9 +122,13 @@ $$T_{\text{total}} = T_{\text{software\_control\_plane}} + T_{\text{wire\_and\_p
 4. **分协议真机延迟与隔离门禁**：
    - PureAural `0.5` 端到端写入按协议分层验收：单帧标量（音量/增益/功放/滤波）目标 `< 10 ms`；20 ms 计划间隔双帧标量（麦克风增益/声道平衡）目标 `< 30 ms`；14 帧 260 ms 计划间隔 PEQ 另行分步统计 `T_software` 与 `T_wire_and_pacing`；
    - 故障注入（`--fault-inject`）、Luau 死循环/OOM 强杀、宿主意外退出后 `WorkerFence` 拦截、同型号双机隔离、休眠唤醒隔离、基础播放与采集退出连续性全部 100% 通过。
-5. **3D 视口原型与降级门禁**：
-   - 阶段 1 桥接原型必须分别量化 D3D11 渲染、Staging 回读、CPU 拷贝与 GPUI 纹理上传耗时（对比 120 FPS 的 8.33 ms 全帧预算），验证透明边缘无黑边/二次乘 Alpha、连续换帧无显存增长、停止交互后 GPU 占用归 `0%`；
+5. **3D 视口原型与降级门禁（远期可选 `P6-A / #47` 触发前提）**：
+   - 若未来启动可选的 D3D11 3D 视口实验，阶段 1 桥接原型必须分别量化 D3D11 渲染、Staging 回读、CPU 拷贝与 GPUI 纹理上传耗时（对比 120 FPS 的 8.33 ms 全帧预算），验证透明边缘无黑边/二次乘 Alpha、连续换帧无显存增长、停止交互后 GPU 占用归 `0%`；
    - 畸形、含外部 URI、含未支持扩展（如 Draco）或超限 `.glb` 自动降级为 `preview.webp` 且零崩溃。
+6. **解耦宏架构、2D 热点与三层执行后端门禁（`P4` / `P6-B` / `P6-C`）**：
+   - **零 `mlua` 与零轮询核验**：`rigpanel-desktop` 与 `rigpanel-platform` 依赖树持续零 `mlua`；`MacroCompiler` 在隔离 `rigpanel-worker.exe` 内 Compile-Once 执行且无设备/文件/网络 I/O；`IrRuntime` 稳态空闲零周期唤醒；
+   - **缺键优雅降级与多设备隔离**：同一 `MacroProgram` 在缺键外设上加载零报错，缺失触发器精确标记 `Dormant` 且不影响其他 `Active` 规则；`RawInputObserver` 按 `PhysicalDeviceKey` 严格区分多台同类物理设备，无串触发；
+   - **诚实后端与异常释键**：`OnboardOnly` 或板载编译/写入失败绝不静默切换为 `HostOSBackend`；UI 准确显示每条规则的后端徽标与非反作弊适用声明；规则暂停、前景切换、断连或退出时 `IrRuntime` 100% 释放未抬起按键；2D 热点改键完整支持纯键盘与列表等价操作。
 
 ### 联动优先级与退出恢复（规划规则）
 
