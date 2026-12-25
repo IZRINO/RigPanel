@@ -327,5 +327,3 @@ public static class RigPanelWindow {
     }
 }
 '@
-
-

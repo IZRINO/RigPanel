@@ -358,5 +358,3 @@ function Test-ZeroPluginsHome([string]$SourcesDir, [string]$PluginsDir, [string]
     }
     Write-Output "Zero-plugins native smoke verified #17 and #24 home states across breakpoints ($Theme): $OutputDir"
 }
-
-

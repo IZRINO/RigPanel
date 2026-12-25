@@ -440,5 +440,3 @@ function Add-SmokeSource([string]$Url, [switch]$Official) {
     Click-Element (Wait-SmokeId 'plugin-source-form-save' -Enabled)
     Wait-PluginResult '插件源已保存'
 }
-
-

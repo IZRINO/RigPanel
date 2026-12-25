@@ -326,5 +326,3 @@ function Test-SharedPluginPages {
     Click-Element (Wait-SmokeId 'plugin-local-tab' -Enabled)
     [void](Wait-SmokeId 'plugin-template')
 }
-
-

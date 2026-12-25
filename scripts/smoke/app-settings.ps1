@@ -564,5 +564,3 @@ return {
         Remove-SmokeDataDirectory $subData $subRunId
     }
 }
-
-

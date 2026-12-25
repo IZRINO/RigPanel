@@ -223,5 +223,3 @@ function Wait-BatteryHelp([string]$ExpectedSubstring) {
         $nodes.Count -eq 1 -and ([string]$nodes[0].Current.Name).Contains($ExpectedSubstring)
     } "App Settings battery help did not contain '$ExpectedSubstring'" 10000
 }
-
-

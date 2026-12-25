@@ -632,5 +632,3 @@ function Test-GroupedPluginPresets {
     [void](Wait-Node '我的设备')
     Write-Output 'Grouped package presets verified declaration order, within-group order, separate source, offline CRUD with zero HID I/O, and byte-exact official.json preservation.'
 }
-
-

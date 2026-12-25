@@ -795,5 +795,3 @@ for i = 1, 40 do rigpanel.log("debug", "budget-" .. i) end
     Test-CustomMixed $plugins
     Test-GroupedPluginPresets
 }
-
-

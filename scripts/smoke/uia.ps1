@@ -263,5 +263,3 @@ function Get-CardBoundsSorted([string[]]$Ids) {
     }
     return @($rects | Sort-Object { [Math]::Round($_.Top / 4.0) }, { $_.Left })
 }
-
-
