@@ -203,9 +203,6 @@ fn main() -> ExitCode {
     let platform_ctx = local_app_data
         .as_deref()
         .and_then(|base| PlatformContext::from_local_app_data(base).ok());
-    if let Some(status) = rigpanel_platform::worker_entry_with_context(platform_ctx.as_ref()) {
-        return status;
-    }
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     match run(&args, platform_ctx.as_ref()) {
         Ok(()) => ExitCode::SUCCESS,

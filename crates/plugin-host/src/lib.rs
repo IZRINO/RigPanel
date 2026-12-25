@@ -12,8 +12,72 @@ use std::{
     time::Duration,
 };
 
+pub mod protocol;
+pub mod rgp3;
 #[cfg(windows)]
 mod windows;
+
+#[cfg(windows)]
+pub use windows::pipe::WorkerPipeClient;
+#[cfg(windows)]
+pub use windows::supervisor::{DEFAULT_IDLE_TIMEOUT, WorkerSupervisor};
+#[cfg(windows)]
+pub use windows::worker_fence::worker_fence_flush_count;
+
+#[cfg(not(windows))]
+pub fn worker_fence_flush_count() -> u64 {
+    0
+}
+
+pub const WORKER_BINARY_NAME: &str = "rigpanel-worker.exe";
+
+/// Resolve the standalone `rigpanel-worker.exe` sibling binary.
+///
+/// Production builds strictly require `<current_exe_dir>/rigpanel-worker.exe`.
+/// When invoked from a Cargo test/bench binary placed inside `target/{profile}/deps/`,
+/// fall back to `target/{profile}/rigpanel-worker.exe`.
+pub fn resolve_worker_executable() -> Result<std::path::PathBuf, HostError> {
+    let exe = std::env::current_exe()?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing executable directory"))?;
+    let sibling = dir.join(WORKER_BINARY_NAME);
+    if sibling.is_file() {
+        return Ok(sibling);
+    }
+    // Cargo legacy test/bench layout: target/{profile}/deps/<bin>.exe
+    if dir.file_name().is_some_and(|name| name == "deps")
+        && let Some(parent) = dir.parent()
+    {
+        let target_bin = parent.join(WORKER_BINARY_NAME);
+        if target_bin.is_file() {
+            return Ok(target_bin);
+        }
+    }
+    // Cargo 1.101+ test/bench layout: target/{profile}/build/<pkg>/<hash>/out/<bin>.exe
+    if dir.file_name().is_some_and(|name| name == "out")
+        && let Some(profile_dir) = dir
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+        && dir
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "build")
+    {
+        let target_bin = profile_dir.join(WORKER_BINARY_NAME);
+        if target_bin.is_file() {
+            return Ok(target_bin);
+        }
+    }
+    Err(HostError::Io(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("missing sibling {WORKER_BINARY_NAME}"),
+    )))
+}
 
 const WORKER_ARG: &str = "--rigpanel-worker";
 /// Maximum body size of any RGP1 or RGP2 request, including external routing fields.
@@ -168,6 +232,7 @@ enum Operation {
     InspectExternal,
     ControlExternal,
     Offline,
+    OfflineFaultInject,
 }
 
 impl Operation {
@@ -180,6 +245,7 @@ impl Operation {
             Self::InspectExternal => [b'1', 5, 0],
             Self::ControlExternal => [b'2', 6, 0],
             Self::Offline => [b'0', 7, 0],
+            Self::OfflineFaultInject => [b'0', 8, 0],
         };
         [b'R', b'G', b'P', version, op, target]
     }
@@ -193,6 +259,7 @@ impl Operation {
             [b'R', b'G', b'P', b'1', 5, 0] => Some(Self::InspectExternal),
             [b'R', b'G', b'P', b'2', 6, 0] => Some(Self::ControlExternal),
             [b'R', b'G', b'P', b'0', 7, 0] => Some(Self::Offline),
+            [b'R', b'G', b'P', b'0', 8, 0] => Some(Self::OfflineFaultInject),
             _ => None,
         }
     }
@@ -200,7 +267,7 @@ impl Operation {
     fn length_bytes(self) -> usize {
         match self {
             Self::Control(_) | Self::InspectExternal | Self::ControlExternal => 2,
-            Self::Offline => 4,
+            Self::Offline | Self::OfflineFaultInject => 4,
             _ => 0,
         }
     }
@@ -253,6 +320,104 @@ pub fn control_external(
     timeout: Duration,
 ) -> Result<String, HostError> {
     exchange(Operation::ControlExternal, &target.encode(body)?, timeout)
+}
+
+#[cfg(feature = "test-fixtures")]
+pub fn health_check_with_worker(
+    executable: &Path,
+    plugin: BuiltinPlugin,
+    timeout: Duration,
+) -> Result<(), HostError> {
+    exchange_with_executable(
+        Operation::Health(plugin),
+        &[],
+        timeout,
+        Some(executable),
+        None,
+        None,
+    )
+    .map(drop)
+}
+
+#[cfg(feature = "test-fixtures")]
+pub fn discover_with_worker(executable: &Path, timeout: Duration) -> Result<String, HostError> {
+    exchange_with_executable(
+        Operation::Discover,
+        &[],
+        timeout,
+        Some(executable),
+        None,
+        None,
+    )
+}
+
+#[cfg(feature = "test-fixtures")]
+pub fn inspect_with_worker(
+    executable: &Path,
+    plugin: BuiltinPlugin,
+    timeout: Duration,
+) -> Result<String, HostError> {
+    exchange_with_executable(
+        Operation::Inspect(plugin),
+        &[],
+        timeout,
+        Some(executable),
+        None,
+        None,
+    )
+}
+
+#[cfg(feature = "test-fixtures")]
+pub fn control_with_worker(
+    executable: &Path,
+    plugin: BuiltinPlugin,
+    body: &str,
+    timeout: Duration,
+) -> Result<String, HostError> {
+    if body.len() > MAX_REQUEST_BYTES {
+        return Err(HostError::RequestTooLarge);
+    }
+    exchange_with_executable(
+        Operation::Control(plugin),
+        body.as_bytes(),
+        timeout,
+        Some(executable),
+        None,
+        None,
+    )
+}
+
+#[cfg(feature = "test-fixtures")]
+pub fn inspect_external_with_worker(
+    executable: &Path,
+    target: ExternalTarget<'_>,
+    timeout: Duration,
+) -> Result<String, HostError> {
+    exchange_with_executable(
+        Operation::InspectExternal,
+        &target.encode("")?,
+        timeout,
+        Some(executable),
+        None,
+        None,
+    )
+}
+
+#[cfg(feature = "test-fixtures")]
+pub fn control_external_with_worker(
+    executable: &Path,
+    target: ExternalTarget<'_>,
+    body: &str,
+    timeout: Duration,
+) -> Result<String, HostError> {
+    exchange_with_executable(
+        Operation::ControlExternal,
+        &target.encode(body)?,
+        timeout,
+        Some(executable),
+        None,
+        None,
+    )
 }
 
 /// Supervises hardware workers for a USB model. The embedding platform supplies
@@ -321,6 +486,79 @@ impl<'a> DeviceWorkerKey<'a> {
         self.exchange(Operation::ControlExternal, &target.encode(body)?, timeout)
     }
 
+    #[cfg(feature = "test-fixtures")]
+    pub fn inspect_with_worker(
+        self,
+        executable: &Path,
+        plugin: BuiltinPlugin,
+        timeout: Duration,
+    ) -> Result<String, HostError> {
+        exchange_with_executable(
+            Operation::Inspect(plugin),
+            &[],
+            timeout,
+            Some(executable),
+            None,
+            Some(self),
+        )
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub fn control_with_worker(
+        self,
+        executable: &Path,
+        plugin: BuiltinPlugin,
+        body: &str,
+        timeout: Duration,
+    ) -> Result<String, HostError> {
+        if body.len() > MAX_REQUEST_BYTES {
+            return Err(HostError::RequestTooLarge);
+        }
+        exchange_with_executable(
+            Operation::Control(plugin),
+            body.as_bytes(),
+            timeout,
+            Some(executable),
+            None,
+            Some(self),
+        )
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub fn inspect_external_with_worker(
+        self,
+        executable: &Path,
+        target: ExternalTarget<'_>,
+        timeout: Duration,
+    ) -> Result<String, HostError> {
+        exchange_with_executable(
+            Operation::InspectExternal,
+            &target.encode("")?,
+            timeout,
+            Some(executable),
+            None,
+            Some(self),
+        )
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub fn control_external_with_worker(
+        self,
+        executable: &Path,
+        target: ExternalTarget<'_>,
+        body: &str,
+        timeout: Duration,
+    ) -> Result<String, HostError> {
+        exchange_with_executable(
+            Operation::ControlExternal,
+            &target.encode(body)?,
+            timeout,
+            Some(executable),
+            None,
+            Some(self),
+        )
+    }
+
     fn exchange(self, op: Operation, body: &[u8], timeout: Duration) -> Result<String, HostError> {
         exchange_with_executable(op, body, timeout, None, None, Some(self))
     }
@@ -329,6 +567,21 @@ impl<'a> DeviceWorkerKey<'a> {
 /// Upload only inert package/fixture bytes to a worker that opted into this route.
 pub fn offline(body: &[u8], timeout: Duration) -> Result<String, HostError> {
     offline_with_executable(body, timeout, None, None)
+}
+
+/// Upload inert package/fixture bytes for isolated fault-injection replay.
+pub fn offline_fault_inject(body: &[u8], timeout: Duration) -> Result<String, HostError> {
+    if body.len() > MAX_OFFLINE_REQUEST_BYTES {
+        return Err(HostError::RequestTooLarge);
+    }
+    exchange_with_executable(
+        Operation::OfflineFaultInject,
+        body,
+        timeout,
+        None,
+        None,
+        None,
+    )
 }
 
 /// A monotonic stop signal shared by the offline scheduler and the supervisor.
@@ -363,6 +616,16 @@ pub fn offline_with_worker(
     timeout: Duration,
 ) -> Result<String, HostError> {
     offline_with_executable(body, timeout, Some(executable), None)
+}
+
+#[cfg(feature = "test-fixtures")]
+pub fn offline_cancellable_with_worker(
+    executable: &Path,
+    body: &[u8],
+    timeout: Duration,
+    cancellation: &OfflineCancellation,
+) -> Result<String, HostError> {
+    offline_with_executable(body, timeout, Some(executable), Some(cancellation))
 }
 
 fn offline_with_executable(
@@ -467,7 +730,7 @@ fn read_request(
         .ok()?;
     let size = u32::from_le_bytes(size) as usize;
     let limit = match operation {
-        Operation::Offline => MAX_OFFLINE_REQUEST_BYTES,
+        Operation::Offline | Operation::OfflineFaultInject => MAX_OFFLINE_REQUEST_BYTES,
         _ => MAX_REQUEST_BYTES,
     };
     if size > limit {
@@ -499,6 +762,7 @@ pub fn worker_entry_with(
         None::<fn(ExternalTarget<'_>) -> Result<String, String>>,
         None::<fn(ExternalTarget<'_>, &str) -> Result<String, String>>,
         None::<fn(&[u8]) -> Result<String, HostError>>,
+        None::<fn(&[u8]) -> Result<String, HostError>>,
     )
 }
 
@@ -515,6 +779,7 @@ pub fn worker_entry_with_control(
         Some(control),
         None::<fn(ExternalTarget<'_>) -> Result<String, String>>,
         None::<fn(ExternalTarget<'_>, &str) -> Result<String, String>>,
+        None::<fn(&[u8]) -> Result<String, HostError>>,
         None::<fn(&[u8]) -> Result<String, HostError>>,
     )
 }
@@ -537,6 +802,7 @@ pub fn worker_entry_with_routes(
         Some(inspect_external),
         Some(control_external),
         offline,
+        None::<fn(&[u8]) -> Result<String, HostError>>,
     )
 }
 
@@ -555,7 +821,187 @@ pub fn worker_entry_external_only(
         Some(inspect_external),
         Some(control_external),
         offline,
+        None::<fn(&[u8]) -> Result<String, HostError>>,
     )
+}
+
+/// Full entry point for the dedicated `rigpanel-worker.exe` binary, adding
+/// `RGP0` op 8 (`OfflineFaultInject`) without altering legacy call sites.
+pub fn worker_entry_dedicated(
+    discover: impl FnOnce() -> Result<String, String>,
+    inspect_external: impl FnOnce(ExternalTarget<'_>) -> Result<String, String>,
+    control_external: impl FnOnce(ExternalTarget<'_>, &str) -> Result<String, String>,
+    offline: impl FnOnce(&[u8]) -> Result<String, HostError>,
+    offline_fault_inject: impl FnOnce(&[u8]) -> Result<String, HostError>,
+) -> Option<ExitCode> {
+    worker_entry_inner(
+        discover,
+        None::<fn(BuiltinPlugin) -> Result<String, String>>,
+        None::<fn(BuiltinPlugin, &str) -> Result<String, String>>,
+        Some(inspect_external),
+        Some(control_external),
+        Some(offline),
+        Some(offline_fault_inject),
+    )
+}
+
+/// Public check for the dedicated worker binary serving `RGP3` persistent pipes.
+pub fn verify_worker_job() -> bool {
+    has_worker_job()
+}
+
+/// Serve persistent `RGP3` requests over the Overlapped Named Pipe named on the
+/// command line (`--rigpanel-worker-pipe <pipe>`). Pins the first validated
+/// `(plugin_id, expected_sha256)` so one worker process never serves two plugins.
+#[cfg(windows)]
+pub fn worker_entry_rgp3(
+    mut inspect_external: impl FnMut(ExternalTarget<'_>) -> Result<String, String>,
+    mut control_external: impl FnMut(ExternalTarget<'_>, &str) -> Result<String, String>,
+) -> Option<ExitCode> {
+    use rgp3::{
+        RGP3_ERR_INVALID_REQUEST, RGP3_ERR_OPERATION_FAILED, RGP3_ERR_RESPONSE_TOO_LARGE,
+        Rgp3MsgType, WORKER_PIPE_ARG,
+    };
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(std::ffi::OsStr::new(WORKER_PIPE_ARG)) {
+        return None;
+    }
+    let Some(pipe_name) = args.next().and_then(|s| s.into_string().ok()) else {
+        return Some(ExitCode::FAILURE);
+    };
+    if args.next().is_some() || !has_worker_job() {
+        return Some(ExitCode::FAILURE);
+    }
+    let Ok(client) = WorkerPipeClient::connect(&pipe_name) else {
+        return Some(ExitCode::FAILURE);
+    };
+    let mut pinned: Option<(String, String)> = None;
+    loop {
+        let idle_deadline = std::time::Instant::now() + Duration::from_secs(300);
+        let Ok((hdr, payload)) = client.recv_request(idle_deadline) else {
+            return Some(ExitCode::FAILURE);
+        };
+        let reply_deadline = std::time::Instant::now() + Duration::from_secs(4);
+        match hdr.msg_type {
+            Rgp3MsgType::Hello => {
+                if !payload.is_empty() {
+                    let _ = client.send_reply(
+                        Rgp3MsgType::Error,
+                        RGP3_ERR_INVALID_REQUEST,
+                        hdr.seq_id,
+                        hdr.subdevice_slot,
+                        &[],
+                        reply_deadline,
+                    );
+                    return Some(ExitCode::FAILURE);
+                }
+                if client
+                    .send_reply(
+                        Rgp3MsgType::Hello,
+                        0,
+                        hdr.seq_id,
+                        hdr.subdevice_slot,
+                        &[],
+                        reply_deadline,
+                    )
+                    .is_err()
+                {
+                    return Some(ExitCode::FAILURE);
+                }
+            }
+            Rgp3MsgType::Shutdown => {
+                return Some(ExitCode::SUCCESS);
+            }
+            Rgp3MsgType::InspectExternal | Rgp3MsgType::ControlExternal => {
+                let Some((target, text)) = ExternalTarget::decode(&payload) else {
+                    let _ = client.send_reply(
+                        Rgp3MsgType::Error,
+                        RGP3_ERR_INVALID_REQUEST,
+                        hdr.seq_id,
+                        hdr.subdevice_slot,
+                        &[],
+                        reply_deadline,
+                    );
+                    return Some(ExitCode::FAILURE);
+                };
+                if let Some((ref pid, ref sha)) = pinned {
+                    if target.plugin_id() != pid || target.expected_sha256() != sha {
+                        let _ = client.send_reply(
+                            Rgp3MsgType::Error,
+                            RGP3_ERR_INVALID_REQUEST,
+                            hdr.seq_id,
+                            hdr.subdevice_slot,
+                            &[],
+                            reply_deadline,
+                        );
+                        return Some(ExitCode::FAILURE);
+                    }
+                } else {
+                    pinned = Some((
+                        target.plugin_id().to_owned(),
+                        target.expected_sha256().to_owned(),
+                    ));
+                }
+                let result = if hdr.msg_type == Rgp3MsgType::InspectExternal {
+                    if !text.is_empty() {
+                        Err(HostError::InvalidResponse)
+                    } else {
+                        inspect_external(target).map_err(|_| HostError::OperationFailed)
+                    }
+                } else {
+                    control_external(target, text).map_err(|_| HostError::OperationFailed)
+                };
+                let sent = match result {
+                    Ok(reply) if reply.len() <= MAX_REPLY_BYTES => client.send_reply(
+                        hdr.msg_type,
+                        0,
+                        hdr.seq_id,
+                        hdr.subdevice_slot,
+                        reply.as_bytes(),
+                        reply_deadline,
+                    ),
+                    Ok(_) | Err(HostError::ResponseTooLarge) => client.send_reply(
+                        Rgp3MsgType::Error,
+                        RGP3_ERR_RESPONSE_TOO_LARGE,
+                        hdr.seq_id,
+                        hdr.subdevice_slot,
+                        &[],
+                        reply_deadline,
+                    ),
+                    Err(HostError::InvalidResponse) => client.send_reply(
+                        Rgp3MsgType::Error,
+                        RGP3_ERR_INVALID_REQUEST,
+                        hdr.seq_id,
+                        hdr.subdevice_slot,
+                        &[],
+                        reply_deadline,
+                    ),
+                    Err(_) => client.send_reply(
+                        Rgp3MsgType::Error,
+                        RGP3_ERR_OPERATION_FAILED,
+                        hdr.seq_id,
+                        hdr.subdevice_slot,
+                        &[],
+                        reply_deadline,
+                    ),
+                };
+                if sent.is_err() {
+                    return Some(ExitCode::FAILURE);
+                }
+            }
+            Rgp3MsgType::Error => {
+                return Some(ExitCode::FAILURE);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn worker_entry_rgp3(
+    _inspect_external: impl FnMut(ExternalTarget<'_>) -> Result<String, String>,
+    _control_external: impl FnMut(ExternalTarget<'_>, &str) -> Result<String, String>,
+) -> Option<ExitCode> {
+    None
 }
 
 fn has_worker_job() -> bool {
@@ -576,6 +1022,7 @@ fn worker_entry_inner(
     inspect_external: Option<impl FnOnce(ExternalTarget<'_>) -> Result<String, String>>,
     control_external: Option<impl FnOnce(ExternalTarget<'_>, &str) -> Result<String, String>>,
     offline: Option<impl FnOnce(&[u8]) -> Result<String, HostError>>,
+    offline_fault_inject: Option<impl FnOnce(&[u8]) -> Result<String, HostError>>,
 ) -> Option<ExitCode> {
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() != Some(std::ffi::OsStr::new(WORKER_ARG)) {
@@ -592,6 +1039,7 @@ fn worker_entry_inner(
                 Operation::InspectExternal => inspect_external.is_some() && has_worker_job(),
                 Operation::ControlExternal => control_external.is_some() && has_worker_job(),
                 Operation::Offline => offline.is_some() && has_worker_job(),
+                Operation::OfflineFaultInject => offline_fault_inject.is_some() && has_worker_job(),
                 Operation::Discover => true,
             })?;
         let private =
@@ -615,6 +1063,7 @@ fn worker_entry_inner(
                 private(control_external?(target, text))
             }
             Operation::Offline => offline?(&body),
+            Operation::OfflineFaultInject => offline_fault_inject?(&body),
         };
         let (code, text) = match &result {
             Ok(text) if text.len() <= MAX_REPLY_BYTES => (0, text.as_bytes()),

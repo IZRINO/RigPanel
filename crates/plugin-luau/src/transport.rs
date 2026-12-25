@@ -5,9 +5,10 @@ use rigpanel_devices::{HidQueryError, HidSession};
 use rigpanel_plugin_api::{
     CapabilityError, CapabilityId, Setting, SettingKey, SettingValue, Value,
 };
-use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
+
+pub use rigpanel_plugin_api::mock::{MockExchange, MockVerification};
 
 #[doc(hidden)]
 pub struct LuauHidReply {
@@ -239,40 +240,6 @@ pub fn hid_error(error: HidQueryError) -> CapabilityError {
     }
 }
 
-/// One expected protocol action. Replies are offered in order, just as they
-/// would be on the bound collection. An empty reply list models a timeout.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum MockExchange {
-    Query {
-        request: Vec<u8>,
-        replies: Vec<Vec<u8>>,
-    },
-    Send {
-        request: Vec<u8>,
-    },
-    TimedSend {
-        request: Vec<u8>,
-        after_ms: u8,
-    },
-    CleanInputTimeout {
-        request: Vec<u8>,
-    },
-    FailedQuery {
-        request: Vec<u8>,
-        error: CapabilityError,
-        submitted: bool,
-    },
-}
-
-/// Where a synthetic Direct HID session should fail its physical recheck.
-#[derive(Clone, Copy)]
-pub enum MockVerification {
-    Unique,
-    UniqueAfterOutput,
-    AfterWait,
-}
-
 pub struct MockHidTransport {
     binding: [u64; 8],
     remaining: VecDeque<MockExchange>,
@@ -394,27 +361,6 @@ impl MockHidTransport {
             return self.unexpected();
         }
         Ok((expected, exchange))
-    }
-}
-
-impl MockExchange {
-    fn kind(&self) -> ExchangeKind {
-        match self {
-            Self::Query { .. } | Self::CleanInputTimeout { .. } | Self::FailedQuery { .. } => {
-                ExchangeKind::Query
-            }
-            Self::Send { .. } | Self::TimedSend { .. } => ExchangeKind::Send,
-        }
-    }
-
-    fn request(&self) -> &[u8] {
-        match self {
-            Self::Query { request, .. }
-            | Self::Send { request }
-            | Self::TimedSend { request, .. }
-            | Self::CleanInputTimeout { request }
-            | Self::FailedQuery { request, .. } => request,
-        }
     }
 }
 

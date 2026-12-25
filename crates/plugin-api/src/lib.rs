@@ -1,17 +1,25 @@
 //! Canonical contract for device plugins and their statically read manifests.
 
 mod custom;
+pub mod diagnostics;
+pub mod fault_report;
+mod identity;
 mod manifest;
+pub mod mock;
 mod observation;
 mod schema;
 mod settings;
 pub use custom::*;
+pub use identity::{GrantIdentity, PhysicalDeviceKey, WorkerPoolKey};
 pub use manifest::*;
 pub use observation::*;
 pub use rigpanel_devices::UsbId;
 pub use schema::*;
 use serde::{Deserialize, Serialize};
 pub use settings::*;
+
+/// Maximum shared deadline for Luau initialization and device callbacks.
+pub const DEVICE_BUDGET: std::time::Duration = std::time::Duration::from_millis(3400);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum CapabilityId {

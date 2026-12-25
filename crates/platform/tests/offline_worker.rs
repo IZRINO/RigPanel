@@ -503,9 +503,6 @@ return {{
     }
 
     pub fn main() -> ExitCode {
-        if let Some(code) = rigpanel_platform::worker_entry() {
-            return code;
-        }
         let args = match parse_runner_args(std::env::args().skip(1)) {
             Ok(args) => args,
             Err(error) => {

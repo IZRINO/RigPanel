@@ -111,7 +111,7 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "Third-party notice verification failed (exit $LASTEXITCODE)."
     }
-    & cargo build --release --locked -p rigpanel-desktop -p rigpanel-cli --target-dir target
+    & cargo build --release --locked -p rigpanel-desktop -p rigpanel-cli -p rigpanel-worker --target-dir target
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build failed (exit $LASTEXITCODE)."
     }

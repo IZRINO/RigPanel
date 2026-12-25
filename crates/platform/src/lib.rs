@@ -4,7 +4,6 @@ use std::{
     fs, io,
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::ExitCode,
     time::Duration,
 };
 
@@ -13,7 +12,6 @@ mod controls;
 mod direct_grants;
 mod event_bus;
 mod external;
-mod inspect_wire;
 mod package_resources;
 pub mod plugin_management;
 pub mod plugin_sources;
@@ -22,6 +20,8 @@ mod registry;
 pub use context::{DataDir, PlatformContext};
 #[cfg(all(windows, feature = "test-fixtures"))]
 pub use controls::PureAuralCandidateFixture;
+#[cfg(all(windows, feature = "test-fixtures"))]
+pub use controls::set_test_worker_executable;
 pub use controls::{
     ApplyResult, ControlPermissions, Controls, SessionBinding, apply_custom_setting,
     apply_custom_setting_with, apply_setting, apply_setting_with, check_eq_band_encoding,
@@ -48,10 +48,12 @@ use rigpanel_devices::{DiscoveryError, HidTopologyRequest, UsbId, UsbPresence};
 pub use rigpanel_plugin_api::{
     AmplifierMode, BatteryReading, CapabilityDescriptor, CapabilityError, CapabilityId, Connection,
     CustomSettingKey, CustomValue, DeviceCategory, DigitalFilter, EndpointCounts, EqBand, EqCurve,
-    ExternalSetting, FirmwareVersion, GrantClass, HidCollectionSpec, Inspection, Observation,
-    ObservedState, Operation, OutputGain, OwnedCapabilityDescriptor, PowerSource, Reason, Setting,
-    SettingKey, SettingValue, Unit, ValueSpec, ValueSpecView,
+    ExternalSetting, FirmwareVersion, GrantClass, GrantIdentity, HidCollectionSpec, Inspection,
+    Observation, ObservedState, Operation, OutputGain, OwnedCapabilityDescriptor,
+    PhysicalDeviceKey, PowerSource, Reason, Setting, SettingKey, SettingValue, Unit, ValueSpec,
+    ValueSpecView, WorkerPoolKey,
 };
+pub use rigpanel_plugin_host::worker_fence_flush_count;
 use rigpanel_plugin_host::{self as host, HostError};
 use serde::{Deserialize, Serialize};
 
@@ -185,33 +187,7 @@ impl DirectAuthorizationEpoch {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DiscoveryEvidence {
-    power: [u64; 2],
-    arrivals: Vec<(u32, u64)>,
-}
-
-impl DiscoveryEvidence {
-    fn matches_hid_target(&self, target: [u64; 8]) -> bool {
-        let Ok(owner) = u32::try_from(target[0]) else {
-            return false;
-        };
-        self.valid_for(1)
-            && self.arrivals.as_slice() == [(owner, target[1])]
-            && self.power == [target[6], target[7]]
-    }
-
-    fn valid_for(&self, count: usize) -> bool {
-        (1..=rigpanel_devices::MAX_CONNECTION_EVIDENCE_DEVICES).contains(&count)
-            && self.arrivals.len() == count
-            && self
-                .arrivals
-                .iter()
-                .all(|&(node, stamp)| node != 0 && stamp != 0)
-            && self.arrivals.windows(2).all(|pair| pair[0].0 < pair[1].0)
-    }
-}
+use rigpanel_plugin_host::protocol::DiscoveryEvidence;
 
 #[cfg(any(test, feature = "test-fixtures"))]
 impl ConnectionEpoch {
@@ -381,6 +357,7 @@ fn collect_hid_topologies(
         .collect()
 }
 
+#[cfg(test)]
 fn encode_discovery(mut discovery: Discovery) -> Result<String, String> {
     let recommendations = std::mem::take(&mut discovery.connected_models);
     let encode = |value: &Discovery| serde_json::to_string(value).map_err(|_| String::new());
@@ -525,6 +502,8 @@ struct Platform<B> {
     grants: PathBuf,
     plugins: PathBuf,
     cache: Option<std::sync::Arc<registry::PluginIndexCache>>,
+    #[cfg(windows)]
+    supervisor: Option<std::sync::Arc<host::WorkerSupervisor>>,
     backend: B,
 }
 
@@ -536,6 +515,8 @@ impl<B: Backend> Platform<B> {
             grants,
             plugins,
             cache: None,
+            #[cfg(windows)]
+            supervisor: None,
             backend,
         }
     }
@@ -545,6 +526,8 @@ impl<B: Backend> Platform<B> {
             grants: ctx.data_dir().grants(),
             plugins: ctx.data_dir().plugins(),
             cache: Some(std::sync::Arc::clone(ctx.plugin_cache())),
+            #[cfg(windows)]
+            supervisor: Some(std::sync::Arc::clone(ctx.supervisor())),
             backend,
         }
     }
@@ -670,6 +653,10 @@ impl<B: Backend> Platform<B> {
             .map_err(PlatformError::Worker)?;
         let _worker = controls::lock_external_grants(&self.grants, id, true)
             .map_err(PlatformError::Worker)?;
+        #[cfg(windows)]
+        if let Some(supervisor) = &self.supervisor {
+            supervisor.evict_plugin(id);
+        }
         external::revoke(&self.grants, id)
     }
 }
@@ -739,67 +726,6 @@ pub fn set_installed_version_with(
         plugin_id,
         installed,
         expected_sha256,
-    )
-}
-
-fn reject_external_inspect_wire() -> Result<String, String> {
-    inspect_wire::encode_external(Err(CapabilityError::UnsupportedOperation))
-        .map_err(|_| String::new())
-}
-
-/// Embed first in each executable's `main`. No UI or logging before dispatch.
-pub fn worker_entry() -> Option<ExitCode> {
-    let ctx = PlatformContext::from_env().ok();
-    worker_entry_with_context(ctx.as_ref())
-}
-
-/// Dispatch worker commands using an already-resolved [`PlatformContext`].
-pub fn worker_entry_with_context(ctx: Option<&PlatformContext>) -> Option<ExitCode> {
-    host::worker_entry_external_only(
-        || {
-            let registry = ctx
-                .map(|ctx| Registry::scan(&ctx.data_dir().plugins()))
-                .unwrap_or_default();
-            encode_discovery(
-                collect_discovery(&registry, rigpanel_devices::usb_presence_and_models)
-                    .map_err(|_| String::new())?,
-            )
-        },
-        |_| reject_external_inspect_wire(),
-        |target, body| {
-            let Some(ctx) = ctx else {
-                return serde_json::to_string(&Err::<(), _>(CapabilityError::PermissionDenied))
-                    .map_err(|_| String::new());
-            };
-            controls::worker_external(
-                &ctx.data_dir().grants(),
-                &ctx.data_dir().plugins(),
-                target,
-                body,
-            )
-            .map_err(|_| String::new())
-        },
-        Some(plugin_management::offline::worker),
-    )
-}
-
-/// Embed in the scoped-worker fixture executable to exercise supervised RGP2.
-#[cfg(all(windows, feature = "test-fixtures"))]
-#[doc(hidden)]
-pub fn worker_entry_with_direct_fixture(
-    open: impl FnOnce(
-        Option<[u64; 8]>,
-    ) -> Result<rigpanel_plugin_luau::MockHidTransport, CapabilityError>,
-) -> Option<ExitCode> {
-    host::worker_entry_external_only(
-        || Err(String::new()),
-        |_| Err(String::new()),
-        |target, body| {
-            let root = grant_root().map_err(|_| String::new())?;
-            controls::worker_direct_fixture(&root, &plugin_dir(&root), target, body, open)
-                .map_err(|_| String::new())
-        },
-        None::<fn(&[u8]) -> Result<String, HostError>>,
     )
 }
 

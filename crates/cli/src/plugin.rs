@@ -169,7 +169,7 @@ pub(super) fn run(args: &[OsString], ctx: Option<&PlatformContext>) -> Result<()
 }
 
 fn show_fault_report(
-    report: &rigpanel_plugin_luau::fault_inject::FaultReport,
+    report: &rigpanel_platform::plugin_management::FaultReport,
 ) -> Result<(), String> {
     if report.passed() {
         let mut stdout = io::stdout().lock();

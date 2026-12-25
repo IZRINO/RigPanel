@@ -551,7 +551,7 @@ fn issue_23_legacy_direct_hid_migration_checks_identity_generation_and_non_expan
         .unwrap();
 
         let (generation, granted) = current(root, &pilot).unwrap();
-        assert!(!generation.unavailable);
+        assert!(!generation.is_unavailable());
         assert_eq!(granted, perms);
         assert!(!granted.inspect);
         assert_eq!(fs::read(&v1_path).unwrap(), v1_bytes);
@@ -581,7 +581,7 @@ fn issue_23_legacy_direct_hid_migration_checks_identity_generation_and_non_expan
         )
         .unwrap();
         let (generation, perms) = current(root, &pilot).unwrap();
-        assert!(generation.unavailable);
+        assert!(generation.is_unavailable());
         assert_eq!(perms, PluginPermissions::default());
 
         let mut verified_v2 = verified_v1;
@@ -621,7 +621,7 @@ fn issue_23_legacy_direct_hid_migration_checks_identity_generation_and_non_expan
         let v1_path = legacy_grant(root, &demo, perms);
         let v1_bytes = fs::read(&v1_path).unwrap();
         let (generation, inherited) = current(root, &demo).unwrap();
-        assert!(generation.unavailable);
+        assert!(generation.is_unavailable());
         assert_eq!(inherited, PluginPermissions::default());
         assert_eq!(fs::read(&v1_path).unwrap(), v1_bytes);
     }
@@ -661,7 +661,7 @@ fn issue_23_legacy_direct_hid_migration_checks_identity_generation_and_non_expan
         fs::write(&v1_path, serde_json::to_vec(&record).unwrap()).unwrap();
         let (generation, inherited) = current(root, &pilot).unwrap();
         assert!(
-            generation.unavailable,
+            generation.is_unavailable(),
             "mutation {mutation} should mark unavailable"
         );
         assert_eq!(

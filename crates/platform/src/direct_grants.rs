@@ -12,24 +12,7 @@ enum Format {
     Scoped = 2,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Generation {
-    package: u64,
-    grant: u64,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    unavailable: bool,
-}
-
-impl Generation {
-    pub(super) fn active(package: u64, grant: u64) -> Self {
-        Self {
-            package,
-            grant,
-            unavailable: false,
-        }
-    }
-}
+pub(super) use rigpanel_plugin_host::protocol::Generation;
 
 #[derive(Clone, Copy)]
 pub(super) struct Authorization {
@@ -49,7 +32,7 @@ impl Authorization {
 
     fn epoch(self, sequence: Option<u64>) -> Option<DirectAuthorizationEpoch> {
         sequence.map(|grant| {
-            DirectAuthorizationEpoch(Generation::active(self.generation.package, grant))
+            DirectAuthorizationEpoch(Generation::active(self.generation.package(), grant))
         })
     }
 }
@@ -314,11 +297,7 @@ pub(super) fn authorization(
     let m = package.manifest();
     let revision = external::revision(root, &m.plugin_id)?;
     let unavailable = Authorization {
-        generation: Generation {
-            package: revision.package,
-            grant: revision.direct_sequence,
-            unavailable: true,
-        },
+        generation: Generation::unavailable(revision.package, revision.direct_sequence),
         permissions: PluginPermissions::default(),
         observations: ObservationGenerations::default(),
     };
@@ -383,7 +362,7 @@ pub(super) fn save(
         content_sha256: package.content_sha256().into(),
         trust: DirectTrust::DirectHid,
         generation: RecordGeneration {
-            package: current.generation.package,
+            package: current.generation.package(),
             grant,
             observations: Some(ObservationGenerations::advance(current, permissions, grant)),
         },

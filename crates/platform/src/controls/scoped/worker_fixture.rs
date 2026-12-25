@@ -1,6 +1,5 @@
 use super::*;
 use crate::plugin_management::PluginPermissions;
-use rigpanel_plugin_luau::MockHidTransport;
 use rigpanel_plugin_package::loader;
 
 const PUREAURAL_ID: &str = "nicehck.pureaural";
@@ -39,7 +38,7 @@ impl PureAuralCandidateFixture {
     }
 
     fn call(&self, body: &str) -> Result<String, CapabilityError> {
-        call_worker(&self.root, &self.package, body, direct_host_error)
+        call_scoped_worker(None, &self.root, &self.package, body, direct_host_error)
     }
 
     pub fn grant(&self, permissions: PluginPermissions) -> Result<(), CapabilityError> {
@@ -89,22 +88,4 @@ impl PureAuralCandidateFixture {
             |body| self.call(body),
         )
     }
-}
-
-pub(crate) fn worker_direct_fixture(
-    root: &Path,
-    plugins: &Path,
-    target: host::ExternalTarget<'_>,
-    text: &str,
-    open: impl FnOnce(Option<[u64; 8]>) -> Result<MockHidTransport, CapabilityError>,
-) -> Result<String, CapabilityError> {
-    let open = |package: &Package, target: DirectHidTarget<'_>, deadline| {
-        let binding = match target {
-            DirectHidTarget::Bound(binding) => Some(binding),
-            DirectHidTarget::Topology([binding]) => Some(*binding),
-            DirectHidTarget::Discover | DirectHidTarget::Topology(_) => None,
-        };
-        LuauControl::new_direct_simulated(package, open(binding)?, deadline)
-    };
-    worker_using(root, plugins, target, text, open)
 }

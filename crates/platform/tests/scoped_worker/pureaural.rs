@@ -5,11 +5,11 @@ use rigpanel_platform::{
     controls_direct, inspect_direct,
     plugin_management::{PluginPermissions, preview_import},
 };
+use rigpanel_plugin_api::mock::MockExchange;
 use rigpanel_plugin_api::{
     AmplifierMode, CapabilityError, CapabilityId, DigitalFilter, FirmwareVersion, Observation,
     OutputGain, Setting, Value,
 };
-use rigpanel_plugin_luau::MockExchange;
 use rigpanel_plugin_package::loader;
 use std::{fs, path::Path};
 

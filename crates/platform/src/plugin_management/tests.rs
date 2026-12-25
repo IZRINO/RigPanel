@@ -255,9 +255,7 @@ fn cross_format_replacement_keeps_one_active_path_and_the_exact_new_bytes() {
         manager.read_selected_package(&current.file.path).unwrap().0,
         PackageFormat::Zip
     );
-    let offline = manager
-        .check(&current, |body, _| offline::worker(body))
-        .unwrap();
+    let offline = manager.check(&current, host::offline).unwrap();
     assert_eq!(offline.content_sha256, current.info.content_sha256);
 
     manager
@@ -389,13 +387,12 @@ fn installed_example_checks_and_runs_its_three_fixture_cases() {
         .commit_import(&pick(&manager, DEMO, "example.rgp.luau"))
         .unwrap();
     let plugin = managed(&manager);
-    let worker = |body: &[u8], _| offline::worker(body);
-    let checked = manager.check(&plugin, worker).unwrap();
+    let checked = manager.check(&plugin, host::offline).unwrap();
     assert_eq!(checked.plugin_id, ID);
     assert_eq!(checked.content_sha256, plugin.info.content_sha256);
     assert_eq!(checked.capabilities.len(), 3);
     let tested = manager
-        .test(&plugin, Path::new(DEMO_FIXTURE), worker)
+        .test(&plugin, Path::new(DEMO_FIXTURE), host::offline)
         .unwrap();
     assert_eq!(tested.plugin_id, ID);
     assert_eq!(tested.cases.len(), 3);
@@ -439,7 +436,7 @@ fn preview_and_listing_never_evaluate_the_luau_module() {
     assert_eq!(plugin.info.plugin_id, ID);
     assert!(manager.list().unwrap().rejected.is_empty());
     assert!(matches!(
-        manager.check(&plugin, |body, _| offline::worker(body)),
+        manager.check(&plugin, host::offline),
         Err(ManagementError::Module(_))
     ));
 }

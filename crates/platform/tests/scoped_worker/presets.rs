@@ -9,7 +9,7 @@ use rigpanel_platform::{
     },
     save_plugin_user_preset, unique_matching_preset,
 };
-use rigpanel_plugin_luau::MockExchange;
+use rigpanel_plugin_api::mock::MockExchange;
 use std::{fs, path::Path};
 
 const ID_ALPHA: &str = "example.peq-timeline";
@@ -539,24 +539,18 @@ pub(super) fn exercise(data: &Path) {
         );
     });
 
-    // Explicit apply with matching readback succeeds.
+    // Explicit apply with matching readback succeeds (single-tx CompareAndCommit).
     assert_eq!(
         exercise_hid(
             data,
-            &[
-                Session {
-                    target: Target::Bound,
-                    exchanges: vec![read_exchange(&baseline)],
-                },
-                Session {
-                    target: Target::Bound,
-                    exchanges: vec![
-                        read_exchange(&baseline),
-                        send_exchange(&low_curve),
-                        read_exchange(&low_curve),
-                    ],
-                },
-            ],
+            &[Session {
+                target: Target::Bound,
+                exchanges: vec![
+                    read_exchange(&baseline),
+                    send_exchange(&low_curve),
+                    read_exchange(&low_curve),
+                ],
+            }],
             || apply_setting(
                 &writable.binding,
                 Setting::Peq(baseline.clone()),
@@ -570,20 +564,14 @@ pub(super) fn exercise(data: &Path) {
     assert_eq!(
         exercise_hid(
             data,
-            &[
-                Session {
-                    target: Target::Bound,
-                    exchanges: vec![read_exchange(&low_curve)],
-                },
-                Session {
-                    target: Target::Bound,
-                    exchanges: vec![
-                        read_exchange(&low_curve),
-                        send_exchange(&high_curve),
-                        read_exchange(&low_curve),
-                    ],
-                },
-            ],
+            &[Session {
+                target: Target::Bound,
+                exchanges: vec![
+                    read_exchange(&low_curve),
+                    send_exchange(&high_curve),
+                    read_exchange(&low_curve),
+                ],
+            }],
             || apply_setting(
                 &writable.binding,
                 Setting::Peq(low_curve.clone()),

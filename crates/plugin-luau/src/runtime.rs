@@ -19,6 +19,11 @@ const MAX_OUTPUT_FRAMES: usize = 32;
 const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
 const MAX_VALUE_TEXT_BYTES: usize = 128;
 
+enum SourceChunk<'a> {
+    Text(&'a str),
+    Binary(&'a [u8]),
+}
+
 pub(crate) struct Runtime {
     pub(crate) inspect: Option<Function>,
     pub(crate) write_support: Option<Function>,
@@ -40,10 +45,48 @@ impl Runtime {
         direct: bool,
         requires_encode: bool,
     ) -> Result<Self, CapabilityError> {
+        Self::new_inner(
+            SourceChunk::Text(source),
+            layout,
+            deadline,
+            diagnostics,
+            direct,
+            requires_encode,
+        )
+    }
+
+    /// Construct a brand-new sandboxed VM from cached precompiled bytecode so
+    /// every transaction starts with completely reset globals and upvalues.
+    pub(crate) fn new_with_bytecode(
+        bytecode: &[u8],
+        layout: (&'static str, u32),
+        deadline: Instant,
+        diagnostics: Option<DiagnosticCollector>,
+        direct: bool,
+        requires_encode: bool,
+    ) -> Result<Self, CapabilityError> {
+        Self::new_inner(
+            SourceChunk::Binary(bytecode),
+            layout,
+            deadline,
+            diagnostics,
+            direct,
+            requires_encode,
+        )
+    }
+
+    fn new_inner(
+        chunk: SourceChunk<'_>,
+        layout: (&'static str, u32),
+        deadline: Instant,
+        diagnostics: Option<DiagnosticCollector>,
+        direct: bool,
+        requires_encode: bool,
+    ) -> Result<Self, CapabilityError> {
         let deadline = deadline.min(Instant::now() + DEVICE_BUDGET);
         within_budget(deadline)?;
         let result = Self::initialize(
-            source,
+            chunk,
             layout,
             deadline,
             diagnostics,
@@ -55,7 +98,7 @@ impl Runtime {
     }
 
     fn initialize(
-        source: &str,
+        chunk: SourceChunk<'_>,
         layout: (&'static str, u32),
         deadline: Instant,
         diagnostics: Option<DiagnosticCollector>,
@@ -90,20 +133,28 @@ impl Runtime {
         lua.globals().set_readonly(true);
         within_budget(deadline).map_err(Error::external)?;
 
-        let module = lua
-            .load(source)
-            .set_name(if diagnostics.is_some() {
-                format!("={}", layout.0)
-            } else {
-                "=rigpanel plugin".into()
-            })
-            .set_mode(ChunkMode::Text)
-            .into_function()
-            .inspect_err(|error| {
-                if let Some(vm) = &vm_diagnostics {
-                    vm.compile_error(error);
-                }
-            })?;
+        let chunk_name = if diagnostics.is_some() {
+            format!("={}", layout.0)
+        } else {
+            "=rigpanel plugin".into()
+        };
+        let loaded = match chunk {
+            SourceChunk::Text(source) => lua
+                .load(source)
+                .set_name(chunk_name)
+                .set_mode(ChunkMode::Text)
+                .into_function(),
+            SourceChunk::Binary(bytecode) => lua
+                .load(bytecode)
+                .set_name(chunk_name)
+                .set_mode(crate::bytecode::BytecodeCache::chunk_mode())
+                .into_function(),
+        };
+        let module = loaded.inspect_err(|error| {
+            if let Some(vm) = &vm_diagnostics {
+                vm.compile_error(error);
+            }
+        })?;
         within_budget(deadline).map_err(Error::external)?;
         let module = vm_diagnostics::call(&lua, vm_diagnostics.as_ref(), &module, ())?;
         let module = plain_table(module).map_err(Error::external)?;

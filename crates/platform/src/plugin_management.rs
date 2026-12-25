@@ -4,7 +4,6 @@ use super::{PlatformError, Registry, controls, external, grant_root, host_error,
 use rigpanel_plugin_api::{CapabilityError, CapabilityId, Connection, DeviceCategory, PowerSource};
 use rigpanel_plugin_host::{self as host, HostError};
 use rigpanel_plugin_package::loader::{self, Package, PackageFormat, Scan};
-use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsStr,
     fs::{self, File},
@@ -14,9 +13,10 @@ use std::{
 };
 
 pub use rigpanel_plugin_api::HidCollectionSpec;
-pub use rigpanel_plugin_luau::diagnostics::{
+pub use rigpanel_plugin_api::diagnostics::{
     Diagnostics, ExchangeKind, Frame, LogLevel, MatchOutcome, SourceLocation, TraceEvent, TraceKind,
 };
+pub use rigpanel_plugin_api::fault_report::{FaultFinding, FaultKind, FaultReport, FaultViolation};
 pub use rigpanel_plugin_package::loader::LoadError;
 use rigpanel_plugin_package::loader::ResourcePreflightError;
 
@@ -217,14 +217,7 @@ impl PluginFile {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PluginPermissions {
-    pub inspect: bool,
-    pub settings: super::ControlPermissions,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub background_battery: bool,
-}
+pub use rigpanel_plugin_host::protocol::PluginPermissions;
 
 #[derive(Clone, Debug)]
 pub struct ManagedPlugin {

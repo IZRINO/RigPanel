@@ -15,16 +15,15 @@ mod suite {
     use rigpanel_platform::{
         ApplyResult, BatteryReading, ConnectionEpoch, ControlPermissions, HidTopologyEpoch,
         ModelRow, apply_custom_setting, apply_setting, controls_direct, inspect_direct,
-        offline_fixture_dashboard, read_device_battery, worker_entry_with_direct_fixture,
+        offline_fixture_dashboard, read_device_battery, set_test_worker_executable,
     };
     use rigpanel_plugin_api::{
         CapabilityError, CapabilityId, CustomSettingKey, CustomValue, Observation, Setting, Value,
+        diagnostics::ExchangeKind, mock::MockExchange,
     };
-    use rigpanel_plugin_luau::{MockExchange, MockHidTransport, diagnostics::ExchangeKind};
     use serde::{Deserialize, Serialize};
     use std::{
         fs,
-        io::Write,
         path::{Path, PathBuf},
         process::{Command, ExitCode},
     };
@@ -319,43 +318,48 @@ return {
         }
     }
 
-    fn worker() -> Option<ExitCode> {
-        worker_entry_with_direct_fixture(|binding| {
-            let data = test_data();
-            let script: Vec<Session> =
-                serde_json::from_slice(&fs::read(data.join(SCRIPT)).unwrap()).unwrap();
-            let session = script.into_iter().nth(timeline(&data).len()).unwrap();
-            match session.target {
-                Target::Either => assert!(binding.is_none() || binding == Some(BINDING)),
-                Target::Discover => assert_eq!(binding, None),
-                Target::Bound => assert_eq!(binding, Some(BINDING)),
-                Target::Expected(expected) => assert_eq!(binding, Some(expected)),
+    fn resolve_fixture_worker() -> PathBuf {
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe.parent().unwrap();
+        let name = "rigpanel-worker-fixture.exe";
+        let mut candidates = vec![dir.join(name)];
+        if dir.file_name().is_some_and(|n| n == "deps")
+            && let Some(parent) = dir.parent()
+        {
+            candidates.push(parent.join(name));
+        }
+        if dir.file_name().is_some_and(|n| n == "out")
+            && let Some(build_dir) = dir.parent().and_then(Path::parent).and_then(Path::parent)
+            && build_dir.file_name().is_some_and(|n| n == "build")
+            && let Some(profile_dir) = build_dir.parent()
+        {
+            candidates.push(profile_dir.join(name));
+        }
+        for candidate in candidates {
+            if candidate.is_file() {
+                return candidate;
             }
-            Ok(
-                MockHidTransport::new(BINDING, session.exchanges).observe_session(
-                    move |outputs, complete| {
-                        let mut output = fs::OpenOptions::new()
-                            .append(true)
-                            .open(data.join(TIMELINE))
-                            .unwrap();
-                        let reports = outputs
-                            .into_iter()
-                            .map(|(kind, bytes)| (kind, hex::encode(bytes)))
-                            .collect();
-                        serde_json::to_writer(
-                            &mut output,
-                            &Timeline {
-                                pid: std::process::id(),
-                                reports,
-                                complete,
-                            },
-                        )
-                        .unwrap();
-                        writeln!(output).unwrap();
-                    },
-                ),
-            )
-        })
+        }
+        // Build the test-only fixture worker on demand if not prebuilt.
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let status = Command::new("cargo")
+            .current_dir(&workspace)
+            .args([
+                "build",
+                "--locked",
+                "-p",
+                "rigpanel-worker",
+                "--features",
+                "test-fixtures",
+                "--bin",
+                "rigpanel-worker-fixture",
+            ])
+            .status()
+            .expect("build rigpanel-worker-fixture");
+        assert!(status.success(), "failed building rigpanel-worker-fixture");
+        let built = workspace.join("target/debug").join(name);
+        assert!(built.is_file(), "missing {}", built.display());
+        built
     }
 
     fn grant(sha: &str, inspect: bool, settings: ControlPermissions) {
@@ -403,10 +407,7 @@ return {
         assert_eq!(
             exercise(
                 data,
-                &[
-                    &[UPDATED_VOLUME, FIRMWARE],
-                    &[UPDATED_VOLUME, FIRMWARE, ("4bb11a", None), RECOVERED_VOLUME],
-                ],
+                &[&[UPDATED_VOLUME, FIRMWARE, ("4bb11a", None), RECOVERED_VOLUME]],
                 || apply_setting(&binding, volume(25), volume(26)),
             ),
             Ok(ApplyResult::Unconfirmed)
@@ -423,7 +424,6 @@ return {
             data,
             &[
                 &[RECOVERED_VOLUME, FIRMWARE, MODE_ON],
-                &[RECOVERED_VOLUME, FIRMWARE],
                 &[RECOVERED_VOLUME, FIRMWARE, ("4bb11c", None), FINAL_VOLUME],
             ],
             || {
@@ -497,10 +497,7 @@ return {
         assert_eq!(
             exercise(
                 data,
-                &[
-                    &[INITIAL_VOLUME, FIRMWARE],
-                    &[INITIAL_VOLUME, FIRMWARE, ("4bb119", None), UPDATED_VOLUME],
-                ],
+                &[&[INITIAL_VOLUME, FIRMWARE, ("4bb119", None), UPDATED_VOLUME]],
                 || apply_setting(&binding, volume(20), volume(25)),
             ),
             Ok(ApplyResult::Applied)
@@ -540,7 +537,6 @@ return {
             data,
             &[
                 &[UPDATED_VOLUME, MODE_OFF, FIRMWARE],
-                &[MODE_OFF, FIRMWARE],
                 &[MODE_OFF, FIRMWARE, ("4bb201", None), MODE_ON],
             ],
             || {
@@ -605,10 +601,7 @@ return {
         assert_eq!(
             exercise(
                 data,
-                &[
-                    &[GAIN_ZERO],
-                    &[GAIN_ZERO, SET_GAIN_NEGATIVE_THREE, GAIN_NEGATIVE_THREE],
-                ],
+                &[&[GAIN_ZERO, SET_GAIN_NEGATIVE_THREE, GAIN_NEGATIVE_THREE]],
                 || apply_setting(&binding, gain(0), gain(-3)),
             ),
             Ok(ApplyResult::Applied)
@@ -617,10 +610,7 @@ return {
         assert_eq!(
             exercise(
                 data,
-                &[
-                    &[GAIN_NEGATIVE_THREE],
-                    &[GAIN_NEGATIVE_THREE, SET_GAIN_ZERO, GAIN_ZERO],
-                ],
+                &[&[GAIN_NEGATIVE_THREE, SET_GAIN_ZERO, GAIN_ZERO]],
                 || apply_setting(&binding, gain(-3), gain(0)),
             ),
             Ok(ApplyResult::Applied)
@@ -629,10 +619,7 @@ return {
         assert_eq!(
             exercise(
                 data,
-                &[
-                    &[GAIN_ZERO],
-                    &[GAIN_ZERO, SET_GAIN_NEGATIVE_THREE, GAIN_OFF_GRID],
-                ],
+                &[&[GAIN_ZERO, SET_GAIN_NEGATIVE_THREE, GAIN_OFF_GRID]],
                 || apply_setting(&binding, gain(0), gain(-3)),
             ),
             Ok(ApplyResult::Unconfirmed)
@@ -933,12 +920,11 @@ return {
     }
 
     pub fn main() -> ExitCode {
-        if let Some(code) = worker() {
-            return code;
-        }
         let mut raw_args = std::env::args().skip(1);
         let first = raw_args.next();
         if first.as_deref() == Some("client") {
+            let fixture_worker = resolve_fixture_worker();
+            set_test_worker_executable(Some(fixture_worker));
             let requested: Vec<String> = raw_args.collect();
             let data = test_data();
             let selected: Vec<_> = CASES

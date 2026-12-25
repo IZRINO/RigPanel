@@ -30,8 +30,11 @@ jobs:
       - name: Lint all targets
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Test workspace (physical headset tests remain ignored)
-        run: cargo test --workspace --locked
+      - name: Build worker and test workspace (physical headset tests remain ignored)
+        run: |
+          cargo build --locked -p rigpanel-worker --bin rigpanel-worker
+          cargo build --locked -p rigpanel-worker --features test-fixtures --bin rigpanel-worker-fixture
+          cargo test --workspace --locked
 
       - name: Test scoped DirectHid worker fixtures
         run: cargo test --locked -p rigpanel-platform --features test-fixtures --test scoped_worker
@@ -39,8 +42,8 @@ jobs:
       - name: Check reproducible PureAural candidate ZIP
         run: python plugins/nicehck-pureaural/candidate/test-package.py
 
-      - name: Build native desktop and CLI
-        run: cargo build --locked -p rigpanel-desktop -p rigpanel-cli
+      - name: Build native desktop, CLI, and worker
+        run: cargo build --locked -p rigpanel-desktop -p rigpanel-cli -p rigpanel-worker
 
       - name: Test offline plugin source publishing
         run: python scripts/test-plugin-source.py

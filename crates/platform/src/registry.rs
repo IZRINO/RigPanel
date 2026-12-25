@@ -14,16 +14,11 @@ use std::{
 
 use super::*;
 use rigpanel_devices::{DirectoryPoll, DirectoryWatcher};
-use rigpanel_plugin_api::{AtomicUnit, BATTERY_STATUS, ExternalManifest, ReadbackRule, TargetRole};
+use rigpanel_plugin_api::ExternalManifest;
+pub(super) use rigpanel_plugin_host::protocol::DirectTrust;
 use rigpanel_plugin_package::loader::{self, Package, PackageIndex};
 
 const PARENT_CHECK_INTERVAL: Duration = Duration::from_millis(250);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum DirectTrust {
-    DirectHid,
-}
 
 struct CacheState {
     snapshot: Option<Arc<PackageIndex>>,
@@ -244,18 +239,7 @@ impl Registry {
 }
 
 pub(super) fn declares_canonical_battery(manifest: &ExternalManifest) -> bool {
-    let Ok(descriptor) = manifest.descriptor(CapabilityId::PowerBattery) else {
-        return false;
-    };
-    manifest.power_source == PowerSource::Battery
-        && descriptor.scope == TargetRole::PhysicalDevice
-        && descriptor.atomic_unit == AtomicUnit::PhysicalDevice
-        && descriptor.access == [(Operation::Read, GrantClass::Inspect)]
-        && descriptor.readback == ReadbackRule::Exact
-        && matches!(
-            (descriptor.value, BATTERY_STATUS),
-            (ValueSpecView::Record(actual), ValueSpec::Record(expected)) if actual == expected
-        )
+    rigpanel_plugin_host::protocol::scoped_wire::declares_canonical_battery(manifest)
 }
 
 pub(super) fn expect_fingerprint<'a>(

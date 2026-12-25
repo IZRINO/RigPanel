@@ -47,6 +47,35 @@ impl<T: HidTransport> LuauControl<T> {
         Self::initialize(package, transport, deadline, None)
     }
 
+    /// Initialize a fresh sandboxed VM from cached precompiled bytecode for
+    /// this transaction. Guarantees complete reset of mutable Luau globals
+    /// and module upvalues across persistent-worker transactions.
+    pub fn new_with_bytecode(
+        package: &Package,
+        bytecode: &[u8],
+        transport: T,
+        deadline: Instant,
+    ) -> Result<Self, CapabilityError> {
+        package.manifest().validate()?;
+        Ok(Self {
+            manifest: package.manifest().clone(),
+            runtime: Runtime::new_with_bytecode(
+                bytecode,
+                package.source_layout(),
+                deadline,
+                None,
+                transport.is_direct(),
+                package.manifest().requires_encode(),
+            )?,
+            binding: transport.binding(),
+            transport,
+            firmware: None,
+            write_support: None,
+            reads: Vec::new(),
+            prepared: None,
+        })
+    }
+
     pub(crate) fn initialize(
         package: &Package,
         transport: T,
@@ -612,6 +641,16 @@ impl LuauControl<ScopedDirectHidTransport<MockHidTransport>> {
     ) -> Result<Self, CapabilityError> {
         let transport = ScopedDirectHidTransport::offline(mock, package.manifest().hid, deadline);
         Self::initialize(package, transport, deadline, None)
+    }
+
+    pub fn new_direct_simulated_with_bytecode(
+        package: &Package,
+        bytecode: &[u8],
+        mock: MockHidTransport,
+        deadline: Instant,
+    ) -> Result<Self, CapabilityError> {
+        let transport = ScopedDirectHidTransport::offline(mock, package.manifest().hid, deadline);
+        Self::new_with_bytecode(package, bytecode, transport, deadline)
     }
 }
 

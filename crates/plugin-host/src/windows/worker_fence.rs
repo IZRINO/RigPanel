@@ -31,6 +31,14 @@ use windows_sys::Win32::{
 const MAGIC: &[u8; 4] = b"RPF1";
 const RECORD_BYTES: usize = 16;
 
+static FLUSH_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Total number of `FlushFileBuffers` (`sync_all`) calls executed by `WorkerFence::remember`
+/// in this process. Used to assert zero extra flushes across steady-state `RGP3` operations.
+pub fn worker_fence_flush_count() -> u64 {
+    FLUSH_COUNT.load(Ordering::Acquire)
+}
+
 /// The gate serializes startup and record changes across host processes.
 /// The record survives an unconfirmed worker exit and abrupt host exit.
 pub(super) struct WorkerFence {
@@ -103,7 +111,10 @@ impl WorkerFence {
         .encode();
         let (mut file, temp) =
             create_staging(&self.record).map_err(|_| HostError::CleanupPending)?;
-        let written = file.write_all(&data).and_then(|()| file.sync_all());
+        let written = file.write_all(&data).and_then(|()| {
+            FLUSH_COUNT.fetch_add(1, Ordering::Release);
+            file.sync_all()
+        });
         drop(file);
         if written
             .and_then(|()| publish_record(&temp, &self.record))

@@ -64,6 +64,7 @@ english.SnapshotPathUnsafe=The plugin snapshot at the install location is not sa
 [Files]
 Source: "..\target\release\rigpanel-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\rigpanel-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\rigpanel-worker.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 #if FileExists(AddBackslash(SourcePath) + "..\LICENSE")
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion

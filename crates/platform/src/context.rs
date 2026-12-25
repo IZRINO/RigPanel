@@ -15,6 +15,9 @@ use super::{
     event_bus::{EventBus, LazyEventBus},
     registry::PluginIndexCache,
 };
+use rigpanel_plugin_api::PhysicalDeviceKey;
+#[cfg(windows)]
+use rigpanel_plugin_host as host;
 
 /// Resolved `<LOCALAPPDATA>/RigPanel` (or isolated test root) deriving all
 /// persistent subdirectories.
@@ -93,6 +96,8 @@ pub struct PlatformContext {
     data_dir: DataDir,
     plugin_cache: Arc<PluginIndexCache>,
     event_bus: Arc<LazyEventBus>,
+    #[cfg(windows)]
+    supervisor: Arc<host::WorkerSupervisor>,
 }
 
 impl fmt::Debug for PlatformContext {
@@ -118,7 +123,41 @@ impl PlatformContext {
             data_dir,
             plugin_cache,
             event_bus: Arc::new(LazyEventBus::default()),
+            #[cfg(windows)]
+            supervisor: Arc::new(host::WorkerSupervisor::default()),
         }
+    }
+
+    #[cfg(all(windows, feature = "test-fixtures"))]
+    #[doc(hidden)]
+    pub fn with_worker_executable(mut self, executable: PathBuf) -> Self {
+        self.supervisor = Arc::new(host::WorkerSupervisor::default().with_executable(executable));
+        self
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn supervisor(&self) -> &Arc<host::WorkerSupervisor> {
+        &self.supervisor
+    }
+
+    pub fn reclaim_idle_workers(&self) {
+        #[cfg(windows)]
+        self.supervisor.reclaim_idle();
+    }
+
+    pub fn evict_plugin_worker(&self, plugin_id: &str) {
+        #[cfg(windows)]
+        self.supervisor.evict_plugin(plugin_id);
+    }
+
+    pub fn evict_device_worker(&self, device: PhysicalDeviceKey) {
+        #[cfg(windows)]
+        self.supervisor.evict_device(device);
+    }
+
+    pub fn shutdown_workers(&self) {
+        #[cfg(windows)]
+        self.supervisor.shutdown_all();
     }
 
     pub fn from_local_app_data(local_app_data: impl AsRef<Path>) -> Result<Self, PlatformError> {

@@ -1,25 +1,24 @@
 use super::*;
-use rigpanel_plugin_api::DeviceControl;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Serialize, de::DeserializeOwned};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Instant;
 
 mod scoped;
 #[cfg(all(windows, feature = "test-fixtures"))]
 pub use scoped::PureAuralCandidateFixture;
 #[cfg(all(windows, feature = "test-fixtures"))]
-pub(crate) use scoped::worker_direct_fixture;
+pub use scoped::set_test_worker_executable;
 pub use scoped::{
     apply_custom_setting, apply_custom_setting_with, controls_direct, controls_direct_with,
     controls_for_settings, controls_for_settings_with, inspect_direct, inspect_direct_for_model,
     inspect_direct_for_model_with, inspect_direct_with_context,
 };
 
-pub(super) use rigpanel_plugin_luau::DEVICE_BUDGET;
+pub use rigpanel_plugin_host::protocol::ControlPermissions;
+pub use rigpanel_plugin_host::protocol::scoped_wire::ApplyResult;
 
 /// Checks an EQ band's Q2.30 biquad stability for a declared sample rate
 /// without touching the device, grants or local storage.
@@ -91,30 +90,6 @@ impl SessionBinding {
 
     fn invalidate(&self) {
         self.active.store(false, Ordering::Relaxed);
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ControlPermissions {
-    pub read: bool,
-    pub adjust: bool,
-    pub onboard: bool,
-}
-
-impl ControlPermissions {
-    /// Do these grants cover every settings operation this device exposes?
-    pub fn covers(self, adjust: bool, onboard: bool) -> bool {
-        self.read && (!adjust || self.adjust) && (!onboard || self.onboard)
-    }
-
-    fn permits(self, scope: GrantClass) -> bool {
-        match scope {
-            GrantClass::Inspect => self.read,
-            GrantClass::Adjust => self.read && self.adjust,
-            GrantClass::Onboard => self.read && self.onboard,
-            GrantClass::SampleMic => false,
-        }
     }
 }
 
@@ -322,38 +297,6 @@ impl Controls {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApplyResult {
-    Applied,
-    AlreadySet,
-    Unconfirmed,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Readback<V> {
-    value: V,
-    writable: bool,
-    context: Option<u64>,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct BatchReadback<K, V> {
-    target: [u64; 8],
-    readings: Vec<(K, Result<Readback<V>, CapabilityError>)>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    firmware: Option<FirmwareVersion>,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct BatteryReadback {
-    target: [u64; 8],
-    reading: BatteryReading,
-}
-
 fn decode<T: DeserializeOwned + Serialize>(text: &str) -> Result<T, CapabilityError> {
     let body = serde_json::from_str(text).map_err(|_| CapabilityError::InvalidResponse)?;
     if encode(&body)? != text {
@@ -446,23 +389,6 @@ fn root() -> Result<PathBuf, CapabilityError> {
     grant_root().map_err(|_| CapabilityError::GrantUnavailable)
 }
 
-fn validate_setting(
-    package: &rigpanel_plugin_package::loader::Package,
-    capability: CapabilityId,
-    setting: &Setting,
-    operation: Operation,
-) -> Result<(), CapabilityError> {
-    if setting.capability() != capability {
-        return Err(CapabilityError::InvalidResponse);
-    }
-    let spec = package.manifest().descriptor(capability)?.value;
-    if operation == Operation::Read {
-        spec.validate_reading(&setting.to_value())
-    } else {
-        spec.validate(&setting.to_value())
-    }
-}
-
 pub(super) fn control_package<'a>(
     root: &Path,
     registry: &'a Registry,
@@ -481,7 +407,8 @@ pub(super) fn control_package<'a>(
     registry::expect_fingerprint(package, expected)
 }
 
-fn call_worker(
+fn call_worker_with_supervisor(
+    supervisor: Option<&host::WorkerSupervisor>,
     root: &Path,
     package: &rigpanel_plugin_package::loader::Package,
     body: &str,
@@ -489,12 +416,26 @@ fn call_worker(
 ) -> Result<String, CapabilityError> {
     let directory = lock_directory(root)?;
     let usb = package.manifest().matches.usb();
-    let worker = host::DeviceWorkerKey::new(usb.vid, usb.pid, &directory);
-    let target = host::ExternalTarget::new(&package.manifest().plugin_id, package.content_sha256())
-        .map_err(host_error)?;
-    worker
-        .control_external(target, body, TIMEOUT)
-        .map_err(map_error)
+    let pool_key = WorkerPoolKey::new(
+        &package.manifest().plugin_id,
+        package.content_sha256(),
+        PhysicalDeviceKey::from_usb(usb),
+    );
+    #[cfg(windows)]
+    {
+        static SHARED: std::sync::OnceLock<host::WorkerSupervisor> = std::sync::OnceLock::new();
+        let sup = match supervisor {
+            Some(s) => s,
+            None => SHARED.get_or_init(host::WorkerSupervisor::default),
+        };
+        sup.control_external_rgp3(pool_key, &directory, body, TIMEOUT)
+            .map_err(map_error)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (supervisor, pool_key, directory, body, map_error);
+        Err(CapabilityError::UnsupportedPlatform)
+    }
 }
 
 /// Reads one connected, uniquely identified battery device in the control worker.
@@ -525,7 +466,15 @@ pub fn apply_setting(
         return Err(CapabilityError::UnsupportedOperation);
     }
     let root = root()?;
-    apply_setting_in(&root, &plugin_dir(&root), binding, expected, desired)
+    apply_setting_cached(
+        None,
+        &root,
+        &plugin_dir(&root),
+        None,
+        binding,
+        expected,
+        desired,
+    )
 }
 
 pub fn apply_setting_with(
@@ -539,6 +488,7 @@ pub fn apply_setting_with(
     }
     let dir = ctx.data_dir();
     apply_setting_cached(
+        Some(ctx),
         &dir.grants(),
         &dir.plugins(),
         Some(ctx.plugin_cache()),
@@ -548,17 +498,19 @@ pub fn apply_setting_with(
     )
 }
 
-fn apply_setting_in(
+#[cfg(test)]
+pub(super) fn apply_setting_in(
     root: &Path,
     plugins: &Path,
     binding: &SessionBinding,
     expected: Setting,
     desired: Setting,
 ) -> Result<ApplyResult, CapabilityError> {
-    apply_setting_cached(root, plugins, None, binding, expected, desired)
+    apply_setting_cached(None, root, plugins, None, binding, expected, desired)
 }
 
 fn apply_setting_cached(
+    ctx: Option<&PlatformContext>,
     root: &Path,
     plugins: &Path,
     cache: Option<&registry::PluginIndexCache>,
@@ -579,19 +531,7 @@ fn apply_setting_cached(
     if binding.direct.is_none() {
         return Err(CapabilityError::PermissionDenied);
     }
-    scoped::apply(root, package, binding, expected, desired)
-}
-
-pub(super) fn worker_external(
-    root: &Path,
-    plugins: &Path,
-    target: host::ExternalTarget<'_>,
-    text: &str,
-) -> Result<String, CapabilityError> {
-    if text.starts_with("{\"scoped\"") {
-        return scoped::worker(root, plugins, target, text);
-    }
-    encode(&Err::<(), _>(CapabilityError::UnsupportedOperation))
+    scoped::apply(ctx, root, package, binding, expected, desired)
 }
 
 #[cfg(test)]

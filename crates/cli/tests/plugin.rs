@@ -1648,6 +1648,13 @@ fn test_rejects_a_broken_inspect_export_when_firmware_read_is_valid() {
 #[test]
 fn worker_rejects_retired_slots_one_and_two_and_keeps_generic_pnp_discover() {
     let data = tempfile::tempdir().unwrap();
+    let worker_exe =
+        Path::new(env!("CARGO_BIN_EXE_rigpanel-cli")).with_file_name("rigpanel-worker.exe");
+    assert!(
+        worker_exe.is_file(),
+        "missing sibling {}",
+        worker_exe.display()
+    );
     for frame in [
         &b"RGP1\x02\x01"[..],     // retired Health(1)
         &b"RGP1\x02\x02"[..],     // retired Health(2)
@@ -1656,7 +1663,7 @@ fn worker_rejects_retired_slots_one_and_two_and_keeps_generic_pnp_discover() {
         &b"RGP2\x04\x01\0\0"[..], // retired Control(1)
         &b"RGP2\x04\x02\0\0"[..], // retired Control(2)
     ] {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_rigpanel-cli"))
+        let mut child = Command::new(&worker_exe)
             .env("LOCALAPPDATA", data.path())
             .arg("--rigpanel-worker")
             .stdin(Stdio::piped())
@@ -1673,7 +1680,7 @@ fn worker_rejects_retired_slots_one_and_two_and_keeps_generic_pnp_discover() {
         assert!(out.stdout.is_empty(), "slot frame {frame:?} wrote stdout");
     }
 
-    let mut discover = Command::new(env!("CARGO_BIN_EXE_rigpanel-cli"))
+    let mut discover = Command::new(&worker_exe)
         .env("LOCALAPPDATA", data.path())
         .arg("--rigpanel-worker")
         .stdin(Stdio::piped())

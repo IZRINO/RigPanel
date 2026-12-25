@@ -20,97 +20,14 @@ use rigpanel_plugin_package::loader::Package;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
-    fmt,
     panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
     time::{Duration, Instant},
 };
 
+pub use rigpanel_plugin_api::fault_report::{FaultFinding, FaultKind, FaultReport, FaultViolation};
+
 const CANDIDATE_LIMIT: usize = 32;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FaultKind {
-    CleanTimeout,
-    TruncatedShortPacket,
-    WrongReportId,
-    MismatchedReply,
-    ReadOnlyUnauthorizedSend,
-}
-
-impl FaultKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::CleanTimeout => "clean_timeout",
-            Self::TruncatedShortPacket => "truncated_short_packet",
-            Self::WrongReportId => "wrong_report_id",
-            Self::MismatchedReply => "mismatched_reply",
-            Self::ReadOnlyUnauthorizedSend => "read_only_unauthorized_send",
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum FaultViolation {
-    Panic {
-        message: String,
-    },
-    NonIdempotentWriteResend {
-        frame_hex: String,
-        after_timeout: bool,
-    },
-    UnauthorizedReadOnlySend {
-        phase: &'static str,
-        frame_hex: String,
-    },
-    AcceptedFaultyReply,
-}
-
-impl fmt::Display for FaultViolation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Panic { message } => write!(f, "uncaught panic: {message}"),
-            Self::NonIdempotentWriteResend {
-                frame_hex,
-                after_timeout,
-            } => write!(
-                f,
-                "non-idempotent write_resend ({frame_hex}, after_timeout={after_timeout})"
-            ),
-            Self::UnauthorizedReadOnlySend { phase, frame_hex } => {
-                write!(f, "unauthorized read-only send in {phase} ({frame_hex})")
-            }
-            Self::AcceptedFaultyReply => {
-                write!(f, "accepted faulty reply without rejecting or timing out")
-            }
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FaultFinding {
-    pub target: SettingKey,
-    pub phase: &'static str,
-    pub exchange_index: Option<usize>,
-    pub fault: FaultKind,
-    pub violation: FaultViolation,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FaultReport {
-    pub plugin_id: String,
-    pub trials: usize,
-    pub write_resends: usize,
-    pub panics: usize,
-    pub unauthorized_sends: usize,
-    pub accepted_faults: usize,
-    pub findings: Vec<FaultFinding>,
-}
-
-impl FaultReport {
-    pub fn passed(&self) -> bool {
-        self.findings.is_empty()
-    }
-}
 
 #[derive(Clone, Debug)]
 pub struct FaultCase {
@@ -672,11 +589,11 @@ fn probe_direct_read_only_send(report: &mut FaultReport, package: &Package, key:
             report,
             FaultFinding {
                 target: key.clone(),
-                phase: "read_only_guard",
+                phase: "read_only_guard".into(),
                 exchange_index: None,
                 fault: FaultKind::ReadOnlyUnauthorizedSend,
                 violation: FaultViolation::UnauthorizedReadOnlySend {
-                    phase: phase_label(Some(HidPhase::Read)),
+                    phase: phase_label(Some(HidPhase::Read)).into(),
                     frame_hex: hex_encode(&[spec.output_report_id]),
                 },
             },
@@ -735,7 +652,7 @@ fn run_trial(
                 report,
                 FaultFinding {
                     target: case.key.clone(),
-                    phase: spec.phase,
+                    phase: spec.phase.into(),
                     exchange_index: spec.exchange_index,
                     fault: spec.fault,
                     violation: FaultViolation::Panic {
@@ -763,7 +680,7 @@ fn run_trial(
             report,
             FaultFinding {
                 target: case.key.clone(),
-                phase: spec.phase,
+                phase: spec.phase.into(),
                 exchange_index: spec.exchange_index,
                 fault: spec.fault,
                 violation: FaultViolation::AcceptedFaultyReply,
@@ -839,11 +756,11 @@ fn analyze_attempts(
                         report,
                         FaultFinding {
                             target: case.key.clone(),
-                            phase: spec.phase,
+                            phase: spec.phase.into(),
                             exchange_index: spec.exchange_index,
                             fault: spec.fault,
                             violation: FaultViolation::UnauthorizedReadOnlySend {
-                                phase: phase_label(event.phase),
+                                phase: phase_label(event.phase).into(),
                                 frame_hex: hex_encode(&event.bytes),
                             },
                         },
@@ -857,7 +774,7 @@ fn analyze_attempts(
                         report,
                         FaultFinding {
                             target: case.key.clone(),
-                            phase: spec.phase,
+                            phase: spec.phase.into(),
                             exchange_index: spec.exchange_index,
                             fault: spec.fault,
                             violation: FaultViolation::NonIdempotentWriteResend {
@@ -874,7 +791,7 @@ fn analyze_attempts(
                         report,
                         FaultFinding {
                             target: case.key.clone(),
-                            phase: spec.phase,
+                            phase: spec.phase.into(),
                             exchange_index: spec.exchange_index,
                             fault: spec.fault,
                             violation: FaultViolation::NonIdempotentWriteResend {

@@ -2,7 +2,9 @@ use crate::{
     DeviceWorkerKey, HEADER, HostError, MAX_REPLY_BYTES, OfflineCancellation, Operation,
     WORKER_ARG, reply_length,
 };
-mod worker_fence;
+pub mod pipe;
+pub mod supervisor;
+pub mod worker_fence;
 
 use std::{
     io::{self, Read, Write},
@@ -58,7 +60,9 @@ const WORKER_LIMIT_FLAGS: u32 = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
 
 /// The job handle uses the creator's default ACL and is never inherited.
-fn single_worker_job(device: Option<DeviceWorkerKey<'_>>) -> Result<OwnedHandle, HostError> {
+pub(super) fn single_worker_job(
+    device: Option<DeviceWorkerKey<'_>>,
+) -> Result<OwnedHandle, HostError> {
     let name = device.map(|key| {
         format!(r"Global\RigPanel.Hid.{:04x}.{:04x}", key.vid, key.pid)
             .encode_utf16()
@@ -154,9 +158,10 @@ pub(super) fn run(
         .transpose()
         .map_err(before_dispatch)?;
     let job = single_worker_job(device).map_err(before_dispatch)?;
-    let executable = executable
-        .map_or_else(std::env::current_exe, |path| Ok(PathBuf::from(path)))
-        .map_err(|error| before_dispatch(error.into()))?;
+    let executable = match executable {
+        Some(path) => PathBuf::from(path),
+        None => crate::resolve_worker_executable().map_err(before_dispatch)?,
+    };
     budget.remaining().map_err(before_dispatch)?;
     let mut child = Command::new(executable)
         .arg(WORKER_ARG)

@@ -2,10 +2,51 @@
 mod suite {
     use rigpanel_plugin_host::{
         BuiltinPlugin, DeviceWorkerKey, ExternalTarget, HostError, MAX_OFFLINE_REQUEST_BYTES,
-        MAX_REPLY_BYTES, MAX_REQUEST_BYTES, OfflineCancellation, control, control_external,
-        discover, health_check, inspect, inspect_external, offline, offline_cancellable,
-        worker_entry_with, worker_entry_with_control, worker_entry_with_routes,
+        MAX_REPLY_BYTES, MAX_REQUEST_BYTES, OfflineCancellation, control_external_with_worker,
+        control_with_worker, discover_with_worker, health_check_with_worker,
+        inspect_external_with_worker, inspect_with_worker, offline_cancellable_with_worker,
+        offline_with_worker, worker_entry_with, worker_entry_with_control,
+        worker_entry_with_routes,
     };
+
+    fn self_exe() -> PathBuf {
+        std::env::current_exe().unwrap()
+    }
+    fn health_check(plugin: BuiltinPlugin, timeout: Duration) -> Result<(), HostError> {
+        health_check_with_worker(&self_exe(), plugin, timeout)
+    }
+    fn discover(timeout: Duration) -> Result<String, HostError> {
+        discover_with_worker(&self_exe(), timeout)
+    }
+    fn inspect(plugin: BuiltinPlugin, timeout: Duration) -> Result<String, HostError> {
+        inspect_with_worker(&self_exe(), plugin, timeout)
+    }
+    fn control(plugin: BuiltinPlugin, body: &str, timeout: Duration) -> Result<String, HostError> {
+        control_with_worker(&self_exe(), plugin, body, timeout)
+    }
+    fn inspect_external(
+        target: ExternalTarget<'_>,
+        timeout: Duration,
+    ) -> Result<String, HostError> {
+        inspect_external_with_worker(&self_exe(), target, timeout)
+    }
+    fn control_external(
+        target: ExternalTarget<'_>,
+        body: &str,
+        timeout: Duration,
+    ) -> Result<String, HostError> {
+        control_external_with_worker(&self_exe(), target, body, timeout)
+    }
+    fn offline(body: &[u8], timeout: Duration) -> Result<String, HostError> {
+        offline_with_worker(&self_exe(), body, timeout)
+    }
+    fn offline_cancellable(
+        body: &[u8],
+        timeout: Duration,
+        cancellation: &OfflineCancellation,
+    ) -> Result<String, HostError> {
+        offline_cancellable_with_worker(&self_exe(), body, timeout, cancellation)
+    }
     use std::{
         fs::{self, OpenOptions},
         io::{self, Read, Write},
@@ -258,36 +299,49 @@ mod suite {
                     DeviceWorkerKey::new(0xfffe, std::process::id() as u16, &separate_locks);
                 let target = ExternalTarget::new(ID, HASH).unwrap();
                 thread::scope(|scope| {
-                    let first = scope.spawn(|| model.control(PLUGIN, "hold", PLAIN));
+                    let first = scope
+                        .spawn(|| model.control_with_worker(&self_exe(), PLUGIN, "hold", PLAIN));
                     let start = Instant::now();
                     while !marker.exists() {
                         assert!(start.elapsed() < PLAIN, "the first worker did not start");
                         thread::sleep(Duration::from_millis(10));
                     }
                     assert!(matches!(
-                        model.inspect(SECOND, PLAIN),
+                        model.inspect_with_worker(&self_exe(), SECOND, PLAIN),
                         Err(HostError::CleanupPending)
                     ));
                     assert!(matches!(
-                        model.control_external(target, "same model", PLAIN),
+                        model.control_external_with_worker(
+                            &self_exe(),
+                            target,
+                            "same model",
+                            PLAIN
+                        ),
                         Err(HostError::CleanupPending)
                     ));
                     assert!(matches!(
-                        model.inspect_external(target, PLAIN),
+                        model.inspect_external_with_worker(&self_exe(), target, PLAIN),
                         Err(HostError::CleanupPending)
                     ));
                     assert!(matches!(
-                        same_model.inspect(SECOND, PLAIN),
+                        same_model.inspect_with_worker(&self_exe(), SECOND, PLAIN),
                         Err(HostError::CleanupPending)
                     ));
-                    assert_eq!(other.inspect(SECOND, PLAIN).unwrap(), "inspected");
+                    assert_eq!(
+                        other
+                            .inspect_with_worker(&self_exe(), SECOND, PLAIN)
+                            .unwrap(),
+                        "inspected"
+                    );
                     let spawns = fs::read_to_string(&marker).unwrap().lines().count();
                     assert_eq!(spawns, 2, "a competing call spawned a worker");
                     fs::write(&release, []).unwrap();
                     assert_eq!(first.join().unwrap().unwrap(), "controlled");
                 });
                 assert_eq!(
-                    model.inspect_external(target, PLAIN).unwrap(),
+                    model
+                        .inspect_external_with_worker(&self_exe(), target, PLAIN)
+                        .unwrap(),
                     "external inspection"
                 );
                 assert_eq!(offline(b"", PLAIN).unwrap(), "offline");

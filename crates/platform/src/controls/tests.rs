@@ -30,7 +30,6 @@ fn external_legacy_worker_and_control_apis_reject_without_opening_devices() {
     let registry = Registry::scan(&plugins);
     let package = registry.find(EXTERNAL_ID).unwrap();
     let hash = package.content_sha256().to_owned();
-    let target = host::ExternalTarget::new(EXTERNAL_ID, &hash).unwrap();
 
     for scope in ["inspect", "read", "adjust", "onboard", "control"] {
         fs::write(
@@ -75,26 +74,6 @@ fn external_legacy_worker_and_control_apis_reject_without_opening_devices() {
         ),
         Err(CapabilityError::UnsupportedOperation)
     );
-
-    for legacy_body in [
-        r#""bind""#.to_owned(),
-        r#""read_all""#.to_owned(),
-        serde_json::to_string(&serde_json::json!({
-            "commit": {
-                "target": [1, 1, 1, 1, 1, 1, 1, 1],
-                "before": {"device_volume": 100},
-                "desired": {"device_volume": 50},
-                "context": null,
-            }
-        }))
-        .unwrap(),
-    ] {
-        let response = worker_external(&root, &plugins, target, &legacy_body).unwrap();
-        assert_eq!(
-            serde_json::from_str::<Result<(), CapabilityError>>(&response).unwrap(),
-            Err(CapabilityError::UnsupportedOperation)
-        );
-    }
 
     fs::write(
         &path,

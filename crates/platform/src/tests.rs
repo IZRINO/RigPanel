@@ -294,13 +294,6 @@ fn discovery_cannot_report_a_count_for_an_unreadable_package_directory() {
 }
 
 #[test]
-fn external_inspect_worker_wire_route_is_unconditionally_rejected() {
-    let wire = reject_external_inspect_wire().unwrap();
-    let decoded: Result<serde_json::Value, CapabilityError> = serde_json::from_str(&wire).unwrap();
-    assert_eq!(decoded, Err(CapabilityError::UnsupportedOperation));
-}
-
-#[test]
 fn discovery_pipe_preserves_complete_evidence_and_rejects_partial_evidence() {
     use rigpanel_devices::{MAX_CONNECTION_EVIDENCE_DEVICES, UsbConnectionEvidence, UsbPresence};
 
@@ -473,15 +466,6 @@ fn issue_23_external_legacy_grants_never_authorize_or_open_devices() {
         panel.set_installed_version(EXTERNAL_ID, true, Some(&hash)),
         Err(PlatformError::Worker(CapabilityError::UnsupportedOperation))
     );
-
-    let target = host::ExternalTarget::new(EXTERNAL_ID, &hash).unwrap();
-    for legacy_body in [r#""bind""#, r#""read_all""#] {
-        let wire =
-            controls::worker_external(&panel.grants, &panel.plugins, target, legacy_body).unwrap();
-        let reply: Result<serde_json::Value, CapabilityError> =
-            serde_json::from_str(&wire).unwrap();
-        assert_eq!(reply, Err(CapabilityError::UnsupportedOperation));
-    }
 
     for (path, expected_body) in &legacy_files {
         assert_eq!(fs::read_to_string(path).unwrap(), *expected_body);
