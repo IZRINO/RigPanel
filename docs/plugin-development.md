@@ -186,6 +186,45 @@ v2 和 v3 的 `.rgp` 清单可在顶层声明 `device_image = "assets/device.web
 
 `plugin check` 在初始化 Luau 之前预检同一份包里声明的资源，完整解码静图并校验预设。损坏的图像像素流、动图和无效预设都会导致检查失败。解码的 RGBA8 像素最多 8 MiB，检查完成后即释放。
 
+#### 透明设备预览图（`assets/preview.webp`）与导出脚本
+
+Manifest v3（及 v2）可通过顶层 `device_image = "assets/preview.webp"` 声明随包静态透明预览图。主页卡片舞台在浅色与深色主题下共用抗融合纵深底色，优先显示 `preview.webp` 并保留四周 ≥10% 安全留白；缺失或解码失败时自动回退到设备分类线稿。桌面端按 LRU 有界缓存解码像素（最多 `16` 张且总计不超过 `16 MiB`），缩入托盘时调用 `release_all` 释放，恢复可见后按需重新加载。
+
+推荐规范：
+
+- 格式：静态透明 RGBA WebP（`VP8L` 带 Alpha，或 `VP8X` Alpha 标志 + `ALPH` + `VP8 `），禁止动图（`ANIM`/`ANMF` 与 `VP8X` 动画位）。
+- 推荐尺寸：`960×480`（宽:高 = 2:1），体积目标 `<= 128 KiB`；加载器硬上限为单边 `2048` 像素、总面积 `2,097,152` 像素。
+- 视角与光影：3/4 棚拍视角、透明背景配柔和接触阴影，兼容深/浅色舞台背景。
+
+仓库提供无个人硬编码路径、仅依赖 Python 3.9+ 标准库的导出与校验脚本 [`scripts/export-device-model.py`](../scripts/export-device-model.py)（`.glb` 导出参数 `--target glb|preview+glb` 预留给 `#47`）：
+
+```powershell
+# 从本地 .blend 只读渲染 960x480 透明 RGBA WebP 与脱敏 preview-meta.json
+# Blender 路径优先级：--blender > 环境变量 BLENDER_EXE > PATH 中的 blender
+python scripts/export-device-model.py `
+  --blend path/to/device.blend `
+  --out-dir path/to/out `
+  --preview-width 960 `
+  --preview-height 480 `
+  --max-preview-kib 128 `
+  --model-id example.device
+
+# 无 Blender 时仅校验既有 WebP（容器、分辨率、Alpha 头标志、体积上限）
+python scripts/export-device-model.py `
+  --validate-webp path/to/preview.webp `
+  --out-dir path/to/out
+```
+
+`export-device-model.py` 拒绝 `..` 路径穿越、符号链接和 Windows 重解析点，不修改源 `.blend`，输出的 `preview-meta.json` 仅含脱敏元数据（文件名、尺寸、体积、SHA-256、编码参数与 Blender 版本号），不包含本地绝对路径。`alpha_validation` 字段取值 `"header"` 表示标准库仅校验容器与 Alpha 头标志，像素完整性仍须通过 `rigpanel-cli plugin check` 的完整解码预检。
+
+在候选包目录下打包临时验证包时，须显式传入 `--out` 以避免改动仓库内固定指纹的 `.rgp`：
+
+```powershell
+python plugins/nicehck-pureaural/candidate/build-package.py `
+  --preview path/to/preview.webp `
+  --out path/to/staged/nicehck.pureaural.preview.rgp
+```
+
 ### 模块契约与在线范围
 
 脚本返回一张模块表。`read(hid, key)` 返回键对应的值，可附比较标记。标准能力沿用原有键字符串，插件专属键写作 `setting.<id>`。`encode(key, value, context)` 只做编码，返回 1–32 项待提交报告。v1 和 v2 均须导出 `encode`，v3 只在清单有可写项时要求导出。提交列表每项支持 `buffer` 或 `{ report = buffer, after_ms = 20 }`，省略间隔时取零。每项间隔为 0–50 ms 的整数，同一计划累计至多 500 ms。宿主冻结字节并兑现间隔，包括发出后续查询前的等待。缺省 `write` 由宿主按序发送，脚本提供 `write` 时按同一顺序完整发送宿主交给回调的预检缓冲区。
