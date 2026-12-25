@@ -98,24 +98,39 @@ fn line_art(category: DeviceCategory, ink: Hsla) -> AnyElement {
         .into_any_element()
 }
 
-const MAX_CACHED_IMAGES: usize = 24;
+const MAX_CACHED_IMAGES: usize = 16;
+const MAX_CACHED_DECODED_BYTES: usize = 16 * 1024 * 1024;
 
 type ImageKey = (String, String);
 
-#[derive(Default)]
-pub(super) struct DeviceImages {
-    revision: u64,
-    in_flight: bool,
-    ready: HashMap<ImageKey, Arc<RenderImage>>,
-    order: VecDeque<ImageKey>,
+struct CachedImage<V> {
+    value: V,
+    bytes: usize,
 }
 
-impl DeviceImages {
-    pub(super) fn get(&self, row: &ModelRow) -> Option<Arc<RenderImage>> {
-        let hash = row.content_sha256.as_ref()?;
-        self.ready
-            .get(&(row.plugin_id.clone(), hash.clone()))
-            .cloned()
+struct ImageCache<V> {
+    revision: u64,
+    in_flight: bool,
+    ready: HashMap<ImageKey, CachedImage<V>>,
+    order: VecDeque<ImageKey>,
+    total_bytes: usize,
+}
+
+impl<V> Default for ImageCache<V> {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            in_flight: false,
+            ready: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+        }
+    }
+}
+
+impl<V> ImageCache<V> {
+    fn get(&self, key: &ImageKey) -> Option<&V> {
+        self.ready.get(key).map(|entry| &entry.value)
     }
 
     fn touch(&mut self, key: &ImageKey) {
@@ -125,38 +140,94 @@ impl DeviceImages {
         self.order.push_back(key.clone());
     }
 
-    fn insert(&mut self, key: ImageKey, image: Arc<RenderImage>, cx: &mut App) {
-        if let Some(previous) = self.ready.insert(key.clone(), image) {
-            cx.drop_image(previous, None);
+    fn remove_entry(&mut self, key: &ImageKey) -> Option<V> {
+        let entry = self.ready.remove(key)?;
+        self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+        Some(entry.value)
+    }
+
+    fn insert(&mut self, key: ImageKey, value: V, bytes: usize, mut on_drop: impl FnMut(V)) {
+        if bytes > MAX_CACHED_DECODED_BYTES {
+            on_drop(value);
+            return;
         }
+        if let Some(previous) = self.remove_entry(&key) {
+            on_drop(previous);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.ready.insert(key.clone(), CachedImage { value, bytes });
         self.touch(&key);
-        while self.ready.len() > MAX_CACHED_IMAGES {
+        while self.ready.len() > MAX_CACHED_IMAGES || self.total_bytes > MAX_CACHED_DECODED_BYTES {
             let Some(evicted) = self.order.pop_front() else {
                 break;
             };
-            if let Some(old) = self.ready.remove(&evicted) {
-                cx.drop_image(old, None);
+            if let Some(old) = self.remove_entry(&evicted) {
+                on_drop(old);
             }
         }
     }
 
-    pub(super) fn release_all(&mut self, cx: &mut App) -> bool {
+    fn retain_requested(&mut self, requested: &[ImageKey], mut on_drop: impl FnMut(V)) {
+        let removed: Vec<ImageKey> = self
+            .ready
+            .keys()
+            .filter(|key| !requested.contains(key))
+            .cloned()
+            .collect();
+        for key in removed {
+            if let Some(old) = self.remove_entry(&key) {
+                on_drop(old);
+            }
+        }
+        self.order.retain(|key| self.ready.contains_key(key));
+        for key in requested {
+            if self.ready.contains_key(key) {
+                self.touch(key);
+            }
+        }
+    }
+
+    fn release_all(&mut self, mut on_drop: impl FnMut(V)) -> bool {
         self.revision = self.revision.wrapping_add(1);
         let had_work = !self.ready.is_empty() || self.in_flight;
         self.in_flight = false;
         self.order.clear();
-        for (_, image) in self.ready.drain() {
-            cx.drop_image(image, None);
+        self.total_bytes = 0;
+        for (_, entry) in self.ready.drain() {
+            on_drop(entry.value);
         }
         had_work
     }
 }
 
+#[derive(Default)]
+pub(super) struct DeviceImages {
+    cache: ImageCache<Arc<RenderImage>>,
+}
+
+impl DeviceImages {
+    pub(super) fn get(&self, row: &ModelRow) -> Option<Arc<RenderImage>> {
+        let hash = row.content_sha256.as_ref()?;
+        self.cache
+            .get(&(row.plugin_id.clone(), hash.clone()))
+            .cloned()
+    }
+
+    fn insert(&mut self, key: ImageKey, image: Arc<RenderImage>, bytes: usize, cx: &mut App) {
+        self.cache
+            .insert(key, image, bytes, |old| cx.drop_image(old, None));
+    }
+
+    pub(super) fn release_all(&mut self, cx: &mut App) -> bool {
+        self.cache.release_all(|old| cx.drop_image(old, None))
+    }
+}
+
 impl Panel {
     pub(super) fn load_device_images(&mut self, cx: &mut Context<Self>) {
-        let images = &mut self.device_images;
-        images.revision = images.revision.wrapping_add(1);
-        let revision = images.revision;
+        let cache = &mut self.device_images.cache;
+        cache.revision = cache.revision.wrapping_add(1);
+        let revision = cache.revision;
         let mut requested = Vec::<ImageKey>::new();
         for row in self
             .dashboard
@@ -175,28 +246,16 @@ impl Panel {
                 }
             }
         }
-        images.ready.retain(|key, image| {
-            let keep = requested.contains(key);
-            if !keep {
-                cx.drop_image(image.clone(), None);
-            }
-            keep
-        });
-        images.order.retain(|key| images.ready.contains_key(key));
-        for key in &requested {
-            if images.ready.contains_key(key) {
-                images.touch(key);
-            }
-        }
+        cache.retain_requested(&requested, |old| cx.drop_image(old, None));
         let missing: Vec<_> = requested
             .into_iter()
-            .filter(|id| !images.ready.contains_key(id))
+            .filter(|id| !cache.ready.contains_key(id))
             .collect();
         if missing.is_empty() {
-            images.in_flight = false;
+            cache.in_flight = false;
             return;
         }
-        images.in_flight = true;
+        cache.in_flight = true;
         let svg_renderer = cx.svg_renderer();
         let work = cx.background_executor().spawn(async move {
             load_plugin_device_images(&missing)
@@ -207,14 +266,16 @@ impl Panel {
         cx.spawn(async move |view, cx| {
             let ready = work.await;
             let _ = view.update(cx, |view, cx| {
-                if view.device_images.revision == revision {
-                    view.device_images.in_flight = false;
-                    for (key, image) in ready {
-                        view.device_images.insert(key, image, cx);
+                if view.device_images.cache.revision == revision {
+                    view.device_images.cache.in_flight = false;
+                    // Insert in reverse order so the earliest dashboard cards stay MRU
+                    // if the aggregate decoded footprint exceeds MAX_CACHED_DECODED_BYTES.
+                    for (key, image, bytes) in ready.into_iter().rev() {
+                        view.device_images.insert(key, image, bytes, cx);
                     }
                     cx.notify();
                 } else {
-                    for (_, image) in ready {
+                    for (_, image, _) in ready {
                         cx.drop_image(image, None);
                     }
                 }
@@ -224,10 +285,25 @@ impl Panel {
     }
 }
 
+fn decoded_image_bytes(raster: &RenderImage) -> Option<usize> {
+    let mut total = 0usize;
+    for frame in 0..raster.frame_count() {
+        let size = raster.size(frame);
+        let width = usize::try_from(size.width.0).ok()?;
+        let height = usize::try_from(size.height.0).ok()?;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let frame_bytes = width.checked_mul(height)?.checked_mul(4)?;
+        total = total.checked_add(frame_bytes)?;
+    }
+    Some(total)
+}
+
 fn decode_package_image(
     image: PluginDeviceImage,
     svg_renderer: &SvgRenderer,
-) -> Option<(ImageKey, Arc<RenderImage>)> {
+) -> Option<(ImageKey, Arc<RenderImage>, usize)> {
     let format = match image.format {
         PluginImageFormat::Png => ImageFormat::Png,
         PluginImageFormat::Webp => ImageFormat::Webp,
@@ -236,13 +312,33 @@ fn decode_package_image(
         .to_image_data(svg_renderer.clone())
         .ok()?;
     let size = raster.size(0);
-    let decoded = (size.width.0 as u32, size.height.0 as u32);
+    let width = u32::try_from(size.width.0).ok()?;
+    let height = u32::try_from(size.height.0).ok()?;
+    let decoded = (width, height);
     if raster.frame_count() != 1
         || (decoded != (image.width, image.height) && decoded != (image.height, image.width))
     {
         return None;
     }
-    Some(((image.plugin_id, image.content_sha256), raster))
+    let bytes = decoded_image_bytes(&raster)?;
+    if bytes > MAX_CACHED_DECODED_BYTES {
+        return None;
+    }
+    Some(((image.plugin_id, image.content_sha256), raster, bytes))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StageFigureKind {
+    PluginImage,
+    CategoryLineArt,
+}
+
+fn resolve_stage_figure(has_image: bool) -> (StageFigureKind, &'static str) {
+    if has_image {
+        (StageFigureKind::PluginImage, "插件设备图")
+    } else {
+        (StageFigureKind::CategoryLineArt, "设备线稿")
+    }
 }
 
 /// Soft anti-blend stage backdrop. GPUI 0.3 exposes only 2-stop linear gradients
@@ -262,21 +358,18 @@ pub(super) fn stage(
     p: Palette,
 ) -> impl IntoElement + use<> {
     let category = row.category;
-    let image_label = if image.is_some() {
-        "插件设备图"
-    } else {
-        "设备线稿"
-    };
-    let figure = if let Some(image) = image {
-        // Reserve >= 10% safe padding on all edges inside the 124px stage (96px max height => 14px / 11.3%).
-        img(image)
-            .w_full()
-            .max_w(relative(0.80))
-            .h(px(96.))
-            .object_fit(ObjectFit::Contain)
-            .into_any_element()
-    } else {
-        line_art(category, p.muted)
+    let (figure_kind, image_label) = resolve_stage_figure(image.is_some());
+    let figure = match (figure_kind, image) {
+        (StageFigureKind::PluginImage, Some(image)) => {
+            // Reserve >= 10% safe padding on all edges inside the 124px stage (96px max height => 14px / 11.3%).
+            img(image)
+                .w_full()
+                .max_w(relative(0.80))
+                .h(px(96.))
+                .object_fit(ObjectFit::Contain)
+                .into_any_element()
+        }
+        _ => line_art(category, p.muted),
     };
     div()
         .id("device-figure")
@@ -289,9 +382,195 @@ pub(super) fn stage(
         .border_1()
         .border_color(p.border)
         .bg(stage_backdrop(p))
-        .opacity(if row.connected { 1. } else { 0.42 })
         .flex()
         .items_center()
         .justify_center()
-        .child(figure)
+        .child(
+            div()
+                .w_full()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .opacity(if row.connected { 1. } else { 0.42 })
+                .child(figure),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(id: &str) -> ImageKey {
+        (id.to_owned(), "a".repeat(64))
+    }
+
+    // Verified 2x3 lossless transparent VP8L WebP fixture (same bytes as plugin-luau resources tests).
+    fn tiny_transparent_webp() -> Vec<u8> {
+        vec![
+            0x52, 0x49, 0x46, 0x46, 0x1e, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50,
+            0x38, 0x4c, 0x11, 0x00, 0x00, 0x00, 0x2f, 0x01, 0x80, 0x00, 0x10, 0x07, 0x50, 0xaa,
+            0x6e, 0x54, 0xbb, 0xbe, 0x81, 0x88, 0xe8, 0x7f, 0x00, 0x00,
+        ]
+    }
+
+    // Verified 2x3 lossy VP8X + ALPH + VP8 WebP fixture (same bytes as plugin-luau resources tests).
+    fn tiny_alpha_lossy_webp() -> Vec<u8> {
+        vec![
+            0x52, 0x49, 0x46, 0x46, 0x5e, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50,
+            0x38, 0x58, 0x0a, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x02,
+            0x00, 0x00, 0x41, 0x4c, 0x50, 0x48, 0x07, 0x00, 0x00, 0x00, 0x00, 0xbe, 0xbe, 0xbe,
+            0xbe, 0xbe, 0xbe, 0x00, 0x56, 0x50, 0x38, 0x20, 0x30, 0x00, 0x00, 0x00, 0xf0, 0x01,
+            0x00, 0x9d, 0x01, 0x2a, 0x02, 0x00, 0x03, 0x00, 0x01, 0x40, 0x26, 0x25, 0xa0, 0x02,
+            0x74, 0xba, 0x01, 0xf8, 0x00, 0x05, 0xf4, 0x00, 0x00, 0xfe, 0xf1, 0x4d, 0xaf, 0xfd,
+            0xc1, 0xc7, 0xb0, 0x71, 0xec, 0x1c, 0x7e, 0xf5, 0xbf, 0xfc, 0xc1, 0x2b, 0xf2, 0x0d,
+            0xca, 0x80, 0x00, 0x00,
+        ]
+    }
+
+    #[test]
+    fn manifest_v3_transparent_webp_takes_priority_over_line_art() {
+        let renderer = SvgRenderer::new(Arc::new(DeviceAssets));
+        for (id, payload) in [
+            ("fixture.preview.vp8l", tiny_transparent_webp()),
+            ("fixture.preview.vp8_alpha", tiny_alpha_lossy_webp()),
+        ] {
+            let image = PluginDeviceImage {
+                plugin_id: id.into(),
+                content_sha256: "b".repeat(64),
+                format: PluginImageFormat::Webp,
+                width: 2,
+                height: 3,
+                bytes: payload,
+            };
+            let decoded = decode_package_image(image, &renderer);
+            let Some((decoded_key, raster, bytes)) = decoded else {
+                panic!("valid transparent WebP ({id}) must decode");
+            };
+            assert_eq!(decoded_key, (id.into(), "b".repeat(64)));
+            assert_eq!(bytes, 2 * 3 * 4);
+            assert_eq!(raster.frame_count(), 1);
+        }
+        assert_eq!(
+            resolve_stage_figure(true),
+            (StageFigureKind::PluginImage, "插件设备图")
+        );
+    }
+
+    #[test]
+    fn missing_and_corrupted_webp_downgrade_safely_to_line_art() {
+        assert_eq!(
+            resolve_stage_figure(false),
+            (StageFigureKind::CategoryLineArt, "设备线稿")
+        );
+        let renderer = SvgRenderer::new(Arc::new(DeviceAssets));
+        let damaged_vp8l = vec![
+            0x52, 0x49, 0x46, 0x46, 0x12, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50,
+            0x38, 0x4c, 0x05, 0x00, 0x00, 0x00, 0x2f, 0x01, 0x80, 0x00, 0x10, 0x00,
+        ];
+        let mut truncated = tiny_transparent_webp();
+        truncated.truncate(truncated.len() - 4);
+        let cases = vec![
+            Vec::new(),
+            b"RIFF\x04\x00\x00\x00WEBP".to_vec(),
+            damaged_vp8l,
+            truncated,
+            b"not a webp payload at all".to_vec(),
+        ];
+        for payload in cases {
+            let image = PluginDeviceImage {
+                plugin_id: "fixture.bad".into(),
+                content_sha256: "c".repeat(64),
+                format: PluginImageFormat::Webp,
+                width: 2,
+                height: 3,
+                bytes: payload,
+            };
+            assert!(decode_package_image(image, &renderer).is_none());
+        }
+        assert_eq!(
+            resolve_stage_figure(None::<Arc<RenderImage>>.is_some()),
+            (StageFigureKind::CategoryLineArt, "设备线稿")
+        );
+    }
+
+    #[test]
+    fn lru_evicts_by_count_cap_and_invokes_drop_hook() {
+        let mut cache = ImageCache::<u32>::default();
+        let mut dropped = Vec::new();
+        for i in 0..MAX_CACHED_IMAGES as u32 {
+            cache.insert(key(&format!("p{i}")), i, 1024, |v| dropped.push(v));
+        }
+        assert_eq!(cache.ready.len(), MAX_CACHED_IMAGES);
+        assert!(dropped.is_empty());
+
+        // Touch p0 so p1 becomes the least recently used entry.
+        cache.touch(&key("p0"));
+        cache.insert(key("p16"), 16, 1024, |v| dropped.push(v));
+
+        assert_eq!(cache.ready.len(), MAX_CACHED_IMAGES);
+        assert_eq!(dropped, vec![1]);
+        assert_eq!(cache.get(&key("p0")), Some(&0));
+        assert_eq!(cache.get(&key("p1")), None);
+        assert_eq!(cache.get(&key("p16")), Some(&16));
+    }
+
+    #[test]
+    fn lru_evicts_by_decoded_byte_budget_and_drops_oversized_entry() {
+        let four_mib = 4 * 1024 * 1024;
+        let mut cache = ImageCache::<u32>::default();
+        let mut dropped = Vec::new();
+        for i in 0..4u32 {
+            cache.insert(key(&format!("big{i}")), i, four_mib, |v| dropped.push(v));
+        }
+        assert_eq!(cache.total_bytes, MAX_CACHED_DECODED_BYTES);
+        assert!(dropped.is_empty());
+
+        // Fifth 4 MiB entry pushes total to 20 MiB -> evicts big0 back down to 16 MiB.
+        cache.insert(key("big4"), 4, four_mib, |v| dropped.push(v));
+        assert_eq!(cache.total_bytes, MAX_CACHED_DECODED_BYTES);
+        assert_eq!(cache.ready.len(), 4);
+        assert_eq!(dropped, vec![0]);
+        assert_eq!(cache.get(&key("big0")), None);
+        assert_eq!(cache.get(&key("big4")), Some(&4));
+
+        // Single entry above 16 MiB is rejected immediately without evicting valid entries.
+        cache.insert(key("huge"), 99, MAX_CACHED_DECODED_BYTES + 4, |v| {
+            dropped.push(v)
+        });
+        assert_eq!(dropped, vec![0, 99]);
+        assert_eq!(cache.ready.len(), 4);
+        assert_eq!(cache.total_bytes, MAX_CACHED_DECODED_BYTES);
+    }
+
+    #[test]
+    fn release_all_clears_cache_bumps_revision_and_allows_reload() {
+        let mut cache = ImageCache::<u32>::default();
+        let mut dropped = Vec::new();
+        cache.insert(key("a"), 1, 2048, |v| dropped.push(v));
+        cache.insert(key("b"), 2, 4096, |v| dropped.push(v));
+        cache.in_flight = true;
+        let before = cache.revision;
+
+        assert!(cache.release_all(|v| dropped.push(v)));
+        dropped.sort();
+        assert_eq!(dropped, vec![1, 2]);
+        assert!(cache.ready.is_empty());
+        assert!(cache.order.is_empty());
+        assert_eq!(cache.total_bytes, 0);
+        assert!(!cache.in_flight);
+        assert_eq!(cache.revision, before.wrapping_add(1));
+
+        // Second release on empty idle cache returns false.
+        assert!(!cache.release_all(|v| dropped.push(v)));
+
+        // Reload rebuilds entries cleanly.
+        dropped.clear();
+        cache.insert(key("a"), 10, 2048, |v| dropped.push(v));
+        cache.insert(key("b"), 20, 4096, |v| dropped.push(v));
+        assert_eq!(cache.get(&key("a")), Some(&10));
+        assert_eq!(cache.get(&key("b")), Some(&20));
+        assert_eq!(cache.total_bytes, 6144);
+        assert!(dropped.is_empty());
+    }
 }
