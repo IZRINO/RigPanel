@@ -38,12 +38,21 @@ pub fn load_plugin_device_images_with(
     ctx: &super::PlatformContext,
     requests: &[(String, String)],
 ) -> Vec<PluginDeviceImage> {
-    let registry = Registry::scan(&ctx.data_dir().plugins());
+    let registry = ctx.plugin_cache().try_registry(true).unwrap_or_default();
     requests
         .iter()
         .filter_map(|(id, hash)| {
             let target = host::ExternalTarget::new(id, hash).ok()?;
-            let image = registry.verify(target).ok()?.device_image()?;
+            let cached = registry.verify(target).ok()?;
+            cached.manifest().device_image.as_ref()?;
+            let path = cached.path()?;
+            // Control-plane cache intentionally omits asset payloads; load the
+            // full package on demand and re-verify exact `content_sha256`.
+            let full = rigpanel_plugin_package::loader::load_installed_with_assets(path).ok()?;
+            if full.manifest().plugin_id != *id || full.content_sha256() != *hash {
+                return None;
+            }
+            let image = full.device_image()?;
             Some(PluginDeviceImage {
                 plugin_id: id.clone(),
                 content_sha256: hash.clone(),
@@ -131,7 +140,12 @@ pub fn load_plugin_presets_with_status_for(
     plugin_id: &str,
     expected_sha256: &str,
 ) -> Result<LoadedPluginPresets, CapabilityError> {
-    load_plugin_presets_with_status_in(&ctx.data_dir().grants(), plugin_id, expected_sha256)
+    load_plugin_presets_with_status_cached(
+        &ctx.data_dir().grants(),
+        Some(ctx.plugin_cache()),
+        plugin_id,
+        expected_sha256,
+    )
 }
 
 /// Save a local custom curve for this exact package after verifying it against
@@ -213,20 +227,42 @@ fn load_plugin_presets_with_status_in(
     plugin_id: &str,
     expected_sha256: &str,
 ) -> Result<LoadedPluginPresets, CapabilityError> {
+    load_plugin_presets_with_status_cached(grants, None, plugin_id, expected_sha256)
+}
+
+fn load_plugin_presets_with_status_cached(
+    grants: &Path,
+    cache: Option<&super::registry::PluginIndexCache>,
+    plugin_id: &str,
+    expected_sha256: &str,
+) -> Result<LoadedPluginPresets, CapabilityError> {
     let data_root = grants.parent().ok_or(CapabilityError::SettingsStorage)?;
     let target = host::ExternalTarget::new(plugin_id, expected_sha256)
         .map_err(|_| CapabilityError::PermissionDenied)?;
-    let registry = Registry::scan(&plugin_dir(grants));
-    let package = registry.verify(target)?;
-    if !manifest_supports_peq(package.manifest()) {
+    let registry = match cache {
+        Some(cache) => cache.for_id_verified(plugin_id),
+        None => Registry::scan(&plugin_dir(grants)),
+    };
+    let cached = registry.verify(target)?;
+    if !manifest_supports_peq(cached.manifest()) {
         return Ok(LoadedPluginPresets {
             presets: Vec::new(),
             custom_error: None,
         });
     }
-    let mut presets: Vec<EqPreset> = package
-        .eq_presets()
-        .map_err(|_| CapabilityError::InvalidPreset)?
+    let bundled = if cached.manifest().eq_presets.is_some() {
+        let path = cached.path().ok_or(CapabilityError::PermissionDenied)?;
+        let full = rigpanel_plugin_package::loader::load_installed_with_assets(path)
+            .map_err(|_| CapabilityError::PermissionDenied)?;
+        if full.manifest().plugin_id != plugin_id || full.content_sha256() != expected_sha256 {
+            return Err(CapabilityError::PermissionDenied);
+        }
+        full.eq_presets()
+            .map_err(|_| CapabilityError::InvalidPreset)?
+    } else {
+        Vec::new()
+    };
+    let mut presets: Vec<EqPreset> = bundled
         .into_iter()
         .flat_map(|group| {
             let kind = match group.kind {
@@ -249,7 +285,7 @@ fn load_plugin_presets_with_status_in(
             presets.extend(
                 custom
                     .into_iter()
-                    .filter(|preset| manifest_accepts_curve(package.manifest(), &preset.curve)),
+                    .filter(|preset| manifest_accepts_curve(cached.manifest(), &preset.curve)),
             );
             None
         }

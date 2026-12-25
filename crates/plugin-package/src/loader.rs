@@ -6,10 +6,11 @@ use sha2::{Digest, Sha256};
 #[cfg(feature = "image-preflight")]
 use std::time::Instant;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, OpenOptions},
     io::{Cursor, ErrorKind, Read},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 pub use crate::resources::{
@@ -99,18 +100,184 @@ impl std::fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
+/// Three separated digests for a validated plugin package.
+///
+/// Authorization and grants MUST continue to bind strictly to
+/// [`Self::content_sha256`], which covers normalized entries and exact raw
+/// archive bytes (including ZIP metadata).
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct PackageDigests {
+    pub content_sha256: String,
+    pub code_sha256: String,
+    pub asset_sha256: String,
+}
+
+/// File metadata snapshot used as a fast TOCTOU / change-detection helper.
+///
+/// NEVER use this as a substitute for cryptographic `content_sha256` grant
+/// verification on untrusted or uncertain cache states.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FileIdentity {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(windows)]
+    creation_time: u64,
+    #[cfg(windows)]
+    last_write_time: u64,
+    #[cfg(windows)]
+    file_attributes: u32,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileIdentity {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            Self {
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+                creation_time: metadata.creation_time(),
+                last_write_time: metadata.last_write_time(),
+                file_attributes: metadata.file_attributes(),
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                ctime: metadata.ctime(),
+                ctime_nsec: metadata.ctime_nsec(),
+            }
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            Self {
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+            }
+        }
+    }
+
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn modified(&self) -> Option<SystemTime> {
+        self.modified
+    }
+}
+
+/// Inspect a regular, non-redirected package file's identity without reading
+/// archive bytes.
+pub fn file_identity(path: &Path) -> Result<FileIdentity, LoadError> {
+    PackageFormat::from_path(path)?;
+    let file = open_regular_package_file(path)?;
+    file_identity_of(&file)
+}
+
+/// Read identity metadata directly from an already-opened package handle.
+pub fn file_identity_of(file: &fs::File) -> Result<FileIdentity, LoadError> {
+    let opened = file.metadata().map_err(|_| LoadError::Io)?;
+    if !opened.is_file() || is_redirected(&opened) {
+        return Err(LoadError::UnsafeFile);
+    }
+    Ok(FileIdentity::from_metadata(&opened))
+}
+
+/// O(1) plugin-ID lookup table over a validated scan snapshot.
+#[derive(Debug, Default)]
+pub struct PackageIndex {
+    packages: Vec<Package>,
+    by_id: HashMap<String, usize>,
+}
+
+impl PackageIndex {
+    pub fn from_scan(scan: Scan) -> Self {
+        Self::from_packages(scan.packages)
+    }
+
+    pub fn from_packages(packages: Vec<Package>) -> Self {
+        let mut by_id = HashMap::with_capacity(packages.len());
+        for (index, package) in packages.iter().enumerate() {
+            by_id.insert(package.manifest.plugin_id.clone(), index);
+        }
+        Self { packages, by_id }
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = &Package> {
+        self.packages.iter()
+    }
+
+    pub fn packages(&self) -> &[Package] {
+        &self.packages
+    }
+
+    pub fn len(&self) -> usize {
+        self.packages.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.packages.is_empty()
+    }
+
+    pub fn find(&self, id: &str) -> Option<&Package> {
+        self.by_id.get(id).map(|&index| &self.packages[index])
+    }
+
+    pub fn verify(&self, id: &str, expected_sha256: &str) -> Option<&Package> {
+        self.find(id)
+            .filter(|package| package.content_sha256() == expected_sha256)
+    }
+
+    pub fn external_models(&self) -> Vec<(u16, u16)> {
+        let mut models: Vec<_> = self
+            .packages
+            .iter()
+            .map(|p| (p.manifest.matches.vid, p.manifest.matches.pid))
+            .collect();
+        models.sort_unstable();
+        models.dedup();
+        models
+    }
+}
+
 pub struct Package {
     path: Option<PathBuf>,
+    file_identity: Option<FileIdentity>,
     manifest: ExternalManifest,
     source: String,
     source_line_offset: u32,
     content_sha256: String,
-    assets: BTreeMap<String, Vec<u8>>,
+    code_sha256: String,
+    asset_sha256: String,
+    asset_names: BTreeSet<String>,
+    assets: Option<BTreeMap<String, Vec<u8>>>,
+    decoded_bytes: usize,
 }
 
 impl Package {
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    pub fn file_identity(&self) -> Option<&FileIdentity> {
+        self.file_identity.as_ref()
     }
 
     pub fn manifest(&self) -> &ExternalManifest {
@@ -133,11 +300,35 @@ impl Package {
         &self.content_sha256
     }
 
+    pub fn code_sha256(&self) -> &str {
+        &self.code_sha256
+    }
+
+    pub fn asset_sha256(&self) -> &str {
+        &self.asset_sha256
+    }
+
+    pub fn digests(&self) -> PackageDigests {
+        PackageDigests {
+            content_sha256: self.content_sha256.clone(),
+            code_sha256: self.code_sha256.clone(),
+            asset_sha256: self.asset_sha256.clone(),
+        }
+    }
+
+    pub fn assets_loaded(&self) -> bool {
+        self.assets.is_some()
+    }
+
+    pub fn asset_names(&self) -> impl Iterator<Item = &str> {
+        self.asset_names.iter().map(String::as_str)
+    }
+
     pub fn image_asset(&self) -> Option<&str> {
         if self.manifest.schema_version == 1 {
             ["assets/device.webp", "assets/device.png"]
                 .into_iter()
-                .find(|name| self.assets.contains_key(*name))
+                .find(|name| self.asset_names.contains(*name))
         } else {
             self.manifest.device_image.as_deref()
         }
@@ -184,11 +375,11 @@ impl Package {
 
     /// Packaged, inert bytes. Paths are logical archive keys.
     pub fn asset(&self, path: &str) -> Option<&[u8]> {
-        self.assets.get(path).map(Vec::as_slice)
+        self.assets.as_ref()?.get(path).map(Vec::as_slice)
     }
 
     fn decoded_bytes(&self) -> usize {
-        self.source.len() + self.assets.values().map(Vec::len).sum::<usize>()
+        self.decoded_bytes
     }
 }
 
@@ -197,6 +388,9 @@ impl std::fmt::Debug for Package {
         f.debug_struct("Package")
             .field("plugin_id", &self.manifest.plugin_id)
             .field("content_sha256", &self.content_sha256)
+            .field("code_sha256", &self.code_sha256)
+            .field("asset_sha256", &self.asset_sha256)
+            .field("assets_loaded", &self.assets_loaded())
             .finish_non_exhaustive()
     }
 }
@@ -248,9 +442,7 @@ impl Scan {
     }
 }
 
-/// Read the actual package bytes with the same limit enforced by `parse`.
-pub fn read_package(path: &Path) -> Result<(PackageFormat, Vec<u8>), LoadError> {
-    let format = PackageFormat::from_path(path)?;
+fn open_regular_package_file(path: &Path) -> Result<fs::File, LoadError> {
     let declared = fs::symlink_metadata(path).map_err(|_| LoadError::Io)?;
     if !declared.is_file() || is_redirected(&declared) {
         return Err(LoadError::UnsafeFile);
@@ -268,9 +460,26 @@ pub fn read_package(path: &Path) -> Result<(PackageFormat, Vec<u8>), LoadError> 
     if !opened.is_file() || is_redirected(&opened) {
         return Err(LoadError::UnsafeFile);
     }
+    Ok(file)
+}
+
+/// Read the actual package bytes with the same limit enforced by `parse`.
+pub fn read_package(path: &Path) -> Result<(PackageFormat, Vec<u8>), LoadError> {
+    let (format, bytes, _) = read_package_with_identity(path)?;
+    Ok((format, bytes))
+}
+
+/// Read the actual package bytes alongside the opened handle's [`FileIdentity`].
+pub fn read_package_with_identity(
+    path: &Path,
+) -> Result<(PackageFormat, Vec<u8>, FileIdentity), LoadError> {
+    let format = PackageFormat::from_path(path)?;
+    let file = open_regular_package_file(path)?;
+    let opened = file.metadata().map_err(|_| LoadError::Io)?;
     if opened.len() > MAX_PACKAGE_BYTES as u64 {
         return Err(LoadError::PackageTooLarge);
     }
+    let identity = FileIdentity::from_metadata(&opened);
     let mut bytes = Vec::new();
     file.take(MAX_PACKAGE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
@@ -278,21 +487,36 @@ pub fn read_package(path: &Path) -> Result<(PackageFormat, Vec<u8>), LoadError> 
     if bytes.len() > MAX_PACKAGE_BYTES {
         return Err(LoadError::PackageTooLarge);
     }
-    Ok((format, bytes))
+    Ok((format, bytes, identity))
 }
 
-/// Installed replacements retain the previous filename so one atomic file
-/// operation can switch versions, even when the distribution format changes.
-pub fn read_installed_package(path: &Path) -> Result<(PackageFormat, Vec<u8>), LoadError> {
-    let (suffix_format, bytes) = read_package(path)?;
-    let format = if bytes.starts_with(b"--[[rigpanel\n") || bytes.starts_with(b"--[[rigpanel\r\n") {
+fn sniff_installed_format(suffix_format: PackageFormat, bytes: &[u8]) -> PackageFormat {
+    if bytes.starts_with(b"--[[rigpanel\n") || bytes.starts_with(b"--[[rigpanel\r\n") {
         PackageFormat::SingleFile
     } else if bytes.starts_with(b"PK\x03\x04") {
         PackageFormat::Zip
     } else {
         suffix_format
-    };
+    }
+}
+
+/// Installed replacements retain the previous filename so one atomic file
+/// operation can switch versions, even when the distribution format changes.
+pub fn read_installed_package(path: &Path) -> Result<(PackageFormat, Vec<u8>), LoadError> {
+    let (format, bytes, _) = read_installed_package_with_identity(path)?;
     Ok((format, bytes))
+}
+
+/// Read an installed package alongside its opened handle's [`FileIdentity`].
+pub fn read_installed_package_with_identity(
+    path: &Path,
+) -> Result<(PackageFormat, Vec<u8>, FileIdentity), LoadError> {
+    let (suffix_format, bytes, identity) = read_package_with_identity(path)?;
+    Ok((
+        sniff_installed_format(suffix_format, &bytes),
+        bytes,
+        identity,
+    ))
 }
 
 fn is_redirected(metadata: &fs::Metadata) -> bool {
@@ -309,15 +533,46 @@ fn is_redirected(metadata: &fs::Metadata) -> bool {
 }
 
 pub fn load(path: &Path) -> Result<Package, LoadError> {
-    let (format, bytes) = read_package(path)?;
-    let mut package = parse(format, &bytes)?;
+    let (format, bytes, identity) = read_package_with_identity(path)?;
+    let mut package = parse_with_options(format, &bytes, true)?;
     package.path = Some(path.to_owned());
+    package.file_identity = Some(identity);
+    Ok(package)
+}
+
+/// Load a package for control-plane indexing without retaining static asset
+/// bytes in memory. All three digests are still computed identically.
+pub fn load_control_plane(path: &Path) -> Result<Package, LoadError> {
+    let (format, bytes, identity) = read_package_with_identity(path)?;
+    let mut package = parse_with_options(format, &bytes, false)?;
+    package.path = Some(path.to_owned());
+    package.file_identity = Some(identity);
+    Ok(package)
+}
+
+/// Load an installed package (format-sniffed) with full asset bytes retained.
+pub fn load_installed_with_assets(path: &Path) -> Result<Package, LoadError> {
+    let (format, bytes, identity) = read_installed_package_with_identity(path)?;
+    let mut package = parse_with_options(format, &bytes, true)?;
+    package.path = Some(path.to_owned());
+    package.file_identity = Some(identity);
     Ok(package)
 }
 
 /// Scan direct children of a fixed directory and reject all copies of a
 /// repeated ID. Broken individual packages do not hide independent ones.
 pub fn scan(dir: &Path) -> Result<Scan, LoadError> {
+    scan_with_options(dir, true)
+}
+
+/// Scan direct children for control-plane indexing without retaining large
+/// image or preset payloads in memory. Digests, limits, and duplicate-ID
+/// rejection are identical to [`scan`].
+pub fn scan_control_plane(dir: &Path) -> Result<Scan, LoadError> {
+    scan_with_options(dir, false)
+}
+
+fn scan_with_options(dir: &Path, retain_assets: bool) -> Result<Scan, LoadError> {
     match fs::symlink_metadata(dir) {
         Ok(meta) if meta.is_dir() && !is_redirected(&meta) => {}
         Ok(_) => return Err(LoadError::UnsafeFile),
@@ -337,7 +592,7 @@ pub fn scan(dir: &Path) -> Result<Scan, LoadError> {
         if candidate_count > MAX_DIRECTORY_PACKAGES {
             return Err(LoadError::PackageTooLarge);
         }
-        let (format, bytes) = match read_installed_package(&path) {
+        let (format, bytes, identity) = match read_installed_package_with_identity(&path) {
             Ok(file) => file,
             Err(error) => {
                 scan.rejected.push(RejectedPackage {
@@ -351,7 +606,7 @@ pub fn scan(dir: &Path) -> Result<Scan, LoadError> {
             }
         };
         let raw_sha256 = raw_sha256(&bytes);
-        let mut package = match parse(format, &bytes) {
+        let mut package = match parse_with_options(format, &bytes, retain_assets) {
             Ok(package) => package,
             Err(error) => {
                 scan.rejected.push(RejectedPackage {
@@ -382,6 +637,7 @@ pub fn scan(dir: &Path) -> Result<Scan, LoadError> {
             LoadError::DuplicatePluginId
         } else {
             package.path = Some(path.clone());
+            package.file_identity = Some(identity);
             accepted.insert(id.clone(), (path, package, raw_sha256));
             continue;
         };
@@ -398,6 +654,20 @@ pub fn scan(dir: &Path) -> Result<Scan, LoadError> {
 }
 
 pub fn parse(format: PackageFormat, bytes: &[u8]) -> Result<Package, LoadError> {
+    parse_with_options(format, bytes, true)
+}
+
+/// Parse a package while computing all three digests, discarding decoded asset
+/// bytes after hashing so control-plane caches do not retain large images.
+pub fn parse_control_plane(format: PackageFormat, bytes: &[u8]) -> Result<Package, LoadError> {
+    parse_with_options(format, bytes, false)
+}
+
+fn parse_with_options(
+    format: PackageFormat,
+    bytes: &[u8],
+    retain_assets: bool,
+) -> Result<Package, LoadError> {
     if bytes.len() > MAX_PACKAGE_BYTES {
         return Err(LoadError::PackageTooLarge);
     }
@@ -419,12 +689,12 @@ pub fn parse(format: PackageFormat, bytes: &[u8]) -> Result<Package, LoadError> 
                     .unwrap_or(line);
                 if without_eol == "]]" {
                     let (manifest, script) = payload.split_at(manifest_end);
-                    let mut package = build_package(
+                    let mut package = build_single_file_package(
                         format,
                         bytes,
                         manifest.as_bytes(),
                         &script.as_bytes()[line.len()..],
-                        BTreeMap::new(),
+                        retain_assets,
                     )?;
                     // Count the envelope's opening and closing lines as well
                     // as the intervening TOML, for either LF or CRLF.
@@ -438,25 +708,50 @@ pub fn parse(format: PackageFormat, bytes: &[u8]) -> Result<Package, LoadError> 
             }
             Err(LoadError::MissingManifest)
         }
-        PackageFormat::Zip => {
-            let mut entries = load_zip_files(bytes)?;
-            let manifest = entries
-                .remove("manifest.toml")
-                .ok_or(LoadError::MissingManifest)?;
-            let source = entries
-                .remove("plugin.luau")
-                .ok_or(LoadError::MissingSource)?;
-            build_package(format, bytes, &manifest, &source, entries)
-        }
+        PackageFormat::Zip => parse_zip_package(bytes, retain_assets),
     }
 }
 
-fn build_package(
+fn init_digests(manifest: &str, source: &str, asset_count: usize) -> (Sha256, Sha256, Sha256) {
+    // Length-framed fields establish unambiguous boundaries. Include both
+    // normalized contents and the exact distribution bytes, even metadata.
+    let mut content_hash = Sha256::new();
+    content_hash.update(b"RigPanel package fingerprint v1\0");
+    hash_field(&mut content_hash, b"manifest.toml");
+    hash_field(&mut content_hash, manifest.as_bytes());
+    hash_field(&mut content_hash, b"plugin.luau");
+    hash_field(&mut content_hash, source.as_bytes());
+    content_hash.update((asset_count as u64).to_le_bytes());
+
+    let mut code_hash = Sha256::new();
+    code_hash.update(b"RigPanel package code v1\0");
+    hash_field(&mut code_hash, b"manifest.toml");
+    hash_field(&mut code_hash, manifest.as_bytes());
+    hash_field(&mut code_hash, b"plugin.luau");
+    hash_field(&mut code_hash, source.as_bytes());
+
+    let mut asset_hash = Sha256::new();
+    asset_hash.update(b"RigPanel package assets v1\0");
+    asset_hash.update((asset_count as u64).to_le_bytes());
+
+    (content_hash, code_hash, asset_hash)
+}
+
+fn finish_content_hash(mut content_hash: Sha256, format: PackageFormat, package: &[u8]) -> String {
+    content_hash.update([match format {
+        PackageFormat::SingleFile => 1,
+        PackageFormat::Zip => 2,
+    }]);
+    hash_field(&mut content_hash, package);
+    lower_hex(&content_hash.finalize())
+}
+
+fn build_single_file_package(
     format: PackageFormat,
     package: &[u8],
     manifest: &[u8],
     source: &[u8],
-    assets: BTreeMap<String, Vec<u8>>,
+    retain_assets: bool,
 ) -> Result<Package, LoadError> {
     if manifest.len() > MAX_MANIFEST_BYTES {
         return Err(LoadError::PackageTooLarge);
@@ -468,44 +763,36 @@ fn build_package(
     let parsed: ExternalManifest =
         toml::from_str(&manifest).map_err(|_| LoadError::InvalidManifest)?;
     parsed.validate().map_err(|_| LoadError::InvalidManifest)?;
+    let asset_names = BTreeSet::new();
     validate_resource_path(
         format,
-        &assets,
+        &asset_names,
         parsed.device_image.as_deref(),
         safe_image_path,
     )?;
     validate_resource_path(
         format,
-        &assets,
+        &asset_names,
         parsed.eq_presets.as_deref(),
         safe_presets_path,
     )?;
 
-    // Length-framed fields establish unambiguous boundaries. Include both
-    // normalized contents and the exact distribution bytes, even metadata.
-    let mut hash = Sha256::new();
-    hash.update(b"RigPanel package fingerprint v1\0");
-    hash_field(&mut hash, b"manifest.toml");
-    hash_field(&mut hash, manifest.as_bytes());
-    hash_field(&mut hash, b"plugin.luau");
-    hash_field(&mut hash, source.as_bytes());
-    hash.update((assets.len() as u64).to_le_bytes());
-    for (path, contents) in &assets {
-        hash_field(&mut hash, path.as_bytes());
-        hash_field(&mut hash, contents);
-    }
-    hash.update([match format {
-        PackageFormat::SingleFile => 1,
-        PackageFormat::Zip => 2,
-    }]);
-    hash_field(&mut hash, package);
+    let (content_hash, code_hash, asset_hash) = init_digests(&manifest, source, 0);
+    let content_sha256 = finish_content_hash(content_hash, format, package);
+    let code_sha256 = lower_hex(&code_hash.finalize());
+    let asset_sha256 = lower_hex(&asset_hash.finalize());
     Ok(Package {
         path: None,
+        file_identity: None,
         manifest: parsed,
         source: source.into(),
         source_line_offset: 0,
-        content_sha256: lower_hex(&hash.finalize()),
-        assets,
+        content_sha256,
+        code_sha256,
+        asset_sha256,
+        asset_names,
+        assets: retain_assets.then(BTreeMap::new),
+        decoded_bytes: source.len(),
     })
 }
 
@@ -525,7 +812,7 @@ fn lower_hex(bytes: &[u8]) -> String {
 
 fn validate_resource_path(
     format: PackageFormat,
-    assets: &BTreeMap<String, Vec<u8>>,
+    asset_names: &BTreeSet<String>,
     path: Option<&str>,
     valid: fn(&str) -> bool,
 ) -> Result<(), LoadError> {
@@ -533,7 +820,7 @@ fn validate_resource_path(
         if format != PackageFormat::Zip || !valid(path) {
             return Err(LoadError::InvalidResourcePath);
         }
-        if !assets.contains_key(path) {
+        if !asset_names.contains(path) {
             return Err(LoadError::MissingResource);
         }
     }
@@ -545,7 +832,50 @@ fn hash_field(hash: &mut Sha256, bytes: &[u8]) {
     hash.update(bytes);
 }
 
-fn load_zip_files(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, LoadError> {
+fn read_zip_entry(
+    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    index: usize,
+    central_offset: usize,
+    name: &str,
+    remaining: usize,
+    out: &mut Vec<u8>,
+) -> Result<bool, LoadError> {
+    let mut file = archive.by_index(index).map_err(|_| LoadError::InvalidZip)?;
+    let mode = file.unix_mode().unwrap_or(0) & 0o170000;
+    if file.name_raw() != name.as_bytes()
+        || file.name() != name
+        || file.central_header_start() != central_offset as u64
+        || file.is_symlink()
+        || !regular_entry_mode(name, mode)
+    {
+        return Err(LoadError::UnsafeEntry);
+    }
+    let reported_size = usize::try_from(file.size()).map_err(|_| LoadError::PackageTooLarge)?;
+    if reported_size > remaining || (name == "manifest.toml" && reported_size > MAX_MANIFEST_BYTES)
+    {
+        return Err(LoadError::PackageTooLarge);
+    }
+    out.clear();
+    (&mut file)
+        .take(reported_size as u64 + 1)
+        .read_to_end(out)
+        .map_err(|_| LoadError::InvalidZip)?;
+    if out.len() > remaining || (name == "manifest.toml" && out.len() > MAX_MANIFEST_BYTES) {
+        return Err(LoadError::PackageTooLarge);
+    }
+    if out.len() != reported_size {
+        return Err(LoadError::InvalidZip);
+    }
+    if file.is_dir() {
+        if !out.is_empty() {
+            return Err(LoadError::UnsafeEntry);
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn parse_zip_package(bytes: &[u8], retain_assets: bool) -> Result<Package, LoadError> {
     let (central_start, central_end, entry_count) = zip_layout(bytes)?;
     // The ZIP reader indexes entries by name, which can discard duplicate
     // metadata. Check the original central directory before opening entries.
@@ -569,47 +899,138 @@ fn load_zip_files(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, LoadError> 
     {
         return Err(LoadError::InvalidZip);
     }
-    let mut files = BTreeMap::new();
-    let mut decoded_total = 0;
+
+    let mut manifest_entry = None;
+    let mut source_entry = None;
+    let mut dir_entries = Vec::new();
+    let mut asset_entries = Vec::new();
     for (index, (central_offset, name)) in entries.into_iter().enumerate() {
-        let mut file = archive.by_index(index).map_err(|_| LoadError::InvalidZip)?;
-        let mode = file.unix_mode().unwrap_or(0) & 0o170000;
-        if file.name_raw() != name.as_bytes()
-            || file.name() != name
-            || file.central_header_start() != central_offset as u64
-            || file.is_symlink()
-            || !regular_entry_mode(name, mode)
-        {
-            return Err(LoadError::UnsafeEntry);
-        }
-        let reported_size = usize::try_from(file.size()).map_err(|_| LoadError::PackageTooLarge)?;
-        let remaining = MAX_PACKAGE_BYTES - decoded_total;
-        if reported_size > remaining
-            || name == "manifest.toml" && reported_size > MAX_MANIFEST_BYTES
-        {
-            return Err(LoadError::PackageTooLarge);
-        }
-        let mut data = Vec::new();
-        (&mut file)
-            .take(reported_size as u64 + 1)
-            .read_to_end(&mut data)
-            .map_err(|_| LoadError::InvalidZip)?;
-        if data.len() > remaining || name == "manifest.toml" && data.len() > MAX_MANIFEST_BYTES {
-            return Err(LoadError::PackageTooLarge);
-        }
-        if data.len() != reported_size {
-            return Err(LoadError::InvalidZip);
-        }
-        decoded_total += data.len();
-        if file.is_dir() {
-            if !data.is_empty() {
-                return Err(LoadError::UnsafeEntry);
-            }
+        if name == "manifest.toml" {
+            manifest_entry = Some((index, central_offset, name));
+        } else if name == "plugin.luau" {
+            source_entry = Some((index, central_offset, name));
+        } else if name.ends_with('/') {
+            dir_entries.push((index, central_offset, name));
         } else {
-            files.insert(name.to_owned(), data);
+            asset_entries.push((index, central_offset, name));
         }
     }
-    Ok(files)
+
+    // Validate directories first, then manifest/source, then sorted assets so
+    // `content_sha256` and `asset_sha256` match BTreeMap ordering without
+    // retaining decoded asset payloads for control-plane loads.
+    let mut scratch = Vec::new();
+    let mut decoded_total = 0;
+    for (index, central_offset, name) in dir_entries {
+        let is_dir = read_zip_entry(
+            &mut archive,
+            index,
+            central_offset,
+            name,
+            MAX_PACKAGE_BYTES - decoded_total,
+            &mut scratch,
+        )?;
+        if !is_dir {
+            return Err(LoadError::UnsafeEntry);
+        }
+        decoded_total += scratch.len();
+    }
+
+    let (m_idx, m_off, m_name) = manifest_entry.ok_or(LoadError::MissingManifest)?;
+    if read_zip_entry(
+        &mut archive,
+        m_idx,
+        m_off,
+        m_name,
+        MAX_PACKAGE_BYTES - decoded_total,
+        &mut scratch,
+    )? {
+        return Err(LoadError::UnsafeEntry);
+    }
+    let manifest_bytes = std::mem::take(&mut scratch);
+    decoded_total += manifest_bytes.len();
+    let manifest = std::str::from_utf8(&manifest_bytes)
+        .map_err(|_| LoadError::InvalidManifest)?
+        .replace("\r\n", "\n");
+
+    let (s_idx, s_off, s_name) = source_entry.ok_or(LoadError::MissingSource)?;
+    if read_zip_entry(
+        &mut archive,
+        s_idx,
+        s_off,
+        s_name,
+        MAX_PACKAGE_BYTES - decoded_total,
+        &mut scratch,
+    )? {
+        return Err(LoadError::UnsafeEntry);
+    }
+    let source_bytes = std::mem::take(&mut scratch);
+    decoded_total += source_bytes.len();
+    let source = String::from_utf8(source_bytes).map_err(|_| LoadError::InvalidSource)?;
+
+    asset_entries.sort_unstable_by(|a, b| a.2.cmp(b.2));
+    let mut asset_names = BTreeSet::new();
+    let mut assets = retain_assets.then(BTreeMap::new);
+    let mut asset_decoded_bytes = 0;
+    let (mut content_hash, code_hash, mut asset_hash) =
+        init_digests(&manifest, &source, asset_entries.len());
+
+    for (index, central_offset, name) in asset_entries {
+        if read_zip_entry(
+            &mut archive,
+            index,
+            central_offset,
+            name,
+            MAX_PACKAGE_BYTES - decoded_total,
+            &mut scratch,
+        )? {
+            return Err(LoadError::UnsafeEntry);
+        }
+        decoded_total += scratch.len();
+        asset_decoded_bytes += scratch.len();
+        hash_field(&mut asset_hash, name.as_bytes());
+        hash_field(&mut asset_hash, &scratch);
+        hash_field(&mut content_hash, name.as_bytes());
+        hash_field(&mut content_hash, &scratch);
+        asset_names.insert(name.to_owned());
+        if let Some(map) = &mut assets {
+            map.insert(name.to_owned(), std::mem::take(&mut scratch));
+        }
+    }
+
+    let parsed: ExternalManifest =
+        toml::from_str(&manifest).map_err(|_| LoadError::InvalidManifest)?;
+    parsed.validate().map_err(|_| LoadError::InvalidManifest)?;
+    validate_resource_path(
+        PackageFormat::Zip,
+        &asset_names,
+        parsed.device_image.as_deref(),
+        safe_image_path,
+    )?;
+    validate_resource_path(
+        PackageFormat::Zip,
+        &asset_names,
+        parsed.eq_presets.as_deref(),
+        safe_presets_path,
+    )?;
+
+    let content_sha256 = finish_content_hash(content_hash, PackageFormat::Zip, bytes);
+    let code_sha256 = lower_hex(&code_hash.finalize());
+    let asset_sha256 = lower_hex(&asset_hash.finalize());
+    let decoded_bytes = source.len() + asset_decoded_bytes;
+    Ok(Package {
+        path: None,
+        file_identity: None,
+        manifest: parsed,
+        source,
+        source_line_offset: 0,
+        content_sha256,
+        code_sha256,
+        asset_sha256,
+        asset_names,
+        assets,
+        decoded_bytes,
+    })
 }
 
 /// An `.rgp` is a single-disk ZIP32 archive. Its 4 MiB and 128-entry

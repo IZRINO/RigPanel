@@ -1,7 +1,5 @@
-use std::time::Duration;
-
 use gpui_kit::{prelude::*, *};
-use rigpanel_platform::{FirmwareVersion, Observation, ObservedState};
+use rigpanel_platform::{FirmwareVersion, KernelEventKind, Observation, ObservedState};
 
 use super::{
     CapabilityError, CapabilityId, Controls, ModelRow, Notice, ReadFailure, SettingsPanel,
@@ -245,39 +243,65 @@ impl SettingsPanel {
         let id = self.row.plugin_id.clone();
         #[cfg(test)]
         let synthetic = self.fixture.is_some();
+        let Some(platform_ctx) = self.platform_ctx.clone() else {
+            return;
+        };
+        let Ok(bus) = platform_ctx.event_bus() else {
+            return;
+        };
+        let subscription = bus.subscribe();
         let executor = cx.background_executor().clone();
-        let delay = executor.timer(Duration::from_secs(2));
-        let platform_ctx = self.platform_ctx.clone();
         self.readback_watch = Some(cx.spawn_in(window, async move |view, cx| {
-            delay.await;
-            let current = executor
-                .spawn(async move {
-                    #[cfg(test)]
-                    if synthetic {
-                        return super::smoke::refresh_custom_model(&id);
-                    }
-                    refresh_device(platform_ctx.as_ref(), &id)
-                })
-                .await;
-            let _ = view.update_in(cx, |view, window, cx| {
-                if let Some(task) = view.readback_watch.take() {
-                    task.detach();
+            while let Some(event) = subscription.next_event().await {
+                if matches!(
+                    event.kind,
+                    KernelEventKind::PluginsDirectory
+                        | KernelEventKind::DirectoryOverflow { plugins: true }
+                        | KernelEventKind::DirectoryError { plugins: true }
+                        | KernelEventKind::DirectoryParentReplaced { plugins: true }
+                ) {
+                    platform_ctx.invalidate_plugin_cache();
                 }
-                if view.reconcile_readbacks(current, cx) {
-                    view.focus.focus(window, cx);
-                    view.device_status.notice = Some(Notice::error(
-                        "设备值已清除",
-                        if view.can_read() {
-                            "连接或授权信息已变化，请重新读取设备设置。"
-                        } else {
-                            "连接、插件或授权信息已变化，请返回设备列表确认。"
+                let id_for_task = id.clone();
+                let ctx_for_task = platform_ctx.clone();
+                let current = executor
+                    .spawn(async move {
+                        #[cfg(test)]
+                        if synthetic {
+                            return super::smoke::refresh_custom_model(&id_for_task);
                         }
-                        .into(),
-                    ));
-                    cx.notify();
+                        refresh_device(Some(&ctx_for_task), &id_for_task)
+                    })
+                    .await;
+                let Ok(keep_watching) = view.update_in(cx, |view, window, cx| {
+                    if view.reconcile_readbacks(current, cx) {
+                        view.focus.focus(window, cx);
+                        view.device_status.notice = Some(Notice::error(
+                            "设备值已清除",
+                            if view.can_read() {
+                                "连接或授权信息已变化，请重新读取设备设置。"
+                            } else {
+                                "连接、插件或授权信息已变化，请返回设备列表确认。"
+                            }
+                            .into(),
+                        ));
+                        cx.notify();
+                    }
+                    let keep = view.row.content_sha256.is_some()
+                        && !view.device_busy()
+                        && !view.consent_open
+                        && (view.controls.is_some() || view.inspected_firmware.is_some());
+                    if !keep && let Some(task) = view.readback_watch.take() {
+                        task.detach();
+                    }
+                    keep
+                }) else {
+                    break;
+                };
+                if !keep_watching {
+                    break;
                 }
-                view.watch_readbacks(window, cx);
-            });
+            }
         }));
     }
 

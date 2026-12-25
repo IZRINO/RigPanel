@@ -1091,11 +1091,26 @@ impl Panel {
         if self.home_readback_watch.is_some() {
             return;
         }
+        let Some(platform_ctx) = self.platform_ctx.clone() else {
+            return;
+        };
+        let Ok(bus) = platform_ctx.event_bus() else {
+            return;
+        };
+        let subscription = bus.subscribe();
         let executor = cx.background_executor().clone();
-        let platform_ctx = self.platform_ctx.clone();
         self.home_readback_watch = Some(cx.spawn_in(window, async move |view, cx| {
-            loop {
-                executor.timer(Duration::from_secs(2)).await;
+            while let Some(event) = subscription.next_event().await {
+                use rigpanel_platform::KernelEventKind;
+                if matches!(
+                    event.kind,
+                    KernelEventKind::PluginsDirectory
+                        | KernelEventKind::DirectoryOverflow { plugins: true }
+                        | KernelEventKind::DirectoryError { plugins: true }
+                        | KernelEventKind::DirectoryParentReplaced { plugins: true }
+                ) {
+                    platform_ctx.invalidate_plugin_cache();
+                }
                 let Ok(visible) = view.update_in(cx, |view, window, cx| {
                     let visible = window.is_visible();
                     if !visible && view.device_images.release_all(cx) {
@@ -1106,14 +1121,14 @@ impl Panel {
                     break;
                 };
                 if !visible {
-                    continue;
+                    let _ = view.update(cx, |view, _| {
+                        view.home_readback_watch = None;
+                    });
+                    break;
                 }
                 let ctx = platform_ctx.clone();
                 let snapshot = executor
-                    .spawn(async move {
-                        let ctx = ctx.as_ref().ok_or(PlatformError::MissingLocalData)?;
-                        rigpanel_platform::refresh_with(ctx)
-                    })
+                    .spawn(async move { rigpanel_platform::refresh_with(&ctx) })
                     .await;
                 if view
                     .update_in(cx, |view, window, cx| {

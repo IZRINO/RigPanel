@@ -168,10 +168,10 @@ mod tests {
         let result = query_frames(
             COLLECTION,
             &mut remaining,
-            |buffer, wait, _| {
+            |wait, _, _| {
                 assert!(matches!(wait, Wait::Queued));
                 drained.set(true);
-                Ok((Transfer::QueueEmpty, buffer))
+                Ok(ReadOutcome::QueueEmpty)
             },
             || {
                 start_output(
@@ -203,11 +203,11 @@ mod tests {
             let result = query_frames(
                 COLLECTION,
                 &mut remaining,
-                |buffer, wait, _| match wait {
-                    Wait::Queued => Ok((Transfer::QueueEmpty, buffer)),
+                |wait, _, _| match wait {
+                    Wait::Queued => Ok(ReadOutcome::QueueEmpty),
                     Wait::Input => {
                         input_attempts += 1;
-                        Ok((Transfer::CleanInputTimeout, buffer))
+                        Ok(ReadOutcome::CleanInputTimeout)
                     }
                     Wait::Output => unreachable!(),
                 },
@@ -352,7 +352,7 @@ mod tests {
             query_frames(
                 COLLECTION,
                 &mut remaining,
-                |_, wait, consumed| {
+                |wait, consumed, _| {
                     assert!(matches!(wait, Wait::Queued));
                     *consumed = true;
                     Err(HidQueryError::Disconnected.into())
@@ -373,11 +373,11 @@ mod tests {
             query_frames(
                 COLLECTION,
                 &mut remaining,
-                |buffer, wait, consumed| {
+                |wait, consumed, _| {
                     assert!(matches!(wait, Wait::Queued));
                     reads.set(reads.get() + 1);
                     *consumed = true;
-                    Ok((Transfer::Complete(4), buffer))
+                    Ok(ReadOutcome::Consumed)
                 },
                 || panic!("a saturated drain must stop before sending"),
                 &mut |_| unreachable!(),
@@ -393,14 +393,14 @@ mod tests {
             query_frames(
                 COLLECTION,
                 &mut remaining,
-                |mut buffer, wait, consumed| {
+                |wait, consumed, inspect| {
                     if matches!(wait, Wait::Queued) {
-                        return Ok((Transfer::QueueEmpty, buffer));
+                        return Ok(ReadOutcome::QueueEmpty);
                     }
                     reads.set(reads.get() + 1);
                     *consumed = true;
-                    buffer[0] = if reads.get() <= 10 { 0x4c } else { 0x4b };
-                    Ok((Transfer::Complete(4), buffer))
+                    let buffer = [if reads.get() <= 10 { 0x4c } else { 0x4b }, 0, 0, 0];
+                    inspect(&buffer)
                 },
                 || {
                     assert_eq!(reads.get(), 0);
@@ -427,19 +427,18 @@ mod tests {
             let reply = query_frames(
                 COLLECTION,
                 &mut remaining,
-                |mut buffer, wait, consumed| match wait {
-                    Wait::Queued if drained == 2 => Ok((Transfer::QueueEmpty, buffer)),
+                |wait, consumed, inspect| match wait {
+                    Wait::Queued if drained == 2 => Ok(ReadOutcome::QueueEmpty),
                     Wait::Queued => {
                         drained += 1;
                         *consumed = true;
-                        Ok((Transfer::Complete(4), buffer))
+                        Ok(ReadOutcome::Consumed)
                     }
                     Wait::Input => {
                         candidates += 1;
-                        buffer[0] = 0x4b;
-                        buffer[1] = candidates;
+                        let buffer = [0x4b, candidates, 0, 0];
                         *consumed = true;
-                        Ok((Transfer::Complete(4), buffer))
+                        Ok(inspect(&buffer)?)
                     }
                     Wait::Output => unreachable!(),
                 },
@@ -469,14 +468,14 @@ mod tests {
         let result = query_frames(
             COLLECTION,
             &mut remaining,
-            |mut buffer, wait, consumed| {
+            |wait, consumed, inspect| {
                 if matches!(wait, Wait::Queued) {
-                    return Ok((Transfer::QueueEmpty, buffer));
+                    return Ok(ReadOutcome::QueueEmpty);
                 }
                 candidates += 1;
-                buffer[0] = if candidates == 1 { 0x4c } else { 0x4b };
+                let buffer = [if candidates == 1 { 0x4c } else { 0x4b }, 0];
                 *consumed = true;
-                Ok((Transfer::Complete(2), buffer))
+                inspect(&buffer)
             },
             || Ok(()),
             &mut |_| panic!("neither short frame may reach the predicate"),
@@ -488,6 +487,93 @@ mod tests {
         assert_eq!(candidates, 2);
         assert_eq!(remaining, 1);
     }
+
+    #[test]
+    fn atomic_generation_bump_invalidates_steady_frame_skip_and_triggers_verify_attachment() {
+        let generation = AtomicU64::new(7);
+        let guard = GenerationGuard::new(generation.load(Ordering::Acquire));
+        let verifies = Cell::new(0);
+
+        // Steady-state read frame at unchanged generation skips full verify_attachment.
+        for _ in 0..8 {
+            guard
+                .check(generation.load(Ordering::Acquire), false, || {
+                    verifies.set(verifies.get() + 1);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(verifies.get(), 0);
+
+        // Mandatory full check (open, pre-first-write, error retry) always verifies.
+        guard
+            .check(generation.load(Ordering::Acquire), true, || {
+                verifies.set(verifies.get() + 1);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(verifies.get(), 1);
+
+        // Bumping the AtomicU64 invalidates the steady-frame skip and triggers verify_attachment.
+        generation.fetch_add(1, Ordering::Release);
+        guard
+            .check(generation.load(Ordering::Acquire), false, || {
+                verifies.set(verifies.get() + 1);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(verifies.get(), 2);
+
+        // Subsequent steady frames at the new generation skip again until another bump.
+        guard
+            .check(generation.load(Ordering::Acquire), false, || {
+                verifies.set(verifies.get() + 1);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(verifies.get(), 2);
+
+        // A failing verify_attachment propagates and does NOT advance verified generation.
+        generation.fetch_add(1, Ordering::Release);
+        let err = guard
+            .check(generation.load(Ordering::Acquire), false, || {
+                verifies.set(verifies.get() + 1);
+                Err(HidQueryError::Disconnected.into())
+            })
+            .unwrap_err();
+        assert_eq!(err, HidQueryError::Disconnected.into());
+        assert_eq!(verifies.get(), 3);
+        // Repeating the check still calls verify_attachment because generation wasn't committed.
+        let _ = guard.check(generation.load(Ordering::Acquire), false, || {
+            verifies.set(verifies.get() + 1);
+            Err(HidQueryError::Disconnected.into())
+        });
+        assert_eq!(verifies.get(), 4);
+    }
+
+    #[test]
+    fn io_slot_reuses_single_event_handle_and_buffer_allocation() {
+        let mut slot = IoSlot::new(64).unwrap();
+        let initial_event = slot.event.0;
+        let initial_ptr = unsafe { (*slot.buffer.get()).as_ptr() };
+
+        slot.fill_output(
+            HidCollection {
+                output_report_bytes: 64,
+                output_report_id: 0x4b,
+                ..COLLECTION
+            },
+            &[0x4b, 0x80, 0x85],
+        )
+        .unwrap();
+        slot.reset_overlapped().unwrap();
+
+        let after_event = slot.event.0;
+        let after_ptr = slot.buffer.get_mut().as_ptr();
+        assert_eq!(initial_event, after_event);
+        assert_eq!(initial_ptr, after_ptr);
+        assert_eq!(&slot.buffer.get_mut()[..4], &[0x4b, 0x80, 0x85, 0x00]);
+    }
 }
 use std::cell::{Cell, UnsafeCell};
 use std::ffi::c_void;
@@ -495,7 +581,7 @@ use std::mem::size_of;
 use std::ptr::null_mut;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicU64, Ordering},
 };
 use std::time::Instant;
 
@@ -515,13 +601,13 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResultEx, OVERLAPPED};
-use windows_sys::Win32::System::Threading::WaitForSingleObject;
+use windows_sys::Win32::System::Threading::{ResetEvent, WaitForSingleObject};
 
-use super::super::scan_usb_strict;
+use super::super::{PowerRegistration, scan_usb_strict};
 use super::{
     CollectionPath, GUID, Handle, HidD_GetHidGuid, HidSession, arrival, check_deadline,
     collection_paths_with, config_error, confirm_descriptor, discovery_error, last_error,
-    matches_descriptor_with, output_report, power_generation, proven_parent, select_direct_owner,
+    matches_descriptor_with, power_generation, proven_parent, select_direct_owner,
     unique_collection, win_error,
 };
 use crate::{DirectHidError, DirectHidQuery, DirectHidTarget, HidCollection, HidQueryError, UsbId};
@@ -542,8 +628,17 @@ pub(crate) fn open_direct_hid(
     }
     check_deadline(deadline)?;
     let topology = TopologyWatch::new()?;
+    let initial_generation = topology.generation();
     let (path, binding) = unique_path(model, collection, target, deadline)?;
-    topology.verify()?;
+    if topology.generation() != initial_generation {
+        return Err(HidQueryError::Disconnected.into());
+    }
+    let send_slot = Cell::new(Some(Box::new(IoSlot::new(usize::from(
+        collection.output_report_bytes,
+    ))?)));
+    let recv_slot = Cell::new(Some(Box::new(IoSlot::new(usize::from(
+        collection.input_report_bytes,
+    ))?)));
     let session = DirectHidSession {
         inner: path.open_with(
             model,
@@ -553,11 +648,15 @@ pub(crate) fn open_direct_hid(
             matches_descriptor,
         )?,
         topology,
+        initial_generation,
+        generation_guard: GenerationGuard::new(initial_generation),
         model,
         terminal: None,
         output_attempted: Cell::new(false),
+        send_slot,
+        recv_slot,
     };
-    session.verify_current()?;
+    session.verify_full(deadline)?;
     Ok(session)
 }
 
@@ -734,12 +833,42 @@ fn matches_report_ids(
     )?)
 }
 
+struct GenerationGuard {
+    verified: Cell<u64>,
+}
+
+impl GenerationGuard {
+    fn new(initial: u64) -> Self {
+        Self {
+            verified: Cell::new(initial),
+        }
+    }
+
+    fn check(
+        &self,
+        current: u64,
+        force_full: bool,
+        verify_attachment: impl FnOnce() -> Result<(), DirectHidError>,
+    ) -> Result<(), DirectHidError> {
+        if !force_full && current == self.verified.get() {
+            return Ok(());
+        }
+        verify_attachment()?;
+        self.verified.set(current);
+        Ok(())
+    }
+}
+
 pub(crate) struct DirectHidSession {
     inner: HidSession,
     topology: TopologyWatch,
+    initial_generation: u64,
+    generation_guard: GenerationGuard,
     model: UsbId,
     terminal: Option<DirectHidError>,
     output_attempted: Cell<bool>,
+    send_slot: Cell<Option<Box<IoSlot>>>,
+    recv_slot: Cell<Option<Box<IoSlot>>>,
 }
 
 impl DirectHidSession {
@@ -748,14 +877,38 @@ impl DirectHidSession {
     }
 
     pub(crate) fn verify_current(&self) -> Result<(), DirectHidError> {
+        self.verify_generation(true)
+    }
+
+    fn verify_generation(&self, force_full: bool) -> Result<(), DirectHidError> {
         if let Some(error) = self.terminal {
             return Err(error);
         }
         check_deadline(self.inner.deadline)?;
-        self.topology.verify()?;
-        self.inner.verify_attachment()?;
-        self.topology.verify()?;
+        let current = self.topology.generation();
+        self.generation_guard.check(current, force_full, || {
+            self.inner.verify_attachment().map_err(Into::into)
+        })?;
+        let after = self.topology.generation();
+        if current != self.initial_generation || after != self.initial_generation {
+            // Ensure attachment was checked at least once on generation change
+            // before failing closed against transient topology changes.
+            if current == self.initial_generation {
+                self.inner.verify_attachment()?;
+            }
+            return Err(HidQueryError::Disconnected.into());
+        }
         Ok(check_deadline(self.inner.deadline)?)
+    }
+
+    fn verify_full(&self, deadline: Instant) -> Result<(), DirectHidError> {
+        self.verify_generation(true)?;
+        Ok(check_deadline(deadline)?)
+    }
+
+    fn verify_steady(&self, deadline: Instant) -> Result<(), DirectHidError> {
+        self.verify_generation(false)?;
+        Ok(check_deadline(deadline)?)
     }
 
     pub(crate) fn verify_unique(&self) -> Result<(), DirectHidError> {
@@ -763,13 +916,13 @@ impl DirectHidSession {
     }
 
     fn verify_unique_at(&self, deadline: Instant) -> Result<(), DirectHidError> {
-        self.verify_at(deadline)?;
+        self.verify_full(deadline)?;
         let target = DirectHidTarget::Bound(self.binding());
         let (path, _) = unique_path(self.model, self.inner.collection, target, deadline)?;
         if path.path != self.inner.target.path {
             return Err(HidQueryError::Disconnected.into());
         }
-        self.verify_at(deadline)
+        self.verify_full(deadline)
     }
 
     pub(crate) fn send(
@@ -779,8 +932,7 @@ impl DirectHidSession {
         output_may_have_submitted: &mut bool,
     ) -> Result<(), DirectHidError> {
         let deadline = deadline.min(self.inner.report_deadline());
-        let output = output_report(self.inner.collection, request)?;
-        let result = self.send_output(output, deadline, output_may_have_submitted);
+        let result = self.send_output(request, deadline, output_may_have_submitted);
         if let Err(error) = result {
             self.terminal = Some(error);
         }
@@ -796,18 +948,18 @@ impl DirectHidSession {
         accepts: &mut dyn FnMut(&[u8]) -> bool,
     ) -> Result<DirectHidQuery, DirectHidError> {
         let deadline = deadline.min(self.inner.report_deadline());
-        let output = output_report(self.inner.collection, request)?;
+        let collection = self.inner.collection;
         let result = query_frames(
-            self.inner.collection,
+            collection,
             remaining_input,
-            |input, wait, consumed| self.transfer(input, wait, deadline, consumed),
-            || self.send_output(output, deadline, output_may_have_submitted),
+            |wait, consumed, inspect| self.read_frame(wait, deadline, consumed, inspect),
+            || self.send_output(request, deadline, output_may_have_submitted),
             accepts,
         )
         .and_then(|reply| {
             match reply {
-                DirectHidQuery::Matched(_) => self.verify_at(deadline)?,
-                DirectHidQuery::CleanInputTimeout => self.verify_current()?,
+                DirectHidQuery::Matched(_) => self.verify_full(deadline)?,
+                DirectHidQuery::CleanInputTimeout => self.verify_generation(false)?,
             }
             Ok(reply)
         });
@@ -817,76 +969,144 @@ impl DirectHidSession {
         result
     }
 
-    fn verify_at(&self, deadline: Instant) -> Result<(), DirectHidError> {
-        self.verify_current()?;
-        Ok(check_deadline(deadline)?)
-    }
-
     fn send_output(
         &self,
-        output: Vec<u8>,
+        request: &[u8],
         deadline: Instant,
         output_may_have_submitted: &mut bool,
     ) -> Result<(), DirectHidError> {
-        let len = output.len() as u32;
-        let (result, _) =
-            self.transfer(output, Wait::Output, deadline, output_may_have_submitted)?;
-        require_complete_output(result, len)
+        let expected_bytes = u32::from(self.inner.collection.output_report_bytes);
+        let mut slot = self
+            .send_slot
+            .take()
+            .ok_or(DirectHidError::CleanupPending)?;
+        if let Err(error) = slot.fill_output(self.inner.collection, request) {
+            self.send_slot.set(Some(slot));
+            return Err(error);
+        }
+        let result = self.execute_slot(
+            slot,
+            Wait::Output,
+            deadline,
+            output_may_have_submitted,
+            |outcome, _| Ok(outcome),
+        );
+        match result {
+            Ok((slot, outcome)) => {
+                self.send_slot.set(Some(slot));
+                require_complete_output(outcome, expected_bytes)
+            }
+            Err((slot, error)) => {
+                if let Some(slot) = slot {
+                    self.send_slot.set(Some(slot));
+                }
+                Err(error)
+            }
+        }
     }
 
-    fn transfer(
+    fn read_frame(
         &self,
-        bytes: Vec<u8>,
+        wait: Wait,
+        deadline: Instant,
+        consumed: &mut bool,
+        inspect: &mut dyn FnMut(&[u8]) -> Result<ReadOutcome, DirectHidError>,
+    ) -> Result<ReadOutcome, DirectHidError> {
+        let slot = self
+            .recv_slot
+            .take()
+            .ok_or(DirectHidError::CleanupPending)?;
+        let result =
+            self.execute_slot(
+                slot,
+                wait,
+                deadline,
+                consumed,
+                |outcome, buffer| match outcome {
+                    Transfer::QueueEmpty => Ok(ReadOutcome::QueueEmpty),
+                    Transfer::CleanInputTimeout => Ok(ReadOutcome::CleanInputTimeout),
+                    Transfer::Complete(count) => {
+                        let count = count as usize;
+                        let slice = buffer
+                            .get(..count)
+                            .ok_or(DirectHidError::Transport(HidQueryError::InvalidReport))?;
+                        inspect(slice)
+                    }
+                },
+            );
+        match result {
+            Ok((slot, outcome)) => {
+                self.recv_slot.set(Some(slot));
+                Ok(outcome)
+            }
+            Err((slot, error)) => {
+                if let Some(slot) = slot {
+                    self.recv_slot.set(Some(slot));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn execute_slot<T>(
+        &self,
+        mut slot: Box<IoSlot>,
         wait: Wait,
         deadline: Instant,
         report_accounted: &mut bool,
-    ) -> Result<(Transfer, Vec<u8>), DirectHidError> {
-        let event = Handle::event()?;
-        let mut io = Box::new(PendingIo {
-            state: UnsafeCell::new(OVERLAPPED {
-                hEvent: event.0,
-                ..Default::default()
-            }),
-            event,
-            bytes: UnsafeCell::new(bytes),
-        });
+        on_complete: impl FnOnce(Transfer, &[u8]) -> Result<T, DirectHidError>,
+    ) -> SlotResult<T> {
+        if let Err(error) = slot.reset_overlapped() {
+            return Err((Some(slot), error.into()));
+        }
         let start = match wait {
             Wait::Output => start_output(
                 &self.output_attempted,
                 || self.verify_unique_at(deadline),
-                || self.verify_at(deadline),
+                || self.verify_full(deadline),
                 || {
                     *report_accounted = true;
-                    io.start(&self.inner.handle, wait)
+                    slot.start(&self.inner.handle, wait)
                 },
-            )?,
-            Wait::Queued | Wait::Input => {
-                self.verify_at(deadline)?;
-                io.start(&self.inner.handle, wait)
-            }
+            ),
+            Wait::Queued | Wait::Input => self
+                .verify_steady(deadline)
+                .map(|()| slot.start(&self.inner.handle, wait)),
+        };
+        let start = match start {
+            Ok(start) => start,
+            Err(error) => return Err((Some(slot), error)),
         };
         if start.is_ok() {
             *report_accounted = true;
         } else if let Err(code) = start
             && code != ERROR_IO_PENDING
         {
-            self.verify_at(deadline)?;
-            return Err(win_error(wait.operation(), code).into());
-        }
-        if let Err(error) = self.verify_at(deadline) {
-            if start == Err(ERROR_IO_PENDING) {
-                let (_io, evidence) =
-                    io.cancel_and_reap(&self.inner.handle, self.inner.deadline)?;
-                *report_accounted |= evidence.completion.is_ok();
+            if let Err(error) = self.verify_full(deadline) {
+                return Err((Some(slot), error));
             }
-            return Err(error);
+            return Err((Some(slot), win_error(wait.operation(), code).into()));
+        }
+        if let Err(error) = self.verify_steady(deadline) {
+            if start == Err(ERROR_IO_PENDING) {
+                match slot.cancel_and_reap(&self.inner.handle, self.inner.deadline) {
+                    Ok((returned, evidence)) => {
+                        *report_accounted |= evidence.completion.is_ok();
+                        return Err((Some(returned), error));
+                    }
+                    Err(cleanup_err) => return Err((None, cleanup_err)),
+                }
+            }
+            return Err((Some(slot), error));
         }
         let millis = match wait {
             Wait::Queued => 0,
             Wait::Input | Wait::Output => remaining_ms(deadline),
         };
-        let completed = io.wait(&self.inner.handle, millis);
-        let after_wait = self.verify_current();
+        let completed = slot.wait(&self.inner.handle, millis);
+        let needs_full_recheck = completed.is_err()
+            && !(matches!(wait, Wait::Queued) && completed == Err(ERROR_IO_INCOMPLETE));
+        let after_wait = self.verify_generation(needs_full_recheck);
         let outcome = match completed {
             Ok(count) => {
                 *report_accounted = true;
@@ -894,7 +1114,11 @@ impl DirectHidSession {
             }
             Err(code) if start == Err(ERROR_IO_PENDING) => {
                 let evidence;
-                (io, evidence) = io.cancel_and_reap(&self.inner.handle, self.inner.deadline)?;
+                (slot, evidence) =
+                    match slot.cancel_and_reap(&self.inner.handle, self.inner.deadline) {
+                        Ok(pair) => pair,
+                        Err(cleanup_err) => return Err((None, cleanup_err)),
+                    };
                 *report_accounted |= evidence.completion.is_ok();
                 after_cancel(wait, code, evidence.requested, evidence.completion)
             }
@@ -903,13 +1127,31 @@ impl DirectHidSession {
         // A timeout that ends only the response wait is the sole outcome
         // permitted past the exchange deadline. It still needs a live target
         // and remaining worker time.
-        after_wait?;
-        self.verify_current()?;
-        let outcome = outcome?;
-        if outcome != Transfer::CleanInputTimeout {
-            check_deadline(deadline)?;
+        if let Err(error) = after_wait {
+            return Err((Some(slot), error));
         }
-        Ok((outcome, io.bytes.into_inner()))
+        if let Err(error) = self.verify_generation(needs_full_recheck) {
+            return Err((Some(slot), error));
+        }
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => return Err((Some(slot), error)),
+        };
+        if outcome != Transfer::CleanInputTimeout
+            && let Err(error) = check_deadline(deadline)
+        {
+            return Err((Some(slot), error.into()));
+        }
+        // SAFETY: the I/O operation has completed or been reaped, so no OS
+        // reference to `slot.buffer` exists while inspecting it.
+        let value = {
+            let buffer = unsafe { &*slot.buffer.get() };
+            on_complete(outcome, buffer)
+        };
+        match value {
+            Ok(value) => Ok((slot, value)),
+            Err(error) => Err((Some(slot), error)),
+        }
     }
 }
 
@@ -940,20 +1182,68 @@ struct CancelEvidence {
     completion: Result<u32, u32>,
 }
 
-struct PendingIo {
+type SlotResult<T> = Result<(Box<IoSlot>, T), (Option<Box<IoSlot>>, DirectHidError)>;
+
+/// Pre-allocated overlapped event and fixed report buffer reused across frames.
+/// Wrapped in `Option<Box<IoSlot>>` so a `CleanupPending` fault can pin the
+/// allocation without risking use-after-free on drop.
+struct IoSlot {
     state: UnsafeCell<OVERLAPPED>,
     event: Handle,
-    bytes: UnsafeCell<Vec<u8>>,
+    buffer: UnsafeCell<Vec<u8>>,
 }
 
-impl PendingIo {
+impl IoSlot {
+    fn new(capacity: usize) -> Result<Self, HidQueryError> {
+        let event = Handle::event()?;
+        Ok(Self {
+            state: UnsafeCell::new(OVERLAPPED {
+                hEvent: event.0,
+                ..Default::default()
+            }),
+            event,
+            buffer: UnsafeCell::new(vec![0u8; capacity]),
+        })
+    }
+
+    fn reset_overlapped(&mut self) -> Result<(), HidQueryError> {
+        // SAFETY: exclusive `&mut self` guarantees no in-flight kernel read/write.
+        if unsafe { ResetEvent(self.event.0) } == 0 {
+            return Err(win_error("ResetEvent", last_error()));
+        }
+        *self.state.get_mut() = OVERLAPPED {
+            hEvent: self.event.0,
+            ..Default::default()
+        };
+        Ok(())
+    }
+
+    fn fill_output(
+        &mut self,
+        collection: HidCollection,
+        request: &[u8],
+    ) -> Result<(), DirectHidError> {
+        let len = usize::from(collection.output_report_bytes);
+        if collection.input_report_bytes == 0
+            || request.first().copied() != Some(collection.output_report_id)
+            || request.len() > len
+        {
+            return Err(HidQueryError::InvalidReport.into());
+        }
+        let buf = self.buffer.get_mut();
+        debug_assert_eq!(buf.len(), len);
+        buf[..request.len()].copy_from_slice(request);
+        buf[request.len()..].fill(0);
+        Ok(())
+    }
+
     fn start(&self, handle: &Handle, wait: Wait) -> Result<(), u32> {
         #[cfg(test)]
         super::probe::report(wait.operation());
         // SAFETY: this is the only access to the owned buffer before the
         // transfer. There will be no further access until completion.
         let (bytes, count) = unsafe {
-            let bytes = &mut *self.bytes.get();
+            let bytes = &mut *self.buffer.get();
             (bytes.as_mut_ptr(), bytes.len() as u32)
         };
         let overlapped = self.state.get();
@@ -1019,26 +1309,39 @@ fn remaining_ms(deadline: Instant) -> u32 {
 const MAX_DRAIN: usize = 32;
 const MAX_CANDIDATES: usize = 32;
 
+enum ReadOutcome {
+    QueueEmpty,
+    CleanInputTimeout,
+    Consumed,
+    Matched(Vec<u8>),
+}
+
 fn query_frames(
     collection: HidCollection,
     remaining: &mut usize,
-    mut read: impl FnMut(Vec<u8>, Wait, &mut bool) -> Result<(Transfer, Vec<u8>), DirectHidError>,
+    mut read: impl FnMut(
+        Wait,
+        &mut bool,
+        &mut dyn FnMut(&[u8]) -> Result<ReadOutcome, DirectHidError>,
+    ) -> Result<ReadOutcome, DirectHidError>,
     write: impl FnOnce() -> Result<(), DirectHidError>,
     accepts: &mut dyn FnMut(&[u8]) -> bool,
 ) -> Result<DirectHidQuery, DirectHidError> {
-    let mut buffer = vec![0; usize::from(collection.input_report_bytes)];
     let mut empty = false;
     for _ in 0..MAX_DRAIN {
-        let outcome;
-        (outcome, buffer) =
-            read_with_budget(collection, buffer, Wait::Queued, remaining, &mut read)?;
+        let outcome =
+            read_with_budget(collection, Wait::Queued, remaining, &mut read, &mut |_| {
+                Ok(ReadOutcome::Consumed)
+            })?;
         match outcome {
-            Transfer::QueueEmpty => {
+            ReadOutcome::QueueEmpty => {
                 empty = true;
                 break;
             }
-            Transfer::Complete(_) => {}
-            Transfer::CleanInputTimeout => return Err(HidQueryError::InvalidReport.into()),
+            ReadOutcome::Consumed => {}
+            ReadOutcome::CleanInputTimeout | ReadOutcome::Matched(_) => {
+                return Err(HidQueryError::InvalidReport.into());
+            }
         }
     }
     if !empty {
@@ -1048,17 +1351,24 @@ fn query_frames(
     }
     write()?;
     for _ in 0..MAX_CANDIDATES {
-        let outcome;
-        (outcome, buffer) =
-            read_with_budget(collection, buffer, Wait::Input, remaining, &mut read)?;
-        match outcome {
-            Transfer::Complete(_) => {
-                if buffer.first() == Some(&collection.input_report_id) && accepts(&buffer) {
-                    return Ok(DirectHidQuery::Matched(buffer));
+        let outcome = read_with_budget(
+            collection,
+            Wait::Input,
+            remaining,
+            &mut read,
+            &mut |slice| {
+                if slice.first() == Some(&collection.input_report_id) && accepts(slice) {
+                    Ok(ReadOutcome::Matched(slice.to_vec()))
+                } else {
+                    Ok(ReadOutcome::Consumed)
                 }
-            }
-            Transfer::CleanInputTimeout => return Ok(DirectHidQuery::CleanInputTimeout),
-            Transfer::QueueEmpty => return Err(HidQueryError::InvalidReport.into()),
+            },
+        )?;
+        match outcome {
+            ReadOutcome::Matched(buffer) => return Ok(DirectHidQuery::Matched(buffer)),
+            ReadOutcome::Consumed => {}
+            ReadOutcome::CleanInputTimeout => return Ok(DirectHidQuery::CleanInputTimeout),
+            ReadOutcome::QueueEmpty => return Err(HidQueryError::InvalidReport.into()),
         }
     }
     Err(DirectHidError::InputBudgetExceeded)
@@ -1066,74 +1376,83 @@ fn query_frames(
 
 fn read_with_budget(
     collection: HidCollection,
-    buffer: Vec<u8>,
     wait: Wait,
     remaining: &mut usize,
-    read: impl FnOnce(Vec<u8>, Wait, &mut bool) -> Result<(Transfer, Vec<u8>), DirectHidError>,
-) -> Result<(Transfer, Vec<u8>), DirectHidError> {
+    read: impl FnOnce(
+        Wait,
+        &mut bool,
+        &mut dyn FnMut(&[u8]) -> Result<ReadOutcome, DirectHidError>,
+    ) -> Result<ReadOutcome, DirectHidError>,
+    on_frame: &mut dyn FnMut(&[u8]) -> Result<ReadOutcome, DirectHidError>,
+) -> Result<ReadOutcome, DirectHidError> {
     if *remaining == 0 {
         return Err(DirectHidError::InputBudgetExceeded);
     }
+    let expected_len = usize::from(collection.input_report_bytes);
     let mut consumed = false;
-    let result = read(buffer, wait, &mut consumed);
+    let result = read(wait, &mut consumed, &mut |slice| {
+        if slice.is_empty()
+            || slice.len() > expected_len
+            || (slice[0] == collection.input_report_id && slice.len() != expected_len)
+        {
+            return Err(HidQueryError::InvalidReport.into());
+        }
+        on_frame(slice)
+    });
     if consumed {
         *remaining -= 1;
     }
-    let (outcome, buffer) = result?;
-    if let Transfer::Complete(count) = outcome
-        && (count == 0
-            || count as usize > buffer.len()
-            || (buffer[0] == collection.input_report_id
-                && count != u32::from(collection.input_report_bytes)))
-    {
-        return Err(HidQueryError::InvalidReport.into());
-    }
-    Ok((outcome, buffer))
+    result
 }
 
 struct TopologyWatch {
     _usb: InterfaceNotification,
     _hid: InterfaceNotification,
-    changed: Arc<AtomicBool>,
+    _power: PowerRegistration,
+    generation: Arc<AtomicU64>,
 }
 
 impl TopologyWatch {
     fn new() -> Result<Self, HidQueryError> {
-        let changed = Arc::new(AtomicBool::new(false));
+        let generation = Arc::new(AtomicU64::new(0));
         let mut guid = GUID::default();
         // SAFETY: Windows fills the live HID interface class GUID.
         unsafe { HidD_GetHidGuid(&mut guid) };
+        let usb = InterfaceNotification::register(GUID_DEVINTERFACE_USB_DEVICE, &generation)?;
+        let hid = InterfaceNotification::register(guid, &generation)?;
+        let power = PowerRegistration::register_counter(&generation).map_err(|err| {
+            win_error(
+                "PowerRegisterSuspendResumeNotification",
+                err.raw_os_error().unwrap_or(1) as u32,
+            )
+        })?;
         Ok(Self {
-            _usb: InterfaceNotification::register(GUID_DEVINTERFACE_USB_DEVICE, &changed)?,
-            _hid: InterfaceNotification::register(guid, &changed)?,
-            changed,
+            _usb: usb,
+            _hid: hid,
+            _power: power,
+            generation,
         })
     }
 
-    fn verify(&self) -> Result<(), HidQueryError> {
-        if self.changed.load(Ordering::Acquire) {
-            // The notification alone supplies no proof of the matching
-            // topology, including transient second devices or collections.
-            return Err(HidQueryError::Disconnected);
-        }
-        Ok(())
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 }
 
 struct InterfaceNotification {
     handle: HCMNOTIFICATION,
-    context: *const AtomicBool,
+    context: *const AtomicU64,
 }
 
 impl InterfaceNotification {
-    fn register(guid: GUID, changed: &Arc<AtomicBool>) -> Result<Self, HidQueryError> {
+    fn register(guid: GUID, generation: &Arc<AtomicU64>) -> Result<Self, HidQueryError> {
         let mut filter = CM_NOTIFY_FILTER {
             cbSize: size_of::<CM_NOTIFY_FILTER>() as u32,
             FilterType: CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE,
             ..Default::default()
         };
         filter.u.DeviceInterface = CM_NOTIFY_FILTER_0_0 { ClassGuid: guid };
-        let context = Arc::into_raw(Arc::clone(changed));
+        let context = Arc::into_raw(Arc::clone(generation));
         let mut handle = null_mut();
         // SAFETY: filter and output are ABI-sized and live. The raw Arc ref
         // keeps callback state alive through unregistration.
@@ -1167,7 +1486,7 @@ unsafe extern "system" fn topology_changed(
     _size: u32,
 ) -> u32 {
     // SAFETY: registration holds an Arc ref until every callback has finished.
-    unsafe { (*context.cast::<AtomicBool>()).store(true, Ordering::Release) };
+    unsafe { (*context.cast::<AtomicU64>()).fetch_add(1, Ordering::Release) };
     ERROR_SUCCESS
 }
 

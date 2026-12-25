@@ -4,9 +4,17 @@
 //! [`PlatformContext`] through platform calls and tests without mutating
 //! process environment variables.
 
-use std::path::{Path, PathBuf};
+use std::{
+    fmt, io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
-use super::PlatformError;
+use super::{
+    PlatformError,
+    event_bus::{EventBus, LazyEventBus},
+    registry::PluginIndexCache,
+};
 
 /// Resolved `<LOCALAPPDATA>/RigPanel` (or isolated test root) deriving all
 /// persistent subdirectories.
@@ -78,15 +86,39 @@ impl DataDir {
 }
 
 /// Explicit execution context passed from CLI/desktop entry points into
-/// platform operations.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// platform operations. Each context owns an isolated plugin index cache and
+/// lazy OS kernel event bus; clones share them.
+#[derive(Clone)]
 pub struct PlatformContext {
     data_dir: DataDir,
+    plugin_cache: Arc<PluginIndexCache>,
+    event_bus: Arc<LazyEventBus>,
 }
+
+impl fmt::Debug for PlatformContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PlatformContext")
+            .field("data_dir", &self.data_dir)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for PlatformContext {
+    fn eq(&self, other: &Self) -> bool {
+        self.data_dir == other.data_dir
+    }
+}
+
+impl Eq for PlatformContext {}
 
 impl PlatformContext {
     pub fn new(data_dir: DataDir) -> Self {
-        Self { data_dir }
+        let plugin_cache = Arc::new(PluginIndexCache::new(data_dir.plugins()));
+        Self {
+            data_dir,
+            plugin_cache,
+            event_bus: Arc::new(LazyEventBus::default()),
+        }
     }
 
     pub fn from_local_app_data(local_app_data: impl AsRef<Path>) -> Result<Self, PlatformError> {
@@ -103,6 +135,21 @@ impl PlatformContext {
 
     pub fn data_dir(&self) -> &DataDir {
         &self.data_dir
+    }
+
+    pub(crate) fn plugin_cache(&self) -> &Arc<PluginIndexCache> {
+        &self.plugin_cache
+    }
+
+    /// Force invalidation of this context's cached plugin index so the next
+    /// access rescans `plugins/` and recomputes all `content_sha256` digests.
+    pub fn invalidate_plugin_cache(&self) {
+        self.plugin_cache.invalidate();
+    }
+
+    /// Lazily start and return the OS kernel event bus scoped to this context.
+    pub fn event_bus(&self) -> io::Result<Arc<EventBus>> {
+        self.event_bus.get_or_start(&self.data_dir)
     }
 }
 

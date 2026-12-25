@@ -286,13 +286,25 @@ pub fn controls_for_settings_with(
         return Err(CapabilityError::PermissionDenied);
     }
     let root = ctx.data_dir().grants();
-    read_foreground_direct(&root, row, |package, body| {
+    let registry = ctx.plugin_cache().for_id_verified(&row.plugin_id);
+    read_foreground_direct_with_registry(&root, &registry, row, |package, body| {
         call_worker(&root, package, body, direct_host_error)
     })
 }
 
+#[cfg(test)]
 fn read_foreground_direct(
     root: &Path,
+    row: &ModelRow,
+    call: impl Fn(&Package, &str) -> Result<String, CapabilityError>,
+) -> Result<Controls, CapabilityError> {
+    let registry = Registry::for_id(&plugin_dir(root), &row.plugin_id);
+    read_foreground_direct_with_registry(root, &registry, row, call)
+}
+
+fn read_foreground_direct_with_registry(
+    root: &Path,
+    registry: &Registry,
     row: &ModelRow,
     call: impl Fn(&Package, &str) -> Result<String, CapabilityError>,
 ) -> Result<Controls, CapabilityError> {
@@ -304,10 +316,9 @@ fn read_foreground_direct(
         .as_ref()
         .filter(|epoch| row.connected_count == 1 && epoch.0.valid_for(1))
         .ok_or(CapabilityError::TargetInvalid)?;
-    let registry = Registry::for_id(&plugin_dir(root), &row.plugin_id);
     let package = direct_package(
         root,
-        &registry,
+        registry,
         &row.plugin_id,
         row.content_sha256
             .as_deref()
@@ -342,7 +353,7 @@ pub fn controls_direct_with(
     sha256: &str,
 ) -> Result<Controls, CapabilityError> {
     let root = ctx.data_dir().grants();
-    let registry = Registry::for_id(&ctx.data_dir().plugins(), id);
+    let registry = ctx.plugin_cache().for_id_verified(id);
     let package = direct_package(&root, &registry, id, sha256)?;
     let _lock = lock(&root, package, false)?;
     external::recheck(&root, package)?;
@@ -503,6 +514,17 @@ pub(super) fn read_battery_direct(row: &ModelRow) -> Result<BatteryReading, Capa
     read_battery_direct_in(&root, row)
 }
 
+pub(super) fn read_battery_direct_for(
+    ctx: &PlatformContext,
+    row: &ModelRow,
+) -> Result<BatteryReading, CapabilityError> {
+    let root = ctx.data_dir().grants();
+    let registry = ctx.plugin_cache().for_id_verified(&row.plugin_id);
+    read_battery_direct_with_registry(&root, &registry, row, |package, body| {
+        call_worker(&root, package, body, direct_host_error)
+    })
+}
+
 pub(super) fn read_battery_direct_in(
     root: &Path,
     row: &ModelRow,
@@ -514,6 +536,16 @@ pub(super) fn read_battery_direct_in(
 
 fn read_battery_direct_with(
     root: &Path,
+    row: &ModelRow,
+    call: impl FnOnce(&Package, &str) -> Result<String, CapabilityError>,
+) -> Result<BatteryReading, CapabilityError> {
+    let registry = Registry::for_id(&plugin_dir(root), &row.plugin_id);
+    read_battery_direct_with_registry(root, &registry, row, call)
+}
+
+fn read_battery_direct_with_registry(
+    root: &Path,
+    registry: &Registry,
     row: &ModelRow,
     call: impl FnOnce(&Package, &str) -> Result<String, CapabilityError>,
 ) -> Result<BatteryReading, CapabilityError> {
@@ -553,8 +585,7 @@ fn read_battery_direct_with(
         .content_sha256
         .as_deref()
         .ok_or(CapabilityError::PermissionDenied)?;
-    let registry = Registry::for_id(&plugin_dir(root), &row.plugin_id);
-    let package = direct_package(root, &registry, &row.plugin_id, sha)?;
+    let package = direct_package(root, registry, &row.plugin_id, sha)?;
     let usb = package.manifest().matches.usb();
     if (usb.vid, usb.pid) != (row.vendor_id, row.product_id) {
         return Err(CapabilityError::TargetInvalid);
@@ -611,7 +642,7 @@ pub fn inspect_direct_with_context(
     sha256: &str,
 ) -> Result<Inspection, CapabilityError> {
     let root = ctx.data_dir().grants();
-    let registry = Registry::for_id(&ctx.data_dir().plugins(), id);
+    let registry = ctx.plugin_cache().for_id_verified(id);
     let package = direct_package(&root, &registry, id, sha256)?;
     inspect_direct_with(&root, package, |body| {
         call_worker(&root, package, body, direct_host_error)
@@ -630,13 +661,25 @@ pub fn inspect_direct_for_model_with(
     row: &ModelRow,
 ) -> Result<Inspection, CapabilityError> {
     let root = ctx.data_dir().grants();
-    inspect_foreground_direct(&root, row, |package, body| {
+    let registry = ctx.plugin_cache().for_id_verified(&row.plugin_id);
+    inspect_foreground_direct_with_registry(&root, &registry, row, |package, body| {
         call_worker(&root, package, body, direct_host_error)
     })
 }
 
+#[cfg(test)]
 fn inspect_foreground_direct(
     root: &Path,
+    row: &ModelRow,
+    call: impl FnOnce(&Package, &str) -> Result<String, CapabilityError>,
+) -> Result<Inspection, CapabilityError> {
+    let registry = Registry::for_id(&plugin_dir(root), &row.plugin_id);
+    inspect_foreground_direct_with_registry(root, &registry, row, call)
+}
+
+fn inspect_foreground_direct_with_registry(
+    root: &Path,
+    registry: &Registry,
     row: &ModelRow,
     call: impl FnOnce(&Package, &str) -> Result<String, CapabilityError>,
 ) -> Result<Inspection, CapabilityError> {
@@ -660,8 +703,7 @@ fn inspect_foreground_direct(
         .content_sha256
         .as_deref()
         .ok_or(CapabilityError::PermissionDenied)?;
-    let registry = Registry::for_id(&plugin_dir(root), &row.plugin_id);
-    let package = direct_package(root, &registry, &row.plugin_id, sha)?;
+    let package = direct_package(root, registry, &row.plugin_id, sha)?;
     let usb = package.manifest().matches.usb();
     if (usb.vid, usb.pid) != (row.vendor_id, row.product_id) {
         return Err(CapabilityError::TargetInvalid);
@@ -777,7 +819,7 @@ pub fn apply_custom_setting_with(
         .as_deref()
         .ok_or(CapabilityError::UnsupportedCapability)?;
     let root = ctx.data_dir().grants();
-    let registry = Registry::for_id(&ctx.data_dir().plugins(), &binding.plugin_id);
+    let registry = ctx.plugin_cache().for_id_verified(&binding.plugin_id);
     let package =
         direct_package(&root, &registry, &binding.plugin_id, sha).inspect_err(|error| {
             if *error == CapabilityError::PermissionDenied {

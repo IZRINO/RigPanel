@@ -11,6 +11,7 @@ use std::{
 mod context;
 mod controls;
 mod direct_grants;
+mod event_bus;
 mod external;
 mod inspect_wire;
 mod package_resources;
@@ -29,6 +30,9 @@ pub use controls::{
     inspect_direct_with_context, read_device_battery, read_device_battery_with,
 };
 pub use direct_grants::{DirectCustomSetting, DirectSetting};
+pub use event_bus::{
+    EventBus, EventSubscription, GenerationSnapshot, KernelEvent, KernelEventKind, NextEvent,
+};
 pub use package_resources::{
     LoadedPluginPresets, PluginDeviceImage, PluginImageFormat, delete_plugin_user_preset,
     delete_plugin_user_preset_with, load_plugin_device_images, load_plugin_device_images_with,
@@ -520,29 +524,53 @@ fn persist_small_grant(root: &Path, path: PathBuf, contents: &[u8]) -> Result<()
 struct Platform<B> {
     grants: PathBuf,
     plugins: PathBuf,
+    cache: Option<std::sync::Arc<registry::PluginIndexCache>>,
     backend: B,
 }
 
 impl<B: Backend> Platform<B> {
+    #[cfg(test)]
     fn new(grants: PathBuf, backend: B) -> Self {
         let plugins = plugin_dir(&grants);
         Self {
             grants,
             plugins,
+            cache: None,
             backend,
         }
     }
 
+    fn with_context(ctx: &PlatformContext, backend: B) -> Self {
+        Self {
+            grants: ctx.data_dir().grants(),
+            plugins: ctx.data_dir().plugins(),
+            cache: Some(std::sync::Arc::clone(ctx.plugin_cache())),
+            backend,
+        }
+    }
+
+    fn try_registry(&self) -> Result<Registry, rigpanel_plugin_package::loader::LoadError> {
+        match &self.cache {
+            Some(cache) => cache.try_registry(true),
+            None => Registry::try_scan(&self.plugins),
+        }
+    }
+
+    fn registry(&self) -> Registry {
+        self.try_registry().unwrap_or_default()
+    }
+
     fn refresh(&self) -> Result<Dashboard, PlatformError> {
-        let registry =
-            Registry::try_scan(&self.plugins).map_err(|_| PlatformError::PluginInventory)?;
+        let registry = self
+            .try_registry()
+            .map_err(|_| PlatformError::PluginInventory)?;
         let discovery = self.backend.passive_discovery(&registry)?;
         self.dashboard_for_registry(discovery.models, &registry, &discovery.hid_topologies)
     }
 
     #[cfg(any(test, feature = "test-fixtures"))]
     fn dashboard(&self, connected: Discovery) -> Result<Dashboard, PlatformError> {
-        let registry = Registry::scan(&self.plugins);
+        let registry = self.registry();
         self.dashboard_for_registry(connected, &registry, &HidTopologies::new())
     }
 
@@ -632,7 +660,7 @@ impl<B: Backend> Platform<B> {
         if install {
             return Err(PlatformError::Worker(CapabilityError::UnsupportedOperation));
         }
-        let registry = Registry::scan(&self.plugins);
+        let registry = self.registry();
         if !rigpanel_plugin_api::valid_plugin_id(id)
             || (registry.find(id).is_none() && !external::has_grant_record(&self.grants, id))
         {
@@ -654,7 +682,7 @@ pub fn refresh() -> Result<Dashboard, PlatformError> {
 
 /// Refresh with an explicit [`PlatformContext`].
 pub fn refresh_with(ctx: &PlatformContext) -> Result<Dashboard, PlatformError> {
-    Platform::new(ctx.data_dir().grants(), Windows).refresh()
+    Platform::with_context(ctx, Windows).refresh()
 }
 
 #[cfg(feature = "test-fixtures")]
@@ -666,7 +694,7 @@ pub fn offline_fixture_dashboard() -> Result<Dashboard, PlatformError> {
 #[cfg(feature = "test-fixtures")]
 #[doc(hidden)]
 pub fn offline_fixture_dashboard_with(ctx: &PlatformContext) -> Result<Dashboard, PlatformError> {
-    Platform::new(ctx.data_dir().grants(), Windows).dashboard(Discovery {
+    Platform::with_context(ctx, Windows).dashboard(Discovery {
         version: DISCOVERY_VERSION,
         models: Vec::new(),
         external: Vec::new(),
@@ -683,7 +711,7 @@ pub fn set_installed_with(
     plugin_id: &str,
     installed: bool,
 ) -> Result<(), PlatformError> {
-    Platform::new(ctx.data_dir().grants(), Windows).set_installed(plugin_id, installed)
+    Platform::with_context(ctx, Windows).set_installed(plugin_id, installed)
 }
 
 /// Revoke external grants for a known installed or previously authorized package.
@@ -707,7 +735,7 @@ pub fn set_installed_version_with(
     installed: bool,
     expected_sha256: Option<&str>,
 ) -> Result<(), PlatformError> {
-    Platform::new(ctx.data_dir().grants(), Windows).set_installed_version(
+    Platform::with_context(ctx, Windows).set_installed_version(
         plugin_id,
         installed,
         expected_sha256,

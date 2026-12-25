@@ -1,5 +1,11 @@
 //! Discover present USB hardware and perform bounded HID queries.
 
+mod events;
+pub use events::{
+    DirectoryPoll, DirectoryWatcher, EventSubscription, GenerationSnapshot, KernelEvent,
+    KernelEventBus, KernelEventKind, NextEvent,
+};
+
 mod hid;
 pub use hid::{
     DirectHidError, DirectHidQuery, DirectHidSession, DirectHidTarget, HidCollection,

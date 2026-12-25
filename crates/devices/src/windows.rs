@@ -17,6 +17,10 @@ use windows_sys::core::GUID;
 
 use super::{DiscoveryError, Flow, Inventory, UsbDevice, UsbId, UsbPresence};
 
+mod events;
+use events::PowerRegistration;
+pub(super) use events::{DirectoryWatcher, KernelEventBus};
+
 mod hid;
 pub(super) use hid::{
     DirectHidSession, HidSession, hid_collection_topologies, list_hid_collections, open_direct_hid,

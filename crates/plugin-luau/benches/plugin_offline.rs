@@ -164,6 +164,29 @@ fn bench_plugin_offline(c: &mut Criterion) {
         });
     });
 
+    group.bench_function("scan_16_synthetic_rgp_control_plane", |b| {
+        b.iter(|| {
+            let scan =
+                loader::scan_control_plane(black_box(dir.path())).expect("scan 16 control plane");
+            assert_eq!(scan.packages.len(), 16);
+            assert!(scan.packages.iter().all(|p| !p.assets_loaded()));
+            black_box(scan);
+        });
+    });
+
+    let index = loader::PackageIndex::from_scan(
+        loader::scan_control_plane(dir.path()).expect("build 16-package index"),
+    );
+    assert_eq!(index.len(), 16);
+    group.bench_function("cached_index_lookup_for_id_16_rgp", |b| {
+        b.iter(|| {
+            let pkg = index
+                .find(black_box("bench.synth-09"))
+                .expect("cache hit for bench.synth-09");
+            black_box(pkg.content_sha256());
+        });
+    });
+
     group.bench_function("load_single_rgp_and_hash", |b| {
         b.iter(|| {
             let pkg = loader::load(black_box(&single_rgp)).expect("load single rgp");

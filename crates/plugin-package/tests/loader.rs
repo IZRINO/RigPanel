@@ -1543,3 +1543,90 @@ fn scan_limits_total_retained_package_size() {
         Err(LoadError::PackageTooLarge)
     ));
 }
+
+#[test]
+fn three_digests_separate_code_assets_and_container_bytes() {
+    let manifest = MANIFEST.replace(
+        "schema_version = 1",
+        "schema_version = 2\nversion = \"0.1.0\"\ndevice_image = \"assets/device.png\"",
+    );
+    let base_zip = zip_package(
+        &[
+            ("manifest.toml", manifest.as_bytes()),
+            ("plugin.luau", b"return {}"),
+            ("assets/device.png", b"png-bytes-v1"),
+        ],
+        "meta-a",
+    );
+    let asset_changed_zip = zip_package(
+        &[
+            ("manifest.toml", manifest.as_bytes()),
+            ("plugin.luau", b"return {}"),
+            ("assets/device.png", b"png-bytes-v2"),
+        ],
+        "meta-a",
+    );
+    let code_changed_zip = zip_package(
+        &[
+            ("manifest.toml", manifest.as_bytes()),
+            ("plugin.luau", b"return { x = 1 }"),
+            ("assets/device.png", b"png-bytes-v1"),
+        ],
+        "meta-a",
+    );
+    let metadata_changed_zip = zip_package(
+        &[
+            ("manifest.toml", manifest.as_bytes()),
+            ("plugin.luau", b"return {}"),
+            ("assets/device.png", b"png-bytes-v1"),
+        ],
+        "meta-b",
+    );
+
+    let base = parse(PackageFormat::Zip, &base_zip).unwrap();
+    let asset_changed = parse(PackageFormat::Zip, &asset_changed_zip).unwrap();
+    let code_changed = parse(PackageFormat::Zip, &code_changed_zip).unwrap();
+    let metadata_changed = parse(PackageFormat::Zip, &metadata_changed_zip).unwrap();
+
+    // Asset change affects asset_sha256 + content_sha256, NOT code_sha256.
+    assert_ne!(asset_changed.asset_sha256(), base.asset_sha256());
+    assert_ne!(asset_changed.content_sha256(), base.content_sha256());
+    assert_eq!(asset_changed.code_sha256(), base.code_sha256());
+
+    // Code change affects code_sha256 + content_sha256, NOT asset_sha256.
+    assert_ne!(code_changed.code_sha256(), base.code_sha256());
+    assert_ne!(code_changed.content_sha256(), base.content_sha256());
+    assert_eq!(code_changed.asset_sha256(), base.asset_sha256());
+
+    // Container metadata change affects content_sha256 ONLY.
+    assert_ne!(metadata_changed.content_sha256(), base.content_sha256());
+    assert_eq!(metadata_changed.code_sha256(), base.code_sha256());
+    assert_eq!(metadata_changed.asset_sha256(), base.asset_sha256());
+
+    // Control-plane load matches all three digests identically without retaining asset bytes.
+    let cp = rigpanel_plugin_package::loader::parse_control_plane(PackageFormat::Zip, &base_zip)
+        .unwrap();
+    assert_eq!(cp.digests(), base.digests());
+    assert!(!cp.assets_loaded());
+    assert!(base.assets_loaded());
+    assert_eq!(cp.image_asset(), Some("assets/device.png"));
+    assert!(cp.asset("assets/device.png").is_none());
+
+    let index = rigpanel_plugin_package::loader::PackageIndex::from_packages(vec![cp]);
+    assert_eq!(index.len(), 1);
+    assert!(index.verify("test.dac", base.content_sha256()).is_some());
+    assert!(index.verify("test.dac", &"0".repeat(64)).is_none());
+}
+
+#[test]
+fn single_file_control_plane_matches_full_parse_and_tracks_file_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("demo.rgp.luau");
+    fs::write(&path, single_file(MANIFEST, "return {}")).unwrap();
+    let full = rigpanel_plugin_package::loader::load(&path).unwrap();
+    let cp = rigpanel_plugin_package::loader::load_control_plane(&path).unwrap();
+    assert_eq!(cp.digests(), full.digests());
+    assert_eq!(cp.file_identity(), full.file_identity());
+    assert!(cp.file_identity().is_some());
+    assert!(!cp.assets_loaded());
+}

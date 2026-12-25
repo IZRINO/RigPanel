@@ -2,9 +2,15 @@ use super::{Panel, TargetStateUnknown, Task};
 use gpui_kit::Context;
 use rigpanel_platform::{
     BatteryReading, ConnectionEpoch, Dashboard, DirectAuthorizationEpoch, HidTopologyEpoch,
-    ModelRow, read_device_battery,
+    KernelEventKind, ModelRow, PlatformContext, read_device_battery_with,
 };
-use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    pin::Pin,
+    task::{Context as TaskContext, Poll},
+    time::{Duration, Instant},
+};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const READ_WINDOW: Duration = Duration::from_secs(4);
@@ -41,7 +47,7 @@ struct BatteryAuthorization {
     topology: HidTopologyEpoch,
 }
 
-#[derive(Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub(super) struct Sample {
     pub(super) readout: Readout,
     plugin_id: String,
@@ -143,29 +149,47 @@ impl Status {
         Self::observe_filtered(dashboard, |_| false, read)
     }
 
-    fn observe_filtered(
+    fn observe_filtered_table(
         dashboard: &Dashboard,
         mut recovery_required: impl FnMut(&ModelRow) -> bool,
         mut read: impl FnMut(&ModelRow) -> Option<BatteryReading>,
-    ) -> Self {
+    ) -> (BTreeMap<String, Sample>, Self) {
+        let mut samples = BTreeMap::new();
         for row in &dashboard.devices {
             if let Some((epoch, authorization)) = pollable_target(row, recovery_required(row))
                 && let Some(reading) = read(row)
             {
-                return Self::Available(Sample {
-                    readout: Readout {
-                        device: row.name.clone(),
-                        percent: reading.percent(),
-                        charging: reading.charging(),
+                samples.insert(
+                    row.plugin_id.clone(),
+                    Sample {
+                        readout: Readout {
+                            device: row.name.clone(),
+                            percent: reading.percent(),
+                            charging: reading.charging(),
+                        },
+                        plugin_id: row.plugin_id.clone(),
+                        fingerprint: row.content_sha256.clone(),
+                        epoch,
+                        authorization,
                     },
-                    plugin_id: row.plugin_id.clone(),
-                    fingerprint: row.content_sha256.clone(),
-                    epoch,
-                    authorization,
-                });
+                );
             }
         }
-        idle_status(dashboard)
+        let status = samples
+            .values()
+            .next()
+            .cloned()
+            .map_or_else(|| idle_status(dashboard), Self::Available);
+        (samples, status)
+    }
+
+    #[cfg(test)]
+    fn observe_filtered(
+        dashboard: &Dashboard,
+        recovery_required: impl FnMut(&ModelRow) -> bool,
+        read: impl FnMut(&ModelRow) -> Option<BatteryReading>,
+    ) -> Self {
+        Self::observe_filtered_table(dashboard, recovery_required, read).1
     }
 
     fn readout(&self) -> Option<&Readout> {
@@ -176,8 +200,11 @@ impl Status {
     }
 }
 
+/// Multi-device battery snapshot table keyed by `plugin_id`, retaining only
+/// readings whose authorization, connection epoch, and HID topology still match.
 #[derive(Default)]
 pub(super) struct Monitor {
+    samples: BTreeMap<String, Sample>,
     status: Status,
     revision: u64,
     task: Option<Task<()>>,
@@ -190,10 +217,39 @@ impl Monitor {
     }
 
     fn replace_status(&mut self, status: Status) -> bool {
-        if self.status == status {
-            return false;
+        let changed = self.status != status;
+        match &status {
+            Status::Available(sample) => {
+                self.samples.clear();
+                self.samples
+                    .insert(sample.plugin_id.clone(), sample.clone());
+            }
+            _ => {
+                self.samples.clear();
+            }
         }
         self.status = status;
+        changed
+    }
+
+    fn replace_table(&mut self, samples: BTreeMap<String, Sample>, status: Status) -> bool {
+        let changed = self.samples != samples || self.status != status;
+        self.samples = samples;
+        self.status = status;
+        changed
+    }
+
+    fn sync_status_from_samples(&mut self, dashboard: &Dashboard) -> bool {
+        let next = self
+            .samples
+            .values()
+            .next()
+            .cloned()
+            .map_or_else(|| idle_status(dashboard), Status::Available);
+        if self.status == next {
+            return false;
+        }
+        self.status = next;
         true
     }
 
@@ -210,15 +266,15 @@ impl Monitor {
         let Some(dashboard) = dashboard else {
             return self.replace_status(Status::DiscoveryUnavailable);
         };
-        if let Status::Available(sample) = &self.status
-            && dashboard
+        let before_len = self.samples.len();
+        self.samples.retain(|_, sample| {
+            dashboard
                 .devices
                 .iter()
                 .any(|row| !recovery_required(row) && sample.is_current(row))
-        {
-            return false;
-        }
-        self.replace_status(idle_status(dashboard))
+        });
+        let removed = self.samples.len() != before_len;
+        self.sync_status_from_samples(dashboard) || removed
     }
 
     #[cfg(test)]
@@ -243,13 +299,21 @@ impl Monitor {
         recovery_required: bool,
     ) -> bool {
         self.advance_revision();
-        let matches_sample = match &self.status {
-            Status::Available(sample) => sample.is_from(id, fingerprint),
-            _ => false,
-        };
-        if !matches_sample {
-            if !matches!(self.status, Status::Available(_))
-                && let Some(row) = current
+        let removed = self.samples.get(id).is_some_and(|sample| {
+            !sample.is_from(id, fingerprint)
+                || current.is_none_or(|row| recovery_required || !sample.is_current(row))
+        });
+        if removed {
+            self.samples.remove(id);
+        }
+        if let Some(primary) = self.samples.values().next().cloned() {
+            let next = Status::Available(primary);
+            let changed = self.status != next;
+            self.status = next;
+            return removed || changed;
+        }
+        if !removed {
+            if let Some(row) = current
                 && connected_battery(row)
             {
                 let next = if pollable_target(row, recovery_required).is_none()
@@ -264,12 +328,6 @@ impl Monitor {
             return false;
         }
         if let Some(row) = current {
-            if !recovery_required
-                && let Status::Available(sample) = &self.status
-                && sample.is_current(row)
-            {
-                return false;
-            }
             let next = if !connected_battery(row) {
                 Status::NoSupportedDevice
             } else if pollable_target(row, recovery_required).is_none() && !has_battery_consent(row)
@@ -285,7 +343,7 @@ impl Monitor {
 
     fn catalog_changed(&mut self) -> bool {
         self.advance_revision();
-        if matches!(self.status, Status::Available(_)) {
+        if !self.samples.is_empty() || matches!(self.status, Status::Available(_)) {
             return self.replace_status(Status::AwaitingReading);
         }
         false
@@ -300,32 +358,60 @@ impl Monitor {
         let Some(dashboard) = dashboard else {
             return false;
         };
-        if let Status::Available(sample) = &self.status
-            && dashboard.devices.iter().any(|row| {
+        let before_len = self.samples.len();
+        self.samples.retain(|_, sample| {
+            !dashboard.devices.iter().any(|row| {
                 target.affects(row) && sample.is_from(&row.plugin_id, row.content_sha256.as_deref())
             })
-        {
-            return self.replace_status(Status::AwaitingReading);
+        });
+        if self.samples.len() == before_len {
+            return false;
         }
-        false
+        let next = self
+            .samples
+            .values()
+            .next()
+            .cloned()
+            .map_or(Status::AwaitingReading, Status::Available);
+        self.status = next;
+        true
     }
 
     fn readout_for(&self, row: &ModelRow) -> Option<&Readout> {
-        match &self.status {
-            Status::Available(sample) if sample.is_current(row) => Some(&sample.readout),
-            _ => None,
-        }
+        self.samples
+            .get(&row.plugin_id)
+            .filter(|sample| sample.is_current(row))
+            .map(|sample| &sample.readout)
     }
 
+    #[cfg(test)]
+    pub(super) fn snapshot_count(&self) -> usize {
+        self.samples.len()
+    }
+
+    #[cfg(test)]
     fn finish_poll(&mut self, revision: u64, status: Status) -> bool {
         self.revision == revision && self.replace_status(status)
     }
+
+    fn finish_poll_table(
+        &mut self,
+        revision: u64,
+        samples: BTreeMap<String, Sample>,
+        status: Status,
+    ) -> bool {
+        self.revision == revision && self.replace_table(samples, status)
+    }
 }
 
-fn poll_filtered(dashboard: &Dashboard, blocked: &[bool]) -> Status {
+fn poll_filtered_table(
+    ctx: &PlatformContext,
+    dashboard: &Dashboard,
+    blocked: &[bool],
+) -> (BTreeMap<String, Sample>, Status) {
     let deadline = Instant::now() + READ_WINDOW;
     let mut index = 0;
-    Status::observe_filtered(
+    Status::observe_filtered_table(
         dashboard,
         |_| {
             let recovery_required = blocked.get(index).copied().unwrap_or(false);
@@ -336,9 +422,37 @@ fn poll_filtered(dashboard: &Dashboard, blocked: &[bool]) -> Status {
             if Instant::now() >= deadline {
                 return None;
             }
-            read_device_battery(row).ok()
+            read_device_battery_with(ctx, row).ok()
         },
     )
+}
+
+enum Either<A, B> {
+    Left(A),
+    Right(B),
+}
+
+struct Race<A, B> {
+    left: Pin<Box<A>>,
+    right: Pin<Box<B>>,
+}
+
+impl<A, B> Future for Race<A, B>
+where
+    A: Future,
+    B: Future,
+{
+    type Output = Either<A::Output, B::Output>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        if let Poll::Ready(left) = self.left.as_mut().poll(cx) {
+            return Poll::Ready(Either::Left(left));
+        }
+        if let Poll::Ready(right) = self.right.as_mut().poll(cx) {
+            return Poll::Ready(Either::Right(right));
+        }
+        Poll::Pending
+    }
 }
 
 impl Panel {
@@ -425,19 +539,22 @@ impl Panel {
 
     #[cfg(test)]
     fn observe_synthetic_status(&mut self, dashboard: Option<&Dashboard>) -> bool {
-        let status = dashboard.map_or_else(Status::default, |dashboard| {
-            Status::observe_filtered(
-                dashboard,
-                |row| self.read_recovery.required(row),
-                |row| {
-                    super::smoke::battery_reading(row).or_else(|| {
-                        let reading = self.telemetry.get(&row.plugin_id)?.battery?;
-                        BatteryReading::new(reading.percent, reading.charging).ok()
-                    })
-                },
-            )
-        });
-        self.battery.replace_status(status)
+        let (samples, status) = dashboard.map_or_else(
+            || (BTreeMap::new(), Status::default()),
+            |dashboard| {
+                Status::observe_filtered_table(
+                    dashboard,
+                    |row| self.read_recovery.required(row),
+                    |row| {
+                        super::smoke::battery_reading(row).or_else(|| {
+                            let reading = self.telemetry.get(&row.plugin_id)?.battery?;
+                            BatteryReading::new(reading.percent, reading.charging).ok()
+                        })
+                    },
+                )
+            },
+        );
+        self.battery.replace_table(samples, status)
     }
 
     pub(super) fn sync_tray_battery(&mut self, cx: &mut Context<Self>) {
@@ -469,8 +586,11 @@ impl Panel {
             {
                 self.publish_battery(cx);
             }
+            let Some(platform_ctx) = self.platform_ctx.clone() else {
+                return;
+            };
+            let subscription = platform_ctx.event_bus().ok().map(|bus| bus.subscribe());
             let executor = cx.background_executor().clone();
-            let platform_ctx = self.platform_ctx.clone();
             self.battery.task = Some(cx.spawn(async move |view, cx| {
                 loop {
                     let Ok(revision) = view.update(cx, |view, _| view.battery.revision) else {
@@ -478,10 +598,7 @@ impl Panel {
                     };
                     let ctx = platform_ctx.clone();
                     let dashboard = executor
-                        .spawn(async move {
-                            let ctx = ctx.as_ref()?;
-                            rigpanel_platform::refresh_with(ctx).ok()
-                        })
+                        .spawn(async move { rigpanel_platform::refresh_with(&ctx).ok() })
                         .await;
                     let Ok(plan) = view.update(cx, |view, cx| {
                         if view.battery.revision != revision {
@@ -506,18 +623,24 @@ impl Panel {
                     let Some((dashboard, blocked)) = plan else {
                         continue;
                     };
-                    if let (Some(dashboard), Some(blocked)) = (dashboard, blocked)
-                        && dashboard.devices.iter().zip(&blocked).any(
-                            |(row, &recovery_required)| {
-                                pollable_target(row, recovery_required).is_some()
-                            },
-                        )
+                    let has_eligible_target = dashboard.as_ref().zip(blocked.as_ref()).is_some_and(
+                        |(dashboard, blocked)| {
+                            dashboard.devices.iter().zip(blocked).any(
+                                |(row, &recovery_required)| {
+                                    pollable_target(row, recovery_required).is_some()
+                                },
+                            )
+                        },
+                    );
+                    if has_eligible_target
+                        && let (Some(dashboard), Some(blocked)) = (dashboard, blocked)
                     {
-                        let status = executor
-                            .spawn(async move { poll_filtered(&dashboard, &blocked) })
+                        let ctx = platform_ctx.clone();
+                        let (samples, status) = executor
+                            .spawn(async move { poll_filtered_table(&ctx, &dashboard, &blocked) })
                             .await;
                         let Ok(current) = view.update(cx, |view, cx| {
-                            if view.battery.finish_poll(revision, status) {
+                            if view.battery.finish_poll_table(revision, samples, status) {
                                 view.publish_battery(cx);
                             }
                             view.battery.revision == revision
@@ -528,11 +651,56 @@ impl Panel {
                             continue;
                         }
                     }
-                    executor.timer(POLL_INTERVAL).await;
+
+                    // Only keep a low-frequency fallback timer when an eligible
+                    // authorized wireless device is active without push events;
+                    // otherwise wait purely on the OS kernel event bus.
+                    match (has_eligible_target, subscription.as_ref()) {
+                        (true, Some(sub)) => {
+                            let raced = Race {
+                                left: Box::pin(sub.next_event()),
+                                right: Box::pin(executor.timer(POLL_INTERVAL)),
+                            }
+                            .await;
+                            match raced {
+                                Either::Left(Some(event)) => {
+                                    if is_plugins_invalidation(event.kind) {
+                                        platform_ctx.invalidate_plugin_cache();
+                                    }
+                                }
+                                Either::Left(None) => break,
+                                Either::Right(()) => {}
+                            }
+                        }
+                        (false, Some(sub)) => {
+                            let Some(event) = sub.next_event().await else {
+                                break;
+                            };
+                            if is_plugins_invalidation(event.kind) {
+                                platform_ctx.invalidate_plugin_cache();
+                            }
+                        }
+                        (true, None) => {
+                            executor.timer(POLL_INTERVAL).await;
+                        }
+                        (false, None) => {
+                            break;
+                        }
+                    }
                 }
             }));
         }
     }
+}
+
+fn is_plugins_invalidation(kind: KernelEventKind) -> bool {
+    matches!(
+        kind,
+        KernelEventKind::PluginsDirectory
+            | KernelEventKind::DirectoryOverflow { plugins: true }
+            | KernelEventKind::DirectoryError { plugins: true }
+            | KernelEventKind::DirectoryParentReplaced { plugins: true }
+    )
 }
 
 #[cfg(test)]
@@ -1029,5 +1197,89 @@ mod tests {
         };
         assert!(monitor.reconcile(Some(&authorized)));
         assert!(matches!(monitor.status, Status::AwaitingReading));
+    }
+
+    #[test]
+    fn multi_device_battery_snapshot_table_tracks_multiple_devices_independently() {
+        let mut mouse = direct_battery_row();
+        mouse.plugin_id = "example.mouse".into();
+        mouse.name = "Mouse".into();
+        mouse.vendor_id = 0x1001;
+        mouse.direct_permissions.settings.read = true;
+        mouse.direct_permissions.background_battery = true;
+        mouse.direct_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+
+        let mut headset = direct_battery_row();
+        headset.plugin_id = "example.headset".into();
+        headset.name = "Headset".into();
+        headset.vendor_id = 0x1002;
+        headset.hid_topology = Some(HidTopologyEpoch::fixture([2, 1, 3, 1, 4, 1, 0, 0]));
+        headset.direct_permissions.settings.read = true;
+        headset.direct_permissions.background_battery = true;
+        headset.direct_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+
+        let mut dashboard = Dashboard {
+            connected_models: Vec::new(),
+            devices: vec![mouse.clone(), headset.clone()],
+        };
+        let mut monitor = Monitor::default();
+        let (samples, status) = Status::observe_filtered_table(
+            &dashboard,
+            |_| false,
+            |row| match row.plugin_id.as_str() {
+                "example.mouse" => BatteryReading::new(80, false).ok(),
+                "example.headset" => BatteryReading::new(45, true).ok(),
+                _ => None,
+            },
+        );
+        assert!(monitor.finish_poll_table(monitor.revision, samples, status));
+        assert_eq!(monitor.snapshot_count(), 2);
+        assert_eq!(monitor.readout_for(&mouse).map(|r| r.percent), Some(80));
+        assert_eq!(monitor.readout_for(&headset).map(|r| r.percent), Some(45));
+        assert_eq!(
+            monitor.readout_for(&headset).map(|r| r.charging),
+            Some(true)
+        );
+
+        // Revoking mouse drops only mouse while preserving headset snapshot.
+        dashboard.devices[0].direct_permissions.background_battery = false;
+        assert!(monitor.reconcile(Some(&dashboard)));
+        assert_eq!(monitor.snapshot_count(), 1);
+        assert!(monitor.readout_for(&mouse).is_none());
+        assert_eq!(monitor.readout_for(&headset).map(|r| r.percent), Some(45));
+
+        // TargetStateUnknown for headset clears headset without panicking.
+        let unknown = TargetStateUnknown::for_model(&headset);
+        assert!(monitor.target_unknown(Some(&dashboard), &unknown));
+        assert_eq!(monitor.snapshot_count(), 0);
+        assert!(monitor.readout_for(&headset).is_none());
+    }
+
+    #[test]
+    fn disabled_battery_toggle_performs_zero_reads_and_clears_table() {
+        let mut row = direct_battery_row();
+        row.direct_permissions.settings.read = true;
+        row.direct_permissions.background_battery = true;
+        row.direct_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+        let dashboard = Dashboard {
+            connected_models: Vec::new(),
+            devices: vec![row.clone()],
+        };
+        let mut monitor = Monitor::default();
+        let (samples, status) = Status::observe_filtered_table(
+            &dashboard,
+            |_| false,
+            |_| BatteryReading::new(90, false).ok(),
+        );
+        assert!(monitor.finish_poll_table(monitor.revision, samples, status));
+        assert_eq!(monitor.snapshot_count(), 1);
+
+        // Toggle off clears table and advances revision so no stale poll publishes.
+        let stale_rev = monitor.revision;
+        monitor.advance_revision();
+        assert!(monitor.replace_status(Status::NoSupportedDevice));
+        assert_eq!(monitor.snapshot_count(), 0);
+        assert!(monitor.readout_for(&row).is_none());
+        assert!(!monitor.finish_poll_table(stale_rev, BTreeMap::new(), Status::AwaitingReading));
     }
 }

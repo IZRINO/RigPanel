@@ -513,7 +513,7 @@ pub fn read_device_battery_with(
     if !row.direct_battery_available() {
         return Err(CapabilityError::UnsupportedCapability);
     }
-    scoped::read_battery_direct_in(&ctx.data_dir().grants(), row)
+    scoped::read_battery_direct_for(ctx, row)
 }
 
 pub fn apply_setting(
@@ -538,7 +538,14 @@ pub fn apply_setting_with(
         return Err(CapabilityError::UnsupportedOperation);
     }
     let dir = ctx.data_dir();
-    apply_setting_in(&dir.grants(), &dir.plugins(), binding, expected, desired)
+    apply_setting_cached(
+        &dir.grants(),
+        &dir.plugins(),
+        Some(ctx.plugin_cache()),
+        binding,
+        expected,
+        desired,
+    )
 }
 
 fn apply_setting_in(
@@ -548,7 +555,21 @@ fn apply_setting_in(
     expected: Setting,
     desired: Setting,
 ) -> Result<ApplyResult, CapabilityError> {
-    let registry = Registry::for_id(plugins, &binding.plugin_id);
+    apply_setting_cached(root, plugins, None, binding, expected, desired)
+}
+
+fn apply_setting_cached(
+    root: &Path,
+    plugins: &Path,
+    cache: Option<&registry::PluginIndexCache>,
+    binding: &SessionBinding,
+    expected: Setting,
+    desired: Setting,
+) -> Result<ApplyResult, CapabilityError> {
+    let registry = match cache {
+        Some(cache) => cache.for_id_verified(&binding.plugin_id),
+        None => Registry::for_id(plugins, &binding.plugin_id),
+    };
     let package = control_package(
         root,
         &registry,
