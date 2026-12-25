@@ -5,17 +5,11 @@ use gpui_kit::{
 };
 use rigpanel_platform::{
     ApplyResult, CapabilityError, CapabilityId, ControlPermissions, Controls, CustomSettingKey,
-    CustomValue, EqCurve, GrantClass, LoadedPluginPresets, ModelRow, Operation, SessionBinding,
-    Setting,
+    CustomValue, EqCurve, GrantClass, LoadedPluginPresets, ModelRow, SessionBinding, Setting,
     plugin_management::{self as plugins, DirectGrantPreview, ManagementError, PluginPermissions},
 };
 use rigpanel_presentation as text;
-use std::{
-    cell::RefCell,
-    collections::HashMap,
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::time::Instant;
 
 use crate::theme::{
     CAPTION, LH_CAPTION, LH_PAGE_TITLE, PAGE_TITLE, Palette, RADIUS_SHARP, display_font, mono_font,
@@ -27,7 +21,7 @@ use super::{
     cards::{CardTelemetry, connection_label},
     debug_output::{DebugOutput, LiveFailure, LiveOperation, LiveOutcome},
     direct_consent, finish_live_debug, rail,
-    readbacks::{FirmwareReadback, ReadEvidence, Scope},
+    readbacks::FirmwareReadback,
     selection::{Choice, ChoiceGroup},
     shell::{PageShell, back_button},
     start_live_debug,
@@ -42,11 +36,28 @@ mod readbacks;
 mod scalars;
 #[cfg(test)]
 mod smoke;
+mod state;
 use custom::CustomInputs;
 use equalizer::EqualizerEditor;
 use scalars::ScalarDrafts;
 #[cfg(test)]
 pub(super) use smoke::record_direct_operation;
+use state::{
+    ApplyFailure, Channel, PresetChange, ReadFailure, ReadOutcome, SettingsState, StagedEdits,
+    StatusNotice, Tab, Update, WriteFailureOutcome, WriteReadback, WriteReadbackOutcome,
+    apply_failure, read_errors,
+};
+pub(super) use state::{ReadRecovery, TargetStateUnknown};
+
+impl From<StatusNotice> for Notice {
+    fn from(notice: StatusNotice) -> Self {
+        if notice.error {
+            Self::error(notice.title, notice.detail)
+        } else {
+            Self::info(notice.title, notice.detail)
+        }
+    }
+}
 
 actions!(
     rigpanel_settings,
@@ -65,157 +76,10 @@ pub(super) fn bind_keys(cx: &mut App) {
     ]);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Tab {
-    Adjust,
-    Equalizer,
-}
-
 pub(super) struct BackToDevices;
 
 pub(super) struct ControlReadPermissionChanged {
     pub(super) current: Option<Box<ModelRow>>,
-}
-
-pub(super) struct TargetStateUnknown {
-    vendor_id: u16,
-    product_id: u16,
-    hid_interface: Option<u8>,
-}
-
-impl TargetStateUnknown {
-    pub(super) fn for_model(row: &ModelRow) -> Self {
-        Self {
-            vendor_id: row.vendor_id,
-            product_id: row.product_id,
-            hid_interface: None,
-        }
-    }
-
-    pub(super) fn affects(&self, row: &ModelRow) -> bool {
-        self.vendor_id == row.vendor_id
-            && self.product_id == row.product_id
-            && self
-                .hid_interface
-                .is_none_or(|interface| row.hid_interface == Some(interface))
-    }
-}
-
-/// Kept for the desktop session, independently of the current settings entity
-/// and of changes to the package or connection evidence.
-#[derive(Clone, Default)]
-pub(super) struct ReadRecovery(Rc<RefCell<PendingRecovery>>);
-
-type PendingRecovery = HashMap<(u16, u16), Vec<RecoveryRequirement>>;
-
-#[derive(PartialEq, Eq)]
-enum RecoveryRequirement {
-    Standard(CapabilityId),
-    Custom(CustomSettingKey),
-}
-
-impl ReadRecovery {
-    pub(super) fn required(&self, row: &ModelRow) -> bool {
-        self.0
-            .borrow()
-            .contains_key(&(row.vendor_id, row.product_id))
-    }
-
-    #[cfg(test)]
-    pub(super) fn require_for_test(&self, row: &ModelRow, capability: CapabilityId) {
-        self.0.borrow_mut().insert(
-            (row.vendor_id, row.product_id),
-            vec![RecoveryRequirement::Standard(capability)],
-        );
-    }
-
-    fn observe(&self, row: &ModelRow, update: &Update, manual: bool) {
-        let target = (row.vendor_id, row.product_id);
-        let read_row = match update {
-            Update::Read {
-                fresh: Some(Ok(fresh)),
-                ..
-            } => fresh.as_ref(),
-            _ => row,
-        };
-        let mut pending = self.0.borrow_mut();
-        let mut require = |requirement| {
-            let requirements = pending.entry(target).or_default();
-            if !requirements.contains(&requirement) {
-                requirements.push(requirement);
-            }
-        };
-        match update {
-            Update::Read { result, .. } => match result.as_ref() {
-                Err(ReadFailure {
-                    dispatched: true,
-                    error,
-                }) if unclear(*error) => {
-                    for setting in &read_row.direct_settings {
-                        require(RecoveryRequirement::Standard(setting.capability));
-                    }
-                    for setting in &read_row.custom_settings {
-                        require(RecoveryRequirement::Custom(CustomSettingKey {
-                            plugin_id: read_row.plugin_id.clone(),
-                            id: setting.id.clone(),
-                        }));
-                    }
-                }
-                Ok(controls) => {
-                    for (id, reading) in &controls.readings {
-                        if reading.as_ref().is_err_and(|&error| unclear(error)) {
-                            require(RecoveryRequirement::Standard(*id));
-                        }
-                    }
-                    for (key, reading) in &controls.custom_readings {
-                        if reading.as_ref().is_err_and(|&error| unclear(error)) {
-                            require(RecoveryRequirement::Custom(key.clone()));
-                        }
-                    }
-                    if manual && let Some(requirements) = pending.get_mut(&target) {
-                        requirements
-                            .retain(|requirement| !requirement.confirmed(read_row, controls));
-                        if requirements.is_empty() {
-                            pending.remove(&target);
-                        }
-                    }
-                }
-                Err(_) => {}
-            },
-            Update::Applied { setting, .. } if update.state_unknown() => {
-                require(RecoveryRequirement::Standard(setting.capability()));
-            }
-            Update::CustomApplied { key, .. } if update.state_unknown() => {
-                require(RecoveryRequirement::Custom(key.clone()));
-            }
-            _ => {}
-        }
-    }
-}
-
-impl RecoveryRequirement {
-    fn confirmed(&self, row: &ModelRow, controls: &Controls) -> bool {
-        match self {
-            Self::Standard(capability) => {
-                let authorized =
-                    row.direct_permissions.settings.read && controls.direct_permissions.read;
-                authorized
-                    && controls.readings.iter().any(|(id, reading)| {
-                        id == capability
-                            && reading
-                                .as_ref()
-                                .is_ok_and(|setting| setting.capability() == *capability)
-                    })
-            }
-            Self::Custom(key) => {
-                row.direct_permissions.settings.read
-                    && controls.direct_permissions.read
-                    && controls
-                        .custom_reading(key)
-                        .is_some_and(|state| state.is_ok())
-            }
-        }
-    }
 }
 
 enum Command {
@@ -251,28 +115,7 @@ enum Command {
     },
 }
 
-#[derive(Clone, Copy)]
-enum Channel {
-    Device,
-    Presets,
-}
-
-#[derive(Default)]
-struct OperationStatus {
-    pending: Option<&'static str>,
-    notice: Option<Notice>,
-    saving_presets: bool,
-}
-
 impl Command {
-    fn can_start(&self, device: &OperationStatus, presets: &OperationStatus) -> bool {
-        let status = match self.channel() {
-            Channel::Device => device,
-            Channel::Presets => presets,
-        };
-        status.pending.is_none()
-    }
-
     fn channel(&self) -> Channel {
         match self {
             Self::ReadForeground { .. }
@@ -340,7 +183,7 @@ impl Command {
                 };
                 Update::Applied {
                     setting: desired,
-                    write: WriteReadback::observe(ctx, row, result),
+                    write: observe_write_readback(ctx, row, result),
                 }
             }
             Self::ApplyCustom {
@@ -349,7 +192,7 @@ impl Command {
                 expected,
                 desired,
             } => Update::CustomApplied {
-                write: WriteReadback::observe(
+                write: observe_write_readback(
                     ctx,
                     row,
                     match ctx {
@@ -433,32 +276,6 @@ fn load_presets_for_row(
     }
 }
 
-fn row_has_standard_scalars(row: &ModelRow) -> bool {
-    row.direct_settings
-        .iter()
-        .any(|setting| setting.capability != CapabilityId::AudioPeq)
-}
-
-fn row_has_adjust_tab(row: &ModelRow) -> bool {
-    row_has_standard_scalars(row) || !row.custom_settings.is_empty()
-}
-
-fn row_has_equalizer(row: &ModelRow) -> bool {
-    row.package_presets_declared || row.declared_capabilities.contains(&CapabilityId::AudioPeq)
-}
-
-fn row_shows_quick_eq(row: &ModelRow) -> bool {
-    row_has_adjust_tab(row) && row_has_equalizer(row)
-}
-
-fn initial_tab(row: &ModelRow) -> Tab {
-    if !row_has_adjust_tab(row) && row_has_equalizer(row) {
-        Tab::Equalizer
-    } else {
-        Tab::Adjust
-    }
-}
-
 fn refresh_device(
     ctx: Option<&rigpanel_platform::PlatformContext>,
     plugin_id: &str,
@@ -475,320 +292,73 @@ fn refresh_device(
         .ok_or(CapabilityError::TargetInvalid)
 }
 
-enum PresetChange {
-    Load,
-    Save(String),
-    Delete(String),
-}
-
-#[derive(Clone, Copy)]
-struct ReadFailure {
-    dispatched: bool,
-    error: CapabilityError,
-}
-
-impl ReadFailure {
-    fn dispatched(error: CapabilityError) -> Self {
-        Self {
-            dispatched: true,
-            error,
-        }
-    }
-}
-
-enum Update {
-    Read {
-        result: Box<Result<Controls, ReadFailure>>,
-        fresh: Option<Result<Box<ModelRow>, CapabilityError>>,
-    },
-    Inspected {
-        result: Result<FirmwareReadback, CapabilityError>,
-        current: Result<Box<ModelRow>, CapabilityError>,
-    },
-    DirectPreview(Result<Box<DirectGrantPreview>, ManagementError>),
-    DirectPermission {
-        result: Result<(), ManagementError>,
-        current: Result<Box<ModelRow>, CapabilityError>,
-    },
-    Applied {
-        setting: Setting,
-        write: WriteReadback,
-    },
-    CustomApplied {
-        key: CustomSettingKey,
-        value: CustomValue,
-        write: WriteReadback,
-    },
-    Presets {
-        changed: PresetChange,
-        result: Result<LoadedPluginPresets, CapabilityError>,
-    },
-}
-
-fn unclear(error: CapabilityError) -> bool {
-    matches!(
-        error,
-        CapabilityError::Unconfirmed | CapabilityError::CleanupPending
-    )
-}
-
-fn read_errors(controls: &Controls) -> impl Iterator<Item = CapabilityError> + '_ {
-    controls
-        .readings
-        .iter()
-        .filter_map(|(_, result)| result.as_ref().err().copied())
-        .chain(
-            controls
-                .custom_readings
-                .iter()
-                .filter_map(|(_, result)| result.as_ref().err().copied()),
-        )
-}
-
-impl Update {
-    #[cfg(test)]
-    fn read(result: Result<Controls, ReadFailure>) -> Self {
-        Self::Read {
-            result: Box::new(result),
-            fresh: None,
-        }
-    }
-
-    fn state_unknown(&self) -> bool {
-        match self {
-            Self::Read { result, .. } => match result.as_ref() {
-                Err(ReadFailure {
-                    dispatched: true,
-                    error,
-                }) => unclear(*error),
-                Ok(controls) => read_errors(controls).any(unclear),
-                Err(_) => false,
-            },
-            Self::Applied { write, .. } => {
-                write.result == Ok(ApplyResult::Unconfirmed) || write.result.is_err_and(unclear)
-            }
-            Self::CustomApplied { write, .. } => {
-                write.result == Ok(ApplyResult::Unconfirmed)
-                    || write.result.is_err_and(|error| {
-                        unclear(error) || error == CapabilityError::ReadbackMismatch
-                    })
-            }
-            _ => false,
-        }
-    }
-
-    fn live_result(&self) -> Option<LiveOutcome> {
-        match self {
-            Self::Inspected { result, current } => Some(
-                match result {
-                    Ok(reading)
-                        if readbacks::firmware_is_current(
-                            reading,
-                            current.as_deref().map_err(|&error| error),
-                        ) =>
-                    {
-                        Ok(())
-                    }
-                    Ok(_) => Err(CapabilityError::TargetInvalid),
-                    Err(error) => Err(*error),
+fn live_result(update: &Update) -> Option<LiveOutcome> {
+    match update {
+        Update::Inspected { result, current } => Some(
+            match result {
+                Ok(reading)
+                    if readbacks::is_firmware_current(
+                        reading,
+                        current.as_deref().map_err(|&error| error),
+                    ) =>
+                {
+                    Ok(())
                 }
-                .into(),
-            ),
-            Self::Read { result, .. } => Some(
-                match result.as_ref() {
-                    Ok(controls) if !controls.direct_permissions.read => {
-                        Err(CapabilityError::PermissionDenied)
-                    }
-                    Ok(controls) => read_errors(controls).next().map_or(Ok(()), Err),
-                    Err(failure) => Err(failure.error),
-                }
-                .into(),
-            ),
-            Self::Applied { write, .. } | Self::CustomApplied { write, .. } => {
-                Some(match write.visible_result() {
-                    Ok(ApplyResult::Applied | ApplyResult::AlreadySet) => LiveOutcome::Succeeded,
-                    Ok(ApplyResult::Unconfirmed) => LiveOutcome::Failed(LiveFailure::Unconfirmed),
-                    Err(error) => Err(error).into(),
-                })
+                Ok(_) => Err(CapabilityError::TargetInvalid),
+                Err(error) => Err(*error),
             }
-            _ => None,
+            .into(),
+        ),
+        Update::Read { result, .. } => Some(
+            match result.as_ref() {
+                Ok(controls) if !controls.direct_permissions.read => {
+                    Err(CapabilityError::PermissionDenied)
+                }
+                Ok(controls) => read_errors(controls).next().map_or(Ok(()), Err),
+                Err(failure) => Err(failure.error),
+            }
+            .into(),
+        ),
+        Update::Applied { write, .. } | Update::CustomApplied { write, .. } => {
+            Some(match write.visible_result() {
+                Ok(ApplyResult::Applied | ApplyResult::AlreadySet) => LiveOutcome::Succeeded,
+                Ok(ApplyResult::Unconfirmed) => LiveOutcome::Failed(LiveFailure::Unconfirmed),
+                Err(error) => Err(error).into(),
+            })
         }
+        _ => None,
     }
 }
 
-struct WriteReadback {
+fn observe_write_readback(
+    ctx: Option<&rigpanel_platform::PlatformContext>,
+    row: &ModelRow,
     result: Result<ApplyResult, CapabilityError>,
-    current: Option<Result<Box<ModelRow>, CapabilityError>>,
-    stale: Option<CapabilityError>,
-}
-
-impl WriteReadback {
-    fn without_snapshot(result: Result<ApplyResult, CapabilityError>) -> Self {
-        Self {
-            result,
-            current: None,
-            stale: None,
-        }
+) -> WriteReadback {
+    if row.content_sha256.is_none() {
+        return WriteReadback::without_snapshot(result);
     }
-
-    fn observe(
-        ctx: Option<&rigpanel_platform::PlatformContext>,
-        row: &ModelRow,
-        result: Result<ApplyResult, CapabilityError>,
-    ) -> Self {
-        if row.content_sha256.is_none() {
-            return Self::without_snapshot(result);
+    let current = refresh_device(ctx, &row.plugin_id).map(Box::new);
+    let stale = match result {
+        Ok(ApplyResult::Applied | ApplyResult::AlreadySet) => {
+            readbacks::check_write_readback(row, current.as_deref().map_err(|&e| e)).err()
         }
-        let current = refresh_device(ctx, &row.plugin_id).map(Box::new);
-        let stale = match result {
-            Ok(ApplyResult::Applied | ApplyResult::AlreadySet) => {
-                readbacks::check_write_readback(row, current.as_deref().map_err(|&e| e)).err()
-            }
-            Ok(ApplyResult::Unconfirmed) | Err(_) => None,
-        };
-        Self {
-            result,
-            current: Some(current),
-            stale,
-        }
-    }
-
-    fn visible_result(&self) -> Result<ApplyResult, CapabilityError> {
-        self.stale.map_or(self.result, Err)
-    }
-}
-
-struct ApplyFailure {
-    invalidates_readings: bool,
-    notice: Notice,
-}
-
-fn apply_failure(result: Result<ApplyResult, CapabilityError>) -> Option<ApplyFailure> {
-    let (invalidates_readings, notice) = match result {
-        Ok(ApplyResult::Applied | ApplyResult::AlreadySet) => return None,
-        Ok(ApplyResult::Unconfirmed) | Err(CapabilityError::Unconfirmed) => (
-            true,
-            Notice::error(
-                "无法确认是否已写入",
-                "请先确认设备当前状态，再重新读取设备设置。".into(),
-            ),
-        ),
-        Err(CapabilityError::CleanupPending) => (
-            true,
-            Notice::error(
-                "设备通信未正常结束",
-                "请等待通信结束后手动重新读取设备设置。".into(),
-            ),
-        ),
-        Err(CapabilityError::TargetInvalid) => (
-            true,
-            Notice::error(
-                "设备连接已中断或变化",
-                "请确认设备连接后重新读取设备设置。".into(),
-            ),
-        ),
-        Err(CapabilityError::ExternalChange) => (
-            true,
-            Notice::error(
-                "设备设置已在别处更改",
-                "请重新读取设备设置，确认当前值后再写入。".into(),
-            ),
-        ),
-        Err(err) => (
-            matches!(
-                err,
-                CapabilityError::PermissionDenied
-                    | CapabilityError::GrantUnavailable
-                    | CapabilityError::TargetAmbiguous
-            ),
-            Notice::error(
-                "未能写入设备",
-                match err {
-                    CapabilityError::PermissionDenied => "设备控制权限已变化，请重新授权。",
-                    CapabilityError::ConstraintViolation => "请检查参数是否在设备支持的范围内。",
-                    _ => text::error(err),
-                }
-                .into(),
-            ),
-        ),
+        Ok(ApplyResult::Unconfirmed) | Err(_) => None,
     };
-    Some(ApplyFailure {
-        invalidates_readings,
-        notice,
-    })
-}
-
-fn has_readable_direct_settings(row: &ModelRow) -> bool {
-    !row.direct_settings.is_empty() || !row.custom_settings.is_empty()
-}
-
-fn can_read_direct_settings(row: &ModelRow) -> bool {
-    row.direct_permissions.settings.read && has_readable_direct_settings(row)
-}
-
-fn can_read_settings(row: &ModelRow) -> bool {
-    can_read_direct_settings(row)
-}
-
-fn has_live_settings(row: &ModelRow) -> bool {
-    row.direct_available.settings.read && has_readable_direct_settings(row)
-}
-
-// A release or completed input can supersede an earlier value for the same
-// capability. Only the device channel can turn a staged change into a write.
-const EDIT_PAUSE: Duration = Duration::from_millis(250);
-
-#[derive(Default)]
-struct StagedEdits(Vec<(Instant, Setting)>);
-
-impl StagedEdits {
-    fn contains(&self, capability: CapabilityId) -> bool {
-        self.0
-            .iter()
-            .any(|(_, setting)| setting.capability() == capability)
-    }
-
-    fn remove(&mut self, capability: CapabilityId) {
-        self.0
-            .retain(|(_, setting)| setting.capability() != capability);
-    }
-
-    fn put(&mut self, setting: Setting, deadline: Instant) {
-        self.remove(setting.capability());
-        self.0.push((deadline, setting));
-    }
-
-    fn take_ready(&mut self, now: Instant) -> Option<Setting> {
-        let index = self.0.iter().position(|(deadline, _)| *deadline <= now)?;
-        Some(self.0.remove(index).1)
-    }
-
-    fn deadline(&self) -> Option<Instant> {
-        self.0.iter().map(|(deadline, _)| *deadline).min()
+    WriteReadback {
+        result,
+        current: Some(current),
+        stale,
     }
 }
 
 pub(super) struct SettingsPanel {
-    row: ModelRow,
+    state: SettingsState,
     focus: FocusHandle,
     connection: &'static str,
-    connected: bool,
-    single_target: bool,
-    connection_unverified: bool,
-    inspected_firmware: Option<FirmwareReadback>,
-    inspect_on_entry: bool,
-    tab: Tab,
-    device_status: OperationStatus,
-    preset_status: OperationStatus,
-    controls: Option<Controls>,
-    needs_read: bool,
-    recovery: ReadRecovery,
-    staged: StagedEdits,
     edit_timer: Option<Task<()>>,
-    consent_open: bool,
     scalars: ScalarDrafts,
     custom_inputs: CustomInputs,
-    pending_custom: Option<CustomSettingKey>,
     readback_watch: Option<Task<()>>,
     equalizer: EqualizerEditor,
     debug_output: Entity<DebugOutput>,
@@ -827,40 +397,20 @@ impl SettingsPanel {
         platform_ctx: Option<rigpanel_platform::PlatformContext>,
         cx: &App,
     ) -> Self {
-        let mut view = Self {
-            row: device.clone(),
+        Self {
+            state: SettingsState::new(device, firmware, recovery),
             focus: cx.focus_handle(),
             connection: connection_label(device),
-            connected: device.connected,
-            single_target: device.connected_count == 1,
-            connection_unverified: device.content_sha256.is_some()
-                && device.connected
-                && (device.connected_count != 1
-                    || device.connection_epoch.is_none()
-                    || device.hid_topology.is_none()),
-            inspected_firmware: firmware.filter(|(_, evidence)| evidence.matches(device)),
-            inspect_on_entry: false,
-            tab: Tab::Adjust,
-            device_status: OperationStatus::default(),
-            preset_status: OperationStatus::default(),
-            controls: None,
-            needs_read: recovery.required(device),
-            recovery,
-            staged: StagedEdits::default(),
             edit_timer: None,
-            consent_open: false,
             scalars: ScalarDrafts::default(),
             custom_inputs: CustomInputs::default(),
-            pending_custom: None,
             readback_watch: None,
             equalizer: EqualizerEditor::new(device.package_presets_declared),
             debug_output,
             platform_ctx,
             #[cfg(test)]
             fixture: None,
-        };
-        view.tab = initial_tab(&view.row);
-        view
+        }
     }
 
     fn activate(&mut self, prompt_on_entry: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -868,10 +418,11 @@ impl SettingsPanel {
         if self.has_equalizer() {
             self.begin(Command::LoadPresets, window, cx);
         }
-        if self.recovery.required(&self.row) {
+        if self.state.recovery.required(&self.state.row) {
             self.show_recovery_notice();
-        } else if self.can_read() && self.single_target && !self.connection_unverified {
-            self.inspect_on_entry = self.inspected_firmware.is_none() && self.can_inspect();
+        } else if self.can_read() && self.state.single_target && !self.state.connection_unverified {
+            self.state.inspect_on_entry =
+                self.state.inspected_firmware.is_none() && self.can_inspect();
             self.dispatch(
                 Command::ReadForeground {
                     refresh_target: false,
@@ -881,9 +432,12 @@ impl SettingsPanel {
                 window,
                 cx,
             );
-        } else if self.inspected_firmware.is_none() && self.can_inspect() {
+        } else if self.state.inspected_firmware.is_none() && self.can_inspect() {
             self.begin(Command::Inspect, window, cx);
-        } else if prompt_on_entry && self.single_target && self.row.direct_available.settings.read {
+        } else if prompt_on_entry
+            && self.state.single_target
+            && self.state.row.direct_available.settings.read
+        {
             cx.defer_in(window, |view, window, cx| {
                 view.ask_direct(window, cx);
             });
@@ -892,57 +446,53 @@ impl SettingsPanel {
     }
 
     fn show_recovery_notice(&mut self) {
-        self.device_status.notice = Some(Notice::error(
-            "设备状态待确认",
-            "请手动重新读取设备设置。".into(),
-        ));
+        self.state.show_recovery_notice();
     }
 
     fn can_read_direct_settings(&self) -> bool {
-        can_read_direct_settings(&self.row)
+        self.state.can_read_direct_settings()
     }
 
     fn can_read(&self) -> bool {
-        can_read_settings(&self.row)
+        self.state.can_read()
     }
 
     fn can_inspect(&self) -> bool {
-        self.single_target
-            && !self.recovery.required(&self.row)
-            && ReadEvidence::capture(&self.row, Scope::Inspect).is_some()
+        self.state.can_inspect()
     }
 
     fn has_live_settings(&self) -> bool {
-        has_live_settings(&self.row)
+        self.state.has_live_settings()
     }
 
     fn has_standard_scalars(&self) -> bool {
-        row_has_standard_scalars(&self.row)
+        self.state.has_standard_scalars()
     }
 
     fn has_adjust_tab(&self) -> bool {
-        row_has_adjust_tab(&self.row)
+        self.state.has_adjust_tab()
     }
 
     fn has_equalizer(&self) -> bool {
-        row_has_equalizer(&self.row)
+        self.state.has_equalizer()
     }
 
     fn shows_quick_eq(&self) -> bool {
-        row_shows_quick_eq(&self.row)
+        self.state.shows_quick_eq()
     }
 
     pub(super) fn card_telemetry(&self) -> CardTelemetry {
-        if let Some(controls) = &self.controls
-            && !self.needs_read
-            && !self.recovery.required(&self.row)
+        if let Some(controls) = &self.state.controls
+            && !self.state.needs_read
+            && !self.state.recovery.required(&self.state.row)
         {
             CardTelemetry::from_controls(
-                &self.row,
+                &self.state.row,
                 controls,
                 self.equalizer
+                    .state
                     .presets_loaded
-                    .then_some(self.equalizer.presets.as_slice()),
+                    .then_some(self.equalizer.state.presets.as_slice()),
             )
         } else {
             CardTelemetry::default()
@@ -950,37 +500,31 @@ impl SettingsPanel {
     }
 
     pub(super) fn plugin_id(&self) -> &str {
-        &self.row.plugin_id
+        &self.state.row.plugin_id
     }
 
     pub(super) fn blocks_exit(&self) -> bool {
-        self.finishing_settings() || self.preset_status.saving_presets
+        self.state.blocks_exit()
     }
 
     pub(super) fn firmware_readback(&self) -> Option<FirmwareReadback> {
-        self.inspected_firmware
+        self.state
+            .inspected_firmware
             .as_ref()
-            .filter(|(_, evidence)| evidence.matches(&self.row))
+            .filter(|(_, evidence)| evidence.matches(&self.state.row))
             .cloned()
     }
 
     fn device_busy(&self) -> bool {
-        self.device_status.pending.is_some()
+        self.state.device_busy()
     }
 
     fn preset_busy(&self) -> bool {
-        self.preset_status.pending.is_some()
+        self.state.preset_busy()
     }
 
     fn can_start(&self, command: &Command) -> bool {
-        command.can_start(&self.device_status, &self.preset_status)
-    }
-
-    fn status_mut(&mut self, channel: Channel) -> &mut OperationStatus {
-        match channel {
-            Channel::Device => &mut self.device_status,
-            Channel::Presets => &mut self.preset_status,
-        }
+        self.state.can_start(command.channel())
     }
 
     fn begin(&mut self, command: Command, window: &Window, cx: &mut Context<Self>) {
@@ -999,31 +543,32 @@ impl SettingsPanel {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_start(&command) {
-            return;
-        }
-        let ticket = live.map(|operation| start_live_debug(&self.debug_output, operation, cx));
         let channel = command.channel();
-        if matches!(channel, Channel::Device) {
-            self.readback_watch = None;
-        }
-        if matches!(
+        let discard_drafts = matches!(
             command,
             Command::ReadForeground { .. } | Command::SetDirectPermission { .. }
-        ) {
-            self.discard_staged();
-            self.custom_inputs.clear();
-        }
-        let status = self.status_mut(channel);
-        status.pending = Some(command.pending());
-        status.notice = None;
-        status.saving_presets = matches!(
+        );
+        let saving_presets = matches!(
             command,
             Command::SavePreset { .. } | Command::DeletePreset { .. }
         );
-        let row = self.row.clone();
+        if !self
+            .state
+            .begin_channel(channel, command.pending(), saving_presets, discard_drafts)
+        {
+            return;
+        }
+        let ticket = live.map(|operation| start_live_debug(&self.debug_output, operation, cx));
+        if matches!(channel, Channel::Device) {
+            self.readback_watch = None;
+        }
+        if discard_drafts {
+            self.edit_timer = None;
+            self.custom_inputs.clear();
+        }
+        let row = self.state.row.clone();
         let recovery_row = row.clone();
-        let recovery = self.recovery.clone();
+        let recovery = self.state.recovery.clone();
         let manual_read = matches!(
             command,
             Command::ReadForeground {
@@ -1036,7 +581,7 @@ impl SettingsPanel {
         let work = cx.background_executor().spawn(async move {
             #[cfg(test)]
             if let Some(fixture) = fixture {
-                return fixture.execute(command, &row);
+                return fixture.execute(command, &row, platform_ctx.as_ref());
             }
             command.execute(platform_ctx.as_ref(), &row)
         });
@@ -1044,15 +589,13 @@ impl SettingsPanel {
             let update = work.await;
             recovery.observe(&recovery_row, &update, manual_read);
             let _ = view.update_in(cx, |view, window, cx| {
-                let status = view.status_mut(channel);
-                status.pending = None;
-                status.saving_presets = false;
-                if let (Some(ticket), Some(result)) = (ticket, update.live_result()) {
+                view.state.finish_channel(channel);
+                if let (Some(ticket), Some(result)) = (ticket, live_result(&update)) {
                     finish_live_debug(&view.debug_output, ticket, result, cx);
                 }
                 if update.state_unknown() {
-                    view.inspected_firmware = None;
-                    cx.emit(TargetStateUnknown::for_model(&view.row));
+                    view.state.inspected_firmware = None;
+                    cx.emit(TargetStateUnknown::for_model(&view.state.row));
                 }
                 view.update_settings(update, window, cx);
                 view.watch_readbacks(window, cx);
@@ -1070,13 +613,13 @@ impl SettingsPanel {
                     self.reconcile_readbacks(current.map(|row| *row), cx);
                 }
                 self.receive_readings(*result, window, cx);
-                if std::mem::take(&mut self.inspect_on_entry) && self.can_inspect() {
+                if std::mem::take(&mut self.state.inspect_on_entry) && self.can_inspect() {
                     self.begin(Command::Inspect, window, cx);
                 }
             }
             Update::Inspected { result, current } => {
                 let result = result.and_then(|reading| {
-                    readbacks::firmware_is_current(
+                    readbacks::is_firmware_current(
                         &reading,
                         current.as_deref().map_err(|&error| error),
                     )
@@ -1084,17 +627,17 @@ impl SettingsPanel {
                     .ok_or(CapabilityError::TargetInvalid)
                 });
                 self.reconcile_readbacks(current.map(|row| *row), cx);
-                self.inspected_firmware = None;
+                self.state.inspected_firmware = None;
                 match result {
-                    Ok(reading) => self.inspected_firmware = Some(reading),
-                    Err(err) => self.error("未能检查固件", err),
+                    Ok(reading) => self.state.inspected_firmware = Some(reading),
+                    Err(err) => self.state.error("未能检查固件", err),
                 }
             }
             Update::DirectPreview(result) => match result {
                 Ok(preview) => self.confirm_direct(*preview, window, cx),
                 Err(err) => {
-                    self.device_status.notice =
-                        Some(Notice::error("未能核对控制权限", err.to_string()));
+                    self.state.device_status.notice =
+                        Some(StatusNotice::error("未能核对控制权限", err.to_string()));
                 }
             },
             Update::DirectPermission { result, current } => {
@@ -1103,7 +646,7 @@ impl SettingsPanel {
                 cx.emit(ControlReadPermissionChanged { current: refreshed });
                 match result {
                     Ok(()) => {
-                        self.device_status.notice = Some(Notice::info(
+                        self.state.device_status.notice = Some(StatusNotice::info(
                             "设备控制权限已更新",
                             if self.can_read_direct_settings() {
                                 "重新读取可更新设备当前值。".into()
@@ -1113,11 +656,11 @@ impl SettingsPanel {
                         ));
                     }
                     Err(err) => {
-                        self.device_status.notice =
-                            Some(Notice::error("未能更新设备控制权限", err.to_string()));
+                        self.state.device_status.notice =
+                            Some(StatusNotice::error("未能更新设备控制权限", err.to_string()));
                     }
                 }
-                if !self.row.custom_settings.is_empty() {
+                if !self.state.row.custom_settings.is_empty() {
                     self.focus.focus(window, cx);
                 }
             }
@@ -1127,7 +670,7 @@ impl SettingsPanel {
                 }
             }
             Update::CustomApplied { key, value, write } => {
-                self.pending_custom = None;
+                self.state.pending_custom = None;
                 if let Some(result) = self.receive_write_readback(write, window, cx) {
                     self.receive_custom_write(key, value, result, window, cx);
                 }
@@ -1135,33 +678,33 @@ impl SettingsPanel {
             Update::Presets { changed, result } => match result {
                 Ok(loaded) => {
                     self.equalizer.load_presets(loaded.presets);
-                    self.preset_status.notice = match changed {
+                    self.state.preset_status.notice = match changed {
                         PresetChange::Load => None,
                         PresetChange::Save(name) => {
                             self.equalizer.saved(name);
-                            Some(Notice::info("自定义预设已保存到本机", String::new()))
+                            Some(StatusNotice::info("自定义预设已保存到本机", String::new()))
                         }
                         PresetChange::Delete(name) => {
                             if self.equalizer.deleted(&name) {
                                 self.restore_device_eq(window, cx);
                             }
-                            Some(Notice::info("自定义预设已删除", String::new()))
+                            Some(StatusNotice::info("自定义预设已删除", String::new()))
                         }
                     };
                     if let Some(err) = loaded.custom_error {
-                        self.preset_error("未能读取本地预设", err);
+                        self.state.preset_error("未能读取本地预设", err);
                     }
                 }
                 Err(err) => {
                     let title = match changed {
-                        PresetChange::Load if self.row.package_presets_declared => {
+                        PresetChange::Load if self.state.row.package_presets_declared => {
                             "未能读取插件附带的预设"
                         }
                         PresetChange::Load => "未能读取本地预设",
                         PresetChange::Save(_) => "未能保存自定义预设",
                         PresetChange::Delete(_) => "未能删除自定义预设",
                     };
-                    self.preset_error(title, err);
+                    self.state.preset_error(title, err);
                 }
             },
         }
@@ -1173,27 +716,45 @@ impl SettingsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Result<ApplyResult, CapabilityError>> {
-        let has_current_permissions = matches!(&write.current, Some(Ok(_)));
-        if let Some(current) = write.current {
-            self.reconcile_readbacks(current.map(|row| *row), cx);
-        }
-        if let Some(error) = write.stale {
-            self.discard_staged();
-            self.error("未能确认当前设备设置", error);
-            return None;
-        }
-        if has_current_permissions && write.result == Err(CapabilityError::PermissionDenied) {
-            // The current static snapshot is authoritative for the separate read grant.
-            self.discard_staged();
-            if let Some(controls) = &mut self.controls {
-                readbacks::discard_write_authority(controls);
+        let skip_binding_check = {
+            #[cfg(test)]
+            {
+                self.fixture.is_some()
             }
-            self.scalars.reset_unapplied(window, cx);
-            self.rebuild_custom_inputs(window, cx);
-            self.error("未能写入设备", CapabilityError::PermissionDenied);
-            return None;
+            #[cfg(not(test))]
+            {
+                false
+            }
+        };
+        let (reconciled, outcome) = self.state.receive_write_readback(write, skip_binding_check);
+        if let Some(target) = reconciled.invalidated_target {
+            cx.emit(target);
         }
-        Some(write.result)
+        if reconciled.lost_settings || self.state.controls.is_none() {
+            self.readback_watch = None;
+            self.edit_timer = None;
+            if reconciled.lost_settings {
+                self.scalars = ScalarDrafts::default();
+                self.custom_inputs.clear();
+                self.equalizer.clear_device();
+            }
+        }
+        if reconciled.display_state_changed {
+            cx.notify();
+        }
+        match outcome {
+            WriteReadbackOutcome::Stale => {
+                self.edit_timer = None;
+                None
+            }
+            WriteReadbackOutcome::PermissionRevokedKeepRead => {
+                self.edit_timer = None;
+                self.scalars.reset_unapplied(window, cx);
+                self.rebuild_custom_inputs(window, cx);
+                None
+            }
+            WriteReadbackOutcome::Proceed(result) => Some(result),
+        }
     }
 
     fn receive_write(
@@ -1213,8 +774,8 @@ impl SettingsPanel {
         } else {
             self.scalars.confirm_applied(&setting);
         }
-        self.record_reading(setting.capability(), Ok(setting));
-        self.scalars.reset_unstaged(&self.staged, window, cx);
+        self.state.record_reading(setting.capability(), Ok(setting));
+        self.scalars.reset_unstaged(&self.state.staged, window, cx);
         self.dispatch_staged(window, cx);
     }
 
@@ -1225,41 +786,20 @@ impl SettingsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.discard_staged();
-        if result == Err(CapabilityError::PermissionDenied) {
-            self.row.direct_permissions.settings = ControlPermissions::default();
-            self.invalidate_readings();
-        } else if failure.invalidates_readings {
-            self.invalidate_readings();
-            self.inspected_firmware = None;
-        } else {
-            self.scalars.reset_unapplied(window, cx);
-            if let Some(Ok(Setting::Peq(curve))) = self.reading(CapabilityId::AudioPeq) {
-                self.equalizer.use_device(curve.clone(), window, cx);
+        self.edit_timer = None;
+        match self.state.handle_write_failure(failure, result) {
+            WriteFailureOutcome::Invalidated => {
+                self.readback_watch = None;
+                self.scalars = ScalarDrafts::default();
+                self.custom_inputs.clear();
+                self.equalizer.clear_device();
             }
-        }
-        if matches!(
-            result,
-            Err(CapabilityError::TargetInvalid | CapabilityError::TargetAmbiguous)
-        ) {
-            self.connection_unverified = true;
-            self.single_target = false;
-        }
-        self.device_status.notice = Some(failure.notice);
-    }
-
-    fn record_reading(
-        &mut self,
-        capability: CapabilityId,
-        reading: Result<Setting, CapabilityError>,
-    ) {
-        if let Some(controls) = &mut self.controls
-            && let Some((_, state)) = controls
-                .readings
-                .iter_mut()
-                .find(|(id, _)| *id == capability)
-        {
-            *state = reading;
+            WriteFailureOutcome::ResetDrafts => {
+                self.scalars.reset_unapplied(window, cx);
+                if let Some(Ok(Setting::Peq(curve))) = self.reading(CapabilityId::AudioPeq) {
+                    self.equalizer.use_device(curve.clone(), window, cx);
+                }
+            }
         }
     }
 
@@ -1269,148 +809,50 @@ impl SettingsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match result {
-            Ok(controls) if controls.direct_permissions.read => {
-                self.row.direct_permissions.settings = controls.direct_permissions;
-                if self.recovery.required(&self.row) {
-                    let error = read_errors(&controls).find(|&err| unclear(err));
-                    if let Some(err) = error {
-                        self.read_error(err);
-                    } else {
-                        self.invalidate_readings();
-                        self.show_recovery_notice();
-                    }
-                    return;
+        match self.state.receive_readings(result) {
+            ReadOutcome::Replaced { peq_curve } => {
+                if let Some(controls) = &self.state.controls {
+                    self.scalars.refresh_from(controls, window, cx);
                 }
-                self.replace_readings(controls, window, cx);
-                self.connected = true;
-                self.single_target = true;
-                self.connection_unverified = false;
-                self.device_status.notice = None;
+                if let Some(curve) = peq_curve {
+                    self.equalizer.use_device(curve, window, cx);
+                } else {
+                    self.equalizer.clear_device();
+                }
+                self.rebuild_custom_inputs(window, cx);
             }
-            Ok(controls) => {
-                self.row.direct_permissions.settings = controls.direct_permissions;
-                self.read_error(CapabilityError::PermissionDenied);
+            ReadOutcome::RecoveryLocked { .. } | ReadOutcome::Failed => {
+                self.readback_watch = None;
+                self.edit_timer = None;
+                self.scalars = ScalarDrafts::default();
+                self.custom_inputs.clear();
+                self.equalizer.clear_device();
             }
-            Err(failure) => self.read_error(failure.error),
         }
-    }
-
-    fn replace_readings(
-        &mut self,
-        controls: Controls,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.scalars.refresh_from(&controls, window, cx);
-        if let Some((_, Ok(Setting::Peq(curve)))) = controls
-            .readings
-            .iter()
-            .find(|(id, _)| *id == CapabilityId::AudioPeq)
-        {
-            self.equalizer.use_device(curve.clone(), window, cx);
-        } else {
-            self.equalizer.clear_device();
-        }
-        self.controls = Some(controls);
-        self.needs_read = false;
-        self.rebuild_custom_inputs(window, cx);
-    }
-
-    fn invalidate_readings(&mut self) {
-        self.readback_watch = None;
-        self.discard_staged();
-        self.controls = None;
-        self.needs_read = true;
-        self.scalars = ScalarDrafts::default();
-        self.custom_inputs.clear();
-        self.equalizer.clear_device();
-    }
-
-    fn read_error(&mut self, err: CapabilityError) {
-        self.invalidate_readings();
-        if matches!(
-            err,
-            CapabilityError::TargetInvalid | CapabilityError::TargetAmbiguous
-        ) {
-            self.connection_unverified = true;
-            self.single_target = false;
-        }
-        if matches!(
-            err,
-            CapabilityError::Unconfirmed
-                | CapabilityError::CleanupPending
-                | CapabilityError::EnumerationFailed
-                | CapabilityError::TargetInvalid
-                | CapabilityError::TargetAmbiguous
-        ) {
-            self.inspected_firmware = None;
-        }
-        self.error("未能读取设备设置", err);
-    }
-
-    fn error(&mut self, title: &'static str, err: CapabilityError) {
-        self.device_status.notice = Some(Notice::error(title, text::error(err).into()));
-    }
-
-    fn preset_error(&mut self, title: &'static str, err: CapabilityError) {
-        let detail = match err {
-            CapabilityError::Busy => "预设库正在被其他操作使用，请稍后重试。",
-            _ => text::error(err),
-        };
-        self.preset_status.notice = Some(Notice::error(title, detail.into()));
     }
 
     fn reading(&self, capability: CapabilityId) -> Option<&Result<Setting, CapabilityError>> {
-        self.controls
-            .as_ref()?
-            .readings
-            .iter()
-            .find(|(id, _)| *id == capability)
-            .map(|(_, reading)| reading)
+        self.state.reading(capability)
     }
 
     fn writable(&self, id: CapabilityId) -> bool {
-        self.controls
-            .as_ref()
-            .is_some_and(|controls| controls.writable.contains(&id))
+        self.state.writable(id)
     }
 
-    fn permissions_for(&self, _capability: CapabilityId) -> ControlPermissions {
-        self.row.direct_permissions.settings
+    fn permissions_for(&self, capability: CapabilityId) -> ControlPermissions {
+        self.state.permissions_for(capability)
     }
 
     fn can_apply(&self, capability: CapabilityId) -> bool {
-        let permissions = self.permissions_for(capability);
-        !self.device_busy()
-            && !self.consent_open
-            && !self.needs_read
-            && !self.recovery.required(&self.row)
-            && permissions.read
-            && self
-                .write_grant(capability)
-                .is_some_and(|class| match class {
-                    GrantClass::Adjust => permissions.adjust,
-                    GrantClass::Onboard => permissions.onboard,
-                    _ => false,
-                })
-            && self.writable(capability)
-            && self.reading(capability).is_some_and(Result::is_ok)
+        self.state.can_apply(capability)
     }
 
     fn write_grant(&self, capability: CapabilityId) -> Option<GrantClass> {
-        self.controls
-            .as_ref()?
-            .descriptors
-            .iter()
-            .find(|descriptor| descriptor.id == capability)?
-            .access
-            .iter()
-            .find_map(|(operation, class)| (*operation == Operation::Write).then_some(*class))
+        self.state.write_grant(capability)
     }
 
     fn apply(&mut self, desired: Setting, window: &Window, cx: &mut Context<Self>) {
-        self.staged.remove(desired.capability());
+        self.state.cancel_staged(desired.capability());
         if !self.transmit(desired, window, cx) {
             self.dispatch_staged(window, cx);
         }
@@ -1419,7 +861,7 @@ impl SettingsPanel {
     fn transmit(&mut self, desired: Setting, window: &Window, cx: &mut Context<Self>) -> bool {
         let capability = desired.capability();
         if self.can_apply(capability)
-            && let Some(controls) = &self.controls
+            && let Some(controls) = &self.state.controls
             && let Some(Ok(expected)) = self.reading(capability)
             && expected != &desired
         {
@@ -1445,14 +887,7 @@ impl SettingsPanel {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.can_apply(capability) {
-            self.staged.remove(capability);
-            if let Some(desired) = desired
-                && desired.capability() == capability
-                && !matches!(self.reading(capability), Some(Ok(current)) if current == &desired)
-            {
-                self.staged.put(desired, Instant::now() + EDIT_PAUSE);
-            }
+        if self.state.stage_change(capability, desired, Instant::now()) {
             self.schedule_staged(window, cx);
             cx.notify();
         }
@@ -1464,7 +899,7 @@ impl SettingsPanel {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.staged.remove(capability);
+        self.state.cancel_staged(capability);
         self.schedule_staged(window, cx);
         cx.notify();
     }
@@ -1481,7 +916,7 @@ impl SettingsPanel {
     fn schedule_staged(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.edit_timer = None;
         if !self.device_busy()
-            && let Some(deadline) = self.staged.deadline()
+            && let Some(deadline) = self.state.staged.deadline()
         {
             let timer = cx
                 .background_executor()
@@ -1501,16 +936,11 @@ impl SettingsPanel {
         }
     }
 
-    fn discard_staged(&mut self) {
-        self.edit_timer = None;
-        self.staged = StagedEdits::default();
-    }
-
     fn dispatch_staged(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.device_busy() {
             return;
         }
-        while let Some(setting) = self.staged.take_ready(Instant::now()) {
+        while let Some(setting) = self.state.staged.take_ready(Instant::now()) {
             if let Setting::Peq(curve) = &setting
                 && self.live_eq_curve(cx).as_ref() != Some(curve)
             {
@@ -1532,10 +962,10 @@ impl SettingsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_start(&command) || self.consent_open {
+        if !self.can_start(&command) || self.state.consent_open {
             return;
         }
-        self.consent_open = true;
+        self.state.consent_open = true;
         let view = cx.weak_entity();
         let command = std::rc::Rc::new(std::cell::RefCell::new(Some(command)));
         let cancel_focus = cx.focus_handle();
@@ -1564,7 +994,7 @@ impl SettingsPanel {
                 .title(section_heading("settings-confirm-title", title.clone(), cx))
                 .on_cancel(move |_, _, cx| {
                     let _ = escape_view.update(cx, |view, cx| {
-                        view.consent_open = false;
+                        view.state.consent_open = false;
                         cx.notify();
                     });
                     true
@@ -1594,7 +1024,7 @@ impl SettingsPanel {
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
                                     let _ = cancel_view.update(cx, |view, cx| {
-                                        view.consent_open = false;
+                                        view.state.consent_open = false;
                                         cx.notify();
                                     });
                                 }),
@@ -1608,7 +1038,7 @@ impl SettingsPanel {
                                     let next = confirm_cmd.borrow_mut().take();
                                     window.close_dialog(cx);
                                     let _ = confirm_view.update(cx, |view, cx| {
-                                        view.consent_open = false;
+                                        view.state.consent_open = false;
                                         if let Some(cmd) = next {
                                             view.begin(cmd, window, cx);
                                         }
@@ -1621,7 +1051,8 @@ impl SettingsPanel {
     }
 
     fn ask_direct(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if (self.row.direct_available.settings.read || self.row.direct_available.inspect)
+        if (self.state.row.direct_available.settings.read
+            || self.state.row.direct_available.inspect)
             && !self.finishing_settings()
         {
             self.begin(Command::PreviewDirect, window, cx);
@@ -1634,14 +1065,14 @@ impl SettingsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.consent_open = true;
+        self.state.consent_open = true;
         let view = cx.weak_entity();
         let grant = preview.clone();
         direct_consent::open(
             preview,
             move |selected, window, cx| {
                 let _ = view.update(cx, |view, cx| {
-                    view.consent_open = false;
+                    view.state.consent_open = false;
                     if let Some(selected) = selected {
                         view.begin(
                             Command::SetDirectPermission {
@@ -1652,7 +1083,7 @@ impl SettingsPanel {
                             cx,
                         );
                     } else {
-                        if view.recovery.required(&view.row) {
+                        if view.state.recovery.required(&view.state.row) {
                             view.show_recovery_notice();
                         }
                         view.watch_readbacks(window, cx);
@@ -1666,11 +1097,11 @@ impl SettingsPanel {
     }
 
     fn finishing_settings(&self) -> bool {
-        self.device_busy() || self.staged.deadline().is_some() || self.consent_open
+        self.state.finishing_settings()
     }
 
     fn back(&self, cx: &mut Context<Self>) {
-        if self.finishing_settings() || self.preset_status.saving_presets {
+        if self.state.blocks_exit() {
             return;
         }
         cx.emit(BackToDevices);
@@ -1686,7 +1117,7 @@ impl SettingsPanel {
                 window,
                 cx,
             );
-            if self.row.content_sha256.is_some()
+            if self.state.row.content_sha256.is_some()
                 && self.has_equalizer()
                 && !self.equalizer.form_open()
             {
@@ -1696,7 +1127,7 @@ impl SettingsPanel {
     }
 
     fn direct_permission_action(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected = self.row.direct_permissions;
+        let selected = self.state.row.direct_permissions;
         let operations = text::plugin_permissions(selected);
         let label = if operations.is_empty() {
             "允许操控设备"
@@ -1723,9 +1154,9 @@ impl SettingsPanel {
 
     fn connection_summary(&self, cx: &App) -> impl IntoElement {
         let palette = Palette::new(cx);
-        let (status, color) = if self.connection_unverified {
+        let (status, color) = if self.state.connection_unverified {
             ("连接待确认", palette.offline)
-        } else if self.connected {
+        } else if self.state.connected {
             ("已连接", palette.online)
         } else {
             ("离线", palette.offline)
@@ -1788,7 +1219,7 @@ impl Render for SettingsPanel {
         let palette = Palette::new(cx);
         let full_width = window.viewport_size().width;
         let shell = PageShell::for_viewport(full_width, rail::rail_width(full_width));
-        let active = self.tab;
+        let active = self.state.tab;
         let mut body = div()
             .id("detail-body")
             .accessibility_id("detail-body")
@@ -1810,12 +1241,12 @@ impl Render for SettingsPanel {
                 .when(self.shows_quick_eq(), |body| {
                     body.child(self.render_quick_eq(full_width, cx))
                 })
-                .when(!self.row.custom_settings.is_empty(), |body| {
+                .when(!self.state.row.custom_settings.is_empty(), |body| {
                     body.child(self.render_custom_settings(cx))
                 }),
             Tab::Equalizer => body
                 .when(
-                    self.row.package_presets_declared && !self.peq_write_available(),
+                    self.state.row.package_presets_declared && !self.peq_write_available(),
                     |body| {
                         body.child(
                             NoticeBar::new(
@@ -1829,8 +1260,8 @@ impl Render for SettingsPanel {
                 )
                 .child(self.render_equalizer(full_width, cx)),
         };
-        let has_direct_access =
-            self.row.direct_available.settings.read || self.row.direct_available.inspect;
+        let has_direct_access = self.state.row.direct_available.settings.read
+            || self.state.row.direct_available.inspect;
         div()
             .id("settings-page")
             .track_focus(&self.focus)
@@ -1848,18 +1279,18 @@ impl Render for SettingsPanel {
                 cx.stop_propagation();
             }))
             .on_action(cx.listener(|view, _: &SaveEqPreset, window, cx| {
-                if view.tab == Tab::Equalizer {
+                if view.state.tab == Tab::Equalizer {
                     view.open_eq_save_shortcut(window, cx);
                     cx.stop_propagation();
                 }
             }))
             .on_action(cx.listener(|view, _: &UndoEq, window, cx| {
-                if view.tab == Tab::Equalizer && view.undo_eq(window, cx) {
+                if view.state.tab == Tab::Equalizer && view.undo_eq(window, cx) {
                     cx.stop_propagation();
                 }
             }))
             .on_action(cx.listener(|view, _: &RedoEq, window, cx| {
-                if view.tab == Tab::Equalizer && view.redo_eq(window, cx) {
+                if view.state.tab == Tab::Equalizer && view.redo_eq(window, cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -1887,10 +1318,7 @@ impl Render for SettingsPanel {
                             .gap_3()
                             .child(
                                 back_button("settings-back", "返回我的设备")
-                                    .disabled(
-                                        self.finishing_settings()
-                                            || self.preset_status.saving_presets,
-                                    )
+                                    .disabled(self.state.blocks_exit())
                                     .on_click(cx.listener(|view, _, _, cx| view.back(cx))),
                             )
                             .child(
@@ -1903,7 +1331,7 @@ impl Render for SettingsPanel {
                                     .gap_x_3()
                                     .gap_y_1()
                                     .child(
-                                        Label::new(self.row.name.clone())
+                                        Label::new(self.state.row.name.clone())
                                             .font(display_font(cx))
                                             .text_size(PAGE_TITLE)
                                             .line_height(LH_PAGE_TITLE)
@@ -1927,7 +1355,7 @@ impl Render for SettingsPanel {
                                         })),
                                 )
                             })
-                            .when(self.row.direct_available.inspect, |bar| {
+                            .when(self.state.row.direct_available.inspect, |bar| {
                                 bar.child(
                                     Button::new("inspect-device-firmware")
                                         .accessibility_id("inspect-device-firmware")
@@ -1972,7 +1400,7 @@ impl Render for SettingsPanel {
                         .tabs(
                             palette,
                             cx.listener(|view, &tab, _, cx| {
-                                view.tab = tab;
+                                view.state.tab = tab;
                                 cx.notify();
                             }),
                         ),
@@ -1986,7 +1414,7 @@ impl Render for SettingsPanel {
                             .gap_2()
                             .child(
                                 div()
-                                    .min_w(px(168.))
+                                    .when(full_width >= px(680.), |d| d.min_w(px(168.)))
                                     .min_h(px(24.))
                                     .flex_shrink_0()
                                     .flex()
@@ -1995,15 +1423,15 @@ impl Render for SettingsPanel {
                                     .gap_2()
                                     .child({
                                         let pending = [
-                                            self.device_status.pending,
-                                            self.preset_status.pending,
+                                            self.state.device_status.pending,
+                                            self.state.preset_status.pending,
                                         ]
                                         .into_iter()
                                         .enumerate()
                                         .find_map(|(i, p)| p.map(|text| (i, text)));
                                         let saved = [
-                                            &self.device_status.notice,
-                                            &self.preset_status.notice,
+                                            &self.state.device_status.notice,
+                                            &self.state.preset_status.notice,
                                         ]
                                         .into_iter()
                                         .filter_map(Option::as_ref)
@@ -2048,21 +1476,23 @@ impl Render for SettingsPanel {
                         Channel::Device,
                         "device-notice",
                         "关闭设备操作提示",
-                        &self.device_status,
+                        &self.state.device_status,
                     ),
                     (
                         Channel::Presets,
                         "preset-notice",
                         "关闭预设提示",
-                        &self.preset_status,
+                        &self.state.preset_status,
                     ),
                 ]
                 .into_iter()
                 .filter_map(|(channel, id, label, status)| {
-                    let notice = status
+                    let status_notice = status
                         .notice
                         .as_ref()
-                        .filter(|n| n.error || !n.detail.is_empty())?;
+                        .filter(|n| n.error || !n.detail.is_empty())?
+                        .clone();
+                    let notice = Notice::from(status_notice);
                     Some(
                         shell.band().pt_2().flex_shrink_0().child(
                             notice.render(
@@ -2071,7 +1501,7 @@ impl Render for SettingsPanel {
                                     .accessibility_label(label)
                                     .tooltip("关闭提示")
                                     .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.status_mut(channel).notice = None;
+                                        view.state.status_mut(channel).notice = None;
                                         cx.notify();
                                     })),
                                 cx,
@@ -2093,23 +1523,18 @@ impl Render for SettingsPanel {
 #[cfg(test)]
 mod tests {
     use super::{
-        ApplyResult, CapabilityError, CapabilityId, Command, Duration, Instant, LiveFailure,
-        LiveOutcome, OperationStatus, ReadFailure, ReadRecovery, Setting, StagedEdits, Update,
-        WriteReadback, apply_failure,
+        ApplyResult, CapabilityError, LiveFailure, LiveOutcome, Setting, Update, WriteReadback,
+        live_result,
     };
-    use crate::panel::smoke::model;
-    use rigpanel_platform::{
-        ControlPermissions, Controls, DeviceCategory, DirectSetting, PowerSource,
-    };
+    use rigpanel_platform::Controls;
 
     #[test]
     fn live_summary_distinguishes_unconfirmed_write_from_mismatched_readback() {
         let apply = |result| {
-            Update::Applied {
+            live_result(&Update::Applied {
                 setting: Setting::DeviceVolume(21),
                 write: WriteReadback::without_snapshot(result),
-            }
-            .live_result()
+            })
         };
         assert_eq!(
             apply(Ok(ApplyResult::Unconfirmed)),
@@ -2127,388 +1552,10 @@ mod tests {
     fn live_summary_reports_permission_denied_even_with_successful_read_response() {
         let controls = Controls::fixture(vec![Setting::DeviceVolume(21)], None);
         assert_eq!(
-            Update::read(Ok(controls)).live_result(),
+            live_result(&Update::read(Ok(controls))),
             Some(LiveOutcome::Failed(LiveFailure::Capability(
                 CapabilityError::PermissionDenied
             )))
         );
-    }
-
-    #[test]
-    fn settings_visibility_and_read_authority_follow_direct_permissions() {
-        let peq = CapabilityId::AudioPeq;
-        let mut row = model(
-            "fixture.external-direct",
-            "Synthetic",
-            DeviceCategory::DacAmp,
-            PowerSource::WiredOnly,
-            1,
-            true,
-        );
-        row.content_sha256 = Some("a".repeat(64));
-        row.direct_available.settings = ControlPermissions {
-            read: true,
-            adjust: false,
-            onboard: true,
-        };
-        row.direct_settings = vec![DirectSetting {
-            capability: peq,
-            write: Some(rigpanel_platform::GrantClass::Onboard),
-        }];
-
-        assert!(super::has_live_settings(&row));
-        assert!(!super::can_read_settings(&row));
-
-        row.direct_permissions.settings.read = true;
-        assert!(super::can_read_settings(&row));
-    }
-
-    #[test]
-    fn direct_hid_failure_requires_manual_direct_read_recovery_and_rejects_unconfirmed_or_unauthorized_reads()
-     {
-        let peq = CapabilityId::AudioPeq;
-        let mut row = model(
-            "fixture.direct-recovery",
-            "Synthetic",
-            DeviceCategory::DacAmp,
-            PowerSource::WiredOnly,
-            1,
-            false,
-        );
-        row.content_sha256 = Some("a".repeat(64));
-        row.direct_available.settings.read = true;
-        row.direct_permissions.settings.read = true;
-        row.direct_settings = vec![DirectSetting {
-            capability: peq,
-            write: Some(rigpanel_platform::GrantClass::Onboard),
-        }];
-
-        let failure = Update::Read {
-            result: Box::new(Err(ReadFailure::dispatched(CapabilityError::Unconfirmed))),
-            fresh: Some(Ok(Box::new(row.clone()))),
-        };
-        let recovery = ReadRecovery::default();
-        recovery.observe(&row, &failure, true);
-        assert!(recovery.required(&row));
-
-        let curve = Setting::Peq(rigpanel_platform::EqCurve {
-            bands: [rigpanel_platform::EqBand {
-                frequency_hz: 1000,
-                gain_cdb: 0,
-                q_centi: 100,
-            }; 10],
-            preamp_db: 0,
-        });
-        let read = |authorized: bool, known: bool| {
-            let mut perms = row.direct_permissions.settings;
-            perms.read = authorized;
-            let mut controls =
-                Controls::fixture(vec![curve.clone()], None).with_fixture_direct(perms, &[peq]);
-            controls.readings[0] = if known {
-                (peq, Ok(curve.clone()))
-            } else {
-                (peq, Err(CapabilityError::InvalidResponse))
-            };
-            Update::Read {
-                result: Box::new(Ok(controls)),
-                fresh: Some(Ok(Box::new(row.clone()))),
-            }
-        };
-
-        recovery.observe(&row, &read(true, true), false);
-        assert!(recovery.required(&row));
-        recovery.observe(&row, &read(false, true), true);
-        assert!(recovery.required(&row));
-        recovery.observe(&row, &read(true, false), true);
-        assert!(recovery.required(&row));
-
-        recovery.observe(&row, &read(true, true), true);
-        assert!(!recovery.required(&row));
-    }
-
-    #[test]
-    fn direct_cleanup_pending_requires_manual_direct_read_recovery() {
-        let mut row = model(
-            "fixture.direct-cleanup",
-            "Synthetic",
-            DeviceCategory::DacAmp,
-            PowerSource::WiredOnly,
-            1,
-            false,
-        );
-        row.content_sha256 = Some("b".repeat(64));
-        row.direct_available.settings.read = true;
-        row.direct_permissions.settings.read = true;
-        row.direct_settings = vec![DirectSetting {
-            capability: CapabilityId::AudioDeviceVolume,
-            write: Some(rigpanel_platform::GrantClass::Adjust),
-        }];
-        let recovery = ReadRecovery::default();
-        let failed = Update::read(Err(ReadFailure::dispatched(
-            CapabilityError::CleanupPending,
-        )));
-        recovery.observe(&row, &failed, false);
-        assert!(recovery.required(&row));
-
-        let passive_read =
-            Update::read(Ok(Controls::fixture(vec![Setting::DeviceVolume(21)], None)
-                .with_fixture_direct(
-                    row.direct_permissions.settings,
-                    &[CapabilityId::AudioDeviceVolume],
-                )));
-        recovery.observe(&row, &passive_read, false);
-        assert!(recovery.required(&row));
-
-        let manual_read =
-            Update::read(Ok(Controls::fixture(vec![Setting::DeviceVolume(21)], None)
-                .with_fixture_direct(
-                    row.direct_permissions.settings,
-                    &[CapabilityId::AudioDeviceVolume],
-                )));
-        recovery.observe(&row, &manual_read, true);
-        assert!(!recovery.required(&row));
-    }
-
-    #[test]
-    fn consecutive_edits_submit_only_the_last_value_without_delaying_other_settings() {
-        let mut edits = StagedEdits::default();
-        let now = Instant::now();
-        let first = now + Duration::from_millis(250);
-        let last = now + Duration::from_millis(400);
-        edits.put(Setting::DeviceVolume(21), first);
-        edits.put(Setting::MicGain(3), first);
-        edits.put(Setting::DeviceVolume(25), last);
-
-        assert!(edits.contains(CapabilityId::AudioDeviceVolume));
-        assert_eq!(edits.deadline(), Some(first));
-        assert_eq!(edits.take_ready(now), None);
-        assert_eq!(edits.take_ready(first), Some(Setting::MicGain(3)));
-        assert_eq!(edits.take_ready(first), None);
-        assert_eq!(edits.take_ready(last), Some(Setting::DeviceVolume(25)));
-        assert_eq!(edits.deadline(), None);
-    }
-
-    #[test]
-    fn an_interrupted_edit_can_cancel_a_staged_value() {
-        let mut edits = StagedEdits::default();
-        let now = Instant::now();
-        edits.put(Setting::DeviceVolume(21), now);
-        edits.remove(CapabilityId::AudioDeviceVolume);
-        assert!(!edits.contains(CapabilityId::AudioDeviceVolume));
-        assert_eq!(edits.take_ready(now), None);
-    }
-
-    #[test]
-    fn invalid_or_unconfirmed_apply_requires_new_readings() {
-        use CapabilityError::*;
-        for result in [
-            Ok(ApplyResult::Unconfirmed),
-            Err(CleanupPending),
-            Err(TargetInvalid),
-            Err(TargetAmbiguous),
-            Err(PermissionDenied),
-            Err(GrantUnavailable),
-        ] {
-            assert!(
-                apply_failure(result).unwrap().invalidates_readings,
-                "{result:?}"
-            );
-        }
-        assert!(apply_failure(Ok(ApplyResult::Applied)).is_none());
-        assert!(apply_failure(Ok(ApplyResult::AlreadySet)).is_none());
-    }
-
-    #[test]
-    fn external_change_points_to_rereading() {
-        let failure = apply_failure(Err(CapabilityError::ExternalChange)).unwrap();
-        assert!(failure.invalidates_readings);
-        assert!(failure.notice.detail.contains("读取设备设置"));
-    }
-
-    #[test]
-    fn explicit_apply_errors_report_why_the_device_could_not_be_updated() {
-        use CapabilityError::*;
-        for error in [
-            InvalidDescriptor,
-            ConstraintViolation,
-            UnsupportedFirmware,
-            UnsafeWrite,
-            Busy,
-            UnsupportedCapability,
-            UnsupportedOperation,
-            ReadbackMismatch,
-            EnumerationFailed,
-            InvalidResponse,
-            ResponseTooLarge,
-            UnsupportedPlatform,
-            WorkerFailed,
-            WorkerIo,
-            WorkerExited,
-            TimedOut,
-            SettingsStorage,
-            InvalidPreset,
-            DuplicatePreset,
-            PresetNotFound,
-        ] {
-            let failure = apply_failure(Err(error)).unwrap();
-            assert!(!failure.invalidates_readings, "{error:?}");
-            assert!(!failure.notice.detail.is_empty(), "{error:?}");
-        }
-    }
-
-    #[test]
-    fn device_and_preset_work_do_not_block_one_another() {
-        let read_cmd = || Command::ReadForeground {
-            refresh_target: false,
-        };
-        let mut device = OperationStatus {
-            pending: Some(read_cmd().pending()),
-            ..Default::default()
-        };
-        let mut presets = OperationStatus::default();
-        assert!(!read_cmd().can_start(&device, &presets));
-        assert!(Command::LoadPresets.can_start(&device, &presets));
-
-        let delete_cmd = Command::DeletePreset { name: "x".into() };
-        presets.pending = Some(Command::LoadPresets.pending());
-        assert!(!delete_cmd.can_start(&device, &presets));
-        assert!(!Command::LoadPresets.can_start(&device, &presets));
-        assert!(!read_cmd().can_start(&device, &presets));
-
-        device.pending = None;
-        assert!(read_cmd().can_start(&device, &presets));
-        assert!(!Command::LoadPresets.can_start(&device, &presets));
-    }
-
-    #[test]
-    fn external_peq_entry_routes_peq_only_to_equalizer_and_mixed_packages_to_quick_eq() {
-        use super::{
-            Tab, initial_tab, row_has_adjust_tab, row_has_equalizer, row_has_standard_scalars,
-            row_shows_quick_eq,
-        };
-        use rigpanel_platform::{ExternalSetting, GrantClass};
-
-        let make_external = |id: &str| {
-            let mut row = model(
-                id,
-                "Synthetic",
-                DeviceCategory::DacAmp,
-                PowerSource::WiredOnly,
-                0,
-                false,
-            );
-            row.content_sha256 = Some("a".repeat(64));
-            row.eq_sample_rate_hz = None;
-            row.declared_capabilities.clear();
-            row.direct_settings.clear();
-            row.custom_settings.clear();
-            row
-        };
-
-        // 1. PEQ-only package (even disconnected and without bundled eq_presets) opens directly on Equalizer.
-        let mut peq_only = make_external("fixture.peq-only");
-        peq_only.declared_capabilities = vec![CapabilityId::AudioPeq];
-        peq_only.direct_settings = vec![DirectSetting {
-            capability: CapabilityId::AudioPeq,
-            write: Some(GrantClass::Onboard),
-        }];
-        peq_only.direct_available.settings.read = true;
-        peq_only.direct_available.settings.onboard = true;
-        assert!(peq_only.settings_available());
-        assert!(!row_has_adjust_tab(&peq_only));
-        assert!(row_has_equalizer(&peq_only));
-        assert!(!row_shows_quick_eq(&peq_only));
-        assert_eq!(initial_tab(&peq_only), Tab::Equalizer);
-
-        // Even without direct_available (e.g. policy guard or offline metadata-only row), PEQ still opens settings.
-        let mut peq_offline_no_direct = make_external("fixture.peq-metadata");
-        peq_offline_no_direct.declared_capabilities = vec![CapabilityId::AudioPeq];
-        assert!(peq_offline_no_direct.settings_available());
-        assert_eq!(initial_tab(&peq_offline_no_direct), Tab::Equalizer);
-
-        // 2. Standard scalar + PEQ opens on Adjust with Quick EQ.
-        let mut scalar_and_peq = make_external("fixture.scalar-peq");
-        scalar_and_peq.declared_capabilities =
-            vec![CapabilityId::AudioDeviceVolume, CapabilityId::AudioPeq];
-        scalar_and_peq.direct_settings = vec![
-            DirectSetting {
-                capability: CapabilityId::AudioDeviceVolume,
-                write: Some(GrantClass::Adjust),
-            },
-            DirectSetting {
-                capability: CapabilityId::AudioPeq,
-                write: Some(GrantClass::Onboard),
-            },
-        ];
-        assert!(scalar_and_peq.settings_available());
-        assert!(row_has_standard_scalars(&scalar_and_peq));
-        assert!(row_has_adjust_tab(&scalar_and_peq));
-        assert!(row_has_equalizer(&scalar_and_peq));
-        assert!(row_shows_quick_eq(&scalar_and_peq));
-        assert_eq!(initial_tab(&scalar_and_peq), Tab::Adjust);
-
-        // 3. Plugin-specific settings ONLY + PEQ opens on Adjust AND exposes Quick EQ.
-        let mut custom_and_peq = make_external("fixture.custom-peq");
-        custom_and_peq.declared_capabilities = vec![CapabilityId::AudioPeq];
-        custom_and_peq.direct_settings = vec![DirectSetting {
-            capability: CapabilityId::AudioPeq,
-            write: Some(GrantClass::Onboard),
-        }];
-        custom_and_peq.custom_settings = vec![
-            serde_json::from_str::<ExternalSetting>(
-                r#"{"id":"mode","label":"模式","group":"常规","type":"bool","access":"read","readback":"exact"}"#,
-            )
-            .unwrap(),
-        ];
-        assert!(custom_and_peq.settings_available());
-        assert!(!row_has_standard_scalars(&custom_and_peq));
-        assert!(row_has_adjust_tab(&custom_and_peq));
-        assert!(row_has_equalizer(&custom_and_peq));
-        assert!(row_shows_quick_eq(&custom_and_peq));
-        assert_eq!(initial_tab(&custom_and_peq), Tab::Adjust);
-
-        // 4. Non-PEQ external package disables equalizer and Quick EQ.
-        let mut no_peq = make_external("fixture.no-peq");
-        no_peq.declared_capabilities = vec![CapabilityId::AudioDeviceVolume];
-        no_peq.direct_settings = vec![DirectSetting {
-            capability: CapabilityId::AudioDeviceVolume,
-            write: Some(GrantClass::Adjust),
-        }];
-        assert!(!row_has_equalizer(&no_peq));
-        assert!(!row_shows_quick_eq(&no_peq));
-        assert_eq!(initial_tab(&no_peq), Tab::Adjust);
-    }
-
-    #[test]
-    fn battery_only_direct_package_disables_foreground_settings_reads() {
-        let mut row = model(
-            "example.battery-only",
-            "Battery Only Mouse",
-            DeviceCategory::Mouse,
-            PowerSource::Battery,
-            1,
-            false,
-        );
-        row.content_sha256 = Some("a".repeat(64));
-        row.direct_available.settings.read = true;
-        row.direct_available.background_battery = true;
-
-        // Before and after granting read + background_battery, no foreground settings read applies.
-        assert!(!super::has_live_settings(&row));
-        assert!(!super::can_read_settings(&row));
-        assert!(row.settings_available());
-
-        row.direct_permissions.settings.read = true;
-        row.direct_permissions.background_battery = true;
-        assert!(!super::has_live_settings(&row));
-        assert!(!super::can_read_settings(&row));
-
-        // Adding a readable direct setting enables foreground reading and the reread button.
-        row.direct_settings.push(DirectSetting {
-            capability: CapabilityId::AudioDeviceVolume,
-            write: None,
-        });
-        assert!(super::has_live_settings(&row));
-        assert!(super::can_read_settings(&row));
     }
 }

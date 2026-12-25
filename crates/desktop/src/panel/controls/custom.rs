@@ -11,7 +11,7 @@ use gpui_kit::{
     *,
 };
 use rigpanel_platform::{
-    CustomSettingKey, CustomValue, ExternalSetting, GrantClass, ModelRow, ValueSpecView,
+    CustomSettingKey, CustomValue, ExternalSetting, GrantClass, ValueSpecView,
 };
 
 use super::{ApplyResult, CapabilityError, Command, LiveOperation, SettingsPanel, apply_failure};
@@ -55,66 +55,27 @@ impl CustomInputs {
 }
 
 impl SettingsPanel {
-    pub(super) fn adopt_current_model(&mut self, current: ModelRow) {
-        self.connected = current.connected;
-        self.single_target = current.connected_count == 1;
-        self.connection_unverified = current.connected
-            && (!self.single_target
-                || current.connection_epoch.is_none()
-                || (current.content_sha256.is_some() && current.hid_topology.is_none()));
-        if self.row.plugin_id == current.plugin_id
-            && self.row.content_sha256 == current.content_sha256
-        {
-            self.row = current;
-        } else {
-            // The displayed descriptors belong to the package that opened the page.
-            self.single_target = false;
-            self.connection_unverified = true;
-            self.row.direct_permissions = Default::default();
-            self.row.direct_available = Default::default();
-        }
-    }
-
     fn custom_key(&self, descriptor: &ExternalSetting) -> CustomSettingKey {
-        CustomSettingKey {
-            plugin_id: self.row.plugin_id.clone(),
-            id: descriptor.id.clone(),
-        }
+        self.state.custom_key(descriptor)
     }
 
     fn custom_write_available(&self, key: &CustomSettingKey, descriptor: &ExternalSetting) -> bool {
-        let permissions = self.row.direct_permissions.settings;
-        permissions.read
-            && match descriptor.write_grant() {
-                Some(GrantClass::Adjust) => permissions.adjust,
-                Some(GrantClass::Onboard) => permissions.onboard,
-                _ => false,
-            }
-            && self.controls.as_ref().is_some_and(|controls| {
-                controls.can_write_custom(key)
-                    && controls
-                        .custom_reading(key)
-                        .is_some_and(|value| value.is_ok())
-            })
+        self.state.custom_write_available(key, descriptor)
     }
 
     fn can_edit_custom(&self, key: &CustomSettingKey, descriptor: &ExternalSetting) -> bool {
-        self.single_target
-            && !self.device_busy()
-            && !self.consent_open
-            && !self.needs_read
-            && !self.recovery.required(&self.row)
-            && self.custom_write_available(key, descriptor)
+        self.state.can_edit_custom(key, descriptor)
     }
 
     pub(super) fn rebuild_custom_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut inputs = HashMap::new();
-        for descriptor in &self.row.custom_settings {
+        for descriptor in &self.state.row.custom_settings {
             let key = self.custom_key(descriptor);
             if !self.custom_write_available(&key, descriptor) {
                 continue;
             }
             let Some(Ok(CustomValue::Integer(value))) = self
+                .state
                 .controls
                 .as_ref()
                 .and_then(|controls| controls.custom_reading(&key))
@@ -222,17 +183,18 @@ impl SettingsPanel {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if key.plugin_id != self.row.plugin_id {
+        if key.plugin_id != self.state.row.plugin_id {
             return;
         }
         if let Some(descriptor) = self
+            .state
             .row
             .custom_settings
             .iter()
             .find(|setting| setting.id == key.id)
             && self.can_edit_custom(key, descriptor)
             && descriptor.validate_value(&desired).is_ok()
-            && let Some(controls) = &self.controls
+            && let Some(controls) = &self.state.controls
             && let Some(Ok(expected)) = controls.custom_reading(key)
             && *expected != desired
         {
@@ -242,7 +204,7 @@ impl SettingsPanel {
                 expected: expected.clone(),
                 desired,
             };
-            self.pending_custom = Some(key.clone());
+            self.state.pending_custom = Some(key.clone());
             self.dispatch(command, Some(LiveOperation::Apply), window, cx);
         }
     }
@@ -265,21 +227,14 @@ impl SettingsPanel {
             self.focus.focus(window, cx);
             return;
         }
-        if let Some(controls) = &mut self.controls
-            && let Some((_, reading)) = controls
-                .custom_readings
-                .iter_mut()
-                .find(|(id, _)| *id == key)
+        if let CustomValue::Integer(number) = &value
+            && let Some(draft) = self.custom_inputs.0.get(&key)
         {
-            if let Some(draft) = self.custom_inputs.0.get(&key)
-                && let CustomValue::Integer(number) = &value
-            {
-                draft.input.update(cx, |input, cx| {
-                    input.set_value(number.to_string(), window, cx)
-                });
-            }
-            *reading = Ok(value);
+            draft.input.update(cx, |input, cx| {
+                input.set_value(number.to_string(), window, cx)
+            });
         }
+        self.state.record_custom_reading(&key, value);
         self.dispatch_staged(window, cx);
     }
 
@@ -289,7 +244,7 @@ impl SettingsPanel {
     ) -> impl IntoElement + use<> {
         let palette = Palette::new(cx);
         let mut groups: Vec<(&str, Vec<&ExternalSetting>)> = Vec::new();
-        for descriptor in &self.row.custom_settings {
+        for descriptor in &self.state.row.custom_settings {
             if let Some((_, settings)) = groups
                 .iter_mut()
                 .find(|(group, _)| *group == descriptor.group)
@@ -357,11 +312,12 @@ impl SettingsPanel {
         let key = self.custom_key(descriptor);
         let palette = Palette::new(cx);
         let reading = self
+            .state
             .controls
             .as_ref()
             .and_then(|controls| controls.custom_reading(&key));
         let current = reading.and_then(Result::ok);
-        let pending_this = self.pending_custom.as_ref() == Some(&key);
+        let pending_this = self.state.pending_custom.as_ref() == Some(&key);
         let draft_integer = if let (Some(CustomValue::Integer(_)), Some(draft)) =
             (current, self.custom_integer(&key, cx))
             && Some(&draft) != current
@@ -382,7 +338,7 @@ impl SettingsPanel {
             Some(Err(error)) => (rigpanel_presentation::error(error).to_owned(), None, false),
             None => ("设备值未确认".to_owned(), None, false),
         };
-        let permissions = self.row.direct_permissions.settings;
+        let permissions = self.state.row.direct_permissions.settings;
         let access = if !permissions.read {
             "未授权读取"
         } else {

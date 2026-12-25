@@ -16,7 +16,8 @@ use crate::theme::{
     RADIUS_CONTROL, RADIUS_SHARP, mono_font,
 };
 
-use super::{Field, SettingsPanel, decimal_units, eq_button};
+use super::{Field, SettingsPanel, eq_button};
+use crate::numeric::decimal_units;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DragAxis {
@@ -54,11 +55,12 @@ fn finish_plot_drag(
     cx: &mut Context<SettingsPanel>,
 ) {
     let finished = view.equalizer.plot_interaction.borrow_mut().dragging.take();
+    view.equalizer.state.dragging_plot = false;
     if let Some(drag) = finished {
         if drag.changed {
             view.equalizer.push_undo(drag.undo_snapshot);
             if let Some(current) = view.equalizer.draft.as_ref().and_then(|d| d.curve(cx).ok()) {
-                view.equalizer.last_valid_curve = Some(current);
+                view.equalizer.state.last_valid_curve = Some(current);
             }
             if view.equalizer.follows_device() {
                 view.stage_eq_change(window, cx);
@@ -325,14 +327,23 @@ impl SettingsPanel {
         let has_preview = self.equalizer.preview.is_some();
         let anchor = self.equalizer.preview.as_ref().and_then(|p| p.anchor(cx));
         let sample_rate = self
+            .state
             .controls
             .as_ref()
             .and_then(|controls| controls.eq_sample_rate_hz)
-            .or(self.row.eq_sample_rate_hz);
+            .or(self.state.row.eq_sample_rate_hz);
         let rate = sample_rate.unwrap_or(48_000);
         let anchor = anchor.filter(|(frequency, _)| *frequency <= preview_max_frequency(rate));
         let plot =
             CachedPlot::get_or_compute(&self.equalizer.plot_cache, draft, current, rate, anchor);
+        let (hovered_band, dragging_band, last_plot_bounds) = {
+            let interaction = self.equalizer.plot_interaction.borrow();
+            (
+                interaction.hovered_band,
+                interaction.dragging.as_ref().map(|d| d.band),
+                Rc::clone(&interaction.last_plot_bounds),
+            )
+        };
         let muted = Palette::new(cx).muted;
         div()
             .flex()
@@ -416,6 +427,9 @@ impl SettingsPanel {
                 interactive,
                 readonly_reason,
                 unstable_note,
+                hovered_band,
+                dragging_band,
+                last_plot_bounds,
                 cx,
             ))
             .when_some(self.equalizer.preview.as_ref(), |d, preview| {
@@ -572,6 +586,9 @@ fn graph(
     interactive: bool,
     readonly_reason: Option<&'static str>,
     unstable_note: Option<&str>,
+    hovered_band: Option<usize>,
+    dragging_band: Option<usize>,
+    last_plot_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     cx: &mut Context<SettingsPanel>,
 ) -> impl IntoElement {
     const TICKS: [(f64, &str); 5] = [
@@ -603,11 +620,6 @@ fn graph(
         .draft
         .as_ref()
         .map(|curve| curve.nodes.map(|(x, db)| (x, plot.vertical_fraction(db))));
-    let interaction = cx.entity().read(cx).equalizer.plot_interaction.borrow();
-    let hovered_band = interaction.hovered_band;
-    let dragging_band = interaction.dragging.as_ref().map(|d| d.band);
-    let last_plot_bounds = Rc::clone(&interaction.last_plot_bounds);
-    drop(interaction);
     let active_overlay_band = dragging_band.or(hovered_band).filter(|_| interactive);
     let overlay_label = active_overlay_band.and_then(|index| {
         let band = draft?.bands.get(index)?;
@@ -773,6 +785,7 @@ fn graph(
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                    window.focus(&view.focus, cx);
                     let Some(band) = down_nodes
                         .get()
                         .and_then(|nodes| hit_band(&nodes, event.position))
@@ -783,6 +796,7 @@ fn graph(
                         view.equalizer.draft.as_ref().and_then(|d| d.curve(cx).ok())
                     {
                         let target = &curve.bands[band];
+                        view.equalizer.state.dragging_plot = true;
                         view.equalizer.plot_interaction.borrow_mut().dragging = Some(DragState {
                             band,
                             last_pos: event.position,
@@ -923,7 +937,7 @@ fn graph(
                     if next_q != curve.bands[band].q_centi {
                         view.equalizer.push_undo(curve);
                         view.set_band_inputs(band, None, None, Some(next_q), window, cx);
-                        view.equalizer.last_valid_curve =
+                        view.equalizer.state.last_valid_curve =
                             view.equalizer.draft.as_ref().and_then(|d| d.curve(cx).ok());
                         view.equalizer.select_band(band, window, cx);
                         if view.equalizer.follows_device() {
@@ -962,7 +976,7 @@ fn graph(
                         .border_color(palette.border_strong)
                         .bg(palette.surface)
                         .text_size(CAPTION)
-                        .line_height(px(16.))
+                        .line_height(LH_TELEMETRY_READOUT)
                         .whitespace_nowrap()
                         .child(mixed_telemetry_text(text, palette.ink, cx)),
                 )
@@ -1063,7 +1077,7 @@ fn graph(
                                     .font(mono_font(cx))
                                     .text_size(CAPTION)
                                     .font_weight(FontWeight::MEDIUM)
-                                    .line_height(px(16.))
+                                    .line_height(LH_TELEMETRY_READOUT)
                                     .text_color(neutral),
                             )
                     }),
@@ -1089,7 +1103,7 @@ fn graph(
                                                         .font(mono_font(cx))
                                                         .text_size(CAPTION)
                                                         .font_weight(FontWeight::MEDIUM)
-                                                        .line_height(px(16.))
+                                                        .line_height(LH_TELEMETRY_READOUT)
                                                         .text_color(neutral),
                                                 );
                                             if frequency == 20_000. {

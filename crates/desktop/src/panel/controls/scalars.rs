@@ -262,6 +262,7 @@ impl SettingsPanel {
                 cx,
             )));
         let mut descriptors = self
+            .state
             .controls
             .iter()
             .flat_map(|controls| &controls.descriptors)

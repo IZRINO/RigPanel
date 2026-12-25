@@ -184,6 +184,8 @@ pub(super) fn render(
     div()
         .id("window-titlebar")
         .accessibility_id("window-titlebar")
+        .role(Role::Group)
+        .aria_label("窗口标题栏")
         .w_full()
         .h(HEIGHT)
         .flex_shrink_0()

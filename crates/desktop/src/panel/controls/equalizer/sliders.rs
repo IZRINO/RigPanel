@@ -77,6 +77,7 @@ impl SliderField {
                         let units = slider_units(field, *value);
                         if field.parse(&linked_input.read(cx).value()) != Some(units) {
                             gesture.set(true);
+                            view.equalizer.state.adjusting_slider = true;
                             view.equalizer.suppress_input_undo = true;
                             linked_input.update(cx, |state, cx| {
                                 state.set_value(field.format(units), window, cx);
@@ -86,6 +87,7 @@ impl SliderField {
                         }
                     }
                     SliderEvent::Release(_) if gesture.replace(false) => {
+                        view.equalizer.state.adjusting_slider = false;
                         if let Some(before) = undo_on_drag.borrow_mut().take() {
                             let after =
                                 view.equalizer.draft.as_ref().and_then(|d| d.curve(cx).ok());
@@ -93,7 +95,7 @@ impl SliderField {
                                 view.equalizer.push_undo(before.clone());
                                 *recent_on_release.borrow_mut() = Some((Instant::now(), before));
                             }
-                            view.equalizer.last_valid_curve = after;
+                            view.equalizer.state.last_valid_curve = after;
                         }
                         if view.equalizer.follows_device() {
                             view.stage_eq_change(window, cx);
@@ -184,10 +186,10 @@ impl SliderField {
                         .filter(|(at, _)| at.elapsed() <= Duration::from_millis(600))
                         .map(|(_, original)| original);
                     if let Some(original) = collapsed_first_click
-                        && view.equalizer.undo_stack.last() == Some(&original)
+                        && view.equalizer.state.undo_stack.last() == Some(&original)
                     {
                         if next == original {
-                            view.equalizer.undo_stack.pop();
+                            view.equalizer.state.undo_stack.pop();
                         }
                     } else {
                         view.equalizer.push_undo(before);
@@ -201,7 +203,7 @@ impl SliderField {
                     });
                     input.update(cx, |s, cx| s.set_value(field.format(units), window, cx));
                     view.equalizer.suppress_input_undo = false;
-                    view.equalizer.last_valid_curve = Some(next);
+                    view.equalizer.state.last_valid_curve = Some(next);
                     if view.equalizer.follows_device() {
                         view.stage_eq_change(window, cx);
                     }
@@ -222,7 +224,8 @@ impl SliderField {
                     .flex_shrink_0(),
             )
             .child(control)
-            .child(div().w(px(88.)).flex_shrink_0().child(field.render(
+            .child(div().w(px(88.)).flex_shrink_0().child(super::render_field(
+                field,
                 band,
                 &self.input,
                 disabled,
@@ -330,6 +333,7 @@ impl BandSliders {
                     };
                     let active = index == self.band;
                     Button::new(("eq-band", index))
+                        .accessibility_id(format!("eq-band-{index}"))
                         .small()
                         .outline()
                         .h(px(68.))

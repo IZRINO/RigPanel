@@ -286,6 +286,19 @@ impl Panel {
     fn smoke(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut panel = Self::empty(window, cx);
         panel.synthetic = true;
+        panel.platform_ctx = std::env::var_os("LOCALAPPDATA")
+            .and_then(|base| rigpanel_platform::DataDir::from_local_app_data(base).ok())
+            .map(|data_dir| {
+                let mut ctx = rigpanel_platform::PlatformContext::new(data_dir);
+                if let Some(worker) = std::env::var_os("RIGPANEL_SMOKE_WORKER")
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_file())
+                {
+                    ctx = ctx.with_worker_executable(worker);
+                }
+                ctx
+            });
         if std::env::var_os("RIGPANEL_SMOKE_MICROPHONE_GAIN_ONLY").as_deref()
             != Some(OsStr::new("1"))
         {
