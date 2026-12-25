@@ -346,6 +346,77 @@ fn orbit_camera_clamps_wraps_and_converges_to_idle() {
 }
 
 #[test]
+fn preset_ids_handle_reset_collision_and_duplicate_plugin_ids() {
+    let spec = DeviceModelSpec {
+        path: "assets/device.glb".into(),
+        default_camera: Some(ModelCameraPreset {
+            id: "hero".into(),
+            label: "默认视角".into(),
+            yaw_deg: 25.0,
+            pitch_deg: 12.0,
+            distance: 3.5,
+            target: [0.0; 3],
+            fov_deg: Some(36.0),
+        }),
+        presets: vec![
+            ModelCameraPreset {
+                id: "reset".into(),
+                label: "插件同名重置".into(),
+                yaw_deg: -60.0,
+                pitch_deg: 5.0,
+                distance: 2.2,
+                target: [0.0; 3],
+                fov_deg: None,
+            },
+            ModelCameraPreset {
+                id: "macro".into(),
+                label: "特写一".into(),
+                yaw_deg: 10.0,
+                pitch_deg: 0.0,
+                distance: 1.5,
+                target: [0.0; 3],
+                fov_deg: None,
+            },
+            ModelCameraPreset {
+                id: "macro".into(),
+                label: "特写二".into(),
+                yaw_deg: -35.0,
+                pitch_deg: 18.0,
+                distance: 1.8,
+                target: [0.0; 3],
+                fov_deg: None,
+            },
+        ],
+    };
+
+    let presets = CameraPreset::list_for_spec(Some(&spec));
+    assert_eq!(presets.len(), 6);
+    assert_eq!(presets[4].id, "reset");
+    assert_eq!(presets[4].label, "插件同名重置");
+    assert_eq!(presets[5].id, "macro");
+    assert_eq!(presets[5].label, "特写二");
+    let unique_ids: std::collections::HashSet<&str> =
+        presets.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(unique_ids.len(), presets.len());
+
+    let mut cam = OrbitCamera::from_model_spec(Some(&spec));
+    // Direct button click applies the plugin preset even when its id is "reset".
+    cam.apply_preset(&presets[4]);
+    cam.snap();
+    assert!((cam.yaw_rad().to_degrees() + 60.0).abs() < 1e-3);
+
+    // Named "reset" always restores default_camera instead of the colliding plugin preset.
+    assert!(cam.apply_named_preset("reset", &presets));
+    cam.snap();
+    assert!((cam.yaw_rad().to_degrees() - 25.0).abs() < 1e-3);
+
+    // Duplicate plugin id resolves to the winning (last) entry.
+    assert!(cam.apply_named_preset("macro", &presets));
+    cam.snap();
+    assert!((cam.yaw_rad().to_degrees() + 35.0).abs() < 1e-3);
+}
+
+#[test]
 fn raycast_hotspot_picking_handles_hit_miss_occlusion_and_behind() {
     let cam = OrbitCamera::from_preset(CameraPreset::from_degrees(
         "front", "Front", 0.0, 0.0, 4.0, [0.0; 3], 40.0,

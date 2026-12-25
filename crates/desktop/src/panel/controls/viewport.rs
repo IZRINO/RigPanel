@@ -19,7 +19,9 @@ use rigpanel_platform::DeviceModelSpec;
 
 use crate::panel::illustrations;
 use crate::theme::controls::{Button, chamfer_backdrop, section_heading};
-use crate::theme::{CAPTION, LH_CAPTION, Palette, RADIUS_CHAMFER, RADIUS_SHARP, mono_font};
+use crate::theme::{
+    CAPTION, LH_CAPTION, Palette, RADIUS_CHAMFER, RADIUS_SHARP, focus_outline, mono_font,
+};
 use crate::viewport3d::{
     AdapterPreference, CameraPreset, DEFAULT_STAGE_HEIGHT, DEFAULT_STAGE_WIDTH, LoadedScene,
     OrbitCamera, SceneMode, TickMode, ViewportBridge, load_glb_bytes, pick_hotspot,
@@ -436,6 +438,7 @@ impl SettingsPanel {
                     .bg(stage_bg)
                     .overflow_hidden()
                     .cursor_grab()
+                    .focus_visible(move |style| focus_outline(style, palette))
                     .child(
                         canvas(
                             move |bounds, _, _| {
@@ -590,8 +593,8 @@ impl SettingsPanel {
                         .flex_wrap()
                         .items_center()
                         .gap_1p5()
-                        .children(presets.into_iter().map(|preset| {
-                            let id = format!("viewport-preset-{}", preset.id);
+                        .children(presets.into_iter().enumerate().map(|(idx, preset)| {
+                            let id = format!("viewport-preset-item-{idx}");
                             let preset_for_click = preset.clone();
                             Button::new(id.clone())
                                 .accessibility_id(id)
