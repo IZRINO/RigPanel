@@ -64,8 +64,38 @@ function Wait-NodeGone([string]$Name) {
 }
 
 function Click-Element([System.Windows.Automation.AutomationElement]$Item) {
-    $r = $Item.Current.BoundingRectangle
-    [RigPanelWindow]::Click($handle, [int]($r.X + $r.Width/2), [int]($r.Y + $r.Height/2))
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $prev = $null
+    $curr = $null
+    $delayMs = 40
+    while ($true) {
+        try {
+            $rect = $Item.Current.BoundingRectangle
+        } catch [System.Windows.Automation.ElementNotAvailableException] {
+            $curr = $null
+            break
+        }
+        $nonEmpty = !$rect.IsEmpty -and $rect.Width -gt 0 -and $rect.Height -gt 0
+        if ($nonEmpty -and $null -ne $prev -and
+            [Math]::Abs($rect.Left - $prev.Left) -le 1 -and
+            [Math]::Abs($rect.Top - $prev.Top) -le 1 -and
+            [Math]::Abs($rect.Width - $prev.Width) -le 1 -and
+            [Math]::Abs($rect.Height - $prev.Height) -le 1) {
+            $curr = $rect
+            break
+        }
+        $prev = if ($nonEmpty) { $rect } else { $null }
+        $curr = if ($nonEmpty) { $rect } else { $null }
+        if ($timer.ElapsedMilliseconds -ge 1500 -or $process.HasExited) {
+            break
+        }
+        Start-Sleep -Milliseconds $delayMs
+        $delayMs = 60
+    }
+    if ($null -eq $curr -or $curr.IsEmpty -or $curr.Width -le 0 -or $curr.Height -le 0) {
+        $curr = $Item.Current.BoundingRectangle
+    }
+    [RigPanelWindow]::Click($handle, [int]($curr.X + $curr.Width/2), [int]($curr.Y + $curr.Height/2))
 }
 
 function Click-Node([string]$Name) {

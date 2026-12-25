@@ -12,6 +12,7 @@ use std::{
     process::ExitCode,
 };
 
+mod offline;
 #[allow(dead_code)]
 mod scoped;
 
@@ -146,11 +147,12 @@ fn main() -> ExitCode {
     ) {
         return code;
     }
-    if let Some(code) = host::worker_entry_external_only(
+    if let Some(code) = host::worker_entry_dedicated(
         || Err(String::new()),
         |_| Err(String::new()),
         |target, text| dispatch(target, text, &mut cache),
-        None::<fn(&[u8]) -> Result<String, host::HostError>>,
+        offline::offline_worker,
+        offline::offline_fault_inject_worker,
     ) {
         return code;
     }

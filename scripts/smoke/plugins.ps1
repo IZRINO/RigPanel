@@ -258,8 +258,42 @@ function Assert-LivePluginDebug([string]$Operation, [string]$ErrorCode = '无') 
 }
 
 function Assert-DirectConsentPreview([string]$ExpectedHash) {
+    [void](Wait-SmokeId 'direct-consent-title')
     if (@(Find-SmokeId 'direct-consent-sha256').Count -eq 0) {
-        Click-Element (Wait-Node '技术端点与完整指纹' ([System.Windows.Automation.ControlType]::Button) -Enabled)
+        $toggleType = [System.Windows.Automation.ControlType]::Button
+        $previous = $null
+        $settled = $null
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        while ($timer.ElapsedMilliseconds -lt 2000 -and !$process.HasExited) {
+            try {
+                $node = @(Find-Node '技术端点与完整指纹' $toggleType | Where-Object { $_.Current.IsEnabled }) | Select-Object -First 1
+                if ($node) {
+                    $rect = $node.Current.BoundingRectangle
+                    if (!$rect.IsEmpty -and $rect.Width -gt 0 -and $rect.Height -gt 0) {
+                        if ($previous -and
+                            [Math]::Abs($rect.Left - $previous.Left) -le 1 -and
+                            [Math]::Abs($rect.Top - $previous.Top) -le 1 -and
+                            [Math]::Abs($rect.Width - $previous.Width) -le 1 -and
+                            [Math]::Abs($rect.Height - $previous.Height) -le 1) {
+                            $settled = $node
+                            break
+                        }
+                        $previous = $rect
+                    } else {
+                        $previous = $null
+                    }
+                } else {
+                    $previous = $null
+                }
+            } catch [System.Windows.Automation.ElementNotAvailableException] {
+                $previous = $null
+            }
+            Start-Sleep -Milliseconds 150
+        }
+        if (!$settled) {
+            throw "UI Automation button '技术端点与完整指纹' did not settle before click"
+        }
+        Click-Element $settled
         [void](Wait-SmokeId 'direct-consent-sha256')
     }
     $fields = @{
