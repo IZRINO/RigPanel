@@ -8,3 +8,10 @@ publish = false
 [dependencies]
 rigpanel-devices = { path = "../devices" }
 serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "eq_curve"
+harness = false

@@ -3,11 +3,15 @@
 pub mod adapter;
 pub mod diagnostics;
 mod direct;
+pub mod fault_inject;
 pub mod loader;
 mod resources;
 mod runtime;
 pub mod transport;
 mod vm_diagnostics;
+
+#[cfg(test)]
+mod q2_30_proptest;
 
 pub use adapter::LuauControl;
 pub use direct::{ScopedDirectHidTransport, direct_hid_error};

@@ -15,7 +15,7 @@ mod source;
 mod watch;
 
 const USAGE: &str = "用法：plugin check <路径> [--candidate] [--log-level <级别>] 或 \
-    plugin test <路径> --fixture <JSON 路径> [--candidate] [--trace] [--log-level <级别>] 或 \
+    plugin test <路径> --fixture <JSON 路径> [--candidate] [--trace] [--fault-inject] [--log-level <级别>] 或 \
     plugin watch <路径> [--fixture <JSON 路径>] [--no-trace] [--log-level <级别>]";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,6 +30,7 @@ struct Command<'a> {
     package: &'a Path,
     fixture: Option<&'a Path>,
     candidate: bool,
+    fault_inject: bool,
     options: OfflineOptions,
 }
 
@@ -45,6 +46,7 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, String> {
     };
     let mut fixture = None;
     let mut candidate = false;
+    let mut fault_inject = false;
     let mut log_level: Option<LogLevel> = None;
     let mut trace = false;
     let mut no_trace = false;
@@ -85,6 +87,15 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, String> {
                 }
                 trace = true;
             }
+            Some("--fault-inject") => {
+                if mode != Mode::Test {
+                    return Err("--fault-inject 仅用于 plugin test".into());
+                }
+                if fault_inject {
+                    return Err("--fault-inject 只能指定一次".into());
+                }
+                fault_inject = true;
+            }
             Some("--no-trace") if mode == Mode::Watch => {
                 if no_trace {
                     return Err("--no-trace 只能指定一次".into());
@@ -105,6 +116,7 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, String> {
         package: Path::new(package),
         fixture,
         candidate,
+        fault_inject,
         options: OfflineOptions {
             log_level: log_level.unwrap_or(match mode {
                 Mode::Watch => LogLevel::Debug,
@@ -132,6 +144,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         package,
         fixture,
         candidate,
+        fault_inject,
         options,
         ..
     } = command;
@@ -147,7 +160,55 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         snapshot.check(options.log_level, None)
     }
     .map_err(management_error)?;
-    show_report(report, options.trace)
+    show_report(report, options.trace)?;
+    if fault_inject {
+        let fault_report = snapshot.fault_inject().map_err(management_error)?;
+        show_fault_report(&fault_report)?;
+    }
+    Ok(())
+}
+
+fn show_fault_report(
+    report: &rigpanel_plugin_luau::fault_inject::FaultReport,
+) -> Result<(), String> {
+    if report.passed() {
+        let mut stdout = io::stdout().lock();
+        let _ = writeln!(
+            stdout,
+            "fault_inject: 通过（trials={}, write_resends={}, panics={}, unauthorized_sends={}, accepted_faults={}）",
+            report.trials,
+            report.write_resends,
+            report.panics,
+            report.unauthorized_sends,
+            report.accepted_faults
+        )
+        .and_then(|()| stdout.flush());
+        return Ok(());
+    }
+    let mut stderr = io::stderr().lock();
+    for finding in &report.findings {
+        let index = finding
+            .exchange_index
+            .map_or_else(|| "-".into(), |i| i.to_string());
+        let _ = writeln!(
+            stderr,
+            "fault_inject violation: target={} phase={} exchange={} fault={} {}",
+            finding.target.luau_name(),
+            finding.phase,
+            index,
+            finding.fault.as_str(),
+            finding.violation
+        );
+    }
+    let _ = stderr.flush();
+    Err(format!(
+        "故障注入未通过（trials={}, write_resends={}, panics={}, unauthorized_sends={}, accepted_faults={}）",
+        report.trials,
+        report.write_resends,
+        report.panics,
+        report.unauthorized_sends,
+        report.accepted_faults
+    ))
 }
 
 pub(super) fn report_watch_error(error: String) {

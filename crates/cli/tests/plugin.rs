@@ -918,6 +918,21 @@ fn plugin_options_reject_invalid_values_and_modes_before_opening_files() {
             ][..],
             "--trace 只能指定一次",
         ),
+        (
+            &["check", "missing.rgp", "--fault-inject"][..],
+            "--fault-inject 仅用于 plugin test",
+        ),
+        (
+            &[
+                "test",
+                "missing.rgp",
+                "--fixture",
+                "missing.json",
+                "--fault-inject",
+                "--fault-inject",
+            ][..],
+            "--fault-inject 只能指定一次",
+        ),
     ] {
         let args: Vec<_> = std::iter::once(OsStr::new("plugin"))
             .chain(args.iter().map(OsStr::new))
@@ -1722,4 +1737,98 @@ fn restore_fixture_returns_each_changed_setting_to_its_original_value() {
             assert_eq!(inverse.get("write"), None, "{target}");
         }
     }
+}
+
+#[test]
+fn fault_inject_flags_write_resend_after_timeout_and_exits_nonzero() {
+    let data = tempfile::tempdir().unwrap();
+    let plugin = data.path().join("resend.rgp.luau");
+    let fixture = data.path().join("resend.fixture.json");
+    std::fs::write(
+        &plugin,
+        r#"--[[rigpanel
+schema_version = 2
+grant_version = 1
+version = "0.1.0"
+plugin_id = "test.cli-resend"
+device = "CLI Resend Test"
+short_name = "Resend"
+category = "dac_amp"
+power_source = "wired_only"
+capabilities = [
+  { id = "audio.device.volume", type = "integer", unit = "percent", min = 0, max = 100, step = 1, access = ["read", "adjust"], readback = "exact" },
+]
+[match]
+vid = 0x1234
+pid = 0x567a
+connection = "usb"
+[hid]
+interface = 0
+usage_page = 0xff00
+usage = 1
+input_bytes = 4
+output_bytes = 4
+input_report_id = 1
+output_report_id = 1
+]]
+local function match_cmd(cmd)
+  return function(buf)
+    return buffer.len(buf) == 4 and buffer.readu8(buf, 0) == 1 and buffer.readu8(buf, 1) == cmd
+  end
+end
+return {
+  read = function(hid, _key)
+    local r = hid.query(buffer.fromstring(string.char(1, 0x80)), match_cmd(0x80))
+    return buffer.readu8(r, 2), nil
+  end,
+  encode = function(_key, value, _ctx)
+    return { buffer.fromstring(string.char(1, 0x01, value)) }
+  end,
+  write = function(hid, _key, _value, frames)
+    hid.send(frames[1])
+    local ack = hid.try_query(buffer.fromstring(string.char(1, 0x90)), match_cmd(0x90))
+    if ack == nil then
+      hid.send(frames[1])
+    end
+  end,
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &fixture,
+        serde_json::to_vec(&serde_json::json!({
+            "version": 2,
+            "cases": [{
+                "target": { "standard": "audio.device.volume" },
+                "before": { "integer": 10 },
+                "write": { "integer": 20 },
+                "reject": [{ "integer": 101 }],
+                "exchanges": [
+                    { "query": { "request": "0180", "replies": ["01800a00"] } },
+                    { "send": { "request": "010114" } },
+                    { "query": { "request": "0190", "replies": ["01900000"] } },
+                    { "query": { "request": "0180", "replies": ["01801400"] } }
+                ]
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Baseline passes cleanly.
+    let _ = ok(test_fixture(data.path(), &plugin, &fixture, &[]));
+
+    // Fault injection must catch the write resend after clean timeout and exit non-zero.
+    let out = test_fixture(data.path(), &plugin, &fixture, &["--fault-inject"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("write_resend"),
+        "expected write_resend violation, got stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("after_timeout=true"),
+        "expected after_timeout=true flag, got stderr:\n{stderr}"
+    );
 }

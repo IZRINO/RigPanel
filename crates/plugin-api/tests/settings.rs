@@ -56,3 +56,104 @@ fn q2_30_preflight_rejects_a_pole_quantized_onto_the_unit_circle() {
         Err(CapabilityError::UnsafeWrite)
     );
 }
+
+#[test]
+fn prepared_eq_curve_matches_baseline_response_within_one_micro_db() {
+    let curves = [
+        EqCurve {
+            preamp_db: -3,
+            bands: [
+                EqBand {
+                    frequency_hz: 31,
+                    gain_cdb: 1200,
+                    q_centi: 20,
+                },
+                EqBand {
+                    frequency_hz: 62,
+                    gain_cdb: -950,
+                    q_centi: 141,
+                },
+                EqBand {
+                    frequency_hz: 125,
+                    gain_cdb: 625,
+                    q_centi: 70,
+                },
+                EqBand {
+                    frequency_hz: 250,
+                    gain_cdb: -375,
+                    q_centi: 200,
+                },
+                EqBand {
+                    frequency_hz: 500,
+                    gain_cdb: 1200,
+                    q_centi: 1200,
+                },
+                EqBand {
+                    frequency_hz: 1000,
+                    gain_cdb: -1200,
+                    q_centi: 1200,
+                },
+                EqBand {
+                    frequency_hz: 2000,
+                    gain_cdb: 450,
+                    q_centi: 350,
+                },
+                EqBand {
+                    frequency_hz: 4000,
+                    gain_cdb: -600,
+                    q_centi: 85,
+                },
+                EqBand {
+                    frequency_hz: 8000,
+                    gain_cdb: 875,
+                    q_centi: 420,
+                },
+                EqBand {
+                    frequency_hz: 16000,
+                    gain_cdb: -1150,
+                    q_centi: 20,
+                },
+            ],
+        },
+        EqCurve {
+            preamp_db: 8,
+            bands: [EqBand {
+                frequency_hz: 1893,
+                gain_cdb: 1200,
+                q_centi: 1200,
+            }; 10],
+        },
+        EqCurve {
+            preamp_db: -12,
+            bands: [EqBand {
+                frequency_hz: 20,
+                gain_cdb: -1200,
+                q_centi: 1200,
+            }; 10],
+        },
+    ];
+    let freqs: Vec<f64> = (0..406)
+        .map(|i| 20.0 * (20_000.0 / 20.0_f64).powf(f64::from(i) / 405.0))
+        .collect();
+    let mut batch = vec![0.0_f64; freqs.len()];
+    let mut max_err = 0.0_f64;
+
+    for sample_rate_hz in [44_100_u32, 48_000, 96_000, 192_000] {
+        for curve in &curves {
+            assert!(curve.validate().is_ok());
+            let prepared = curve.prepare(sample_rate_hz);
+            assert_eq!(prepared.sample_rate_hz(), sample_rate_hz);
+            prepared.response_db_batch(&freqs, &mut batch);
+            for (&freq, &got) in freqs.iter().zip(&batch) {
+                let expected = curve.response_db(freq, sample_rate_hz);
+                let err = (got - expected).abs();
+                assert!(
+                    err < 1e-6,
+                    "rate={sample_rate_hz} freq={freq}: got={got} expected={expected} err={err}"
+                );
+                max_err = max_err.max(err);
+            }
+        }
+    }
+    assert!(max_err < 1e-6);
+}

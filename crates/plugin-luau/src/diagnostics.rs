@@ -1,5 +1,6 @@
 //! Bounded diagnostics for one offline plugin operation.
 
+use crate::transport::HidPhase;
 use rigpanel_plugin_api::{CapabilityId, CustomSettingKey, SettingKey};
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, fmt::Write as _, io, rc::Rc, str::FromStr, time::Instant};
@@ -299,6 +300,15 @@ pub(crate) fn difference(actual: &[u8], expected: &[u8]) -> TraceKind {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct AttemptEvent {
+    pub(crate) phase: Option<HidPhase>,
+    pub(crate) operation: ExchangeKind,
+    pub(crate) bytes: Vec<u8>,
+}
+
+pub(crate) type AttemptLog = Rc<RefCell<Vec<AttemptEvent>>>;
+
 /// A single collector is shared by initialization and every fixture case in
 /// one worker. Its handles stay on that worker's thread.
 #[derive(Clone)]
@@ -307,6 +317,7 @@ pub struct DiagnosticCollector {
     trace: bool,
     started: Instant,
     state: Rc<RefCell<Collected>>,
+    attempts: Option<AttemptLog>,
 }
 
 struct Collected {
@@ -340,6 +351,27 @@ impl DiagnosticCollector {
                 exchange: 0,
                 first_difference: false,
             })),
+            attempts: None,
+        }
+    }
+
+    pub(crate) fn with_attempt_log(mut self, attempts: AttemptLog) -> Self {
+        self.attempts = Some(attempts);
+        self
+    }
+
+    pub(crate) fn record_attempt(
+        &self,
+        phase: Option<HidPhase>,
+        operation: ExchangeKind,
+        bytes: Vec<u8>,
+    ) {
+        if let Some(attempts) = &self.attempts {
+            attempts.borrow_mut().push(AttemptEvent {
+                phase,
+                operation,
+                bytes,
+            });
         }
     }
 

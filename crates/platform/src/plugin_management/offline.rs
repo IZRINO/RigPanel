@@ -107,6 +107,32 @@ impl OfflineSnapshot {
         self.test_using(options, offline_worker(cancellation))
     }
 
+    pub fn fault_inject(
+        &self,
+    ) -> Result<rigpanel_plugin_luau::fault_inject::FaultReport, ManagementError> {
+        let fixture = self
+            .fixture
+            .as_deref()
+            .ok_or(ManagementError::ReadFixture)?;
+        let package =
+            loader::parse(self.format, &self.package).map_err(ManagementError::Package)?;
+        let (version, cases) =
+            parse_fixture(fixture, &package.manifest().plugin_id).map_err(ManagementError::from)?;
+        let fault_cases = cases
+            .into_iter()
+            .map(|case| rigpanel_plugin_luau::fault_inject::FaultCase {
+                key: case.key,
+                before: case.before,
+                write: case.write,
+                reject: case.reject,
+                exchanges: case.exchanges,
+                inspect_exchanges: case.inspect_exchanges,
+            })
+            .collect();
+        rigpanel_plugin_luau::fault_inject::run_cases(&package, version == 2, fault_cases)
+            .map_err(ManagementError::Module)
+    }
+
     #[cfg(feature = "test-fixtures")]
     pub fn check_with_worker(
         &self,

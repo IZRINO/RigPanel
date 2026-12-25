@@ -97,7 +97,7 @@ impl<B> ScopedDirectHidTransport<B> {
 }
 
 impl<B: ScopedBackend> ScopedDirectHidTransport<B> {
-    fn initialize(backend: B, report: HidCollectionSpec, deadline: Instant) -> Self {
+    pub(crate) fn initialize(backend: B, report: HidCollectionSpec, deadline: Instant) -> Self {
         Self {
             deadline: deadline.min(backend.now() + DEVICE_BUDGET),
             binding: backend.binding(),
@@ -276,7 +276,7 @@ impl<B: ScopedBackend> ScopedDirectHidTransport<B> {
     }
 }
 
-fn zero_padded(bytes: &[u8]) -> &[u8] {
+pub(crate) fn zero_padded(bytes: &[u8]) -> &[u8] {
     let length = bytes
         .iter()
         .rposition(|byte| *byte != 0)

@@ -130,6 +130,63 @@ impl EqCurve {
                 db + 10. * (magnitude_squared(b) / magnitude_squared(a)).log10()
             })
     }
+
+    /// Precompute normalized biquad coefficients for batch frequency evaluation
+    /// at `sample_rate_hz`.
+    pub fn prepare(&self, sample_rate_hz: u32) -> PreparedEqCurve {
+        PreparedEqCurve::new(self, sample_rate_hz)
+    }
+}
+
+/// Precomputed 10-band peaking biquad coefficients at a fixed sample rate.
+#[derive(Clone, Copy, Debug)]
+pub struct PreparedEqCurve {
+    bands: [([f64; 3], [f64; 3]); 10],
+    preamp_db: f64,
+    sample_rate_hz: u32,
+}
+
+impl PreparedEqCurve {
+    pub fn new(curve: &EqCurve, sample_rate_hz: u32) -> Self {
+        Self {
+            bands: curve.bands.map(|band| band.peaking_biquad(sample_rate_hz)),
+            preamp_db: f64::from(curve.preamp_db),
+            sample_rate_hz,
+        }
+    }
+
+    pub const fn sample_rate_hz(&self) -> u32 {
+        self.sample_rate_hz
+    }
+
+    /// Evaluate the combined 10-band magnitude response in dB with one `log10`.
+    pub fn response_db(&self, frequency_hz: f64) -> f64 {
+        let w = std::f64::consts::TAU * frequency_hz / f64::from(self.sample_rate_hz);
+        let (sin, cos) = w.sin_cos();
+        let sin2 = 2.0 * sin * cos;
+        let cos2 = cos * cos - sin * sin;
+        let mut prod = 1.0_f64;
+        for &(b, a) in &self.bands {
+            let re_b = b[0] + b[1] * cos + b[2] * cos2;
+            let im_b = b[1] * sin + b[2] * sin2;
+            let re_a = a[0] + a[1] * cos + a[2] * cos2;
+            let im_a = a[1] * sin + a[2] * sin2;
+            prod *= (re_b * re_b + im_b * im_b) / (re_a * re_a + im_a * im_a);
+        }
+        self.preamp_db + 10.0 * prod.log10()
+    }
+
+    /// Batch-evaluate `frequencies_hz` into `out_db` without allocating.
+    pub fn response_db_batch(&self, frequencies_hz: &[f64], out_db: &mut [f64]) {
+        assert_eq!(
+            frequencies_hz.len(),
+            out_db.len(),
+            "frequency and output slices must have equal length"
+        );
+        for (&frequency_hz, slot) in frequencies_hz.iter().zip(out_db.iter_mut()) {
+            *slot = self.response_db(frequency_hz);
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

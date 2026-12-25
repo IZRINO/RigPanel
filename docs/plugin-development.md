@@ -233,17 +233,20 @@ rigpanel-cli settings <插件 ID> --direct-hid --sha256 <内容指纹>
 
 ```text
 rigpanel-cli plugin check <插件路径> [--candidate] [--log-level <级别>]
-rigpanel-cli plugin test <插件路径> --fixture <夹具路径> [--candidate] [--trace] [--log-level <级别>]
+rigpanel-cli plugin test <插件路径> --fixture <夹具路径> [--candidate] [--trace] [--fault-inject] [--log-level <级别>]
 rigpanel-cli plugin watch <插件路径> [--fixture <夹具路径>] [--no-trace] [--log-level <级别>]
 ```
 
 ```powershell
 cargo run --locked -p rigpanel-cli -- plugin check plugins/examples/pureaural-demo.rgp.luau
 cargo run --locked -p rigpanel-cli -- plugin test plugins/examples/pureaural-demo.rgp.luau --fixture plugins/examples/pureaural-demo.fixture.json --trace --log-level debug
+cargo run --locked -p rigpanel-cli -- plugin test plugins/examples/pureaural-demo.rgp.luau --fixture plugins/examples/pureaural-demo.fixture.json --fault-inject
 cargo run --locked -p rigpanel-cli -- plugin watch plugins/examples/pureaural-demo.rgp.luau --fixture plugins/examples/pureaural-demo.fixture.json
 ```
 
 `check` 校验清单、已声明的资源、Luau 语法和模块导出，stdout 输出插件 ID、指纹、标准能力及专属键。`test` 使用假 HID 逐项验证读取、编码、写入和读回，stdout 输出插件 ID 和每项结果。两条命令成功返回 `0`，失败返回 `1`，调用受监督的离线 worker 最多 8 秒，包含传输时间。`--candidate` 保留为可接受选项，不改变本地导入或实机路由。[PureAural 候选用法](testing.md#pureaural-v3-固定候选)
+
+`test --fault-inject` 在基线夹具通过后，基于同一份包和夹具字节对每次 HID 交换系统注入五类离线故障：干净超时（`clean_timeout`）、截断短包（`truncated_short_packet`）、错误 Report ID（`wrong_report_id`）、不匹配回包（`mismatched_reply`）及只读阶段未授权发送（`read_only_unauthorized_send`）。发生未捕获 panic、非幂等写重发（`write_resend`）、只读阶段发送尝试或静默接受故障回包时退出 `1`，并在 stderr 输出目标键、交换索引、故障类型与原因。
 
 日志、失败摘要和可用的 Luau 源码行及调用栈走 stderr。源码位置使用逻辑文件名，单文件包显示 `plugin.rgp.luau`，ZIP 显示 `plugin.luau`。日志等级默认 `info`，`--log-level` 设置采集的最低等级。`test --trace` 单独启用假 HID 时间轴，显示标准能力或专属键、阶段、报文、匹配结果和首个差异字节，报告 ID 的偏移量为 `0`。超出预算的诊断会标记为截断。离线诊断可包含夹具报文和插件自由文本，仅供本地使用，公开材料须限于核对过的型号级信息。[诊断数据边界](adr/0007-offline-plugin-diagnostics.md)
 

@@ -168,11 +168,12 @@ impl Runtime {
             transport: RefCell::new(transport),
             policy,
             deadline: self.deadline,
-            next_frame: Cell::new(0),
+            diagnostics: self.diagnostics.as_ref(),
             trace: self
                 .diagnostics
                 .as_ref()
                 .filter(|kind| kind.trace_enabled()),
+            next_frame: Cell::new(0),
             vm_diagnostics: self.vm_diagnostics.as_ref(),
         };
         let result = self.lua.scope(|scope| {
@@ -365,10 +366,12 @@ fn rigpanel_table(
     let trace = diagnostics.filter(|diagnostics| diagnostics.trace_enabled());
     let query = |method: &'static str| {
         let query_trace = trace.cloned();
+        let query_diag = diagnostics.cloned();
         lua.create_function(
             move |lua, args: (LuaValue, LuaValue)| match active_hid(lua, method) {
                 Ok(query) => query.call::<Option<Buffer>>(args),
                 Err(error) => {
+                    record_lua_attempt(query_diag.as_ref(), None, ExchangeKind::Query, &args.0);
                     rejected_hid(query_trace.as_ref(), ExchangeKind::Query, &args.0);
                     Err(error)
                 }
@@ -380,11 +383,13 @@ fn rigpanel_table(
         hid.raw_set("try_query", query("try_query")?)?;
     }
     let send_trace = trace.cloned();
+    let send_diag = diagnostics.cloned();
     hid.raw_set(
         "send",
         lua.create_function(move |lua, req: LuaValue| match active_hid(lua, "send") {
             Ok(send) => send.call::<()>(req),
             Err(error) => {
+                record_lua_attempt(send_diag.as_ref(), None, ExchangeKind::Send, &req);
                 rejected_hid(send_trace.as_ref(), ExchangeKind::Send, &req);
                 Err(error)
             }
@@ -419,6 +424,7 @@ struct HidAccess<'a, T> {
     policy: HidCall<'a>,
     deadline: Instant,
     next_frame: Cell<usize>,
+    diagnostics: Option<&'a DiagnosticCollector>,
     trace: Option<&'a DiagnosticCollector>,
     vm_diagnostics: Option<&'a VmDiagnostics>,
 }
@@ -430,6 +436,12 @@ impl<T: HidTransport> HidAccess<'_, T> {
         (request, predicate): (LuaValue, LuaValue),
         try_query: bool,
     ) -> mlua::Result<Option<Buffer>> {
+        record_lua_attempt(
+            self.diagnostics,
+            Some(self.policy.phase),
+            ExchangeKind::Query,
+            &request,
+        );
         let mut submitted = false;
         let result = self.query_checked(lua, &request, predicate, try_query, &mut submitted);
         if !submitted {
@@ -533,6 +545,12 @@ impl<T: HidTransport> HidAccess<'_, T> {
     }
 
     fn send(&self, request: LuaValue) -> mlua::Result<()> {
+        record_lua_attempt(
+            self.diagnostics,
+            Some(self.policy.phase),
+            ExchangeKind::Send,
+            &request,
+        );
         let mut submitted = false;
         let result = self.send_checked(&request, &mut submitted);
         if !submitted {
@@ -601,6 +619,27 @@ impl<T: HidTransport> HidAccess<'_, T> {
         }
         Ok(())
     }
+}
+
+fn record_lua_attempt(
+    diagnostics: Option<&DiagnosticCollector>,
+    phase: Option<HidPhase>,
+    operation: ExchangeKind,
+    request: &LuaValue,
+) {
+    let Some(diagnostics) = diagnostics else {
+        return;
+    };
+    let bytes = match request {
+        LuaValue::Buffer(buffer) => {
+            let len = buffer.len().min(FRAME_BYTES);
+            let mut bytes = vec![0; len];
+            let _ = buffer.clone().cursor().read_exact(&mut bytes);
+            bytes
+        }
+        _ => Vec::new(),
+    };
+    diagnostics.record_attempt(phase, operation, bytes);
 }
 
 fn rejected_hid(trace: Option<&DiagnosticCollector>, operation: ExchangeKind, request: &LuaValue) {

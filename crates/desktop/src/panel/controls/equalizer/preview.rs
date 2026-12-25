@@ -120,6 +120,7 @@ type PlotCacheKey = (Option<EqCurve>, Option<EqCurve>, u32, Option<(u64, u64)>);
 pub(super) struct CachedPlot {
     key: PlotCacheKey,
     plot: Rc<Plot>,
+    recompute_count: u64,
 }
 
 impl CachedPlot {
@@ -141,12 +142,25 @@ impl CachedPlot {
         {
             return Rc::clone(&cached.plot);
         }
+        let recompute_count = slot
+            .borrow()
+            .as_ref()
+            .map_or(0, |cached| cached.recompute_count)
+            + 1;
         let plot = Rc::new(Plot::sample(draft, current, rate, anchor));
         *slot.borrow_mut() = Some(Self {
             key,
             plot: Rc::clone(&plot),
+            recompute_count,
         });
         plot
+    }
+
+    #[cfg(test)]
+    fn recompute_count(slot: &std::cell::RefCell<Option<Self>>) -> u64 {
+        slot.borrow()
+            .as_ref()
+            .map_or(0, |cached| cached.recompute_count)
     }
 }
 
@@ -417,26 +431,40 @@ struct CurveSamples {
 
 impl CurveSamples {
     fn sample(curve: &EqCurve, rate: u32, anchor: Option<(f64, f64)>) -> Self {
-        const INTERVALS: u16 = 192;
-        let response = |frequency| curve.response_db(frequency, rate);
+        const INTERVALS: usize = 192;
+        let prepared = curve.prepare(rate);
         let (original_db, reference_db) = match anchor {
-            Some((frequency, reference_db)) => (response(frequency), reference_db),
+            Some((frequency, reference_db)) => (prepared.response_db(frequency), reference_db),
             None => (0., 0.),
         };
-        let sample = |frequency| {
-            (
-                log_position(frequency),
-                response(frequency) - original_db + reference_db,
-            )
-        };
-        let nodes = curve.bands.map(|band| sample(f64::from(band.frequency_hz)));
-        let mut line = Vec::with_capacity(usize::from(INTERVALS) + nodes.len() + 2);
         let limit = preview_max_frequency(rate);
-        line.extend(
-            (0..INTERVALS)
-                .map(|i| sample(20. * (limit / 20.).powf(f64::from(i) / f64::from(INTERVALS)))),
-        );
-        line.push(sample(limit));
+        let node_count = curve.bands.len();
+        let grid_count = INTERVALS + 1;
+        let mut frequencies = Vec::with_capacity(node_count + grid_count);
+        for band in &curve.bands {
+            frequencies.push(f64::from(band.frequency_hz));
+        }
+        let ratio = limit / 20.;
+        for i in 0..INTERVALS {
+            frequencies.push(20. * ratio.powf(i as f64 / INTERVALS as f64));
+        }
+        frequencies.push(limit);
+
+        let mut responses = vec![0.0_f64; frequencies.len()];
+        prepared.response_db_batch(&frequencies, &mut responses);
+        let offset = reference_db - original_db;
+
+        let mut nodes = [(0.0_f32, 0.0_f64); 10];
+        for (i, slot) in nodes.iter_mut().enumerate() {
+            *slot = (log_position(frequencies[i]), responses[i] + offset);
+        }
+        let mut line = Vec::with_capacity(frequencies.len() + 1);
+        for (&frequency, &db) in frequencies[node_count..]
+            .iter()
+            .zip(&responses[node_count..])
+        {
+            line.push((log_position(frequency), db + offset));
+        }
         // The polyline passes through the exact band frequencies and anchor.
         line.extend(nodes);
         if let Some((frequency, reference_db)) = anchor {
@@ -1239,5 +1267,71 @@ mod tests {
         let right_origin =
             floating_readout_origin(point(px(405.), px(120.)), bounds, px(200.), px(22.));
         assert!(right_origin.x + px(200.) <= bounds.origin.x + bounds.size.width);
+    }
+
+    #[test]
+    fn plot_cache_skips_recompute_on_hit_and_invalidates_on_key_changes() {
+        use super::CachedPlot;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let slot = RefCell::new(None);
+        let mut draft = super::super::flat_curve();
+        let current = super::super::flat_curve();
+        let first = CachedPlot::get_or_compute(&slot, Some(&draft), Some(&current), 48_000, None);
+        assert_eq!(CachedPlot::recompute_count(&slot), 1);
+
+        let hit = CachedPlot::get_or_compute(&slot, Some(&draft), Some(&current), 48_000, None);
+        assert_eq!(CachedPlot::recompute_count(&slot), 1);
+        assert!(Rc::ptr_eq(&first, &hit));
+
+        draft.bands[0].gain_cdb = 300;
+        let band_changed =
+            CachedPlot::get_or_compute(&slot, Some(&draft), Some(&current), 48_000, None);
+        assert_eq!(CachedPlot::recompute_count(&slot), 2);
+        assert!(!Rc::ptr_eq(&first, &band_changed));
+
+        draft.preamp_db = -3;
+        let _ = CachedPlot::get_or_compute(&slot, Some(&draft), Some(&current), 48_000, None);
+        assert_eq!(CachedPlot::recompute_count(&slot), 3);
+
+        let mut next_current = current.clone();
+        next_current.bands[1].frequency_hz = 250;
+        let _ = CachedPlot::get_or_compute(&slot, Some(&draft), Some(&next_current), 48_000, None);
+        assert_eq!(CachedPlot::recompute_count(&slot), 4);
+
+        let _ = CachedPlot::get_or_compute(&slot, Some(&draft), Some(&next_current), 96_000, None);
+        assert_eq!(CachedPlot::recompute_count(&slot), 5);
+
+        let _ = CachedPlot::get_or_compute(
+            &slot,
+            Some(&draft),
+            Some(&next_current),
+            96_000,
+            Some((1_000., 60.)),
+        );
+        assert_eq!(CachedPlot::recompute_count(&slot), 6);
+
+        let anchor_hit = CachedPlot::get_or_compute(
+            &slot,
+            Some(&draft),
+            Some(&next_current),
+            96_000,
+            Some((1_000., 60.)),
+        );
+        assert_eq!(CachedPlot::recompute_count(&slot), 6);
+        assert!(Rc::ptr_eq(
+            &anchor_hit,
+            &slot.borrow().as_ref().unwrap().plot
+        ));
+
+        let _ = CachedPlot::get_or_compute(
+            &slot,
+            Some(&draft),
+            Some(&next_current),
+            96_000,
+            Some((600., 60.)),
+        );
+        assert_eq!(CachedPlot::recompute_count(&slot), 7);
     }
 }

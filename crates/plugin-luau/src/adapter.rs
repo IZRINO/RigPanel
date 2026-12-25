@@ -47,7 +47,7 @@ impl<T: HidTransport> LuauControl<T> {
         Self::initialize(package, transport, deadline, None)
     }
 
-    fn initialize(
+    pub(crate) fn initialize(
         package: &Package,
         transport: T,
         deadline: Instant,
