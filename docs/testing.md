@@ -25,6 +25,29 @@ git diff --check
 
 测试覆盖物理设备和 HID 集合归属、外部直通权限授予/撤销与旧记录兼容、RGP0 / RGP1 / RGP2（含槽 `1`/`2` 退役拒绝）、有变化的写前快照、失败后停写、PEQ 量化、包内与本机自定义预设校验、遗留 `official.json` 忽略与逐字节保留及本地存储。宿主使用自带的测试进程注入故障。`#[ignore]` 的外部接口和实物用例按下面的命令单独运行。
 
+### 按变更范围路由测试
+
+本地迭代可先用 `scripts/test-affected.ps1` 根据变更路径挑选受影响的检查（默认同时纳入工作区未提交文件）：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-affected.ps1 -DryRun
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-affected.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-affected.ps1 -RunSmoke
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-affected.ps1 -ForceFull
+```
+
+- `-DryRun` 输出结构化 JSON 计划，不执行 Cargo、Python 或 UI 烟测。纯文档变更只运行 `git diff --check`；`viewport3d` 仅运行 `rigpanel-desktop` 的 `viewport3d` 单测；未知代码/配置文件会安全回退到全量 Rust 工作区和 Python 测试套件。
+- 默认不拉起桌面窗口；传入 `-RunSmoke` 且计划包含界面分组时，脚本调用 `scripts/smoke-desktop.ps1 -Suite <分组逗号列表>`。
+- `-ForceFull` 强制运行完整工作区测试、第三方许可检查、全部 Python 套件及全量烟测（配合 `-RunSmoke`）。
+- 路由器自身由 `python scripts/test-affected-router.py -v`（Windows PowerShell 下如 `python` 为商店占位符，可用 `uv run --no-project python`）回归校验。
+
+直接运行桌面合成烟测的局部套件时，使用 `-Suite` 指定逗号分隔的分组，并可在已编译测试二进制后加 `-SkipBuild` 跳过重编：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.ps1 -Suite shared-ui,home
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.ps1 -Suite controls,preset-groups,microphone-gain -SkipBuild
+```
+
 ## Luau 插件离线验证
 
 ```powershell

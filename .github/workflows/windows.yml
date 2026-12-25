@@ -6,8 +6,224 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Detect affected checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.filter.outputs.docs_only }}
+      rust: ${{ steps.filter.outputs.rust }}
+      notices: ${{ steps.filter.outputs.notices }}
+      pureaural_pkg: ${{ steps.filter.outputs.pureaural_pkg }}
+      plugin_source: ${{ steps.filter.outputs.plugin_source }}
+      installer_gate: ${{ steps.filter.outputs.installer_gate }}
+      export_model: ${{ steps.filter.outputs.export_model }}
+      hw_evidence: ${{ steps.filter.outputs.hw_evidence }}
+      router_test: ${{ steps.filter.outputs.router_test }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Classify changed paths
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          enable_all() {
+            docs_only=false
+            rust=true
+            notices=true
+            pureaural_pkg=true
+            plugin_source=true
+            installer_gate=true
+            export_model=true
+            hw_evidence=true
+            router_test=true
+          }
+
+          emit_outputs() {
+            {
+              echo "docs_only=$docs_only"
+              echo "rust=$rust"
+              echo "notices=$notices"
+              echo "pureaural_pkg=$pureaural_pkg"
+              echo "plugin_source=$plugin_source"
+              echo "installer_gate=$installer_gate"
+              echo "export_model=$export_model"
+              echo "hw_evidence=$hw_evidence"
+              echo "router_test=$router_test"
+            } >> "$GITHUB_OUTPUT"
+            echo "docs_only=$docs_only rust=$rust notices=$notices pureaural_pkg=$pureaural_pkg plugin_source=$plugin_source installer_gate=$installer_gate export_model=$export_model hw_evidence=$hw_evidence router_test=$router_test"
+          }
+
+          zero_sha="0000000000000000000000000000000000000000"
+          base_sha=""
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            base_sha="$PR_BASE_SHA"
+          elif [[ "$EVENT_NAME" == "push" ]]; then
+            base_sha="$PUSH_BEFORE_SHA"
+          fi
+
+          if [[ -z "$base_sha" || "$base_sha" == "$zero_sha" ]]; then
+            echo "No valid base SHA (event=$EVENT_NAME); running all checks."
+            enable_all
+            emit_outputs
+            exit 0
+          fi
+
+          if ! git cat-file -e "${base_sha}^{commit}" 2>/dev/null; then
+            echo "Base commit $base_sha is not available locally; running all checks."
+            enable_all
+            emit_outputs
+            exit 0
+          fi
+
+          merge_base="$(git merge-base "$base_sha" HEAD 2>/dev/null || true)"
+          if [[ -z "$merge_base" ]]; then
+            echo "Could not compute merge-base for $base_sha; running all checks."
+            enable_all
+            emit_outputs
+            exit 0
+          fi
+
+          changed_files="$(git -c core.quotepath=false diff --name-only "$merge_base" HEAD)"
+          if [[ -z "$changed_files" ]]; then
+            echo "Empty diff against $merge_base; running all checks safely."
+            enable_all
+            emit_outputs
+            exit 0
+          fi
+
+          docs_only=true
+          rust=false
+          notices=false
+          pureaural_pkg=false
+          plugin_source=false
+          installer_gate=false
+          export_model=false
+          hw_evidence=false
+          router_test=false
+          saw_file=false
+
+          while IFS= read -r file || [[ -n "$file" ]]; do
+            [[ -z "$file" ]] && continue
+            saw_file=true
+
+            # Normalize case only for matching rules; docs-only skips Rust and Python.
+            if [[ "$file" != "THIRD_PARTY_NOTICES.md" && "$file" != third-party/* && ( "$file" == docs/* || "$file" == crates/*/README.md || "$file" == crates/*/*/README.md || "$file" == *.md ) ]]; then
+              continue
+            fi
+
+            docs_only=false
+
+            case "$file" in
+              Cargo.toml|Cargo.lock|THIRD_PARTY_NOTICES.md|THIRD_PARTY_SUMMARY.tsv|third-party/*)
+                rust=true
+                notices=true
+                ;;
+              scripts/generate-third-party-notices.py)
+                rust=true
+                notices=true
+                ;;
+              crates/cli/*)
+                rust=true
+                if [[ "$file" == *source* ]]; then
+                  plugin_source=true
+                fi
+                if [[ "$file" == "crates/cli/Cargo.toml" ]]; then
+                  notices=true
+                fi
+                ;;
+              crates/*/Cargo.toml)
+                rust=true
+                notices=true
+                ;;
+              crates/*)
+                rust=true
+                ;;
+              plugins/nicehck-pureaural/*)
+                pureaural_pkg=true
+                ;;
+              scripts/plugin-source.py|scripts/test-plugin-source.py)
+                rust=true
+                plugin_source=true
+                ;;
+              installer/*|scripts/build-installer.ps1|scripts/verify-installer-snapshot.py|scripts/test-verify-installer-snapshot.py|scripts/smoke-installer-snapshot.ps1)
+                installer_gate=true
+                ;;
+              scripts/export-device-model.py|scripts/test-export-device-model.py)
+                export_model=true
+                ;;
+              scripts/collect-hardware-evidence.py|scripts/test-collect-hardware-evidence.py)
+                hw_evidence=true
+                ;;
+              scripts/test-affected.ps1|scripts/test-affected-router.py)
+                router_test=true
+                ;;
+              .github/workflows/windows.yml)
+                enable_all
+                break
+                ;;
+              *)
+                echo "Unclassified path '$file'; enabling all checks."
+                enable_all
+                break
+                ;;
+            esac
+          done <<< "$changed_files"
+
+          if [[ "$saw_file" != "true" ]]; then
+            enable_all
+          fi
+
+          emit_outputs
+
+  docs-check:
+    name: Docs hygiene check
+    needs: changes
+    if: needs.changes.outputs.docs_only == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check whitespace and conflict markers
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          zero_sha="0000000000000000000000000000000000000000"
+          base_sha=""
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            base_sha="$PR_BASE_SHA"
+          elif [[ "$EVENT_NAME" == "push" ]]; then
+            base_sha="$PUSH_BEFORE_SHA"
+          fi
+          if [[ -n "$base_sha" && "$base_sha" != "$zero_sha" ]] && git cat-file -e "${base_sha}^{commit}" 2>/dev/null; then
+            merge_base="$(git merge-base "$base_sha" HEAD)"
+            git diff --check "$merge_base" HEAD
+          else
+            git show --check --format="" HEAD
+          fi
+
   verify:
     name: Rust workspace (Windows x64)
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: windows-2025
     timeout-minutes: 45
     env:
@@ -19,34 +235,56 @@ jobs:
           persist-credentials: false
 
       - name: Install pinned Rust toolchain
+        if: needs.changes.outputs.rust == 'true'
         run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component rustfmt --component clippy
 
       - name: Verify Windows release notices
+        if: needs.changes.outputs.notices == 'true'
         run: python scripts/generate-third-party-notices.py --check
 
       - name: Check formatting
+        if: needs.changes.outputs.rust == 'true'
         run: cargo fmt --all --check
 
       - name: Lint all targets
+        if: needs.changes.outputs.rust == 'true'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Build worker and test workspace (physical headset tests remain ignored)
+        if: needs.changes.outputs.rust == 'true'
         run: |
           cargo build --locked -p rigpanel-worker --bin rigpanel-worker
           cargo build --locked -p rigpanel-worker --features test-fixtures --bin rigpanel-worker-fixture
           cargo test --workspace --locked
 
       - name: Test scoped DirectHid worker fixtures
+        if: needs.changes.outputs.rust == 'true'
         run: cargo test --locked -p rigpanel-platform --features test-fixtures --test scoped_worker
 
       - name: Check reproducible PureAural candidate ZIP
+        if: needs.changes.outputs.pureaural_pkg == 'true'
         run: python plugins/nicehck-pureaural/candidate/test-package.py
 
       - name: Build native desktop, CLI, and worker
+        if: needs.changes.outputs.rust == 'true'
         run: cargo build --locked -p rigpanel-desktop -p rigpanel-cli -p rigpanel-worker
 
       - name: Test offline plugin source publishing
+        if: needs.changes.outputs.plugin_source == 'true'
         run: python scripts/test-plugin-source.py
 
       - name: Test installer and signed snapshot verification gate
+        if: needs.changes.outputs.installer_gate == 'true'
         run: python scripts/test-verify-installer-snapshot.py -v
+
+      - name: Test device model exporter
+        if: needs.changes.outputs.export_model == 'true'
+        run: python scripts/test-export-device-model.py
+
+      - name: Test hardware evidence collector
+        if: needs.changes.outputs.hw_evidence == 'true'
+        run: python scripts/test-collect-hardware-evidence.py
+
+      - name: Test change-aware test router
+        if: needs.changes.outputs.router_test == 'true'
+        run: python scripts/test-affected-router.py -v
