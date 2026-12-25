@@ -47,3 +47,6 @@ jobs:
 
       - name: Test offline plugin source publishing
         run: python scripts/test-plugin-source.py
+
+      - name: Test installer and signed snapshot verification gate
+        run: python scripts/test-verify-installer-snapshot.py -v

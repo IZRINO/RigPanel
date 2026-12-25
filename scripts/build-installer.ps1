@@ -1,8 +1,10 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
+    [Alias('SnapshotDir')]
     [string]$PluginSnapshotPath,
-    [string]$OutputDirectory
+    [string]$OutputDirectory,
+    [switch]$VerifyOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -42,43 +44,45 @@ function Get-SuppliedPluginSnapshotFiles([string]$Root, [string]$Relative = '') 
     }
 }
 
-if ($env:ISCC_PATH) {
-    if (-not (Test-Path -LiteralPath $env:ISCC_PATH -PathType Leaf)) {
-        throw "ISCC_PATH does not point to a file: $env:ISCC_PATH"
-    }
-    $iscc = (Get-Item -LiteralPath $env:ISCC_PATH).FullName
-} else {
-    $programFiles64 = $env:ProgramW6432
-    if (-not $programFiles64) {
-        $programFiles64 = $env:ProgramFiles
-    }
-    foreach ($directory in @($programFiles64, ${env:ProgramFiles(x86)})) {
-        if ($directory) {
-            $candidate = Join-Path $directory 'Inno Setup 7\ISCC.exe'
-            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-                $iscc = $candidate
-                break
+if (-not $VerifyOnly) {
+    if ($env:ISCC_PATH) {
+        if (-not (Test-Path -LiteralPath $env:ISCC_PATH -PathType Leaf)) {
+            throw "ISCC_PATH does not point to a file: $env:ISCC_PATH"
+        }
+        $iscc = (Get-Item -LiteralPath $env:ISCC_PATH).FullName
+    } else {
+        $programFiles64 = $env:ProgramW6432
+        if (-not $programFiles64) {
+            $programFiles64 = $env:ProgramFiles
+        }
+        foreach ($directory in @($programFiles64, ${env:ProgramFiles(x86)})) {
+            if ($directory) {
+                $candidate = Join-Path $directory 'Inno Setup 7\ISCC.exe'
+                if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                    $iscc = $candidate
+                    break
+                }
             }
         }
-    }
-    if (-not $iscc) {
-        $command = Get-Command iscc -CommandType Application -ErrorAction SilentlyContinue |
-            Select-Object -First 1
-        if ($command) {
-            $iscc = $command.Source
+        if (-not $iscc) {
+            $command = Get-Command iscc -CommandType Application -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+            if ($command) {
+                $iscc = $command.Source
+            }
+        }
+        if (-not $iscc) {
+            throw "Inno Setup $requiredIsccVersion is required. Install it or set ISCC_PATH to its ISCC.exe."
         }
     }
-    if (-not $iscc) {
-        throw "Inno Setup $requiredIsccVersion is required. Install it or set ISCC_PATH to its ISCC.exe."
-    }
-}
 
-# Ask the compiler itself so PATH shims, such as Scoop's, work too.
-$compilerVersion = (& $iscc --version 2>$null | Out-String).Trim()
-if ($LASTEXITCODE -ne 0 -or $compilerVersion -ne $requiredIsccVersion) {
-    throw "Inno Setup $requiredIsccVersion is required; '$iscc' reported '$compilerVersion' (exit $LASTEXITCODE)."
+    # Ask the compiler itself so PATH shims, such as Scoop's, work too.
+    $compilerVersion = (& $iscc --version 2>$null | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $compilerVersion -ne $requiredIsccVersion) {
+        throw "Inno Setup $requiredIsccVersion is required; '$iscc' reported '$compilerVersion' (exit $LASTEXITCODE)."
+    }
+    Write-Host "Using Inno Setup $compilerVersion ($iscc)"
 }
-Write-Host "Using Inno Setup $compilerVersion ($iscc)"
 
 $inWorkspacePackage = $false
 $version = $null
@@ -111,9 +115,38 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "Third-party notice verification failed (exit $LASTEXITCODE)."
     }
+    & python scripts/verify-installer-snapshot.py --iss-path installer\rigpanel.iss
+    if ($LASTEXITCODE -ne 0) {
+        throw "Installer script policy verification failed (exit $LASTEXITCODE)."
+    }
+    if ($VerifyOnly) {
+        $verifyArgs = @(
+            'scripts/verify-installer-snapshot.py',
+            '--stage-dir', 'target\release',
+            '--notices-path', 'THIRD_PARTY_NOTICES.md',
+            '--skip-checksums'
+        )
+        if ($PluginSnapshotPath) {
+            $verifyArgs += @('--snapshot-dir', $snapshot.FullName)
+            $releaseCli = Join-Path $repoRoot 'target\release\rigpanel-cli.exe'
+            if (Test-Path -LiteralPath $releaseCli -PathType Leaf) {
+                $verifyArgs += @('--cli', $releaseCli)
+            }
+        }
+        & python @verifyArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "Installer verification gate failed (exit $LASTEXITCODE)."
+        }
+        Write-Host 'Installer preflight verification passed.'
+        return
+    }
     & cargo build --release --locked -p rigpanel-desktop -p rigpanel-cli -p rigpanel-worker --target-dir target
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build failed (exit $LASTEXITCODE)."
+    }
+    & python scripts/verify-installer-snapshot.py --stage-dir target\release --notices-path THIRD_PARTY_NOTICES.md --skip-checksums
+    if ($LASTEXITCODE -ne 0) {
+        throw "Staged release binary verification failed (exit $LASTEXITCODE)."
     }
     $compilerArgs = @("/DAppVersion=$version", "/O$outputDir")
     if ($PluginSnapshotPath) {
@@ -144,6 +177,10 @@ try {
             throw 'Staged snapshot does not match the verified snapshot.'
         }
         [IO.File]::WriteAllText((Join-Path $preparedSnapshot 'rigpanel-owned.txt'), 'RigPanel plugin snapshot v1')
+        & python scripts/verify-installer-snapshot.py --snapshot-dir $preparedSnapshot --allow-owned-marker --cli $cli
+        if ($LASTEXITCODE -ne 0) {
+            throw "Signed snapshot verification gate failed (exit $LASTEXITCODE)."
+        }
         Write-Host "Embedding verified offline snapshot ($($allowed.Count - 1) artifacts)"
         $compilerArgs += "/DPluginSnapshotPath=$preparedSnapshot"
     }
@@ -173,6 +210,10 @@ if (-not $installer -or $installer.Length -le 0 -or
 $hash = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $checksumsPath = Join-Path $outputDir 'SHA256SUMS.txt'
 [IO.File]::WriteAllText($checksumsPath, "$hash  $($installer.Name)`n", [Text.Encoding]::ASCII)
+& python (Join-Path $repoRoot 'scripts\verify-installer-snapshot.py') --checksums $checksumsPath --checksum-root $outputDir
+if ($LASTEXITCODE -ne 0) {
+    throw "Installer SHA256SUMS.txt verification failed (exit $LASTEXITCODE)."
+}
 Write-Host "Installer: $($installer.FullName)"
 Write-Host "Size: $($installer.Length) bytes"
 Write-Host "SHA-256: $hash"

@@ -45,6 +45,22 @@ function Get-SoleInstaller([string]$Directory) {
     return $found[0].FullName
 }
 
+function Assert-InstalledPayload() {
+    foreach ($exe in @('rigpanel-desktop.exe', 'rigpanel-worker.exe', 'rigpanel-cli.exe')) {
+        $installed = Get-Item -LiteralPath (Join-Path $app $exe)
+        $expected = Get-FileHash -LiteralPath (Join-Path $repoRoot "target\release\$exe") -Algorithm SHA256
+        $actual = Get-FileHash -LiteralPath $installed.FullName -Algorithm SHA256
+        if ($installed.Length -le 0 -or $actual.Hash -cne $expected.Hash) {
+            throw "Installed binary missing or mismatched: $exe"
+        }
+    }
+    $notices = Get-Item -LiteralPath (Join-Path $app 'THIRD_PARTY_NOTICES.md')
+    $expectedNotices = Get-FileHash -LiteralPath (Join-Path $repoRoot 'THIRD_PARTY_NOTICES.md') -Algorithm SHA256
+    if ($notices.Length -le 0 -or (Get-FileHash -LiteralPath $notices.FullName -Algorithm SHA256).Hash -cne $expectedNotices.Hash) {
+        throw 'Installed THIRD_PARTY_NOTICES.md missing or mismatched.'
+    }
+}
+
 function Assert-Snapshot([string]$Original, [string]$Artifact) {
     $snapshotCli = Join-Path $app 'rigpanel-cli.exe'
     $result = & $snapshotCli plugin source verify-snapshot
@@ -73,11 +89,16 @@ try {
     $out2 = Join-Path $work 'setup-v2'
     & .\scripts\build-installer.ps1 -PluginSnapshotPath $v1 -OutputDirectory $out1
     & .\scripts\build-installer.ps1 -PluginSnapshotPath $v2 -OutputDirectory $out2
+    foreach ($outDir in @($out1, $out2)) {
+        & python scripts/verify-installer-snapshot.py --checksums (Join-Path $outDir 'SHA256SUMS.txt') --checksum-root $outDir
+        if ($LASTEXITCODE -ne 0) { throw "SHA256SUMS.txt verification failed in $outDir." }
+    }
     $first = (Get-Content -LiteralPath (Join-Path $v1 'index.json') -Raw -Encoding UTF8 | ConvertFrom-Json).payload.plugins[0]
     $second = (Get-Content -LiteralPath (Join-Path $v2 'index.json') -Raw -Encoding UTF8 | ConvertFrom-Json).payload.plugins[1]
 
     $installFlags = @('/LANG=english', "/DIR=`"$app`"", '/TASKS=')
     Invoke-Setup (Get-SoleInstaller $out1) 'clean-install' $installFlags
+    Assert-InstalledPayload
     Assert-Snapshot $v1 $first.download_url
     if ((Test-Path -LiteralPath $currentData) -or (Test-Path -LiteralPath $realData)) {
         throw 'A clean installer created or selected user data instead of just app resources.'
@@ -85,20 +106,24 @@ try {
 
     $localPlugin = Join-Path $currentData "plugins\$($first.plugin_id).rgp"
     $localGrant = Join-Path $currentData "grants\$($first.plugin_id).external.inspect.grant"
+    $localPreset = Join-Path $currentData "presets\$($first.plugin_id)\custom.json"
     [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($localPlugin)) | Out-Null
     [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($localGrant)) | Out-Null
+    [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($localPreset)) | Out-Null
     [IO.File]::Copy((Join-Path $v1 $first.download_url), $localPlugin)
     [IO.File]::WriteAllText($localGrant, "RigPanel-Luau-Grant-1`n$($first.plugin_id)`n1`n$($first.content_sha256)`ninspect`n")
-    $before = @(Get-FileHash -LiteralPath @($localPlugin, $localGrant) -Algorithm SHA256)
+    [IO.File]::WriteAllText($localPreset, '{"version":1,"presets":[{"name":"Smoke Retained"}]}')
+    $before = @(Get-FileHash -LiteralPath @($localPlugin, $localGrant, $localPreset) -Algorithm SHA256)
 
     Invoke-Setup (Get-SoleInstaller $out2) 'upgrade' $installFlags
+    Assert-InstalledPayload
     Assert-Snapshot $v2 $second.download_url
     if (Test-Path -LiteralPath (Join-Path $installedSnapshot $first.download_url)) {
         throw 'In-place upgrade retained an artifact not carried by the new snapshot.'
     }
-    $after = @(Get-FileHash -LiteralPath @($localPlugin, $localGrant) -Algorithm SHA256)
+    $after = @(Get-FileHash -LiteralPath @($localPlugin, $localGrant, $localPreset) -Algorithm SHA256)
     if ((Compare-Object -CaseSensitive -Property Path, Hash $before $after)) {
-        throw 'In-place upgrade modified previously installed package or consent bytes.'
+        throw 'In-place upgrade modified previously installed package, consent, or preset bytes.'
     }
     $installedCli = Join-Path $app 'rigpanel-cli.exe'
     # Discovery uses the local registry and permission record, without
