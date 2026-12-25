@@ -3,13 +3,18 @@
 #[cfg(feature = "image-preflight")]
 use flate2::{Decompress, FlushDecompress, Status};
 use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, fmt};
 #[cfg(feature = "image-preflight")]
-use std::{
-    io::{self, BufRead, Cursor, Read, Seek, SeekFrom},
-    time::Instant,
-};
+use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom};
+#[cfg(any(feature = "image-preflight", feature = "model-preflight"))]
+use std::time::Instant;
+use std::{borrow::Cow, fmt};
 
+mod model;
+#[cfg(feature = "model-preflight")]
+pub use model::validate_glb_bytes;
+#[cfg(feature = "model-preflight")]
+pub(crate) use model::validate_glb_bytes_with_deadline;
+pub use model::{ModelError, ModelSummary};
 mod presets;
 pub(crate) use presets::parse_eq_presets;
 pub use presets::{
@@ -97,12 +102,13 @@ impl<'a> DeviceImage<'a> {
 pub enum ResourcePreflightError {
     InvalidImage,
     ImageDecode,
+    Model(ModelError),
     EqPresets(ResourceError),
     TimedOut,
 }
 
 impl ResourcePreflightError {
-    #[cfg(feature = "image-preflight")]
+    #[cfg(any(feature = "image-preflight", feature = "model-preflight"))]
     pub(crate) fn check_deadline(deadline: Instant) -> Result<(), Self> {
         if Instant::now() >= deadline {
             Err(Self::TimedOut)
@@ -119,6 +125,7 @@ impl fmt::Display for ResourcePreflightError {
             Self::ImageDecode => {
                 f.write_str("could not decode plugin device image within the limits")
             }
+            Self::Model(error) => error.fmt(f),
             Self::EqPresets(error) => error.fmt(f),
             Self::TimedOut => f.write_str("plugin resource preflight timed out"),
         }

@@ -1,9 +1,9 @@
 //! Static package discovery. Nothing in this module invokes a Luau VM.
 
-use rigpanel_plugin_api::ExternalManifest;
+use rigpanel_plugin_api::{DeviceModelSpec, ExternalManifest, valid_model_asset_path};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-#[cfg(feature = "image-preflight")]
+#[cfg(any(feature = "image-preflight", feature = "model-preflight"))]
 use std::time::Instant;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -13,10 +13,13 @@ use std::{
     time::SystemTime,
 };
 
+#[cfg(feature = "model-preflight")]
+pub use crate::resources::validate_glb_bytes;
 pub use crate::resources::{
     BundledEqPreset, BundledPresetGroup, BundledPresetGroupKind, DeviceImage,
     HOST_CUSTOM_PRESET_LABEL, HOST_GAME_PRESET_LABEL, HOST_MUSIC_PRESET_LABEL,
-    HOST_PLUGIN_PRESET_LABEL, ImageFormat, ResourceError, ResourcePreflightError,
+    HOST_PLUGIN_PRESET_LABEL, ImageFormat, ModelError, ModelSummary, ResourceError,
+    ResourcePreflightError,
 };
 
 pub const MAX_PACKAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -340,6 +343,17 @@ impl Package {
         DeviceImage::prepare(path, self.asset(path)?)
     }
 
+    /// Return the explicitly declared 3D model specification, if any.
+    pub fn device_model_spec(&self) -> Option<&DeviceModelSpec> {
+        self.manifest.device_model.as_ref()
+    }
+
+    /// Return the raw embedded GLB bytes for the declared 3D model, if loaded.
+    pub fn device_model_bytes(&self) -> Option<&[u8]> {
+        let path = self.manifest.device_model.as_ref()?.path.as_str();
+        self.asset(path)
+    }
+
     /// Read only the preset library declared by this exact package, in display
     /// order. A v1 library is returned as one ungrouped list.
     pub fn eq_presets(&self) -> Result<Vec<BundledPresetGroup>, ResourceError> {
@@ -352,22 +366,40 @@ impl Package {
 
     /// Verify only explicit resource declarations in this loaded package.
     /// The offline check calls this before creating its Lua VM.
-    #[cfg(feature = "image-preflight")]
+    #[cfg(any(feature = "image-preflight", feature = "model-preflight"))]
     pub fn preflight_resources(&self, deadline: Instant) -> Result<(), ResourcePreflightError> {
         use ResourcePreflightError as Error;
         Error::check_deadline(deadline)?;
-        let image = if self.manifest.device_image.is_some() {
-            self.device_image()
-                .ok_or(Error::InvalidImage)
-                .and_then(|image| {
-                    Error::check_deadline(deadline)?;
-                    image.verify_pixels(deadline)
-                })
-        } else {
-            Ok(())
-        };
-        Error::check_deadline(deadline)?;
-        image?;
+        #[cfg(feature = "image-preflight")]
+        {
+            let image = if self.manifest.device_image.is_some() {
+                self.device_image()
+                    .ok_or(Error::InvalidImage)
+                    .and_then(|image| {
+                        Error::check_deadline(deadline)?;
+                        image.verify_pixels(deadline)
+                    })
+            } else {
+                Ok(())
+            };
+            Error::check_deadline(deadline)?;
+            image?;
+        }
+        #[cfg(feature = "model-preflight")]
+        if let Some(spec) = self.device_model_spec() {
+            if !valid_model_asset_path(&spec.path) {
+                return Err(Error::Model(ModelError::InvalidModelPath));
+            }
+            let bytes = self
+                .device_model_bytes()
+                .ok_or(Error::Model(ModelError::MissingModel))?;
+            crate::resources::validate_glb_bytes_with_deadline(
+                bytes,
+                &self.manifest.model_hotspots,
+                Some(deadline),
+            )?;
+            Error::check_deadline(deadline)?;
+        }
         let presets = self.eq_presets();
         Error::check_deadline(deadline)?;
         presets.map(|_| ()).map_err(Error::EqPresets)
@@ -773,6 +805,15 @@ fn build_single_file_package(
     validate_resource_path(
         format,
         &asset_names,
+        parsed
+            .device_model
+            .as_ref()
+            .map(|model| model.path.as_str()),
+        safe_model_path,
+    )?;
+    validate_resource_path(
+        format,
+        &asset_names,
         parsed.eq_presets.as_deref(),
         safe_presets_path,
     )?;
@@ -1010,6 +1051,15 @@ fn parse_zip_package(bytes: &[u8], retain_assets: bool) -> Result<Package, LoadE
     validate_resource_path(
         PackageFormat::Zip,
         &asset_names,
+        parsed
+            .device_model
+            .as_ref()
+            .map(|model| model.path.as_str()),
+        safe_model_path,
+    )?;
+    validate_resource_path(
+        PackageFormat::Zip,
+        &asset_names,
         parsed.eq_presets.as_deref(),
         safe_presets_path,
     )?;
@@ -1186,6 +1236,7 @@ fn safe_entry_name(name: &str) -> bool {
         name,
         "manifest.toml" | "plugin.luau" | "assets/" | "presets/"
     ) || safe_image_path(name)
+        || safe_model_path(name)
         || safe_presets_path(name)
         || name
             .strip_prefix("assets/")
@@ -1196,6 +1247,10 @@ fn safe_entry_name(name: &str) -> bool {
 
 fn safe_image_path(name: &str) -> bool {
     safe_resource_path(name, "assets/", &["png", "webp"])
+}
+
+fn safe_model_path(name: &str) -> bool {
+    valid_model_asset_path(name)
 }
 
 fn safe_presets_path(name: &str) -> bool {

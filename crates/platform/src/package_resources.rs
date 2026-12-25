@@ -6,8 +6,57 @@ use super::{
     CapabilityError, CapabilityId, EqCurve, EqPreset, PresetGroup, PresetSource, Registry,
     ValueSpecView, grant_root, host, plugin_dir, presets,
 };
-use rigpanel_plugin_api::{ExternalManifest, Value};
+use rigpanel_plugin_api::{DeviceModelSpec, ExternalManifest, ModelHotspot, Value};
 use rigpanel_plugin_package::loader::{BundledPresetGroupKind, ImageFormat as PackageImageFormat};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginDeviceModel {
+    pub plugin_id: String,
+    pub content_sha256: String,
+    pub spec: DeviceModelSpec,
+    pub hotspots: Vec<ModelHotspot>,
+    pub glb_bytes: Vec<u8>,
+}
+
+/// Load a declared GLB device model, camera spec, and hotspots on demand for
+/// the requested exact package fingerprint. Never called during home scans.
+/// Missing, changed, conflicting, or invalid packages return `None`.
+pub fn load_plugin_device_model(
+    plugin_id: &str,
+    expected_sha256: &str,
+) -> Option<PluginDeviceModel> {
+    let ctx = super::PlatformContext::from_env().ok()?;
+    load_plugin_device_model_with(&ctx, plugin_id, expected_sha256)
+}
+
+pub fn load_plugin_device_model_with(
+    ctx: &super::PlatformContext,
+    plugin_id: &str,
+    expected_sha256: &str,
+) -> Option<PluginDeviceModel> {
+    let registry = ctx.plugin_cache().for_id_verified(plugin_id);
+    let target = host::ExternalTarget::new(plugin_id, expected_sha256).ok()?;
+    let cached = registry.verify(target).ok()?;
+    cached.manifest().device_model.as_ref()?;
+    let path = cached.path()?;
+    // Control-plane cache omits asset payloads; load the full package on
+    // demand and re-verify exact `content_sha256` and GLB bounds.
+    let full = rigpanel_plugin_package::loader::load_installed_with_assets(path).ok()?;
+    if full.manifest().plugin_id != plugin_id || full.content_sha256() != expected_sha256 {
+        return None;
+    }
+    let spec = full.device_model_spec()?.clone();
+    let hotspots = full.manifest().model_hotspots.clone();
+    let glb_bytes = full.device_model_bytes()?.to_vec();
+    rigpanel_plugin_package::loader::validate_glb_bytes(&glb_bytes, &hotspots).ok()?;
+    Some(PluginDeviceModel {
+        plugin_id: plugin_id.to_owned(),
+        content_sha256: expected_sha256.to_owned(),
+        spec,
+        hotspots,
+        glb_bytes,
+    })
+}
 
 #[derive(Clone, Copy)]
 pub enum PluginImageFormat {
@@ -955,5 +1004,99 @@ mod tests {
             );
             assert_eq!(fs::read(&official_file).unwrap(), original_bytes);
         }
+    }
+
+    fn minimal_test_glb(node_name: &str) -> Vec<u8> {
+        let mut bin = Vec::new();
+        for axis in [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&axis.to_le_bytes());
+        }
+        let mut json_bytes = serde_json::to_vec(&serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "name": node_name, "mesh": 0 }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "mode": 4 }] }],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": bin.len() }],
+            "accessors": [{
+                "bufferView": 0,
+                "componentType": 5126,
+                "count": 3,
+                "type": "VEC3",
+                "min": [0.0, 0.0, 0.0],
+                "max": [1.0, 1.0, 0.0]
+            }]
+        }))
+        .unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"glTF");
+        out.extend_from_slice(&2_u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x4E4F_534A_u32.to_le_bytes());
+        out.extend_from_slice(&json_bytes);
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x004E_4942_u32.to_le_bytes());
+        out.extend_from_slice(&bin);
+        out
+    }
+
+    #[test]
+    fn loads_device_model_lazily_only_for_exact_matching_fingerprint_and_valid_glb() {
+        let scratch = tempfile::tempdir().unwrap();
+        let ctx = crate::PlatformContext::new(crate::DataDir::from_root(scratch.path()).unwrap());
+        let plugins = ctx.data_dir().plugins();
+        fs::create_dir_all(&plugins).unwrap();
+
+        let id = "example.model-dac";
+        let glb = minimal_test_glb("Knob_Volume");
+        let manifest = format!(
+            "schema_version = 3\nversion = \"1.0.0\"\ngrant_version = 1\nplugin_id = \"{id}\"\ndevice = \"Synthetic Model\"\nshort_name = \"Model\"\ncategory = \"dac_amp\"\npower_source = \"wired_only\"\n[match]\nvid = 0x1234\npid = 0x5678\nconnection = \"usb_type_c\"\n[hid]\ninterface = 0\nusage_page = 0x000c\nusage = 0x0001\ninput_bytes = 64\noutput_bytes = 64\ninput_report_id = 0x4b\noutput_report_id = 0x4b\n[[capabilities]]\nid = \"audio.device.volume\"\ntype = \"integer\"\nunit = \"percent\"\nmin = 0\nmax = 100\nstep = 1\naccess = \"adjust\"\nreadback = \"exact\"\n[device_model]\npath = \"assets/device.glb\"\n[[model_hotspots]]\nid = \"vol\"\nlabel = \"音量\"\nnode = \"Knob_Volume\"\nposition = [0.0, 0.0, 0.0]\nradius = 0.5\ntarget = \"audio.device.volume\"\n"
+        );
+        let source = "return { read = function() rigpanel.err(\"unsupported_capability\") end, encode = function() rigpanel.err(\"unsupported_capability\") end }\n";
+        let zip = stored_zip(&[
+            ("manifest.toml", manifest.as_bytes()),
+            ("plugin.luau", source.as_bytes()),
+            ("assets/device.glb", &glb),
+        ]);
+        let parsed = loader::parse_control_plane(PackageFormat::Zip, &zip).unwrap();
+        assert_eq!(parsed.device_model_bytes(), None);
+        let hash = parsed.content_sha256().to_owned();
+        fs::write(plugins.join("model.rgp"), &zip).unwrap();
+
+        let loaded = load_plugin_device_model_with(&ctx, id, &hash).unwrap();
+        assert_eq!(loaded.plugin_id, id);
+        assert_eq!(loaded.content_sha256, hash);
+        assert_eq!(loaded.spec.path, "assets/device.glb");
+        assert_eq!(loaded.hotspots.len(), 1);
+        assert_eq!(loaded.glb_bytes, glb);
+
+        // Wrong fingerprint returns None.
+        let wrong_hash = "0".repeat(64);
+        assert!(load_plugin_device_model_with(&ctx, id, &wrong_hash).is_none());
+
+        // Package without [device_model] returns None.
+        let (no_model, no_model_hash) =
+            build_package_bytes("example.no-model", "1.0.0", None, None);
+        fs::write(plugins.join("no-model.rgp"), &no_model).unwrap();
+        assert!(load_plugin_device_model_with(&ctx, "example.no-model", &no_model_hash).is_none());
+
+        // Package declaring an invalid GLB returns None from lazy loader.
+        let bad_zip = stored_zip(&[
+            ("manifest.toml", manifest.as_bytes()),
+            ("plugin.luau", source.as_bytes()),
+            ("assets/device.glb", b"corrupt-glb"),
+        ]);
+        let bad_hash = loader::parse_control_plane(PackageFormat::Zip, &bad_zip)
+            .unwrap()
+            .content_sha256()
+            .to_owned();
+        fs::write(plugins.join("model.rgp"), &bad_zip).unwrap();
+        assert!(load_plugin_device_model_with(&ctx, id, &bad_hash).is_none());
     }
 }

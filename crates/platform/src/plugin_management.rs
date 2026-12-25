@@ -81,6 +81,9 @@ impl std::fmt::Display for ManagementError {
             Self::Resource(ResourcePreflightError::ImageDecode) => {
                 "无法在规定的内存上限内完整解码包内设备图"
             }
+            Self::Resource(ResourcePreflightError::Model(error)) => {
+                return write!(f, "包内 3D 设备模型不符合要求（{error}）");
+            }
             Self::Resource(ResourcePreflightError::EqPresets(error)) => {
                 return write!(f, "包内均衡器预设不符合要求（{error}）");
             }

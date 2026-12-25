@@ -11,6 +11,8 @@ publish = false
 
 [workspace.dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+glam = { version = "0.34", default-features = false, features = ["std", "bytemuck"] }
+gltf = { version = "1.4", default-features = false, features = ["utils", "names", "KHR_materials_emissive_strength"] }
 proptest = "1.12"
 
 [profile.dev]

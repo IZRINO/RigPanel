@@ -34,8 +34,9 @@ pub use event_bus::{
     EventBus, EventSubscription, GenerationSnapshot, KernelEvent, KernelEventKind, NextEvent,
 };
 pub use package_resources::{
-    LoadedPluginPresets, PluginDeviceImage, PluginImageFormat, delete_plugin_user_preset,
-    delete_plugin_user_preset_with, load_plugin_device_images, load_plugin_device_images_with,
+    LoadedPluginPresets, PluginDeviceImage, PluginDeviceModel, PluginImageFormat,
+    delete_plugin_user_preset, delete_plugin_user_preset_with, load_plugin_device_images,
+    load_plugin_device_images_with, load_plugin_device_model, load_plugin_device_model_with,
     load_plugin_presets, load_plugin_presets_with, load_plugin_presets_with_status,
     load_plugin_presets_with_status_for, save_plugin_user_preset, save_plugin_user_preset_with,
 };
@@ -47,11 +48,11 @@ use registry::{DirectTrust, Registry};
 use rigpanel_devices::{DiscoveryError, HidTopologyRequest, UsbId, UsbPresence};
 pub use rigpanel_plugin_api::{
     AmplifierMode, BatteryReading, CapabilityDescriptor, CapabilityError, CapabilityId, Connection,
-    CustomSettingKey, CustomValue, DeviceCategory, DigitalFilter, EndpointCounts, EqBand, EqCurve,
-    ExternalSetting, FirmwareVersion, GrantClass, GrantIdentity, HidCollectionSpec, Inspection,
-    Observation, ObservedState, Operation, OutputGain, OwnedCapabilityDescriptor,
-    PhysicalDeviceKey, PowerSource, Reason, Setting, SettingKey, SettingValue, Unit, ValueSpec,
-    ValueSpecView, WorkerPoolKey,
+    CustomSettingKey, CustomValue, DeviceCategory, DeviceModelSpec, DigitalFilter, EndpointCounts,
+    EqBand, EqCurve, ExternalSetting, FirmwareVersion, GrantClass, GrantIdentity,
+    HidCollectionSpec, Inspection, ModelCameraPreset, ModelHotspot, Observation, ObservedState,
+    Operation, OutputGain, OwnedCapabilityDescriptor, PhysicalDeviceKey, PowerSource, Reason,
+    Setting, SettingKey, SettingValue, Unit, ValueSpec, ValueSpecView, WorkerPoolKey,
 };
 pub use rigpanel_plugin_host::worker_fence_flush_count;
 use rigpanel_plugin_host::{self as host, HostError};

@@ -6,11 +6,13 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["image-preflight"]
+default = ["image-preflight", "model-preflight"]
 image-preflight = ["dep:flate2", "dep:image-webp", "dep:png"]
+model-preflight = ["dep:gltf"]
 
 [dependencies]
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"], optional = true }
+gltf = { workspace = true, optional = true }
 # PR image-rs/image-webp#211 adds aggregate working-memory accounting. Keep
 # the pinned source local to offline resource verification.
 image-webp = { git = "https://github.com/image-rs/image-webp.git", rev = "97077949011d348139a5ff16ce5ac47b5104d0f8", optional = true }
@@ -29,3 +31,7 @@ tempfile = "3"
 [[test]]
 name = "resources"
 required-features = ["image-preflight"]
+
+[[test]]
+name = "model"
+required-features = ["model-preflight"]
