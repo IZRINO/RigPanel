@@ -594,6 +594,46 @@ return {
         );
     }
 
+    fn unplug_evict_device_terminates_persistent_rgp3_worker_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        // Long idle timeout proves eviction happened due to unplug, not idle reaping.
+        let sup = new_supervisor(Duration::from_secs(60));
+        let dev_a = PhysicalDeviceKey::new(0xfffe, 0x7007);
+        let dev_b = PhysicalDeviceKey::new(0xfffe, 0x7008);
+        let key_a = WorkerPoolKey::new("example.unplug-a", SHA_A, dev_a);
+        let key_b = WorkerPoolKey::new("example.unplug-b", SHA_B, dev_b);
+        let _ = sup
+            .control_external_rgp3(key_a.clone(), dir.path(), "ping", Duration::from_secs(5))
+            .unwrap();
+        let _ = sup
+            .control_external_rgp3(key_b.clone(), dir.path(), "ping", Duration::from_secs(5))
+            .unwrap();
+        let pid_a = sup.worker_pid(&key_a).expect("worker A alive");
+        let pid_b = sup.worker_pid(&key_b).expect("worker B alive");
+        let mut active = sup.active_devices();
+        active.sort();
+        assert_eq!(active, vec![dev_a, dev_b]);
+        let fence_a = dir.path().join("hid-fffe-7007.worker.fence");
+        let fence_b = dir.path().join("hid-fffe-7008.worker.fence");
+        assert!(fence_a.exists() && fence_b.exists());
+
+        sup.evict_device(dev_a);
+        assert_eq!(sup.worker_pid(&key_a), None);
+        assert_eq!(sup.worker_pid(&key_b), Some(pid_b));
+        assert_eq!(sup.active_devices(), vec![dev_b]);
+        assert!(
+            !fence_a.exists(),
+            "WorkerFence for unplugged device must be removed after confirmed exit"
+        );
+        assert!(
+            fence_b.exists(),
+            "WorkerFence for still-connected device must remain intact"
+        );
+        assert_ne!(pid_a, pid_b);
+
+        sup.shutdown_all();
+    }
+
     const CASES: &[(&str, fn())] = &[
         (
             "steady_state_rgp3_zero_extra_flush_file_buffers",
@@ -618,6 +658,10 @@ return {
         (
             "idle_timeout_reclaims_persistent_rgp3_worker",
             idle_timeout_reclaims_persistent_rgp3_worker,
+        ),
+        (
+            "unplug_evict_device_terminates_persistent_rgp3_worker_immediately",
+            unplug_evict_device_terminates_persistent_rgp3_worker_immediately,
         ),
     ];
 

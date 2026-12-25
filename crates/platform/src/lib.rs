@@ -669,7 +669,9 @@ pub fn refresh() -> Result<Dashboard, PlatformError> {
 
 /// Refresh with an explicit [`PlatformContext`].
 pub fn refresh_with(ctx: &PlatformContext) -> Result<Dashboard, PlatformError> {
-    Platform::with_context(ctx, Windows).refresh()
+    let dashboard = Platform::with_context(ctx, Windows).refresh()?;
+    ctx.evict_disconnected_devices(&dashboard);
+    Ok(dashboard)
 }
 
 #[cfg(feature = "test-fixtures")]

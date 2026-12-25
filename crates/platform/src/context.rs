@@ -5,13 +5,14 @@
 //! process environment variables.
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fmt, io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use super::{
-    PlatformError,
+    ConnectionEpoch, Dashboard, PlatformError,
     event_bus::{EventBus, LazyEventBus},
     registry::PluginIndexCache,
 };
@@ -98,6 +99,8 @@ pub struct PlatformContext {
     event_bus: Arc<LazyEventBus>,
     #[cfg(windows)]
     supervisor: Arc<host::WorkerSupervisor>,
+    #[cfg(windows)]
+    last_epochs: Arc<Mutex<BTreeMap<PhysicalDeviceKey, Option<ConnectionEpoch>>>>,
 }
 
 impl fmt::Debug for PlatformContext {
@@ -125,6 +128,8 @@ impl PlatformContext {
             event_bus: Arc::new(LazyEventBus::default()),
             #[cfg(windows)]
             supervisor: Arc::new(host::WorkerSupervisor::default()),
+            #[cfg(windows)]
+            last_epochs: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -153,6 +158,33 @@ impl PlatformContext {
     pub fn evict_device_worker(&self, device: PhysicalDeviceKey) {
         #[cfg(windows)]
         self.supervisor.evict_device(device);
+    }
+
+    pub(crate) fn evict_disconnected_devices(&self, dashboard: &Dashboard) {
+        #[cfg(windows)]
+        {
+            let connected_now: BTreeMap<PhysicalDeviceKey, Option<ConnectionEpoch>> = dashboard
+                .devices
+                .iter()
+                .filter(|row| row.connected && row.connected_count > 0)
+                .map(|row| {
+                    (
+                        PhysicalDeviceKey::new(row.vendor_id, row.product_id),
+                        row.connection_epoch.clone(),
+                    )
+                })
+                .collect();
+            let previous = {
+                let mut guard = self.last_epochs.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::replace(&mut *guard, connected_now.clone())
+            };
+            let active = self.supervisor.active_devices();
+            for key in disconnected_device_keys(&previous, &connected_now, &active) {
+                self.supervisor.evict_device(key);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = dashboard;
     }
 
     pub fn shutdown_workers(&self) {
@@ -192,9 +224,57 @@ impl PlatformContext {
     }
 }
 
+#[cfg(any(windows, test))]
+fn disconnected_device_keys(
+    previous: &BTreeMap<PhysicalDeviceKey, Option<ConnectionEpoch>>,
+    connected_now: &BTreeMap<PhysicalDeviceKey, Option<ConnectionEpoch>>,
+    active_workers: &[PhysicalDeviceKey],
+) -> BTreeSet<PhysicalDeviceKey> {
+    let mut evict = BTreeSet::new();
+    for &key in active_workers {
+        if !connected_now.contains_key(&key) {
+            evict.insert(key);
+        }
+    }
+    for (key, prev_epoch) in previous {
+        match connected_now.get(key) {
+            None => {
+                evict.insert(*key);
+            }
+            Some(now_epoch) if now_epoch != prev_epoch => {
+                evict.insert(*key);
+            }
+            Some(_) => {}
+        }
+    }
+    evict
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disconnected_device_keys_evicts_unplugged_removed_and_replugged_devices() {
+        let kept = PhysicalDeviceKey::new(0x1111, 0x0001);
+        let unplugged = PhysicalDeviceKey::new(0x2222, 0x0002);
+        let replugged = PhysicalDeviceKey::new(0x3333, 0x0003);
+        let orphan_worker = PhysicalDeviceKey::new(0x4444, 0x0004);
+        let previous = BTreeMap::from([
+            (kept, Some(ConnectionEpoch::fixture(10))),
+            (unplugged, Some(ConnectionEpoch::fixture(20))),
+            (replugged, Some(ConnectionEpoch::fixture(30))),
+        ]);
+        let connected_now = BTreeMap::from([
+            (kept, Some(ConnectionEpoch::fixture(10))),
+            (replugged, Some(ConnectionEpoch::fixture(31))),
+        ]);
+        let active = [kept, unplugged, replugged, orphan_worker];
+        assert_eq!(
+            disconnected_device_keys(&previous, &connected_now, &active),
+            BTreeSet::from([unplugged, replugged, orphan_worker])
+        );
+    }
 
     #[test]
     fn data_dir_derives_all_storage_paths_and_rejects_relative_roots() {

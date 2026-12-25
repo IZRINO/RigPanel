@@ -702,7 +702,7 @@ fn apply_direct_single_tx(
     }
 }
 
-#[cfg(feature = "test-fixtures")]
+#[cfg(any(test, feature = "test-fixtures"))]
 fn apply_direct_rechecked(
     root: &Path,
     package: &Package,
@@ -776,7 +776,7 @@ fn invalidate_direct_binding(
     }
 }
 
-#[cfg(feature = "test-fixtures")]
+#[cfg(any(test, feature = "test-fixtures"))]
 fn exchange_apply(
     binding: &SessionBinding,
     package: &Package,
@@ -816,3 +816,8 @@ fn exchange_apply(
 mod worker_fixture;
 #[cfg(all(windows, feature = "test-fixtures"))]
 pub use worker_fixture::PureAuralCandidateFixture;
+
+#[cfg(test)]
+mod expansion_tests;
+#[cfg(test)]
+mod tests;

@@ -515,6 +515,8 @@ fn direct_commit<T: HidTransport>(
 }
 
 #[cfg(test)]
+mod expansion_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -543,3 +545,6 @@ mod tests {
         }
     }
 }
+#[cfg(test)]
+#[path = "scoped/regression_tests.rs"]
+mod regression_tests;

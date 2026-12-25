@@ -388,6 +388,17 @@ impl WorkerSupervisor {
             .len()
     }
 
+    /// Return all `PhysicalDeviceKey`s currently backed by a persistent worker.
+    pub fn active_devices(&self) -> Vec<PhysicalDeviceKey> {
+        self.inner
+            .workers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .copied()
+            .collect()
+    }
+
     pub fn worker_pid(&self, pool_key: &WorkerPoolKey) -> Option<u32> {
         let workers = self.inner.workers.lock().unwrap_or_else(|e| e.into_inner());
         workers
@@ -627,7 +638,9 @@ impl WorkerSupervisor {
     /// (called on USB unplug event).
     pub fn evict_device(&self, device: PhysicalDeviceKey) {
         let gate = self.gate_for(device);
-        let _guard = gate.lock_until(Instant::now() + Duration::from_secs(2));
+        let Ok(_guard) = gate.lock_until(Instant::now() + Duration::from_secs(2)) else {
+            return;
+        };
         let evicted = self
             .inner
             .workers
