@@ -44,6 +44,75 @@ function Get-SuppliedPluginSnapshotFiles([string]$Root, [string]$Relative = '') 
     }
 }
 
+function Test-PythonCandidate([string]$Executable, [string[]]$PrefixArgs = @()) {
+    if ($Executable -match '(?i)\\Microsoft\\WindowsApps\\python(?:3(?:\.\d+)?)?\.exe$') {
+        return $false
+    }
+    $prevErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $probeArgs = @($PrefixArgs) + @('-c', 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)')
+        & $Executable @probeArgs 2>$null | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    } finally {
+        $ErrorActionPreference = $prevErrorAction
+    }
+}
+
+function Resolve-Python {
+    if ($env:PYTHON) {
+        $explicit = $null
+        if (Test-Path -LiteralPath $env:PYTHON -PathType Leaf) {
+            $explicit = (Get-Item -LiteralPath $env:PYTHON).FullName
+        } else {
+            $command = Get-Command $env:PYTHON -CommandType Application -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+            if ($command) {
+                $explicit = $command.Source
+            }
+        }
+        if (-not $explicit -or -not (Test-PythonCandidate $explicit)) {
+            throw "PYTHON does not point to a working Python 3.9+ executable: $env:PYTHON"
+        }
+        return [pscustomobject]@{ Executable = $explicit; PrefixArgs = @() }
+    }
+
+    foreach ($name in @('python', 'python3')) {
+        foreach ($command in @(Get-Command $name -CommandType Application -All -ErrorAction SilentlyContinue)) {
+            if (Test-PythonCandidate $command.Source) {
+                return [pscustomobject]@{ Executable = $command.Source; PrefixArgs = @() }
+            }
+        }
+    }
+
+    $py = Get-Command py -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($py -and (Test-PythonCandidate $py.Source @('-3'))) {
+        return [pscustomobject]@{ Executable = $py.Source; PrefixArgs = @('-3') }
+    }
+
+    $uv = Get-Command uv -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($uv -and (Test-PythonCandidate $uv.Source @('run', '--no-project', 'python'))) {
+        return [pscustomobject]@{ Executable = $uv.Source; PrefixArgs = @('run', '--no-project', 'python') }
+    }
+
+    throw 'Python 3.9+ is required. Install Python 3, py -3, or uv, or set PYTHON to its executable.'
+}
+
+function Invoke-Python([pscustomobject]$Python, [string[]]$Arguments) {
+    $allArgs = @($Python.PrefixArgs) + @($Arguments)
+    & $Python.Executable @allArgs
+}
+
+$python = Resolve-Python
+$pythonDisplay = if ($python.PrefixArgs.Count -gt 0) {
+    "$($python.Executable) $($python.PrefixArgs -join ' ')"
+} else {
+    $python.Executable
+}
+Write-Host "Using Python ($pythonDisplay)"
+
 if (-not $VerifyOnly) {
     if ($env:ISCC_PATH) {
         if (-not (Test-Path -LiteralPath $env:ISCC_PATH -PathType Leaf)) {
@@ -111,11 +180,11 @@ $previousWriteTime = if ($previousInstaller) { $previousInstaller.LastWriteTimeU
 
 Push-Location -LiteralPath $repoRoot
 try {
-    & python scripts/generate-third-party-notices.py --check
+    Invoke-Python $python @('scripts/generate-third-party-notices.py', '--check')
     if ($LASTEXITCODE -ne 0) {
         throw "Third-party notice verification failed (exit $LASTEXITCODE)."
     }
-    & python scripts/verify-installer-snapshot.py --iss-path installer\rigpanel.iss
+    Invoke-Python $python @('scripts/verify-installer-snapshot.py', '--iss-path', 'installer\rigpanel.iss')
     if ($LASTEXITCODE -ne 0) {
         throw "Installer script policy verification failed (exit $LASTEXITCODE)."
     }
@@ -133,7 +202,7 @@ try {
                 $verifyArgs += @('--cli', $releaseCli)
             }
         }
-        & python @verifyArgs
+        Invoke-Python $python $verifyArgs
         if ($LASTEXITCODE -ne 0) {
             throw "Installer verification gate failed (exit $LASTEXITCODE)."
         }
@@ -144,7 +213,7 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build failed (exit $LASTEXITCODE)."
     }
-    & python scripts/verify-installer-snapshot.py --stage-dir target\release --notices-path THIRD_PARTY_NOTICES.md --skip-checksums
+    Invoke-Python $python @('scripts/verify-installer-snapshot.py', '--stage-dir', 'target\release', '--notices-path', 'THIRD_PARTY_NOTICES.md', '--skip-checksums')
     if ($LASTEXITCODE -ne 0) {
         throw "Staged release binary verification failed (exit $LASTEXITCODE)."
     }
@@ -177,7 +246,7 @@ try {
             throw 'Staged snapshot does not match the verified snapshot.'
         }
         [IO.File]::WriteAllText((Join-Path $preparedSnapshot 'rigpanel-owned.txt'), 'RigPanel plugin snapshot v1')
-        & python scripts/verify-installer-snapshot.py --snapshot-dir $preparedSnapshot --allow-owned-marker --cli $cli
+        Invoke-Python $python @('scripts/verify-installer-snapshot.py', '--snapshot-dir', $preparedSnapshot, '--allow-owned-marker', '--cli', $cli)
         if ($LASTEXITCODE -ne 0) {
             throw "Signed snapshot verification gate failed (exit $LASTEXITCODE)."
         }
@@ -210,7 +279,7 @@ if (-not $installer -or $installer.Length -le 0 -or
 $hash = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $checksumsPath = Join-Path $outputDir 'SHA256SUMS.txt'
 [IO.File]::WriteAllText($checksumsPath, "$hash  $($installer.Name)`n", [Text.Encoding]::ASCII)
-& python (Join-Path $repoRoot 'scripts\verify-installer-snapshot.py') --checksums $checksumsPath --checksum-root $outputDir
+Invoke-Python $python @((Join-Path $repoRoot 'scripts\verify-installer-snapshot.py'), '--checksums', $checksumsPath, '--checksum-root', $outputDir)
 if ($LASTEXITCODE -ne 0) {
     throw "Installer SHA256SUMS.txt verification failed (exit $LASTEXITCODE)."
 }

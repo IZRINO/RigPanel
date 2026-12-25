@@ -45,7 +45,7 @@ def release_graph(offline):
     roots = [package["id"] for package in packages.values()
              if package["id"] in meta["workspace_members"] and package["name"] in PRODUCTS]
     if len(roots) != len(PRODUCTS):
-        raise ValueError("Expected the desktop and CLI workspace release packages")
+        raise ValueError("Expected the desktop, CLI, and worker workspace release packages")
 
     # Cargo metadata includes features selected by workspace development dependencies.
     # Cross-check the package identities using the same package selection and target
