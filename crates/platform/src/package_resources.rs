@@ -7,7 +7,7 @@ use super::{
     ValueSpecView, grant_root, host, plugin_dir, presets,
 };
 use rigpanel_plugin_api::{ExternalManifest, Value};
-use rigpanel_plugin_luau::loader::{BundledPresetGroupKind, ImageFormat as PackageImageFormat};
+use rigpanel_plugin_package::loader::{BundledPresetGroupKind, ImageFormat as PackageImageFormat};
 
 #[derive(Clone, Copy)]
 pub enum PluginImageFormat {
@@ -28,10 +28,17 @@ pub struct PluginDeviceImage {
 /// Missing, changed, conflicting or invalid packages have no returned image.
 /// Decode each image with the indicated format on a background thread.
 pub fn load_plugin_device_images(requests: &[(String, String)]) -> Vec<PluginDeviceImage> {
-    let Ok(root) = grant_root() else {
+    let Ok(ctx) = super::PlatformContext::from_env() else {
         return Vec::new();
     };
-    let registry = Registry::scan(&plugin_dir(&root));
+    load_plugin_device_images_with(&ctx, requests)
+}
+
+pub fn load_plugin_device_images_with(
+    ctx: &super::PlatformContext,
+    requests: &[(String, String)],
+) -> Vec<PluginDeviceImage> {
+    let registry = Registry::scan(&ctx.data_dir().plugins());
     requests
         .iter()
         .filter_map(|(id, hash)| {
@@ -101,6 +108,14 @@ pub fn load_plugin_presets(
     load_plugin_presets_in(&grants, plugin_id, expected_sha256)
 }
 
+pub fn load_plugin_presets_with(
+    ctx: &super::PlatformContext,
+    plugin_id: &str,
+    expected_sha256: &str,
+) -> Result<Vec<EqPreset>, CapabilityError> {
+    load_plugin_presets_in(&ctx.data_dir().grants(), plugin_id, expected_sha256)
+}
+
 /// Load static package curves merged with compatible local custom curves while
 /// tolerating an invalid or corrupted `custom.json` on disk (without touching it).
 pub fn load_plugin_presets_with_status(
@@ -109,6 +124,14 @@ pub fn load_plugin_presets_with_status(
 ) -> Result<LoadedPluginPresets, CapabilityError> {
     let grants = grant_root().map_err(|_| CapabilityError::SettingsStorage)?;
     load_plugin_presets_with_status_in(&grants, plugin_id, expected_sha256)
+}
+
+pub fn load_plugin_presets_with_status_for(
+    ctx: &super::PlatformContext,
+    plugin_id: &str,
+    expected_sha256: &str,
+) -> Result<LoadedPluginPresets, CapabilityError> {
+    load_plugin_presets_with_status_in(&ctx.data_dir().grants(), plugin_id, expected_sha256)
 }
 
 /// Save a local custom curve for this exact package after verifying it against
@@ -133,6 +156,26 @@ pub fn save_plugin_user_preset(
     )
 }
 
+pub fn save_plugin_user_preset_with(
+    ctx: &super::PlatformContext,
+    plugin_id: &str,
+    expected_sha256: &str,
+    replacing: Option<&str>,
+    name: &str,
+    description: &str,
+    curve: EqCurve,
+) -> Result<(), CapabilityError> {
+    save_plugin_user_preset_in(
+        &ctx.data_dir().grants(),
+        plugin_id,
+        expected_sha256,
+        replacing,
+        name,
+        description,
+        curve,
+    )
+}
+
 /// Delete a local custom curve for this exact package only after verifying
 /// the installed package fingerprint and its PEQ declaration.
 pub fn delete_plugin_user_preset(
@@ -142,6 +185,15 @@ pub fn delete_plugin_user_preset(
 ) -> Result<(), CapabilityError> {
     let grants = grant_root().map_err(|_| CapabilityError::SettingsStorage)?;
     delete_plugin_user_preset_in(&grants, plugin_id, expected_sha256, name)
+}
+
+pub fn delete_plugin_user_preset_with(
+    ctx: &super::PlatformContext,
+    plugin_id: &str,
+    expected_sha256: &str,
+    name: &str,
+) -> Result<(), CapabilityError> {
+    delete_plugin_user_preset_in(&ctx.data_dir().grants(), plugin_id, expected_sha256, name)
 }
 
 fn load_plugin_presets_in(
@@ -251,7 +303,7 @@ fn delete_plugin_user_preset_in(
 mod tests {
     use super::*;
     use crate::EqBand;
-    use rigpanel_plugin_luau::loader::{self, PackageFormat};
+    use rigpanel_plugin_package::loader::{self, PackageFormat};
     use std::fs;
 
     fn write_words(bytes: &mut Vec<u8>, words: &[u16]) {

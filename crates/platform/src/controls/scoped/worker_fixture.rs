@@ -1,6 +1,7 @@
 use super::*;
 use crate::plugin_management::PluginPermissions;
-use rigpanel_plugin_luau::{MockHidTransport, loader};
+use rigpanel_plugin_luau::MockHidTransport;
+use rigpanel_plugin_package::loader;
 
 const PUREAURAL_ID: &str = "nicehck.pureaural";
 

@@ -117,7 +117,7 @@ fn candidate_case<'a>(fixture: &'a mut serde_json::Value, key: &str) -> &'a mut 
 #[test]
 fn pureaural_candidate_checks_the_complete_device_and_runs_both_fixtures_offline() {
     use rigpanel_plugin_api::{CapabilityId, GrantClass, Operation, Unit, ValueSpecView};
-    use rigpanel_plugin_luau::loader::BundledPresetGroupKind::{Game, Music};
+    use rigpanel_plugin_package::loader::BundledPresetGroupKind::{Game, Music};
 
     let data = tempfile::tempdir().unwrap();
     let plugin = pureaural_candidate("nicehck.pureaural.rgp");
@@ -151,7 +151,7 @@ fn pureaural_candidate_checks_the_complete_device_and_runs_both_fixtures_offline
         [&PUREAURAL_CAPABILITIES[..], &[PUREAURAL_INDEX]].concat()
     );
 
-    let package = rigpanel_plugin_luau::loader::load(&plugin).unwrap();
+    let package = rigpanel_plugin_package::loader::load(&plugin).unwrap();
     let manifest = package.manifest();
     assert_eq!(manifest.schema_version, 3);
     assert_eq!(manifest.version.as_deref(), Some("1.1.0"));

@@ -1,7 +1,7 @@
 //! Merges inert external packages. No adapter is opened here.
 use super::*;
 use rigpanel_plugin_api::{AtomicUnit, BATTERY_STATUS, ExternalManifest, ReadbackRule, TargetRole};
-use rigpanel_plugin_luau::loader::{self, Package};
+use rigpanel_plugin_package::loader::{self, Package};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]

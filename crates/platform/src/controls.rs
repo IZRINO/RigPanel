@@ -14,8 +14,9 @@ pub use scoped::PureAuralCandidateFixture;
 #[cfg(all(windows, feature = "test-fixtures"))]
 pub(crate) use scoped::worker_direct_fixture;
 pub use scoped::{
-    apply_custom_setting, controls_direct, controls_for_settings, inspect_direct,
-    inspect_direct_for_model,
+    apply_custom_setting, apply_custom_setting_with, controls_direct, controls_direct_with,
+    controls_for_settings, controls_for_settings_with, inspect_direct, inspect_direct_for_model,
+    inspect_direct_for_model_with, inspect_direct_with_context,
 };
 
 pub(super) use rigpanel_plugin_luau::DEVICE_BUDGET;
@@ -420,7 +421,7 @@ fn model_lock_name(usb: rigpanel_devices::UsbId) -> Option<&'static str> {
 
 pub(super) fn lock(
     root: &Path,
-    package: &rigpanel_plugin_luau::loader::Package,
+    package: &rigpanel_plugin_package::loader::Package,
     from_worker: bool,
 ) -> Result<(File, Option<File>), CapabilityError> {
     let manifest = package.manifest();
@@ -446,7 +447,7 @@ fn root() -> Result<PathBuf, CapabilityError> {
 }
 
 fn validate_setting(
-    package: &rigpanel_plugin_luau::loader::Package,
+    package: &rigpanel_plugin_package::loader::Package,
     capability: CapabilityId,
     setting: &Setting,
     operation: Operation,
@@ -467,7 +468,7 @@ pub(super) fn control_package<'a>(
     registry: &'a Registry,
     id: &str,
     expected: Option<&str>,
-) -> Result<&'a rigpanel_plugin_luau::loader::Package, CapabilityError> {
+) -> Result<&'a rigpanel_plugin_package::loader::Package, CapabilityError> {
     let Some(package) = registry.find(id) else {
         return Err(
             if expected.is_some() || external::has_grant_record(root, id) {
@@ -482,7 +483,7 @@ pub(super) fn control_package<'a>(
 
 fn call_worker(
     root: &Path,
-    package: &rigpanel_plugin_luau::loader::Package,
+    package: &rigpanel_plugin_package::loader::Package,
     body: &str,
     map_error: fn(HostError) -> CapabilityError,
 ) -> Result<String, CapabilityError> {
@@ -505,6 +506,16 @@ pub fn read_device_battery(row: &ModelRow) -> Result<BatteryReading, CapabilityE
     scoped::read_battery_direct(row)
 }
 
+pub fn read_device_battery_with(
+    ctx: &PlatformContext,
+    row: &ModelRow,
+) -> Result<BatteryReading, CapabilityError> {
+    if !row.direct_battery_available() {
+        return Err(CapabilityError::UnsupportedCapability);
+    }
+    scoped::read_battery_direct_in(&ctx.data_dir().grants(), row)
+}
+
 pub fn apply_setting(
     binding: &SessionBinding,
     expected: Setting,
@@ -515,6 +526,19 @@ pub fn apply_setting(
     }
     let root = root()?;
     apply_setting_in(&root, &plugin_dir(&root), binding, expected, desired)
+}
+
+pub fn apply_setting_with(
+    ctx: &PlatformContext,
+    binding: &SessionBinding,
+    expected: Setting,
+    desired: Setting,
+) -> Result<ApplyResult, CapabilityError> {
+    if binding.content_sha256.is_none() {
+        return Err(CapabilityError::UnsupportedOperation);
+    }
+    let dir = ctx.data_dir();
+    apply_setting_in(&dir.grants(), &dir.plugins(), binding, expected, desired)
 }
 
 fn apply_setting_in(

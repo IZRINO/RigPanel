@@ -1,7 +1,8 @@
 use rigpanel_platform::{
-    GrantClass, SettingKey,
+    GrantClass, PlatformContext, SettingKey,
     plugin_management::{
-        DirectGrantPreview, PluginPermissions, preview_direct_grant, set_direct_permissions,
+        DirectGrantPreview, PluginPermissions, preview_direct_grant_with,
+        set_direct_permissions_with,
     },
 };
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -97,14 +98,19 @@ fn describe(
     output.flush()
 }
 
-pub(super) fn grant(id: &str, sha256: &str, csv: &str) -> Result<(), String> {
+pub(super) fn grant(
+    ctx: &PlatformContext,
+    id: &str,
+    sha256: &str,
+    csv: &str,
+) -> Result<(), String> {
     let input = io::stdin();
     let output = io::stdout();
     if !input.is_terminal() || !output.is_terminal() {
         return Err("直通授权只接受交互终端，不能通过管道或重定向确认".into());
     }
     let operations = permissions(csv)?;
-    let preview = preview_direct_grant(id, sha256).map_err(|error| error.to_string())?;
+    let preview = preview_direct_grant_with(ctx, id, sha256).map_err(|error| error.to_string())?;
     let available = preview.available;
     if (operations.inspect && !available.inspect)
         || (operations.settings.read && !available.settings.read)
@@ -115,7 +121,7 @@ pub(super) fn grant(id: &str, sha256: &str, csv: &str) -> Result<(), String> {
     }
     describe(output.lock(), &preview, operations).map_err(|_| "无法显示直通授权信息")?;
     confirm(input.lock())?;
-    set_direct_permissions(&preview, operations).map_err(|error| error.to_string())?;
+    set_direct_permissions_with(ctx, &preview, operations).map_err(|error| error.to_string())?;
     println!("已保存社区直通授权");
     Ok(())
 }

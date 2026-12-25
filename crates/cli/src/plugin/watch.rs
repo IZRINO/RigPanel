@@ -41,7 +41,10 @@ pub(super) fn report_error(error: String) {
     }
 }
 
-pub(super) fn run(command: Command<'_>) -> Result<(), String> {
+pub(super) fn run(
+    command: Command<'_>,
+    ctx: Option<&rigpanel_platform::PlatformContext>,
+) -> Result<(), String> {
     install_interrupt().map_err(|error| format!("无法监听 Ctrl+C（{error}）"))?;
     let listener = Listener::start(
         command.package.to_owned(),
@@ -77,10 +80,11 @@ pub(super) fn run(command: Command<'_>) -> Result<(), String> {
             let fixture = command.fixture.map(Path::to_owned);
             let options = command.options;
             let token = cancellation.clone();
+            let ctx = ctx.cloned();
             let round = thread::Builder::new()
                 .name("plugin watch".into())
-                .spawn(
-                    move || match run_round(&package, fixture.as_deref(), options, &token) {
+                .spawn(move || {
+                    match run_round(ctx.as_ref(), &package, fixture.as_deref(), options, &token) {
                         Ok(()) | Err(RoundError::Cancelled) => Ok(()),
                         Err(RoundError::Failed(error)) => {
                             if !stopped(&token) {
@@ -89,8 +93,8 @@ pub(super) fn run(command: Command<'_>) -> Result<(), String> {
                             Ok(())
                         }
                         Err(RoundError::CleanupPending(error)) => Err(error),
-                    },
-                );
+                    }
+                });
             match round {
                 Ok(round) => running = Some(round),
                 Err(error) => break Err(format!("无法启动离线轮次（{error}）")),
@@ -219,6 +223,7 @@ fn cancel_io_until<T>(thread: &JoinHandle<T>, timeout: Duration) -> bool {
 }
 
 fn run_round(
+    ctx: Option<&rigpanel_platform::PlatformContext>,
     package: &Path,
     fixture: Option<&Path>,
     options: OfflineOptions,
@@ -227,7 +232,7 @@ fn run_round(
     if stopped(cancellation) {
         return Ok(());
     }
-    let snapshot = OfflineSnapshot::read(package, fixture)?;
+    let snapshot = OfflineSnapshot::read_with(ctx, package, fixture)?;
     if stopped(cancellation) {
         return Ok(());
     }

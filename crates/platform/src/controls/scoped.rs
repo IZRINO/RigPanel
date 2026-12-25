@@ -3,9 +3,8 @@
 use super::*;
 use crate::direct_grants::{self, Generation};
 use rigpanel_devices::DirectHidTarget;
-use rigpanel_plugin_luau::{
-    HidTransport, LuauControl, ScopedDirectHidTransport, direct_hid_error, loader::Package,
-};
+use rigpanel_plugin_luau::{HidTransport, LuauControl, ScopedDirectHidTransport, direct_hid_error};
+use rigpanel_plugin_package::loader::Package;
 
 const VERSION: u8 = 1;
 const FIRMWARE: CapabilityId = CapabilityId::DeviceFirmwareVersion;
@@ -275,10 +274,18 @@ fn direct_package<'a>(
 
 /// Only authorized DirectHid packages may be read on the device page.
 pub fn controls_for_settings(row: &ModelRow) -> Result<Controls, CapabilityError> {
+    let ctx = PlatformContext::from_env().map_err(|_| CapabilityError::GrantUnavailable)?;
+    controls_for_settings_with(&ctx, row)
+}
+
+pub fn controls_for_settings_with(
+    ctx: &PlatformContext,
+    row: &ModelRow,
+) -> Result<Controls, CapabilityError> {
     if row.content_sha256.is_none() || !row.direct_permissions.settings.read {
         return Err(CapabilityError::PermissionDenied);
     }
-    let root = root()?;
+    let root = ctx.data_dir().grants();
     read_foreground_direct(&root, row, |package, body| {
         call_worker(&root, package, body, direct_host_error)
     })
@@ -325,8 +332,17 @@ fn read_foreground_direct(
 }
 
 pub fn controls_direct(id: &str, sha256: &str) -> Result<Controls, CapabilityError> {
-    let root = root()?;
-    let registry = Registry::for_id(&plugin_dir(&root), id);
+    let ctx = PlatformContext::from_env().map_err(|_| CapabilityError::GrantUnavailable)?;
+    controls_direct_with(&ctx, id, sha256)
+}
+
+pub fn controls_direct_with(
+    ctx: &PlatformContext,
+    id: &str,
+    sha256: &str,
+) -> Result<Controls, CapabilityError> {
+    let root = ctx.data_dir().grants();
+    let registry = Registry::for_id(&ctx.data_dir().plugins(), id);
     let package = direct_package(&root, &registry, id, sha256)?;
     let _lock = lock(&root, package, false)?;
     external::recheck(&root, package)?;
@@ -484,8 +500,15 @@ fn read_direct_batch_with(
 
 pub(super) fn read_battery_direct(row: &ModelRow) -> Result<BatteryReading, CapabilityError> {
     let root = root()?;
-    read_battery_direct_with(&root, row, |package, body| {
-        call_worker(&root, package, body, direct_host_error)
+    read_battery_direct_in(&root, row)
+}
+
+pub(super) fn read_battery_direct_in(
+    root: &Path,
+    row: &ModelRow,
+) -> Result<BatteryReading, CapabilityError> {
+    read_battery_direct_with(root, row, |package, body| {
+        call_worker(root, package, body, direct_host_error)
     })
 }
 
@@ -578,8 +601,17 @@ fn read_battery_direct_with(
 }
 
 pub fn inspect_direct(id: &str, sha256: &str) -> Result<Inspection, CapabilityError> {
-    let root = root()?;
-    let registry = Registry::for_id(&plugin_dir(&root), id);
+    let ctx = PlatformContext::from_env().map_err(|_| CapabilityError::GrantUnavailable)?;
+    inspect_direct_with_context(&ctx, id, sha256)
+}
+
+pub fn inspect_direct_with_context(
+    ctx: &PlatformContext,
+    id: &str,
+    sha256: &str,
+) -> Result<Inspection, CapabilityError> {
+    let root = ctx.data_dir().grants();
+    let registry = Registry::for_id(&ctx.data_dir().plugins(), id);
     let package = direct_package(&root, &registry, id, sha256)?;
     inspect_direct_with(&root, package, |body| {
         call_worker(&root, package, body, direct_host_error)
@@ -589,7 +621,15 @@ pub fn inspect_direct(id: &str, sha256: &str) -> Result<Inspection, CapabilityEr
 /// A device-page inspection whose reply is tied to the requesting model's
 /// fixed inspection authorization and its current, uniquely connected target.
 pub fn inspect_direct_for_model(row: &ModelRow) -> Result<Inspection, CapabilityError> {
-    let root = root()?;
+    let ctx = PlatformContext::from_env().map_err(|_| CapabilityError::GrantUnavailable)?;
+    inspect_direct_for_model_with(&ctx, row)
+}
+
+pub fn inspect_direct_for_model_with(
+    ctx: &PlatformContext,
+    row: &ModelRow,
+) -> Result<Inspection, CapabilityError> {
+    let root = ctx.data_dir().grants();
     inspect_foreground_direct(&root, row, |package, body| {
         call_worker(&root, package, body, direct_host_error)
     })
@@ -717,6 +757,17 @@ pub fn apply_custom_setting(
     expected: &CustomValue,
     desired: CustomValue,
 ) -> Result<ApplyResult, CapabilityError> {
+    let ctx = PlatformContext::from_env().map_err(|_| CapabilityError::GrantUnavailable)?;
+    apply_custom_setting_with(&ctx, binding, key, expected, desired)
+}
+
+pub fn apply_custom_setting_with(
+    ctx: &PlatformContext,
+    binding: &SessionBinding,
+    key: &CustomSettingKey,
+    expected: &CustomValue,
+    desired: CustomValue,
+) -> Result<ApplyResult, CapabilityError> {
     if key.plugin_id != binding.plugin_id {
         return Err(CapabilityError::PermissionDenied);
     }
@@ -725,8 +776,8 @@ pub fn apply_custom_setting(
         .content_sha256
         .as_deref()
         .ok_or(CapabilityError::UnsupportedCapability)?;
-    let root = root()?;
-    let registry = Registry::for_id(&plugin_dir(&root), &binding.plugin_id);
+    let root = ctx.data_dir().grants();
+    let registry = Registry::for_id(&ctx.data_dir().plugins(), &binding.plugin_id);
     let package =
         direct_package(&root, &registry, &binding.plugin_id, sha).inspect_err(|error| {
             if *error == CapabilityError::PermissionDenied {

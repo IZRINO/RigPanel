@@ -11,7 +11,7 @@ use crate::{
     read_small_grant,
 };
 use rigpanel_plugin_api::{DeviceCategory, ExternalMatch};
-use rigpanel_plugin_luau::loader::{self, Package, PackageFormat};
+use rigpanel_plugin_package::loader::{self, Package, PackageFormat};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,

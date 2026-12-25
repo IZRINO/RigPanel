@@ -1,9 +1,9 @@
 //! Developer commands over the shared offline worker route.
-use rigpanel_platform::SettingKey;
 use rigpanel_platform::plugin_management::{
     Diagnostics, LogLevel, ManagementError, OfflineOptions, OfflineReport, OfflineResult,
     OfflineSnapshot,
 };
+use rigpanel_platform::{PlatformContext, SettingKey};
 use std::{
     ffi::OsString,
     io::{self, Write},
@@ -127,7 +127,7 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, String> {
     })
 }
 
-pub(super) fn run(args: &[OsString]) -> Result<(), String> {
+pub(super) fn run(args: &[OsString], ctx: Option<&PlatformContext>) -> Result<(), String> {
     if let [action, rest @ ..] = args
         && action == "source"
     {
@@ -136,7 +136,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
     let command = parse(args)?;
     if command.mode == Mode::Watch {
         #[cfg(windows)]
-        return watch::run(command);
+        return watch::run(command, ctx);
         #[cfg(not(windows))]
         return Err("插件文件监听仅支持 Windows".into());
     }
@@ -149,9 +149,9 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         ..
     } = command;
     let snapshot = if candidate {
-        OfflineSnapshot::read_candidate(package, fixture)
+        OfflineSnapshot::read_candidate_with(ctx, package, fixture)
     } else {
-        OfflineSnapshot::read(package, fixture)
+        OfflineSnapshot::read_with(ctx, package, fixture)
     }
     .map_err(management_error)?;
     let report = if fixture.is_some() {

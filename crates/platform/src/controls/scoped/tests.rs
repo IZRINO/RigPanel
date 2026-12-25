@@ -1224,8 +1224,8 @@ impl From<PilotExchange> for MockExchange {
 
 #[test]
 fn pureaural_peq_uses_timed_settings_and_confirms_before_dac_without_replay() {
-    let package = rigpanel_plugin_luau::loader::parse(
-        rigpanel_plugin_luau::loader::PackageFormat::Zip,
+    let package = rigpanel_plugin_package::loader::parse(
+        rigpanel_plugin_package::loader::PackageFormat::Zip,
         PILOT,
     )
     .unwrap();

@@ -470,13 +470,18 @@ impl Panel {
                 self.publish_battery(cx);
             }
             let executor = cx.background_executor().clone();
+            let platform_ctx = self.platform_ctx.clone();
             self.battery.task = Some(cx.spawn(async move |view, cx| {
                 loop {
                     let Ok(revision) = view.update(cx, |view, _| view.battery.revision) else {
                         break;
                     };
+                    let ctx = platform_ctx.clone();
                     let dashboard = executor
-                        .spawn(async { rigpanel_platform::refresh().ok() })
+                        .spawn(async move {
+                            let ctx = ctx.as_ref()?;
+                            rigpanel_platform::refresh_with(ctx).ok()
+                        })
                         .await;
                     let Ok(plan) = view.update(cx, |view, cx| {
                         if view.battery.revision != revision {

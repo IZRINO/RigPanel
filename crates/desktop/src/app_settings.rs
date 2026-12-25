@@ -148,16 +148,6 @@ fn run_value(executable: &Path, minimized: bool) -> RegValue<'static> {
     }
 }
 
-fn settings_path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .filter(|root| !root.is_empty())
-        .map(|root| {
-            PathBuf::from(root)
-                .join("RigPanel")
-                .join("app-settings.json")
-        })
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum StartupStatus {
     #[default]
@@ -208,9 +198,9 @@ pub(crate) struct AppSettingsStore {
 }
 
 impl AppSettingsStore {
-    pub(crate) fn current_user() -> Self {
+    pub(crate) fn current_user(data_dir: Option<&rigpanel_platform::DataDir>) -> Self {
         Self {
-            path: settings_path(),
+            path: data_dir.map(rigpanel_platform::DataDir::app_settings),
             registry: Arc::new(CurrentUserRun {
                 key: RUN_KEY.into(),
             }),
@@ -219,7 +209,7 @@ impl AppSettingsStore {
     }
 
     #[cfg(test)]
-    pub(crate) fn for_smoke() -> io::Result<Self> {
+    pub(crate) fn for_smoke(data_dir: Option<&rigpanel_platform::DataDir>) -> io::Result<Self> {
         let id = std::env::var("RIGPANEL_SMOKE_RUN_ID").unwrap_or_default();
         if id.is_empty()
             || id.len() > 80
@@ -227,7 +217,9 @@ impl AppSettingsStore {
         {
             return Err(io::Error::other("missing or invalid RIGPANEL_SMOKE_RUN_ID"));
         }
-        let path = settings_path().ok_or_else(|| io::Error::other("missing LOCALAPPDATA"))?;
+        let path = data_dir
+            .map(rigpanel_platform::DataDir::app_settings)
+            .ok_or_else(|| io::Error::other("missing LOCALAPPDATA"))?;
         Ok(Self {
             path: Some(path),
             registry: Arc::new(CurrentUserRun {

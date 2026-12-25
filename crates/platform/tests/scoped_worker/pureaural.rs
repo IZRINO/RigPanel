@@ -9,7 +9,8 @@ use rigpanel_plugin_api::{
     AmplifierMode, CapabilityError, CapabilityId, DigitalFilter, FirmwareVersion, Observation,
     OutputGain, Setting, Value,
 };
-use rigpanel_plugin_luau::{MockExchange, loader};
+use rigpanel_plugin_luau::MockExchange;
+use rigpanel_plugin_package::loader;
 use std::{fs, path::Path};
 
 #[path = "peq.rs"]

@@ -132,14 +132,20 @@ fn desktop_icon_assets_resolve_every_used_svg() {
         AssetIcon::BatteryLow.path(),
         AssetIcon::BatteryWarning.path(),
         AssetIcon::ChevronDown.path(),
+        AssetIcon::ChevronLeft.path(),
         AssetIcon::ChevronRight.path(),
         AssetIcon::CircleAlert.path(),
         AssetIcon::CircleCheck.path(),
+        AssetIcon::CircleX.path(),
+        AssetIcon::EyeOff.path(),
         AssetIcon::Info.path(),
         AssetIcon::LayoutGrid.path(),
+        AssetIcon::Loader.path(),
+        AssetIcon::Minus.path(),
         AssetIcon::Plug.path(),
         AssetIcon::Redo2.path(),
         AssetIcon::RotateCcw.path(),
+        AssetIcon::Search.path(),
         AssetIcon::Shield.path(),
         AssetIcon::TriangleAlert.path(),
         AssetIcon::Undo2.path(),
@@ -173,6 +179,13 @@ fn desktop_icon_assets_resolve_every_used_svg() {
             "missing icon asset: {path}"
         );
     }
+    assert!(
+        assets
+            .load("icons/zodiac-aries.svg")
+            .expect("unbundled lookup should not error")
+            .is_none(),
+        "full Lucide catalog must not be bundled"
+    );
 }
 
 #[test]

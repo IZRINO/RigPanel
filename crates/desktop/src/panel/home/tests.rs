@@ -1,15 +1,14 @@
 use std::{
-    ffi::OsString,
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
 };
 
 use rigpanel_platform::{
-    Dashboard, DeviceCategory, PowerSource,
+    Dashboard, DataDir, DeviceCategory, PlatformContext, PowerSource,
     plugin_management::{self, ImportDisposition, PluginPermissions},
     plugin_sources::{
         PluginSources, SourceKind, SourceStatus, artifact_metadata, fixture_sign_index,
@@ -29,35 +28,29 @@ use crate::panel::{
 };
 use gpui_kit::px;
 
-static LOCALAPPDATA_LOCK: Mutex<()> = Mutex::new(());
-
-pub(in crate::panel) struct IsolatedLocalAppData {
+pub(in crate::panel) struct IsolatedDataDir {
     root: PathBuf,
-    previous: Option<OsString>,
-    _guard: std::sync::MutexGuard<'static, ()>,
+    data_dir: DataDir,
 }
 
-impl IsolatedLocalAppData {
+impl IsolatedDataDir {
     pub(in crate::panel) fn new() -> Self {
-        let guard = LOCALAPPDATA_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let dir = tempfile::tempdir().expect("create isolated LOCALAPPDATA");
+        let dir = tempfile::tempdir().expect("create isolated data dir");
         let root = dir.keep();
-        let previous = std::env::var_os("LOCALAPPDATA");
-        // SAFETY: Serialized by LOCALAPPDATA_LOCK for tests touching LOCALAPPDATA.
-        unsafe {
-            std::env::set_var("LOCALAPPDATA", &root);
-        }
-        Self {
-            root,
-            previous,
-            _guard: guard,
-        }
+        let data_dir = DataDir::from_local_app_data(&root).expect("isolated DataDir");
+        Self { root, data_dir }
     }
 
     pub(in crate::panel) fn path(&self) -> &Path {
         &self.root
+    }
+
+    pub(in crate::panel) fn data_dir(&self) -> &DataDir {
+        &self.data_dir
+    }
+
+    pub(in crate::panel) fn context(&self) -> PlatformContext {
+        PlatformContext::new(self.data_dir.clone())
     }
 }
 
@@ -80,15 +73,8 @@ fn clear_readonly(path: &Path) {
     }
 }
 
-impl Drop for IsolatedLocalAppData {
+impl Drop for IsolatedDataDir {
     fn drop(&mut self) {
-        // SAFETY: Serialized by LOCALAPPDATA_LOCK for tests touching LOCALAPPDATA.
-        unsafe {
-            match &self.previous {
-                Some(value) => std::env::set_var("LOCALAPPDATA", value),
-                None => std::env::remove_var("LOCALAPPDATA"),
-            }
-        }
         clear_readonly(&self.root);
         let _ = fs::remove_dir_all(&self.root);
     }
@@ -526,7 +512,8 @@ fn responsive_grid_breakpoints_match_design_spec() {
 fn offline_snapshot_zero_plugin_flow_previews_imports_and_authorizes_separately() {
     let isolated_path;
     {
-        let isolated = IsolatedLocalAppData::new();
+        let isolated = IsolatedDataDir::new();
+        let ctx = isolated.context();
         isolated_path = isolated.path().to_path_buf();
 
         let snapshot_dir = write_snapshot(
@@ -538,8 +525,13 @@ fn offline_snapshot_zero_plugin_flow_previews_imports_and_authorizes_separately(
             ],
         );
         let transport = Arc::new(OfflineTransport::new());
-        let sources = PluginSources::fixture_with(&snapshot_dir, transport.clone(), || 10_000)
-            .expect("open isolated fixture plugin sources");
+        let sources = PluginSources::fixture_with_data_dir(
+            isolated.data_dir(),
+            &snapshot_dir,
+            transport.clone(),
+            || 10_000,
+        )
+        .expect("open isolated fixture plugin sources");
         // Network refresh fails completely offline, while official snapshot remains usable.
         assert_eq!(sources.refresh_due(), 1);
         assert!(transport.attempts.load(Ordering::Relaxed) >= 1);
@@ -620,14 +612,19 @@ fn offline_snapshot_zero_plugin_flow_previews_imports_and_authorizes_separately(
             matched.entry().content_sha256
         );
         // Previewing must not import the package yet.
-        assert!(plugin_management::list().unwrap().external.is_empty());
+        assert!(
+            plugin_management::list_with(&ctx)
+                .unwrap()
+                .external
+                .is_empty()
+        );
 
         // Step 4: User explicitly confirms import; permissions remain ungranted.
         assert_eq!(
             sources.confirm(&preview).expect("confirm offline import"),
             ImportDisposition::New
         );
-        let list_after_import = plugin_management::list().unwrap();
+        let list_after_import = plugin_management::list_with(&ctx).unwrap();
         assert_eq!(list_after_import.external.len(), 1);
         let imported = &list_after_import.external[0];
         assert_eq!(imported.info.plugin_id, "offline.matched");
@@ -635,16 +632,17 @@ fn offline_snapshot_zero_plugin_flow_previews_imports_and_authorizes_separately(
         assert_eq!(imported.direct_permissions, PluginPermissions::default());
 
         // Step 5: User separately confirms operation authorization.
-        let grant_preview = plugin_management::preview_direct_grant(
+        let grant_preview = plugin_management::preview_direct_grant_with(
+            &ctx,
             &imported.info.plugin_id,
             &imported.info.content_sha256,
         )
         .expect("preview direct grant");
         let mut requested = PluginPermissions::default();
         requested.settings.read = true;
-        plugin_management::set_direct_permissions(&grant_preview, requested)
+        plugin_management::set_direct_permissions_with(&ctx, &grant_preview, requested)
             .expect("confirm separate read authorization");
-        let list_after_grant = plugin_management::list().unwrap();
+        let list_after_grant = plugin_management::list_with(&ctx).unwrap();
         assert!(
             list_after_grant.external[0]
                 .direct_permissions

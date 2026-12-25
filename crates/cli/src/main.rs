@@ -2,7 +2,7 @@ mod direct;
 mod hid;
 mod plugin;
 
-use rigpanel_platform::{CapabilityError, CapabilityId, CustomValue, Setting};
+use rigpanel_platform::{CapabilityError, CapabilityId, CustomValue, PlatformContext, Setting};
 use rigpanel_presentation as text;
 use std::{
     ffi::OsString,
@@ -21,12 +21,15 @@ const HELP: &str = "RigPanel · Windows 11 外设诊断\n\
     plugin source --help  离线制品描述、目录签名和快照校验\n\
     hid list [--toml]   枚举 HID 集合元数据";
 
-fn run(args: &[OsString]) -> Result<(), String> {
+fn run(args: &[OsString], ctx: Option<&PlatformContext>) -> Result<(), String> {
     match args {
         [] => println!("{HELP}"),
         [cmd] if cmd == "--help" || cmd == "-h" => println!("{HELP}"),
         [cmd] if cmd == "scan" => {
-            let panel = rigpanel_platform::refresh().map_err(text::platform_error)?;
+            let ctx = ctx.ok_or_else(|| {
+                text::platform_error(rigpanel_platform::PlatformError::MissingLocalData)
+            })?;
+            let panel = rigpanel_platform::refresh_with(ctx).map_err(text::platform_error)?;
             if panel.devices.is_empty() {
                 println!("未发现已导入的设备插件。");
             }
@@ -82,7 +85,10 @@ fn run(args: &[OsString]) -> Result<(), String> {
         }
         [cmd, id] if cmd == "remove" => {
             let id = id.to_str().ok_or(HELP)?;
-            rigpanel_platform::set_installed(id, false).map_err(text::platform_error)?;
+            let ctx = ctx.ok_or_else(|| {
+                text::platform_error(rigpanel_platform::PlatformError::MissingLocalData)
+            })?;
+            rigpanel_platform::set_installed_with(ctx, id, false).map_err(text::platform_error)?;
             println!("已撤销插件授权");
         }
         [cmd, _id] if cmd == "inspect" => {
@@ -104,7 +110,11 @@ fn run(args: &[OsString]) -> Result<(), String> {
         [cmd, id, hash_flag, sha, allow_flag, allow]
             if cmd == "grant-direct" && hash_flag == "--sha256" && allow_flag == "--allow" =>
         {
+            let ctx = ctx.ok_or_else(|| {
+                text::platform_error(rigpanel_platform::PlatformError::MissingLocalData)
+            })?;
             direct::grant(
+                ctx,
                 id.to_str().ok_or(HELP)?,
                 sha.to_str().ok_or(HELP)?,
                 allow.to_str().ok_or(HELP)?,
@@ -115,16 +125,21 @@ fn run(args: &[OsString]) -> Result<(), String> {
                 && direct_flag == "--direct-hid"
                 && hash_flag == "--sha256" =>
         {
+            let ctx = ctx.ok_or_else(|| {
+                text::platform_error(rigpanel_platform::PlatformError::MissingLocalData)
+            })?;
             let (id, sha) = (id.to_str().ok_or(HELP)?, sha.to_str().ok_or(HELP)?);
             if cmd == "inspect" {
-                let result = rigpanel_platform::inspect_direct(id, sha)
+                let result = rigpanel_platform::inspect_direct_with_context(ctx, id, sha)
                     .and_then(|report| text::inspection(&report));
                 println!("{}", result.map_err(text::error)?);
             } else {
-                show_settings(rigpanel_platform::controls_direct(id, sha).map_err(text::error)?)?;
+                show_settings(
+                    rigpanel_platform::controls_direct_with(ctx, id, sha).map_err(text::error)?,
+                )?;
             }
         }
-        [cmd, args @ ..] if cmd == "plugin" => plugin::run(args)?,
+        [cmd, args @ ..] if cmd == "plugin" => plugin::run(args, ctx)?,
         [cmd, args @ ..] if cmd == "hid" => hid::run(args)?,
         _ => return Err(HELP.into()),
     }
@@ -184,11 +199,15 @@ fn write_standard_settings(
 }
 
 fn main() -> ExitCode {
-    if let Some(status) = rigpanel_platform::worker_entry() {
+    let local_app_data = std::env::var_os("LOCALAPPDATA");
+    let platform_ctx = local_app_data
+        .as_deref()
+        .and_then(|base| PlatformContext::from_local_app_data(base).ok());
+    if let Some(status) = rigpanel_platform::worker_entry_with_context(platform_ctx.as_ref()) {
         return status;
     }
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    match run(&args) {
+    match run(&args, platform_ctx.as_ref()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             match args.as_slice() {

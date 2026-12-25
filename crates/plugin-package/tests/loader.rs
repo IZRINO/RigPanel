@@ -2,7 +2,7 @@ use rigpanel_plugin_api::{
     CanonicalPatch, CapabilityError, CapabilityId, CustomSettingKey, CustomValue, EqBand, EqCurve,
     GrantClass, Operation, Setting, Unit, Value, ValueSpecView,
 };
-use rigpanel_plugin_luau::loader::{
+use rigpanel_plugin_package::loader::{
     BundledPresetGroupKind, ImageFormat, LoadError, MAX_PACKAGE_BYTES, Package, PackageFormat,
     ResourceError, parse, raw_sha256, scan,
 };
@@ -560,7 +560,7 @@ fn installed_scan_accepts_replacement_bytes_without_renaming_the_existing_file()
     );
     fs::write(&path, &archive).unwrap();
 
-    assert!(rigpanel_plugin_luau::loader::load(&path).is_err());
+    assert!(rigpanel_plugin_package::loader::load(&path).is_err());
     let discovery = scan(directory.path()).unwrap();
     assert!(discovery.rejected.is_empty(), "{:?}", discovery.rejected);
     assert_eq!(
@@ -1280,7 +1280,7 @@ fn scan_rejects_all_duplicate_ids_without_hiding_peers() {
         let raw = fs::read(&reject.path).unwrap();
         assert_eq!(
             reject.raw_sha256.as_deref(),
-            Some(rigpanel_plugin_luau::loader::raw_sha256(&raw).as_str())
+            Some(rigpanel_plugin_package::loader::raw_sha256(&raw).as_str())
         );
         if reject.error == LoadError::DuplicatePluginId {
             let format = PackageFormat::from_path(&reject.path).unwrap();

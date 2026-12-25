@@ -1,5 +1,5 @@
 use super::*;
-use rigpanel_plugin_luau::loader::{self, PackageFormat};
+use rigpanel_plugin_package::loader::{self, PackageFormat};
 use serde_json::json;
 
 const PILOT: &[u8] = include_bytes!("../../../../plugins/examples/pureaural-peq-direct.rgp");

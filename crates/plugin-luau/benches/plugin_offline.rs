@@ -3,8 +3,8 @@ use rigpanel_plugin_api::{CapabilityId, Setting, Value};
 use rigpanel_plugin_luau::{
     DEVICE_BUDGET, LuauControl, MockExchange, MockHidTransport,
     diagnostics::{DiagnosticCollector, LogLevel},
-    loader::{self, PackageFormat},
 };
+use rigpanel_plugin_package::loader::{self, PackageFormat};
 use std::{
     fs::File,
     hint::black_box,

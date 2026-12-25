@@ -31,7 +31,7 @@ pub enum PresetGroup {
 impl PresetGroup {
     pub fn display_label(&self) -> &str {
         // Reserve exactly the labels rendered for host-owned group names.
-        use rigpanel_plugin_luau::loader::{
+        use rigpanel_plugin_package::loader::{
             HOST_CUSTOM_PRESET_LABEL, HOST_GAME_PRESET_LABEL, HOST_MUSIC_PRESET_LABEL,
             HOST_PLUGIN_PRESET_LABEL,
         };
@@ -86,6 +86,13 @@ pub fn load_presets(plugin_id: &str) -> Result<Vec<EqPreset>, CapabilityError> {
     PresetStore::for_plugin(plugin_id)?.load()
 }
 
+pub fn load_presets_with(
+    ctx: &super::PlatformContext,
+    plugin_id: &str,
+) -> Result<Vec<EqPreset>, CapabilityError> {
+    PresetStore::for_root(ctx.data_dir().root(), plugin_id)?.load()
+}
+
 pub fn save_user_preset(
     plugin_id: &str,
     replacing: Option<&str>,
@@ -96,8 +103,32 @@ pub fn save_user_preset(
     PresetStore::for_plugin(plugin_id)?.save(replacing, name, description, curve)
 }
 
+pub fn save_user_preset_with(
+    ctx: &super::PlatformContext,
+    plugin_id: &str,
+    replacing: Option<&str>,
+    name: &str,
+    description: &str,
+    curve: EqCurve,
+) -> Result<(), CapabilityError> {
+    PresetStore::for_root(ctx.data_dir().root(), plugin_id)?.save(
+        replacing,
+        name,
+        description,
+        curve,
+    )
+}
+
 pub fn delete_user_preset(plugin_id: &str, name: &str) -> Result<(), CapabilityError> {
     PresetStore::for_plugin(plugin_id)?.delete(name)
+}
+
+pub fn delete_user_preset_with(
+    ctx: &super::PlatformContext,
+    plugin_id: &str,
+    name: &str,
+) -> Result<(), CapabilityError> {
+    PresetStore::for_root(ctx.data_dir().root(), plugin_id)?.delete(name)
 }
 
 pub(super) fn load_custom_presets(

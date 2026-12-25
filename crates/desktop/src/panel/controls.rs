@@ -300,24 +300,31 @@ impl Command {
         }
     }
 
-    fn execute(self, row: &ModelRow) -> Update {
+    fn execute(self, ctx: Option<&rigpanel_platform::PlatformContext>, row: &ModelRow) -> Update {
         use rigpanel_platform as platform;
         let id = &row.plugin_id;
         let expected_sha256 = row.content_sha256.as_deref();
         match self {
-            Self::ReadForeground { refresh_target } => readbacks::read_device(row, refresh_target),
-            Self::Inspect => readbacks::fixed_inspection(row),
+            Self::ReadForeground { refresh_target } => {
+                readbacks::read_device(ctx, row, refresh_target)
+            }
+            Self::Inspect => readbacks::fixed_inspection(ctx, row),
             Self::PreviewDirect => Update::DirectPreview(
-                expected_sha256
-                    .ok_or(ManagementError::PluginUnavailable)
-                    .and_then(|hash| plugins::preview_direct_grant(id, hash))
+                ctx.ok_or(ManagementError::LocalData)
+                    .and_then(|ctx| {
+                        expected_sha256
+                            .ok_or(ManagementError::PluginUnavailable)
+                            .and_then(|hash| plugins::preview_direct_grant_with(ctx, id, hash))
+                    })
                     .map(Box::new),
             ),
             Self::SetDirectPermission { preview, selected } => {
-                let result = plugins::set_direct_permissions(&preview, selected);
+                let result = ctx
+                    .ok_or(ManagementError::LocalData)
+                    .and_then(|ctx| plugins::set_direct_permissions_with(ctx, &preview, selected));
                 Update::DirectPermission {
                     result,
-                    current: refresh_device(id).map(Box::new),
+                    current: refresh_device(ctx, id).map(Box::new),
                 }
             }
             Self::Apply {
@@ -325,10 +332,15 @@ impl Command {
                 expected,
                 desired,
             } => {
-                let result = platform::apply_setting(&binding, expected, desired.clone());
+                let result = match ctx {
+                    Some(ctx) => {
+                        platform::apply_setting_with(ctx, &binding, expected, desired.clone())
+                    }
+                    None => Err(CapabilityError::GrantUnavailable),
+                };
                 Update::Applied {
                     setting: desired,
-                    write: WriteReadback::observe(row, result),
+                    write: WriteReadback::observe(ctx, row, result),
                 }
             }
             Self::ApplyCustom {
@@ -338,15 +350,25 @@ impl Command {
                 desired,
             } => Update::CustomApplied {
                 write: WriteReadback::observe(
+                    ctx,
                     row,
-                    platform::apply_custom_setting(&binding, &key, &expected, desired.clone()),
+                    match ctx {
+                        Some(ctx) => platform::apply_custom_setting_with(
+                            ctx,
+                            &binding,
+                            &key,
+                            &expected,
+                            desired.clone(),
+                        ),
+                        None => Err(CapabilityError::GrantUnavailable),
+                    },
                 ),
                 key,
                 value: desired,
             },
             Self::LoadPresets => Update::Presets {
                 changed: PresetChange::Load,
-                result: load_presets_for_row(row),
+                result: load_presets_for_row(ctx, row),
             },
             Self::SavePreset {
                 replacing,
@@ -354,41 +376,59 @@ impl Command {
                 description,
                 curve,
             } => Update::Presets {
-                result: if let Some(hash) = expected_sha256 {
-                    platform::save_plugin_user_preset(
-                        id,
-                        hash,
-                        replacing.as_deref(),
-                        &name,
-                        &description,
-                        curve,
-                    )
-                } else {
-                    platform::save_user_preset(id, replacing.as_deref(), &name, &description, curve)
-                }
-                .and_then(|_| load_presets_for_row(row)),
+                result: ctx.ok_or(CapabilityError::SettingsStorage).and_then(|ctx| {
+                    let result = if let Some(hash) = expected_sha256 {
+                        platform::save_plugin_user_preset_with(
+                            ctx,
+                            id,
+                            hash,
+                            replacing.as_deref(),
+                            &name,
+                            &description,
+                            curve,
+                        )
+                    } else {
+                        platform::save_user_preset_with(
+                            ctx,
+                            id,
+                            replacing.as_deref(),
+                            &name,
+                            &description,
+                            curve,
+                        )
+                    };
+                    result.and_then(|_| load_presets_for_row(Some(ctx), row))
+                }),
                 changed: PresetChange::Save(name),
             },
             Self::DeletePreset { name } => Update::Presets {
-                result: if let Some(hash) = expected_sha256 {
-                    platform::delete_plugin_user_preset(id, hash, &name)
-                } else {
-                    platform::delete_user_preset(id, &name)
-                }
-                .and_then(|_| load_presets_for_row(row)),
+                result: ctx.ok_or(CapabilityError::SettingsStorage).and_then(|ctx| {
+                    let result = if let Some(hash) = expected_sha256 {
+                        platform::delete_plugin_user_preset_with(ctx, id, hash, &name)
+                    } else {
+                        platform::delete_user_preset_with(ctx, id, &name)
+                    };
+                    result.and_then(|_| load_presets_for_row(Some(ctx), row))
+                }),
                 changed: PresetChange::Delete(name),
             },
         }
     }
 }
 
-fn load_presets_for_row(row: &ModelRow) -> Result<LoadedPluginPresets, CapabilityError> {
+fn load_presets_for_row(
+    ctx: Option<&rigpanel_platform::PlatformContext>,
+    row: &ModelRow,
+) -> Result<LoadedPluginPresets, CapabilityError> {
+    let ctx = ctx.ok_or(CapabilityError::SettingsStorage)?;
     if let Some(hash) = row.content_sha256.as_deref() {
-        rigpanel_platform::load_plugin_presets_with_status(&row.plugin_id, hash)
+        rigpanel_platform::load_plugin_presets_with_status_for(ctx, &row.plugin_id, hash)
     } else {
-        rigpanel_platform::load_presets(&row.plugin_id).map(|presets| LoadedPluginPresets {
-            presets,
-            custom_error: None,
+        rigpanel_platform::load_presets_with(ctx, &row.plugin_id).map(|presets| {
+            LoadedPluginPresets {
+                presets,
+                custom_error: None,
+            }
         })
     }
 }
@@ -419,8 +459,12 @@ fn initial_tab(row: &ModelRow) -> Tab {
     }
 }
 
-fn refresh_device(plugin_id: &str) -> Result<ModelRow, CapabilityError> {
-    let snapshot = rigpanel_platform::refresh().map_err(|error| match error {
+fn refresh_device(
+    ctx: Option<&rigpanel_platform::PlatformContext>,
+    plugin_id: &str,
+) -> Result<ModelRow, CapabilityError> {
+    let ctx = ctx.ok_or(CapabilityError::EnumerationFailed)?;
+    let snapshot = rigpanel_platform::refresh_with(ctx).map_err(|error| match error {
         rigpanel_platform::PlatformError::Worker(error) => error,
         _ => CapabilityError::EnumerationFailed,
     })?;
@@ -587,11 +631,15 @@ impl WriteReadback {
         }
     }
 
-    fn observe(row: &ModelRow, result: Result<ApplyResult, CapabilityError>) -> Self {
+    fn observe(
+        ctx: Option<&rigpanel_platform::PlatformContext>,
+        row: &ModelRow,
+        result: Result<ApplyResult, CapabilityError>,
+    ) -> Self {
         if row.content_sha256.is_none() {
             return Self::without_snapshot(result);
         }
-        let current = refresh_device(&row.plugin_id).map(Box::new);
+        let current = refresh_device(ctx, &row.plugin_id).map(Box::new);
         let stale = match result {
             Ok(ApplyResult::Applied | ApplyResult::AlreadySet) => {
                 readbacks::check_write_readback(row, current.as_deref().map_err(|&e| e)).err()
@@ -744,6 +792,7 @@ pub(super) struct SettingsPanel {
     readback_watch: Option<Task<()>>,
     equalizer: EqualizerEditor,
     debug_output: Entity<DebugOutput>,
+    platform_ctx: Option<rigpanel_platform::PlatformContext>,
     #[cfg(test)]
     fixture: Option<smoke::Fixture>,
 }
@@ -753,16 +802,19 @@ impl EventEmitter<ControlReadPermissionChanged> for SettingsPanel {}
 impl EventEmitter<TargetStateUnknown> for SettingsPanel {}
 
 impl SettingsPanel {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         device: &ModelRow,
         firmware: Option<FirmwareReadback>,
         prompt_on_entry: bool,
         debug_output: Entity<DebugOutput>,
         recovery: ReadRecovery,
+        platform_ctx: Option<rigpanel_platform::PlatformContext>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut view = Self::initial_view(device, firmware, debug_output, recovery, cx);
+        let mut view =
+            Self::initial_view(device, firmware, debug_output, recovery, platform_ctx, cx);
         view.activate(prompt_on_entry, window, cx);
         view
     }
@@ -772,6 +824,7 @@ impl SettingsPanel {
         firmware: Option<FirmwareReadback>,
         debug_output: Entity<DebugOutput>,
         recovery: ReadRecovery,
+        platform_ctx: Option<rigpanel_platform::PlatformContext>,
         cx: &App,
     ) -> Self {
         let mut view = Self {
@@ -802,6 +855,7 @@ impl SettingsPanel {
             readback_watch: None,
             equalizer: EqualizerEditor::new(device.package_presets_declared),
             debug_output,
+            platform_ctx,
             #[cfg(test)]
             fixture: None,
         };
@@ -978,12 +1032,13 @@ impl SettingsPanel {
         );
         #[cfg(test)]
         let fixture = self.fixture.clone();
+        let platform_ctx = self.platform_ctx.clone();
         let work = cx.background_executor().spawn(async move {
             #[cfg(test)]
             if let Some(fixture) = fixture {
                 return fixture.execute(command, &row);
             }
-            command.execute(&row)
+            command.execute(platform_ctx.as_ref(), &row)
         });
         cx.spawn_in(window, async move |view, cx| {
             let update = work.await;

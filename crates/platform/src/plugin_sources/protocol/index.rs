@@ -1,6 +1,6 @@
 use super::{Artifact, IndexUrl, MAX_ENTRY_URL_BYTES, ProtocolError, is_lower_hex, strict_https};
 use rigpanel_plugin_api::{DeviceCategory, ExternalMatch, valid_plugin_id};
-use rigpanel_plugin_luau::loader::{MAX_PACKAGE_BYTES, PackageFormat};
+use rigpanel_plugin_package::loader::{MAX_PACKAGE_BYTES, PackageFormat};
 use ring::{digest, signature};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,

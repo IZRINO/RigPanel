@@ -865,31 +865,151 @@ return {
         );
     }
 
+    type TestCase = (&'static str, fn(&Path));
+    const CASES: &[TestCase] = &[
+        ("scopes_are_independent", scopes_are_independent),
+        (
+            "half_decibel_gain_survives_supervised_worker",
+            half_decibel_gain_survives_supervised_worker,
+        ),
+        (
+            "background_battery_requires_per_package_consent",
+            background_battery_requires_per_package_consent,
+        ),
+        ("pureaural_candidate", super::pureaural::exercise_candidate),
+        ("presets", super::presets::exercise),
+    ];
+
+    struct RunnerArgs {
+        list: bool,
+        exact: bool,
+        ignored: bool,
+        filters: Vec<String>,
+    }
+
+    fn parse_runner_args(mut args: impl Iterator<Item = String>) -> Result<RunnerArgs, String> {
+        let mut parsed = RunnerArgs {
+            list: false,
+            exact: false,
+            ignored: false,
+            filters: Vec::new(),
+        };
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--list" => parsed.list = true,
+                "--exact" => parsed.exact = true,
+                "--ignored" => parsed.ignored = true,
+                "--nocapture" | "--quiet" => {}
+                "--test-threads" => {
+                    let count = args
+                        .next()
+                        .ok_or_else(|| "missing value for --test-threads".to_owned())?;
+                    if !count.parse::<usize>().is_ok_and(|n| n > 0) {
+                        return Err(format!("invalid --test-threads value: {count}"));
+                    }
+                }
+                other
+                    if other
+                        .strip_prefix("--test-threads=")
+                        .is_some_and(|n| n.parse::<usize>().is_ok_and(|n| n > 0)) => {}
+                other if other.starts_with("--") => {
+                    return Err(format!("unsupported test runner argument: {other}"));
+                }
+                _ => parsed.filters.push(arg),
+            }
+        }
+        Ok(parsed)
+    }
+
+    fn matches_filter(name: &str, args: &RunnerArgs) -> bool {
+        args.filters.is_empty()
+            || args.filters.iter().any(|filter| {
+                if args.exact {
+                    name == filter
+                } else {
+                    name.contains(filter)
+                }
+            })
+    }
+
     pub fn main() -> ExitCode {
         if let Some(code) = worker() {
             return code;
         }
-        if std::env::args().nth(1).as_deref() == Some("client") {
-            scopes_are_independent(&test_data());
-            half_decibel_gain_survives_supervised_worker(&test_data());
-            background_battery_requires_per_package_consent(&test_data());
-            super::pureaural::exercise_candidate(&test_data());
-            super::presets::exercise(&test_data());
-        } else {
-            let data = tempfile::tempdir().unwrap();
-            fs::write(data.path().join(SCRATCH), []).unwrap();
-            let status = Command::new(std::env::current_exe().unwrap())
-                .arg("client")
-                .env("LOCALAPPDATA", data.path())
-                .status()
-                .unwrap();
-            assert!(status.success(), "supervised DirectHid test failed");
-            data.close().unwrap();
-            println!(
-                "passed: independent DirectHid scopes, recovery, half-decibel gain and the PureAural candidate through the Windows worker"
-            );
+        let mut raw_args = std::env::args().skip(1);
+        let first = raw_args.next();
+        if first.as_deref() == Some("client") {
+            let requested: Vec<String> = raw_args.collect();
+            let data = test_data();
+            let selected: Vec<_> = CASES
+                .iter()
+                .copied()
+                .filter(|(name, _)| requested.is_empty() || requested.iter().any(|r| r == name))
+                .collect();
+            let mut passed = 0usize;
+            let mut failed = 0usize;
+            for (name, test) in selected {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(&data))) {
+                    Ok(()) => {
+                        passed += 1;
+                        println!("passed: {name}");
+                    }
+                    Err(_) => {
+                        failed += 1;
+                        eprintln!("failed: {name}");
+                    }
+                }
+            }
+            let status = if failed == 0 { "ok" } else { "FAILED" };
+            println!("test result: {status}. {passed} passed; {failed} failed");
+            return if failed == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
         }
-        ExitCode::SUCCESS
+
+        let args = match parse_runner_args(first.into_iter().chain(raw_args)) {
+            Ok(args) => args,
+            Err(error) => {
+                eprintln!("{error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if args.ignored {
+            return ExitCode::SUCCESS;
+        }
+        let selected: Vec<_> = CASES
+            .iter()
+            .copied()
+            .filter(|(name, _)| matches_filter(name, &args))
+            .collect();
+        if args.list {
+            for (name, _) in selected {
+                println!("{name}: test");
+            }
+            return ExitCode::SUCCESS;
+        }
+        if selected.is_empty() {
+            println!("test result: ok. 0 passed; 0 failed");
+            return ExitCode::SUCCESS;
+        }
+
+        let data = tempfile::tempdir().unwrap();
+        fs::write(data.path().join(SCRATCH), []).unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.arg("client").env("LOCALAPPDATA", data.path());
+        for (name, _) in selected {
+            command.arg(name);
+        }
+        let status = command.status().unwrap();
+        data.close().unwrap();
+        if status.success() {
+            ExitCode::SUCCESS
+        } else {
+            eprintln!("supervised DirectHid test failed");
+            ExitCode::FAILURE
+        }
     }
 }
 

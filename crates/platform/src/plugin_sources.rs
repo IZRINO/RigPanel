@@ -296,7 +296,11 @@ pub struct PluginSources(Arc<Service>);
 
 impl PluginSources {
     pub fn open() -> Result<Self, SourceError> {
-        let grants = crate::grant_root().map_err(|_| SourceError::LocalData)?;
+        let ctx = crate::PlatformContext::from_env().map_err(|_| SourceError::LocalData)?;
+        Self::open_with(&ctx)
+    }
+
+    pub fn open_with(ctx: &crate::PlatformContext) -> Result<Self, SourceError> {
         let snapshot = installation_snapshot_path().ok();
         let clock = || {
             SystemTime::now()
@@ -304,7 +308,7 @@ impl PluginSources {
                 .map_or(0, |time| time.as_secs())
         };
         Self::open_at(
-            grants,
+            ctx.data_dir().grants(),
             snapshot.as_deref(),
             OfficialKeys::builtin(),
             Arc::new(HttpsTransport::default()),

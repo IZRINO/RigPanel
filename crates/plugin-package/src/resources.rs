@@ -1,10 +1,11 @@
 //! Static package resources and offline pixel verification.
 
+#[cfg(feature = "image-preflight")]
 use flate2::{Decompress, FlushDecompress, Status};
 use serde::{Deserialize, Serialize};
+use std::{borrow::Cow, fmt};
+#[cfg(feature = "image-preflight")]
 use std::{
-    borrow::Cow,
-    fmt,
     io::{self, BufRead, Cursor, Read, Seek, SeekFrom},
     time::Instant,
 };
@@ -18,16 +19,20 @@ pub use presets::{
 
 const MAX_IMAGE_SIDE: u32 = 2048;
 const MAX_IMAGE_PIXELS: u32 = 2 * 1024 * 1024;
+#[cfg(feature = "image-preflight")]
 const MAX_RGBA8_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(feature = "image-preflight")]
 const MAX_DECODE_SCRATCH_BYTES: usize = 32 * 1024 * 1024;
 // The PNG metadata budget and the maximum package size bound its raw chunk
 // buffer and retained EXIF copy. The unfilter buffer keeps previous rows and
 // a 32 KiB inflate window, compacting at 128 KiB. Even 16-bit RGBA has at most
 // 16 KiB + 1 bytes per row. The metadata copy, row buffers and checksum pass
 // together stay below MAX_DECODE_SCRATCH_BYTES.
+#[cfg(feature = "image-preflight")]
 const PNG_METADATA_LIMIT: usize = 8 * 1024 * 1024;
 // Reader bookkeeping is fixed-size or bounded by the supported RIFF chunk
 // kinds. Leave room for it outside the codec's accounted allocations.
+#[cfg(feature = "image-preflight")]
 const WEBP_DECODER_LIMIT: usize = MAX_DECODE_SCRATCH_BYTES - 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,6 +76,7 @@ impl<'a> DeviceImage<'a> {
 
     /// Decode exactly one bounded frame. All decoder and pixel storage is
     /// local to this call and is released before the Luau VM can be started.
+    #[cfg(feature = "image-preflight")]
     pub(crate) fn verify_pixels(&self, deadline: Instant) -> Result<(), ResourcePreflightError> {
         let dimensions = (self.width, self.height);
         let len = (self.width as usize)
@@ -96,6 +102,7 @@ pub enum ResourcePreflightError {
 }
 
 impl ResourcePreflightError {
+    #[cfg(feature = "image-preflight")]
     pub(crate) fn check_deadline(deadline: Instant) -> Result<(), Self> {
         if Instant::now() >= deadline {
             Err(Self::TimedOut)
@@ -122,11 +129,13 @@ impl std::error::Error for ResourcePreflightError {}
 
 // PNG/WebP do not expose interrupt callbacks. Check at input boundaries and
 // let the worker reject a result that arrives after its shared deadline.
+#[cfg(feature = "image-preflight")]
 struct DecodeInput<'a> {
     cursor: Cursor<&'a [u8]>,
     deadline: Instant,
 }
 
+#[cfg(feature = "image-preflight")]
 impl<'a> DecodeInput<'a> {
     fn new(bytes: &'a [u8], deadline: Instant) -> Self {
         Self {
@@ -141,6 +150,7 @@ impl<'a> DecodeInput<'a> {
     }
 }
 
+#[cfg(feature = "image-preflight")]
 impl Read for DecodeInput<'_> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         self.check_deadline()?;
@@ -148,6 +158,7 @@ impl Read for DecodeInput<'_> {
     }
 }
 
+#[cfg(feature = "image-preflight")]
 impl BufRead for DecodeInput<'_> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         self.check_deadline()?;
@@ -159,6 +170,7 @@ impl BufRead for DecodeInput<'_> {
     }
 }
 
+#[cfg(feature = "image-preflight")]
 impl Seek for DecodeInput<'_> {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         self.check_deadline()?;
@@ -166,6 +178,7 @@ impl Seek for DecodeInput<'_> {
     }
 }
 
+#[cfg(feature = "image-preflight")]
 fn decode_png(
     bytes: &[u8],
     dimensions: (u32, u32),
@@ -211,6 +224,7 @@ fn decode_png(
     reader.finish().map_err(|_| ImageDecode)
 }
 
+#[cfg(feature = "image-preflight")]
 fn expand_png_palette(
     rgba8: &mut [u8],
     output: &png::OutputInfo,
@@ -249,6 +263,7 @@ fn expand_png_palette(
     Ok(())
 }
 
+#[cfg(feature = "image-preflight")]
 fn verify_png_zlib(
     bytes: &[u8],
     info: &png::Info<'_>,
@@ -309,6 +324,7 @@ fn verify_png_zlib(
     }
 }
 
+#[cfg(feature = "image-preflight")]
 fn png_scanline_bytes(info: &png::Info<'_>) -> usize {
     if !info.interlaced {
         return info.raw_bytes();
@@ -336,6 +352,7 @@ fn png_scanline_bytes(info: &png::Info<'_>) -> usize {
     .sum()
 }
 
+#[cfg(feature = "image-preflight")]
 fn decode_webp(
     bytes: &[u8],
     dimensions: (u32, u32),
@@ -359,6 +376,7 @@ fn decode_webp(
     Ok(())
 }
 
+#[cfg(feature = "image-preflight")]
 fn expand_to_rgba8(rgba8: &mut [u8], channels: usize) {
     if channels == 4 {
         return;

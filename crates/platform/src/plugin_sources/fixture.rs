@@ -53,6 +53,22 @@ impl PluginSources {
         let grants = crate::grant_root().map_err(|_| SourceError::LocalData)?;
         Self::open_at(grants, Some(snapshot_dir), keys(), https, Arc::new(clock))
     }
+
+    #[doc(hidden)]
+    pub fn fixture_with_data_dir(
+        data_dir: &crate::DataDir,
+        snapshot_dir: &Path,
+        https: Arc<dyn protocol::HttpTransport>,
+        clock: impl Fn() -> u64 + Send + Sync + 'static,
+    ) -> Result<Self, SourceError> {
+        Self::open_at(
+            data_dir.grants(),
+            Some(snapshot_dir),
+            keys(),
+            https,
+            Arc::new(clock),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -61,7 +77,7 @@ pub(super) use cases::*;
 #[cfg(test)]
 mod cases {
     use super::fixture_sign_index;
-    use rigpanel_plugin_luau::loader::{self, PackageFormat};
+    use rigpanel_plugin_package::loader::{self, PackageFormat};
     use serde_json::{Value, json};
     use std::path::Path;
 

@@ -91,7 +91,7 @@ fn pureaural_requires_all_ten_bands_to_report_the_same_preset_index() {
 #[test]
 fn settings_direct_hid_requires_the_exact_fingerprint_and_read_grant_for_a_pure_custom_package() {
     use rigpanel_plugin_api::CapabilityError;
-    use rigpanel_plugin_luau::loader::{PackageFormat, parse};
+    use rigpanel_plugin_package::loader::{PackageFormat, parse};
 
     const ID: &str = "example.direct-custom-settings";
     let sandbox = tempfile::tempdir().unwrap();
@@ -164,8 +164,8 @@ fn grant_direct_refuses_the_confirmation_token_from_a_pipe() {
     std::fs::create_dir_all(&plugins).unwrap();
     let source = include_str!("../../../plugins/examples/pureaural-demo.rgp.luau")
         .replace("0x3302", "0x7777");
-    let package = rigpanel_plugin_luau::loader::parse(
-        rigpanel_plugin_luau::loader::PackageFormat::SingleFile,
+    let package = rigpanel_plugin_package::loader::parse(
+        rigpanel_plugin_package::loader::PackageFormat::SingleFile,
         source.as_bytes(),
     )
     .unwrap();
@@ -198,7 +198,7 @@ fn grant_direct_refuses_the_confirmation_token_from_a_pipe() {
 
 #[test]
 fn external_legacy_verified_commands_and_grant_files_are_rejected_while_remove_cleans_up() {
-    use rigpanel_plugin_luau::loader::{PackageFormat, parse};
+    use rigpanel_plugin_package::loader::{PackageFormat, parse};
 
     const ID: &str = "example.pureaural-demo";
     let sandbox = tempfile::tempdir().unwrap();

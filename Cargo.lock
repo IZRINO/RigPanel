@@ -5881,6 +5881,7 @@ dependencies = [
  "rigpanel-plugin-api",
  "rigpanel-plugin-host",
  "rigpanel-plugin-luau",
+ "rigpanel-plugin-package",
  "rigpanel-presentation",
  "ring",
  "serde",
@@ -5922,6 +5923,7 @@ dependencies = [
  "rigpanel-plugin-api",
  "rigpanel-plugin-host",
  "rigpanel-plugin-luau",
+ "rigpanel-plugin-package",
  "ring",
  "rustls",
  "serde",
@@ -5953,12 +5955,24 @@ name = "rigpanel-plugin-luau"
 version = "0.2.0"
 dependencies = [
  "criterion",
- "flate2",
- "image-webp 0.2.4 (git+https://github.com/image-rs/image-webp.git?rev=97077949011d348139a5ff16ce5ac47b5104d0f8)",
  "mlua",
- "png",
  "proptest",
  "rigpanel-devices",
+ "rigpanel-plugin-api",
+ "rigpanel-plugin-package",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "zip",
+]
+
+[[package]]
+name = "rigpanel-plugin-package"
+version = "0.2.0"
+dependencies = [
+ "flate2",
+ "image-webp 0.2.4 (git+https://github.com/image-rs/image-webp.git?rev=97077949011d348139a5ff16ce5ac47b5104d0f8)",
+ "png",
  "rigpanel-plugin-api",
  "serde",
  "serde_json",

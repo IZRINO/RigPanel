@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+mod context;
 mod controls;
 mod direct_grants;
 mod external;
@@ -17,22 +18,26 @@ pub mod plugin_management;
 pub mod plugin_sources;
 mod presets;
 mod registry;
+pub use context::{DataDir, PlatformContext};
 #[cfg(all(windows, feature = "test-fixtures"))]
 pub use controls::PureAuralCandidateFixture;
 pub use controls::{
-    ApplyResult, ControlPermissions, Controls, SessionBinding, apply_custom_setting, apply_setting,
-    check_eq_band_encoding, controls_direct, controls_for_settings, inspect_direct,
-    inspect_direct_for_model, read_device_battery,
+    ApplyResult, ControlPermissions, Controls, SessionBinding, apply_custom_setting,
+    apply_custom_setting_with, apply_setting, apply_setting_with, check_eq_band_encoding,
+    controls_direct, controls_direct_with, controls_for_settings, controls_for_settings_with,
+    inspect_direct, inspect_direct_for_model, inspect_direct_for_model_with,
+    inspect_direct_with_context, read_device_battery, read_device_battery_with,
 };
 pub use direct_grants::{DirectCustomSetting, DirectSetting};
 pub use package_resources::{
     LoadedPluginPresets, PluginDeviceImage, PluginImageFormat, delete_plugin_user_preset,
-    load_plugin_device_images, load_plugin_presets, load_plugin_presets_with_status,
-    save_plugin_user_preset,
+    delete_plugin_user_preset_with, load_plugin_device_images, load_plugin_device_images_with,
+    load_plugin_presets, load_plugin_presets_with, load_plugin_presets_with_status,
+    load_plugin_presets_with_status_for, save_plugin_user_preset, save_plugin_user_preset_with,
 };
 pub use presets::{
-    EqPreset, PresetGroup, PresetSource, delete_user_preset, load_presets, save_user_preset,
-    unique_matching_preset,
+    EqPreset, PresetGroup, PresetSource, delete_user_preset, delete_user_preset_with, load_presets,
+    load_presets_with, save_user_preset, save_user_preset_with, unique_matching_preset,
 };
 use registry::{DirectTrust, Registry};
 use rigpanel_devices::{DiscoveryError, HidTopologyRequest, UsbId, UsbPresence};
@@ -458,11 +463,7 @@ fn host_error(err: HostError) -> CapabilityError {
 }
 
 fn grant_root() -> Result<PathBuf, PlatformError> {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .map(|p| p.join("RigPanel").join("grants"))
-        .ok_or(PlatformError::MissingLocalData)
+    DataDir::from_env().map(|dir| dir.grants())
 }
 
 fn plugin_dir(grants: &Path) -> PathBuf {
@@ -648,13 +649,24 @@ impl<B: Backend> Platform<B> {
 /// Refresh using only local PnP, static packages and consent records.
 /// Synchronous Windows enumeration must run off the GPUI thread.
 pub fn refresh() -> Result<Dashboard, PlatformError> {
-    Platform::new(grant_root()?, Windows).refresh()
+    refresh_with(&PlatformContext::from_env()?)
+}
+
+/// Refresh with an explicit [`PlatformContext`].
+pub fn refresh_with(ctx: &PlatformContext) -> Result<Dashboard, PlatformError> {
+    Platform::new(ctx.data_dir().grants(), Windows).refresh()
 }
 
 #[cfg(feature = "test-fixtures")]
 #[doc(hidden)]
 pub fn offline_fixture_dashboard() -> Result<Dashboard, PlatformError> {
-    Platform::new(grant_root()?, Windows).dashboard(Discovery {
+    offline_fixture_dashboard_with(&PlatformContext::from_env()?)
+}
+
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub fn offline_fixture_dashboard_with(ctx: &PlatformContext) -> Result<Dashboard, PlatformError> {
+    Platform::new(ctx.data_dir().grants(), Windows).dashboard(Discovery {
         version: DISCOVERY_VERSION,
         models: Vec::new(),
         external: Vec::new(),
@@ -663,7 +675,15 @@ pub fn offline_fixture_dashboard() -> Result<Dashboard, PlatformError> {
 }
 
 pub fn set_installed(plugin_id: &str, installed: bool) -> Result<(), PlatformError> {
-    Platform::new(grant_root()?, Windows).set_installed(plugin_id, installed)
+    set_installed_with(&PlatformContext::from_env()?, plugin_id, installed)
+}
+
+pub fn set_installed_with(
+    ctx: &PlatformContext,
+    plugin_id: &str,
+    installed: bool,
+) -> Result<(), PlatformError> {
+    Platform::new(ctx.data_dir().grants(), Windows).set_installed(plugin_id, installed)
 }
 
 /// Revoke external grants for a known installed or previously authorized package.
@@ -672,7 +692,22 @@ pub fn set_installed_version(
     installed: bool,
     expected_sha256: Option<&str>,
 ) -> Result<(), PlatformError> {
-    Platform::new(grant_root()?, Windows).set_installed_version(
+    set_installed_version_with(
+        &PlatformContext::from_env()?,
+        plugin_id,
+        installed,
+        expected_sha256,
+    )
+}
+
+/// Revoke external grants with an explicit [`PlatformContext`].
+pub fn set_installed_version_with(
+    ctx: &PlatformContext,
+    plugin_id: &str,
+    installed: bool,
+    expected_sha256: Option<&str>,
+) -> Result<(), PlatformError> {
+    Platform::new(ctx.data_dir().grants(), Windows).set_installed_version(
         plugin_id,
         installed,
         expected_sha256,
@@ -686,11 +721,16 @@ fn reject_external_inspect_wire() -> Result<String, String> {
 
 /// Embed first in each executable's `main`. No UI or logging before dispatch.
 pub fn worker_entry() -> Option<ExitCode> {
+    let ctx = PlatformContext::from_env().ok();
+    worker_entry_with_context(ctx.as_ref())
+}
+
+/// Dispatch worker commands using an already-resolved [`PlatformContext`].
+pub fn worker_entry_with_context(ctx: Option<&PlatformContext>) -> Option<ExitCode> {
     host::worker_entry_external_only(
         || {
-            let registry = grant_root()
-                .ok()
-                .map(|root| Registry::scan(&plugin_dir(&root)))
+            let registry = ctx
+                .map(|ctx| Registry::scan(&ctx.data_dir().plugins()))
                 .unwrap_or_default();
             encode_discovery(
                 collect_discovery(&registry, rigpanel_devices::usb_presence_and_models)
@@ -699,12 +739,17 @@ pub fn worker_entry() -> Option<ExitCode> {
         },
         |_| reject_external_inspect_wire(),
         |target, body| {
-            let Ok(root) = grant_root() else {
+            let Some(ctx) = ctx else {
                 return serde_json::to_string(&Err::<(), _>(CapabilityError::PermissionDenied))
                     .map_err(|_| String::new());
             };
-            controls::worker_external(&root, &plugin_dir(&root), target, body)
-                .map_err(|_| String::new())
+            controls::worker_external(
+                &ctx.data_dir().grants(),
+                &ctx.data_dir().plugins(),
+                target,
+                body,
+            )
+            .map_err(|_| String::new())
         },
         Some(plugin_management::offline::worker),
     )

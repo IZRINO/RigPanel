@@ -1,5 +1,5 @@
 use super::{Artifact, IndexUrl, MAX_INDEX_BYTES, ProtocolError, Url, strict_https};
-use rigpanel_plugin_luau::loader::MAX_PACKAGE_BYTES;
+use rigpanel_plugin_package::loader::MAX_PACKAGE_BYTES;
 use std::{
     error::Error,
     io::{self, Read, Write},

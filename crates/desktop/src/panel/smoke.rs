@@ -773,7 +773,10 @@ fn native_desktop_smoke() {
     else {
         return;
     };
-    let store = AppSettingsStore::for_smoke().expect("isolated native smoke settings and Run key");
+    let data_dir = std::env::var_os("LOCALAPPDATA")
+        .and_then(|base| rigpanel_platform::DataDir::from_local_app_data(base).ok());
+    let store = AppSettingsStore::for_smoke(data_dir.as_ref())
+        .expect("isolated native smoke settings and Run key");
     let loaded = store.load();
     let settings = loaded.settings;
     assert_eq!(

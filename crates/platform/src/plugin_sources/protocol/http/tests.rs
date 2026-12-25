@@ -1,5 +1,5 @@
 use super::*;
-use rigpanel_plugin_luau::loader::PackageFormat;
+use rigpanel_plugin_package::loader::PackageFormat;
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
     pki_types::PrivatePkcs8KeyDer,

@@ -30,6 +30,7 @@ windows-sys = { version = "0.61.2", features = [
 ] }
 
 [dev-dependencies]
+rigpanel-plugin-package = { path = "../plugin-package", default-features = false }
 tempfile = "3"
 zip = { version = "4.6", default-features = false }
 

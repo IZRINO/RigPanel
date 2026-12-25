@@ -3,7 +3,7 @@ use super::plugin_sources::{SourceIdentity, SourceKind};
 use super::{PlatformError, Registry, controls, external, grant_root, host_error, plugin_dir};
 use rigpanel_plugin_api::{CapabilityError, CapabilityId, Connection, DeviceCategory, PowerSource};
 use rigpanel_plugin_host::{self as host, HostError};
-use rigpanel_plugin_luau::loader::{self, Package, PackageFormat, Scan};
+use rigpanel_plugin_package::loader::{self, Package, PackageFormat, Scan};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsStr,
@@ -17,8 +17,8 @@ pub use rigpanel_plugin_api::HidCollectionSpec;
 pub use rigpanel_plugin_luau::diagnostics::{
     Diagnostics, ExchangeKind, Frame, LogLevel, MatchOutcome, SourceLocation, TraceEvent, TraceKind,
 };
-pub use rigpanel_plugin_luau::loader::LoadError;
-use rigpanel_plugin_luau::loader::ResourcePreflightError;
+pub use rigpanel_plugin_package::loader::LoadError;
+use rigpanel_plugin_package::loader::ResourcePreflightError;
 
 pub(crate) mod offline;
 pub use offline::{
@@ -311,8 +311,18 @@ pub fn list() -> Result<PluginList, ManagementError> {
     manager()?.list()
 }
 
+pub fn list_with(ctx: &super::PlatformContext) -> Result<PluginList, ManagementError> {
+    Manager::new(ctx.data_dir().grants()).list()
+}
+
 pub fn plugin_directory() -> Result<PathBuf, ManagementError> {
     let manager = manager()?;
+    manager.ensure_directory()?;
+    Ok(manager.plugins)
+}
+
+pub fn plugin_directory_with(ctx: &super::PlatformContext) -> Result<PathBuf, ManagementError> {
+    let manager = Manager::new(ctx.data_dir().grants());
     manager.ensure_directory()?;
     Ok(manager.plugins)
 }
@@ -321,8 +331,22 @@ pub fn preview_import(path: &Path) -> Result<ImportPreview, ManagementError> {
     manager()?.preview_import(path)
 }
 
+pub fn preview_import_with(
+    ctx: &super::PlatformContext,
+    path: &Path,
+) -> Result<ImportPreview, ManagementError> {
+    Manager::new(ctx.data_dir().grants()).preview_import(path)
+}
+
 pub fn commit_import(preview: &ImportPreview) -> Result<ImportDisposition, ManagementError> {
     manager()?.commit_import(preview)
+}
+
+pub fn commit_import_with(
+    ctx: &super::PlatformContext,
+    preview: &ImportPreview,
+) -> Result<ImportDisposition, ManagementError> {
+    Manager::new(ctx.data_dir().grants()).commit_import(preview)
 }
 
 pub fn set_permissions(
@@ -332,8 +356,24 @@ pub fn set_permissions(
     manager()?.set_permissions(plugin, change)
 }
 
+pub fn set_permissions_with(
+    ctx: &super::PlatformContext,
+    plugin: &ManagedPlugin,
+    change: PermissionChange,
+) -> Result<(), ManagementError> {
+    Manager::new(ctx.data_dir().grants()).set_permissions(plugin, change)
+}
+
 pub fn preview_direct_grant(id: &str, sha256: &str) -> Result<DirectGrantPreview, ManagementError> {
     manager()?.preview_direct_grant(id, sha256)
+}
+
+pub fn preview_direct_grant_with(
+    ctx: &super::PlatformContext,
+    id: &str,
+    sha256: &str,
+) -> Result<DirectGrantPreview, ManagementError> {
+    Manager::new(ctx.data_dir().grants()).preview_direct_grant(id, sha256)
 }
 
 /// Atomically replaces the selected DirectHid operation set after consent.
@@ -344,12 +384,31 @@ pub fn set_direct_permissions(
     manager()?.set_direct_permissions(preview, permissions)
 }
 
+pub fn set_direct_permissions_with(
+    ctx: &super::PlatformContext,
+    preview: &DirectGrantPreview,
+    permissions: PluginPermissions,
+) -> Result<(), ManagementError> {
+    Manager::new(ctx.data_dir().grants()).set_direct_permissions(preview, permissions)
+}
+
 pub fn delete(file: &PluginFile) -> Result<(), ManagementError> {
     manager()?.delete(file)
 }
 
+pub fn delete_with(ctx: &super::PlatformContext, file: &PluginFile) -> Result<(), ManagementError> {
+    Manager::new(ctx.data_dir().grants()).delete(file)
+}
+
 pub fn create_template(request: &TemplateRequest) -> Result<PathBuf, ManagementError> {
     manager()?.create_template(request)
+}
+
+pub fn create_template_with(
+    ctx: &super::PlatformContext,
+    request: &TemplateRequest,
+) -> Result<PathBuf, ManagementError> {
+    Manager::new(ctx.data_dir().grants()).create_template(request)
 }
 
 pub fn check(plugin: &ManagedPlugin) -> Result<OfflineCheck, ManagementError> {
@@ -368,6 +427,14 @@ pub fn managed_snapshot(
     manager()?.managed_snapshot(plugin, fixture)
 }
 
+pub fn managed_snapshot_with(
+    ctx: &super::PlatformContext,
+    plugin: &ManagedPlugin,
+    fixture: Option<&Path>,
+) -> Result<OfflineSnapshot, ManagementError> {
+    Manager::new(ctx.data_dir().grants()).managed_snapshot(plugin, fixture)
+}
+
 /// For a desktop rerun, resolve the current unique package for the logical ID.
 /// The returned version and both actions refer to the frozen snapshot.
 pub fn reload_snapshot(
@@ -375,6 +442,14 @@ pub fn reload_snapshot(
     fixture: &Path,
 ) -> Result<(Option<String>, OfflineSnapshot), ManagementError> {
     manager()?.reload_snapshot(plugin, fixture)
+}
+
+pub fn reload_snapshot_with(
+    ctx: &super::PlatformContext,
+    plugin: &ManagedPlugin,
+    fixture: &Path,
+) -> Result<(Option<String>, OfflineSnapshot), ManagementError> {
+    Manager::new(ctx.data_dir().grants()).reload_snapshot(plugin, fixture)
 }
 
 #[doc(hidden)]
@@ -428,6 +503,16 @@ fn read_authoring_package(path: &Path) -> Result<(PackageFormat, Vec<u8>), Manag
     match manager() {
         Ok(manager) => manager.read_selected_package(path),
         Err(_) => Ok(loader::read_package(path)?),
+    }
+}
+
+fn read_authoring_package_with(
+    ctx: Option<&super::PlatformContext>,
+    path: &Path,
+) -> Result<(PackageFormat, Vec<u8>), ManagementError> {
+    match ctx {
+        Some(ctx) => Manager::new(ctx.data_dir().grants()).read_selected_package(path),
+        None => Ok(loader::read_package(path)?),
     }
 }
 

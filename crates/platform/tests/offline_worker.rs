@@ -417,23 +417,137 @@ return {{
         assert_eq!(run(&fixture)["result"]["failed"], "fixture");
     }
 
+    const CASES: &[(&str, &str, fn())] = &[
+        (
+            "v2_and_legacy",
+            "RGP0 v2 and legacy rejection",
+            v2_and_legacy,
+        ),
+        (
+            "rejects_invalid_headers_and_sections",
+            "malformed RGP0 v2 header and payload boundaries",
+            rejects_invalid_headers_and_sections,
+        ),
+        (
+            "upload_boundaries",
+            "RGP0 maximum package and fixture upload",
+            upload_boundaries,
+        ),
+        (
+            "max_shape_result_survives_large_reports_and_escaping",
+            "RGP0 max-shaped result and bounded diagnostics",
+            max_shape_result_survives_large_reports_and_escaping,
+        ),
+        (
+            "check_and_test_keep_both_files_frozen",
+            "RGP0 check and test keep the package and fixture frozen",
+            check_and_test_keep_both_files_frozen,
+        ),
+        (
+            "direct_fixture_uses_standard_targets_timing_and_clean_timeout",
+            "RGP0 standard direct targets, fake timing and clean timeout",
+            direct_fixture_uses_standard_targets_timing_and_clean_timeout,
+        ),
+    ];
+
+    struct RunnerArgs {
+        list: bool,
+        exact: bool,
+        ignored: bool,
+        filters: Vec<String>,
+    }
+
+    fn parse_runner_args(mut args: impl Iterator<Item = String>) -> Result<RunnerArgs, String> {
+        let mut parsed = RunnerArgs {
+            list: false,
+            exact: false,
+            ignored: false,
+            filters: Vec::new(),
+        };
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--list" => parsed.list = true,
+                "--exact" => parsed.exact = true,
+                "--ignored" => parsed.ignored = true,
+                "--nocapture" | "--quiet" => {}
+                "--test-threads" => {
+                    let count = args
+                        .next()
+                        .ok_or_else(|| "missing value for --test-threads".to_owned())?;
+                    if !count.parse::<usize>().is_ok_and(|n| n > 0) {
+                        return Err(format!("invalid --test-threads value: {count}"));
+                    }
+                }
+                other
+                    if other
+                        .strip_prefix("--test-threads=")
+                        .is_some_and(|n| n.parse::<usize>().is_ok_and(|n| n > 0)) => {}
+                other if other.starts_with("--") => {
+                    return Err(format!("unsupported test runner argument: {other}"));
+                }
+                _ => parsed.filters.push(arg),
+            }
+        }
+        Ok(parsed)
+    }
+
+    fn matches_filter(name: &str, args: &RunnerArgs) -> bool {
+        args.filters.is_empty()
+            || args.filters.iter().any(|filter| {
+                if args.exact {
+                    name == filter
+                } else {
+                    name.contains(filter)
+                }
+            })
+    }
+
     pub fn main() -> ExitCode {
         if let Some(code) = rigpanel_platform::worker_entry() {
             return code;
         }
-        v2_and_legacy();
-        println!("passed: RGP0 v2 and legacy rejection");
-        rejects_invalid_headers_and_sections();
-        println!("passed: malformed RGP0 v2 header and payload boundaries");
-        upload_boundaries();
-        println!("passed: RGP0 maximum package and fixture upload");
-        max_shape_result_survives_large_reports_and_escaping();
-        println!("passed: RGP0 max-shaped result and bounded diagnostics");
-        check_and_test_keep_both_files_frozen();
-        println!("passed: RGP0 check and test keep the package and fixture frozen");
-        direct_fixture_uses_standard_targets_timing_and_clean_timeout();
-        println!("passed: RGP0 standard direct targets, fake timing and clean timeout");
-        ExitCode::SUCCESS
+        let args = match parse_runner_args(std::env::args().skip(1)) {
+            Ok(args) => args,
+            Err(error) => {
+                eprintln!("{error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if args.ignored {
+            return ExitCode::SUCCESS;
+        }
+        let selected: Vec<_> = CASES
+            .iter()
+            .copied()
+            .filter(|(name, _, _)| matches_filter(name, &args))
+            .collect();
+        if args.list {
+            for (name, _, _) in selected {
+                println!("{name}: test");
+            }
+            return ExitCode::SUCCESS;
+        }
+        let mut passed = 0usize;
+        let mut failed = 0usize;
+        for (name, description, test) in selected {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(test)) {
+                Ok(()) => {
+                    passed += 1;
+                    println!("passed: {name} ({description})");
+                }
+                Err(_) => {
+                    failed += 1;
+                    eprintln!("failed: {name} ({description})");
+                }
+            }
+        }
+        let status = if failed == 0 { "ok" } else { "FAILED" };
+        println!("test result: {status}. {passed} passed; {failed} failed");
+        if failed == 0 {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        }
     }
 }
 

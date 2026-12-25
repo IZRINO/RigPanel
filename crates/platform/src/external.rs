@@ -2,7 +2,7 @@
 use super::registry::Registry;
 use super::*;
 use rigpanel_plugin_api::valid_plugin_id;
-use rigpanel_plugin_luau::loader::Package;
+use rigpanel_plugin_package::loader::Package;
 
 const INSPECT: &str = "inspect";
 const CONTROL: &str = "control";

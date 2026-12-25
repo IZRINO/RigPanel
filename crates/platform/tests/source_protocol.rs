@@ -3,7 +3,7 @@ use rigpanel_platform::plugin_sources::protocol::{
     MAX_INDEX_BYTES, MAX_INDEX_ENTRIES, OfficialKeys, ProtocolError, Version, fetch_index,
     parse_index, stream_artifact,
 };
-use rigpanel_plugin_luau::loader::PackageFormat;
+use rigpanel_plugin_package::loader::PackageFormat;
 use serde_json::{Value, json};
 use std::{collections::VecDeque, io::Cursor, sync::Mutex};
 use url::Url;

@@ -367,11 +367,15 @@ mod tests {
 
     #[test]
     fn retry_plan_avoids_refresh_due_competition_clears_error_and_blocks_reentry() {
-        let isolated = crate::panel::home::tests::IsolatedLocalAppData::new();
+        let isolated = crate::panel::home::tests::IsolatedDataDir::new();
         let snapshot_dir = isolated.path().join("missing-snapshot");
-        let backend =
-            PluginSources::fixture_with(&snapshot_dir, Arc::new(OfflineTransport), || 10_000)
-                .expect("open isolated fixture backend");
+        let backend = PluginSources::fixture_with_data_dir(
+            isolated.data_dir(),
+            &snapshot_dir,
+            Arc::new(OfflineTransport),
+            || 10_000,
+        )
+        .expect("open isolated fixture backend");
 
         let mut service = SourceService {
             backend: Some(backend.clone()),

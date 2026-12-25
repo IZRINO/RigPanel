@@ -11,7 +11,7 @@ use gpui_kit::{
     linear_color_stop, linear_gradient, px, relative, svg,
 };
 use rigpanel_platform::{
-    DeviceCategory, ModelRow, PluginDeviceImage, PluginImageFormat, load_plugin_device_images,
+    DeviceCategory, ModelRow, PluginDeviceImage, PluginImageFormat, load_plugin_device_images_with,
 };
 
 use super::Panel;
@@ -40,6 +40,49 @@ const DRAWINGS: &[(&str, &[u8])] = &[
     ),
 ];
 
+gpui_kit::assets::icon_assets!(
+    RigPanelIcons,
+    [
+        ArrowLeft,
+        Battery,
+        BatteryCharging,
+        BatteryLow,
+        BatteryWarning,
+        Check,
+        ChevronDown,
+        ChevronLeft,
+        ChevronRight,
+        CircleAlert,
+        CircleCheck,
+        CircleX,
+        Close,
+        Copy,
+        Ellipsis,
+        Eye,
+        EyeOff,
+        FolderOpen,
+        Inbox,
+        Info,
+        LayoutGrid,
+        Loader,
+        Minus,
+        Plug,
+        Plus,
+        Redo2,
+        RefreshCw,
+        RotateCcw,
+        Search,
+        Settings,
+        Shield,
+        TriangleAlert,
+        Undo2,
+        WindowClose,
+        WindowMaximize,
+        WindowMinimize,
+        WindowRestore,
+    ]
+);
+
 pub(crate) struct DeviceAssets;
 
 impl AssetSource for DeviceAssets {
@@ -47,26 +90,11 @@ impl AssetSource for DeviceAssets {
         if let Some(data) = asset(DRAWINGS, path) {
             return Ok(Some(Cow::Borrowed(data)));
         }
-        if matches!(
-            path,
-            "icons/battery.svg"
-                | "icons/battery-charging.svg"
-                | "icons/battery-low.svg"
-                | "icons/battery-warning.svg"
-                | "icons/layout-grid.svg"
-                | "icons/plug.svg"
-                | "icons/redo-2.svg"
-                | "icons/rotate-ccw.svg"
-                | "icons/shield.svg"
-                | "icons/undo-2.svg"
-        ) {
-            return gpui_kit::assets::AllAssets.load(path);
-        }
-        gpui_kit::assets::Assets.load(path)
+        RigPanelIcons.load(path)
     }
 
     fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
-        let mut paths = gpui_kit::assets::Assets.list(path)?;
+        let mut paths = RigPanelIcons.list(path)?;
         paths.extend(
             DRAWINGS
                 .iter()
@@ -257,8 +285,12 @@ impl Panel {
         }
         cache.in_flight = true;
         let svg_renderer = cx.svg_renderer();
+        let platform_ctx = self.platform_ctx.clone();
         let work = cx.background_executor().spawn(async move {
-            load_plugin_device_images(&missing)
+            let Some(ctx) = platform_ctx.as_ref() else {
+                return Vec::new();
+            };
+            load_plugin_device_images_with(ctx, &missing)
                 .into_iter()
                 .filter_map(|image| decode_package_image(image, &svg_renderer))
                 .collect::<Vec<_>>()

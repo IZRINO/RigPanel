@@ -3,12 +3,13 @@
 use rigpanel_plugin_api::ExternalManifest;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(feature = "image-preflight")]
+use std::time::Instant;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::{Cursor, ErrorKind, Read},
     path::{Path, PathBuf},
-    time::Instant,
 };
 
 pub use crate::resources::{
@@ -120,7 +121,7 @@ impl Package {
         &self.source
     }
 
-    pub(crate) fn source_layout(&self) -> (&'static str, u32) {
+    pub fn source_layout(&self) -> (&'static str, u32) {
         if self.source_line_offset == 0 {
             ("plugin.luau", 0)
         } else {
@@ -160,6 +161,7 @@ impl Package {
 
     /// Verify only explicit resource declarations in this loaded package.
     /// The offline check calls this before creating its Lua VM.
+    #[cfg(feature = "image-preflight")]
     pub fn preflight_resources(&self, deadline: Instant) -> Result<(), ResourcePreflightError> {
         use ResourcePreflightError as Error;
         Error::check_deadline(deadline)?;

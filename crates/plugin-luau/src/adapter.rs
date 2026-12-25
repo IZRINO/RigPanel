@@ -1,6 +1,5 @@
 use crate::ScopedDirectHidTransport;
 use crate::diagnostics::DiagnosticCollector;
-use crate::loader::Package;
 use crate::runtime::{self, Context, HidCall, Runtime};
 use crate::transport::{HidPhase, HidTransport, MockHidTransport, PlannedReport};
 use mlua::Value as LuaValue;
@@ -9,6 +8,7 @@ use rigpanel_plugin_api::{
     FirmwareVersion, Inspection, Observation, ObservedState, Operation, Setting, SettingKey,
     SettingValue, Unit, Value, ValueSpecView,
 };
+use rigpanel_plugin_package::loader::Package;
 use std::time::Instant;
 
 const FIRMWARE: CapabilityId = CapabilityId::DeviceFirmwareVersion;

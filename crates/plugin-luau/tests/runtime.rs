@@ -2,9 +2,8 @@ use rigpanel_plugin_api::{
     BatteryReading, CapabilityError, CapabilityId, CustomSettingKey, CustomValue, DeviceControl,
     Setting, SettingKey, SettingValue, Value,
 };
-use rigpanel_plugin_luau::{
-    HidTransport, LuauControl, MockExchange, MockHidTransport, loader::load,
-};
+use rigpanel_plugin_luau::{HidTransport, LuauControl, MockExchange, MockHidTransport};
+use rigpanel_plugin_package::loader::load;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -1205,7 +1204,7 @@ fn offline_trace_preserves_candidate_order_without_calling_the_matcher_again() {
 #[test]
 fn offline_vm_details_use_real_lf_and_crlf_locations_and_ignore_forged_text() {
     use rigpanel_plugin_luau::diagnostics::{DiagnosticCollector, LogLevel};
-    use rigpanel_plugin_luau::loader::{PackageFormat, parse};
+    use rigpanel_plugin_package::loader::{PackageFormat, parse};
 
     for newline in ["\n", "\r\n"] {
         let prefix = MANIFEST.lines().count() as u32;

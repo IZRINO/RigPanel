@@ -1,4 +1,4 @@
-use rigpanel_plugin_luau::loader::{
+use rigpanel_plugin_package::loader::{
     Package, PackageFormat, ResourceError, ResourcePreflightError, parse,
 };
 use serde_json::json;

@@ -71,7 +71,7 @@ impl SettingsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut view = Self::initial_view(device, firmware, debug_output, recovery, cx);
+        let mut view = Self::initial_view(device, firmware, debug_output, recovery, None, cx);
         view.fixture = Some(Fixture::new(view.row.direct_permissions));
         view.activate(prompt_on_entry, window, cx);
         view
@@ -360,7 +360,10 @@ fn execute_microphone_gain(command: Command, row: &ModelRow) -> Update {
                 write: super::WriteReadback::without_snapshot(result),
             }
         }
-        Command::PreviewDirect => command.execute(row),
+        Command::PreviewDirect => {
+            let ctx = rigpanel_platform::PlatformContext::from_env().ok();
+            command.execute(ctx.as_ref(), row)
+        }
         Command::SetDirectPermission { preview, selected } => set_direct(row, &preview, selected),
         _ => unreachable!("the microphone fixture offers only standard microphone gain"),
     }
@@ -451,7 +454,10 @@ impl State {
                     value: desired,
                 }
             }
-            Command::PreviewDirect => command.execute(row),
+            Command::PreviewDirect => {
+                let ctx = rigpanel_platform::PlatformContext::from_env().ok();
+                command.execute(ctx.as_ref(), row)
+            }
             Command::SetDirectPermission { preview, selected } => {
                 set_direct(row, &preview, selected)
             }
@@ -513,7 +519,10 @@ impl State {
             Command::PreviewDirect
             | Command::LoadPresets
             | Command::SavePreset { .. }
-            | Command::DeletePreset { .. } => command.execute(row),
+            | Command::DeletePreset { .. } => {
+                let ctx = rigpanel_platform::PlatformContext::from_env().ok();
+                command.execute(ctx.as_ref(), row)
+            }
             Command::SetDirectPermission { preview, selected } => {
                 set_direct(row, &preview, selected)
             }

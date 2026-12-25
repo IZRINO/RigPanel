@@ -1,6 +1,6 @@
 //! Only the supervised offline worker evaluates Luau, with mock HID transport.
 
-use super::{ManagementError, read_authoring_package};
+use super::{ManagementError, read_authoring_package, read_authoring_package_with};
 use rigpanel_plugin_api::{
     CapabilityError, CapabilityId, CustomSettingKey, CustomValue, DeviceControl, ExternalManifest,
     Observation, ObservedState, Operation, Setting, SettingKey, SettingValue, Value, ValueSpecView,
@@ -10,7 +10,9 @@ use rigpanel_plugin_host::{self as host, HostError};
 use rigpanel_plugin_luau::{
     DEVICE_BUDGET, HidTransport, LuauControl, MockExchange, MockHidTransport,
     diagnostics::{DiagnosticCollector, Diagnostics, LogLevel},
-    loader::{self, LoadError, Package, PackageFormat, ResourcePreflightError},
+};
+use rigpanel_plugin_package::loader::{
+    self, LoadError, Package, PackageFormat, ResourcePreflightError,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -62,10 +64,29 @@ impl OfflineSnapshot {
         Self::new(format, package, fixture, None)
     }
 
+    pub fn read_with(
+        ctx: Option<&crate::PlatformContext>,
+        path: &Path,
+        fixture: Option<&Path>,
+    ) -> Result<Self, ManagementError> {
+        let (format, package) = read_authoring_package_with(ctx, path)?;
+        Self::new(format, package, fixture, None)
+    }
+
     /// Validate a v3 replacement in the mock-only worker without making it
     /// eligible for import, grants, or device operations in this host.
     pub fn read_candidate(path: &Path, fixture: Option<&Path>) -> Result<Self, ManagementError> {
         let mut snapshot = Self::read(path, fixture)?;
+        snapshot.candidate = true;
+        Ok(snapshot)
+    }
+
+    pub fn read_candidate_with(
+        ctx: Option<&crate::PlatformContext>,
+        path: &Path,
+        fixture: Option<&Path>,
+    ) -> Result<Self, ManagementError> {
+        let mut snapshot = Self::read_with(ctx, path, fixture)?;
         snapshot.candidate = true;
         Ok(snapshot)
     }

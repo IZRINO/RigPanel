@@ -1981,7 +1981,7 @@ return {{ read = function() return 1 end }}
 
     #[test]
     fn candidate_badges_distinguish_compatibility_signature_hardware_and_local_permissions() {
-        let _iso = crate::panel::home::tests::IsolatedLocalAppData::new();
+        let iso = crate::panel::home::tests::IsolatedDataDir::new();
         let dir = tempfile::tempdir().unwrap();
         let e1 = build_candidate_entry(
             dir.path(),
@@ -2023,7 +2023,8 @@ return {{ read = function() return 1 end }}
             "payload": { "index_schema_version": 1, "plugins": [e3] }
         }))
         .unwrap();
-        let backend = PluginSources::fixture_with(
+        let backend = PluginSources::fixture_with_data_dir(
+            iso.data_dir(),
             &dir.path().join("missing-snapshot"),
             Arc::new(StubHttp {
                 third_party: third_bytes,
@@ -2100,7 +2101,7 @@ return {{ read = function() return 1 end }}
     #[test]
     fn catalog_state_covers_refreshing_empty_cached_uncached_stale_and_signature_failure_with_actions()
      {
-        let _iso = crate::panel::home::tests::IsolatedLocalAppData::new();
+        let iso = crate::panel::home::tests::IsolatedDataDir::new();
         let dir = tempfile::tempdir().unwrap();
         let e1 = build_candidate_entry(
             dir.path(),
@@ -2120,7 +2121,8 @@ return {{ read = function() return 1 end }}
             }))
             .unwrap(),
         );
-        let backend = PluginSources::fixture_with(
+        let backend = PluginSources::fixture_with_data_dir(
+            iso.data_dir(),
             &dir.path().join("missing-snapshot"),
             Arc::new(StubHttp {
                 third_party: b"{}".to_vec(),
@@ -2284,7 +2286,7 @@ return {{ read = function() return 1 end }}
 
     #[test]
     fn catalog_state_handles_filtered_zero_matches_and_all_disabled_sources() {
-        let _iso = crate::panel::home::tests::IsolatedLocalAppData::new();
+        let iso = crate::panel::home::tests::IsolatedDataDir::new();
         let dir = tempfile::tempdir().unwrap();
         let e1 = build_candidate_entry(
             dir.path(),
@@ -2304,7 +2306,8 @@ return {{ read = function() return 1 end }}
             }))
             .unwrap(),
         );
-        let backend = PluginSources::fixture_with(
+        let backend = PluginSources::fixture_with_data_dir(
+            iso.data_dir(),
             &dir.path().join("missing-snapshot"),
             Arc::new(StubHttp {
                 third_party: b"{}".to_vec(),

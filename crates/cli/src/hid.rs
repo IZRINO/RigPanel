@@ -240,7 +240,7 @@ mod tests {
 
     #[test]
     fn complete_usb_evidence_produces_an_independent_manifest_fragment() {
-        use rigpanel_plugin_luau::loader::{PackageFormat, parse};
+        use rigpanel_plugin_package::loader::{PackageFormat, parse};
 
         let mut out = Vec::new();
         let mut err = Vec::new();

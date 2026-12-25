@@ -15,6 +15,7 @@ rigpanel-devices = { path = "../devices" }
 rigpanel-plugin-api = { path = "../plugin-api" }
 rigpanel-plugin-host = { path = "../plugin-host" }
 rigpanel-plugin-luau = { path = "../plugin-luau" }
+rigpanel-plugin-package = { path = "../plugin-package", default-features = false, features = ["image-preflight"] }
 rustls = { version = "0.23", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

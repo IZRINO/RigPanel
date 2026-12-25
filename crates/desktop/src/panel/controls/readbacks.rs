@@ -9,9 +9,13 @@ use super::{
 };
 use crate::panel::readbacks::{FirmwareReadback, ReadEvidence, Scope};
 
-pub(super) fn read_device(row: &ModelRow, refresh_target: bool) -> Update {
+pub(super) fn read_device(
+    ctx: Option<&rigpanel_platform::PlatformContext>,
+    row: &ModelRow,
+    refresh_target: bool,
+) -> Update {
     let requested = if refresh_target {
-        match refresh_device(&row.plugin_id) {
+        match refresh_device(ctx, &row.plugin_id) {
             Ok(current) if current.content_sha256 == row.content_sha256 => current,
             Ok(current) => {
                 return Update::Read {
@@ -44,9 +48,12 @@ pub(super) fn read_device(row: &ModelRow, refresh_target: bool) -> Update {
             fresh: Some(Ok(Box::new(requested))),
         };
     }
-    let result =
-        rigpanel_platform::controls_for_settings(&requested).map_err(ReadFailure::dispatched);
-    match refresh_device(&row.plugin_id) {
+    let result = match ctx {
+        Some(ctx) => rigpanel_platform::controls_for_settings_with(ctx, &requested),
+        None => Err(CapabilityError::GrantUnavailable),
+    }
+    .map_err(ReadFailure::dispatched);
+    match refresh_device(ctx, &row.plugin_id) {
         Ok(current) => Update::Read {
             result: Box::new(result.and_then(|controls| {
                 confirm_settings(controls, &requested, &current).map_err(read_failure)
@@ -188,11 +195,15 @@ pub(super) fn discard_write_authority(controls: &mut Controls) {
     controls.custom_writable.clear();
 }
 
-pub(super) fn fixed_inspection(row: &ModelRow) -> Update {
+pub(super) fn fixed_inspection(
+    ctx: Option<&rigpanel_platform::PlatformContext>,
+    row: &ModelRow,
+) -> Update {
     let result = ReadEvidence::capture(row, Scope::Inspect)
         .ok_or(CapabilityError::PermissionDenied)
         .and_then(|proof| {
-            let report = rigpanel_platform::inspect_direct_for_model(row)?;
+            let ctx = ctx.ok_or(CapabilityError::GrantUnavailable)?;
+            let report = rigpanel_platform::inspect_direct_for_model_with(ctx, row)?;
             match report.observations.as_slice() {
                 [
                     ObservedState {
@@ -206,7 +217,7 @@ pub(super) fn fixed_inspection(row: &ModelRow) -> Update {
                 _ => Err(CapabilityError::InvalidResponse),
             }
         });
-    let current = refresh_device(&row.plugin_id).map(Box::new);
+    let current = refresh_device(ctx, &row.plugin_id).map(Box::new);
     Update::Inspected { result, current }
 }
 
@@ -236,6 +247,7 @@ impl SettingsPanel {
         let synthetic = self.fixture.is_some();
         let executor = cx.background_executor().clone();
         let delay = executor.timer(Duration::from_secs(2));
+        let platform_ctx = self.platform_ctx.clone();
         self.readback_watch = Some(cx.spawn_in(window, async move |view, cx| {
             delay.await;
             let current = executor
@@ -244,7 +256,7 @@ impl SettingsPanel {
                     if synthetic {
                         return super::smoke::refresh_custom_model(&id);
                     }
-                    refresh_device(&id)
+                    refresh_device(platform_ctx.as_ref(), &id)
                 })
                 .await;
             let _ = view.update_in(cx, |view, window, cx| {

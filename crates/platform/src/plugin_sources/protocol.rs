@@ -1,6 +1,6 @@
 //! Static plugin source protocol. Requests contain only an address and an optional ETag.
 
-use rigpanel_plugin_luau::loader::PackageFormat;
+use rigpanel_plugin_package::loader::PackageFormat;
 use std::fmt;
 
 mod http;

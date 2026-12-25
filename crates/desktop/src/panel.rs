@@ -57,12 +57,20 @@ use theme::controls::{Button, NoticeBar, NoticeTone, page_heading, topbar_succes
 
 actions!(rigpanel, [RefreshDevices]);
 
-pub(crate) fn open(primary: PrimaryInstance, minimized: bool) -> ExitCode {
-    let store = AppSettingsStore::current_user();
+pub(crate) fn open(
+    primary: PrimaryInstance,
+    minimized: bool,
+    platform_ctx: Option<rigpanel_platform::PlatformContext>,
+) -> ExitCode {
+    let store = AppSettingsStore::current_user(
+        platform_ctx
+            .as_ref()
+            .map(rigpanel_platform::PlatformContext::data_dir),
+    );
     let loaded = store.load();
     let settings = loaded.settings;
     run(
-        move |window, cx| Panel::new(window, cx, Preferences::new(store, loaded)),
+        move |window, cx| Panel::new(window, cx, Preferences::new(store, loaded), platform_ctx),
         None,
         &primary,
         settings,
@@ -210,10 +218,15 @@ enum Command {
     Inspect(Box<ModelRow>),
 }
 
-fn refresh_home_snapshot() -> (Result<Dashboard, PlatformError>, usize) {
-    let dashboard = rigpanel_platform::refresh();
+fn refresh_home_snapshot(
+    ctx: Option<&rigpanel_platform::PlatformContext>,
+) -> (Result<Dashboard, PlatformError>, usize) {
+    let Some(ctx) = ctx else {
+        return (Err(PlatformError::MissingLocalData), 0);
+    };
+    let dashboard = rigpanel_platform::refresh_with(ctx);
     let rejected_plugins = if dashboard.is_ok() {
-        rigpanel_platform::plugin_management::list()
+        rigpanel_platform::plugin_management::list_with(ctx)
             .map(|list| list.rejected.len())
             .unwrap_or(0)
     } else {
@@ -231,16 +244,23 @@ impl Command {
         }
     }
 
-    fn execute(self) -> Update {
+    fn execute(self, ctx: Option<&rigpanel_platform::PlatformContext>) -> Update {
         match self {
             Self::Refresh => {
-                let (dashboard, rejected_plugins) = refresh_home_snapshot();
+                let (dashboard, rejected_plugins) = refresh_home_snapshot(ctx);
                 Update::Snapshot(dashboard, rejected_plugins, None)
             }
             Self::SetDirectPermission { preview, selected } => {
-                match plugins::set_direct_permissions(&preview, selected) {
+                let Some(ctx) = ctx else {
+                    return Update::Notice(Notice::error(
+                        "未能更新设备控制权限",
+                        rigpanel_platform::plugin_management::ManagementError::LocalData
+                            .to_string(),
+                    ));
+                };
+                match plugins::set_direct_permissions_with(ctx, &preview, selected) {
                     Ok(()) => {
-                        let (dashboard, rejected_plugins) = refresh_home_snapshot();
+                        let (dashboard, rejected_plugins) = refresh_home_snapshot(Some(ctx));
                         Update::Snapshot(dashboard, rejected_plugins, Some("设备控制权限已更新"))
                     }
                     Err(err) => {
@@ -249,9 +269,12 @@ impl Command {
                 }
             }
             Self::Inspect(row) => {
-                let result = rigpanel_platform::inspect_direct_for_model(&row)
-                    .and_then(|report| Ok((text::inspection(&report)?, report)));
-                let (dashboard, rejected_plugins) = refresh_home_snapshot();
+                let result = match ctx {
+                    Some(ctx) => rigpanel_platform::inspect_direct_for_model_with(ctx, &row),
+                    None => Err(rigpanel_platform::CapabilityError::GrantUnavailable),
+                }
+                .and_then(|report| Ok((text::inspection(&report)?, report)));
+                let (dashboard, rejected_plugins) = refresh_home_snapshot(ctx);
                 Update::Inspection {
                     row,
                     dashboard,
@@ -479,6 +502,7 @@ struct Panel {
     plugin_sources: Entity<SourceService>,
     debug_output: Entity<DebugOutput>,
     fixture_paths: Entity<FixturePaths>,
+    platform_ctx: Option<rigpanel_platform::PlatformContext>,
     #[cfg(test)]
     synthetic: bool,
     #[cfg(test)]
@@ -629,9 +653,13 @@ impl Panel {
         self.busy = Some("正在核对控制权限范围…");
         let id = id.to_owned();
         let hash = expected_sha256.to_owned();
-        let work = cx
-            .background_executor()
-            .spawn(async move { plugins::preview_direct_grant(&id, &hash) });
+        let ctx = self.platform_ctx.clone();
+        let work = cx.background_executor().spawn(async move {
+            let ctx = ctx
+                .as_ref()
+                .ok_or(rigpanel_platform::plugin_management::ManagementError::LocalData)?;
+            plugins::preview_direct_grant_with(ctx, &id, &hash)
+        });
         cx.spawn_in(window, async move |view, cx| {
             let preview = work.await;
             let _ = view.update_in(cx, |view, window, cx| {
@@ -718,6 +746,7 @@ impl Panel {
             plugin_sources,
             debug_output: cx.new(|_| DebugOutput::default()),
             fixture_paths: cx.new(|_| FixturePaths::default()),
+            platform_ctx: None,
             #[cfg(test)]
             synthetic: false,
             #[cfg(test)]
@@ -727,11 +756,25 @@ impl Panel {
         }
     }
 
-    fn new(window: &mut Window, cx: &mut Context<Self>, preferences: Preferences) -> Self {
+    fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        preferences: Preferences,
+        platform_ctx: Option<rigpanel_platform::PlatformContext>,
+    ) -> Self {
         let mut panel = Self::empty(window, cx);
         panel.preferences = Some(preferences);
+        panel.platform_ctx = platform_ctx.clone();
         panel.plugin_sources.update(cx, |service, cx| {
-            service.start(rigpanel_platform::plugin_sources::PluginSources::open, cx)
+            service.start(
+                move || {
+                    let ctx = platform_ctx
+                        .as_ref()
+                        .ok_or(rigpanel_platform::plugin_sources::SourceError::LocalData)?;
+                    rigpanel_platform::plugin_sources::PluginSources::open_with(ctx)
+                },
+                cx,
+            )
         });
         panel.begin(Command::Refresh, cx);
         panel
@@ -747,11 +790,13 @@ impl Panel {
         self.license_details = None;
         let connected = self.connected_models().to_vec();
         let developer_mode = self.app_settings().developer_mode;
+        let platform_ctx = self.platform_ctx.clone();
         let page = cx.new(|cx| {
             PluginManagement::new(
                 self.debug_output.clone(),
                 self.fixture_paths.clone(),
                 self.plugin_sources.clone(),
+                platform_ctx,
                 connected,
                 launch,
                 developer_mode,
@@ -919,8 +964,17 @@ impl Panel {
                 .update(cx, |service, cx| service.retry(smoke::open_sources, cx));
             return;
         }
+        let platform_ctx = self.platform_ctx.clone();
         self.plugin_sources.update(cx, |service, cx| {
-            service.retry(rigpanel_platform::plugin_sources::PluginSources::open, cx)
+            service.retry(
+                move || {
+                    let ctx = platform_ctx
+                        .as_ref()
+                        .ok_or(rigpanel_platform::plugin_sources::SourceError::LocalData)?;
+                    rigpanel_platform::plugin_sources::PluginSources::open_with(ctx)
+                },
+                cx,
+            )
         });
     }
 
@@ -999,9 +1053,10 @@ impl Panel {
             return;
         }
         self.busy = Some(command.pending());
+        let ctx = self.platform_ctx.clone();
         let work = cx
             .background_executor()
-            .spawn(async move { command.execute() });
+            .spawn(async move { command.execute(ctx.as_ref()) });
         cx.spawn(async move |view, cx| {
             let update = work.await;
             let _ = view.update(cx, |view, cx| {
@@ -1037,6 +1092,7 @@ impl Panel {
             return;
         }
         let executor = cx.background_executor().clone();
+        let platform_ctx = self.platform_ctx.clone();
         self.home_readback_watch = Some(cx.spawn_in(window, async move |view, cx| {
             loop {
                 executor.timer(Duration::from_secs(2)).await;
@@ -1052,7 +1108,13 @@ impl Panel {
                 if !visible {
                     continue;
                 }
-                let snapshot = executor.spawn(async { rigpanel_platform::refresh() }).await;
+                let ctx = platform_ctx.clone();
+                let snapshot = executor
+                    .spawn(async move {
+                        let ctx = ctx.as_ref().ok_or(PlatformError::MissingLocalData)?;
+                        rigpanel_platform::refresh_with(ctx)
+                    })
+                    .await;
                 if view
                     .update_in(cx, |view, window, cx| {
                         if window.is_visible() && view.home_readbacks_visible() {
@@ -1128,27 +1190,35 @@ impl Panel {
         if targets.is_empty() {
             return;
         }
+        let platform_ctx = self.platform_ctx.clone();
         let work = cx.background_executor().spawn(async move {
+            let ctx = platform_ctx.as_ref()?;
             targets
                 .into_iter()
                 .filter_map(|target| {
                     let presets = match target.content_sha256.as_deref() {
                         Some(sha256) => {
-                            rigpanel_platform::load_plugin_presets_with_status(
+                            rigpanel_platform::load_plugin_presets_with_status_for(
+                                ctx,
                                 &target.plugin_id,
                                 sha256,
                             )
                             .ok()?
                             .presets
                         }
-                        None => rigpanel_platform::load_presets(&target.plugin_id).ok()?,
+                        None => {
+                            rigpanel_platform::load_presets_with(ctx, &target.plugin_id).ok()?
+                        }
                     };
                     Some((target.plugin_id, target.content_sha256, presets))
                 })
                 .collect::<Vec<_>>()
+                .into()
         });
         cx.spawn(async move |view, cx| {
-            let loaded = work.await;
+            let Some(loaded) = work.await else {
+                return;
+            };
             let _ = view.update(cx, |view, cx| {
                 if view.telemetry_presets_revision == revision
                     && apply_loaded_telemetry_presets(
@@ -1322,9 +1392,10 @@ impl Panel {
         self.home_readback_watch = None;
         self.busy = Some("正在确认设备连接…");
         let id = id.to_owned();
+        let ctx = self.platform_ctx.clone();
         let work = cx
             .background_executor()
-            .spawn(async { refresh_home_snapshot() });
+            .spawn(async move { refresh_home_snapshot(ctx.as_ref()) });
         cx.spawn_in(window, async move |view, cx| {
             let (snapshot, rejected_plugins) = work.await;
             let _ = view.update_in(cx, |view, window, cx| {
@@ -1397,6 +1468,7 @@ impl Panel {
                 prompt_on_entry,
                 self.debug_output.clone(),
                 self.read_recovery.clone(),
+                self.platform_ctx.clone(),
                 window,
                 cx,
             )

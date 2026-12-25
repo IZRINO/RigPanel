@@ -174,6 +174,7 @@ pub(super) struct PluginManagement {
     debug_output: Entity<DebugOutput>,
     fixture_paths: Entity<FixturePaths>,
     sources: Entity<SourceService>,
+    platform_ctx: Option<rigpanel_platform::PlatformContext>,
     source_page: SourcesPage,
     tab: PluginTab,
     developer_mode: bool,
@@ -351,8 +352,11 @@ enum Outcome {
 }
 
 impl Outcome {
-    fn changed(feedback: Feedback) -> Self {
-        Self::Changed(feedback, plugins::list())
+    fn changed(ctx: Option<&rigpanel_platform::PlatformContext>, feedback: Feedback) -> Self {
+        let list = ctx
+            .ok_or(ManagementError::LocalData)
+            .and_then(plugins::list_with);
+        Self::Changed(feedback, list)
     }
 }
 
@@ -406,6 +410,7 @@ impl PluginManagement {
         debug_output: Entity<DebugOutput>,
         fixture_paths: Entity<FixturePaths>,
         sources: Entity<SourceService>,
+        platform_ctx: Option<rigpanel_platform::PlatformContext>,
         connected: Vec<(u16, u16)>,
         launch: PluginLaunch,
         developer_mode: bool,
@@ -432,6 +437,7 @@ impl PluginManagement {
             debug_output,
             fixture_paths,
             sources,
+            platform_ctx,
             source_page: SourcesPage::for_launch(connected, launch),
             tab: launch.tab,
             developer_mode,
@@ -758,10 +764,19 @@ impl PluginManagement {
 
     fn reload_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.screen.is_none() {
+            let ctx = self.platform_ctx.clone();
             self.start(
                 "正在读取插件列表…",
                 "未能读取插件列表",
-                || plugins::list().map(Outcome::Listed).map_err(message),
+                move || {
+                    let ctx = ctx
+                        .as_ref()
+                        .ok_or(ManagementError::LocalData)
+                        .map_err(message)?;
+                    plugins::list_with(ctx)
+                        .map(Outcome::Listed)
+                        .map_err(message)
+                },
                 window,
                 cx,
             );
@@ -769,12 +784,17 @@ impl PluginManagement {
     }
 
     fn choose_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ctx = self.platform_ctx.clone();
         self.start_with_selection(
             "正在选择并检查插件…",
             "未能预览插件",
             Selection::Package,
-            |path| {
-                plugins::preview_import(&path)
+            move |path| {
+                let ctx = ctx
+                    .as_ref()
+                    .ok_or(ManagementError::LocalData)
+                    .map_err(message)?;
+                plugins::preview_import_with(ctx, &path)
                     .map(Outcome::Preview)
                     .map_err(message)
             },
@@ -785,13 +805,18 @@ impl PluginManagement {
 
     fn apply_import(&mut self, preview: ImportReview, window: &mut Window, cx: &mut Context<Self>) {
         let backend = self.sources.read(cx).backend();
+        let ctx = self.platform_ctx.clone();
         self.start(
             "正在保存插件…",
             "未能保存插件",
             move || {
                 let result = match preview {
                     ImportReview::Local(preview) => {
-                        plugins::commit_import(&preview).map_err(message)
+                        let ctx = ctx
+                            .as_ref()
+                            .ok_or(ManagementError::LocalData)
+                            .map_err(message)?;
+                        plugins::commit_import_with(ctx, &preview).map_err(message)
                     }
                     ImportReview::Source(preview) => backend
                         .ok_or("插件源不可用，请返回后重试。")?
@@ -807,7 +832,7 @@ impl PluginManagement {
                         Feedback::success("已导入相同插件", "现有插件与授权均已保留。")
                     }
                 };
-                Ok(Outcome::changed(feedback))
+                Ok(Outcome::changed(ctx.as_ref(), feedback))
             },
             window,
             cx,
@@ -824,12 +849,17 @@ impl PluginManagement {
         let done = match change {
             PermissionChange::RevokeAll => "已撤销全部权限",
         };
+        let ctx = self.platform_ctx.clone();
         self.start(
             "正在更新插件权限…",
             "未能更新插件权限",
             move || {
-                plugins::set_permissions(&plugin, change).map_err(message)?;
-                Ok(Outcome::changed(Feedback::success(done, "")))
+                let ctx = ctx
+                    .as_ref()
+                    .ok_or(ManagementError::LocalData)
+                    .map_err(message)?;
+                plugins::set_permissions_with(ctx, &plugin, change).map_err(message)?;
+                Ok(Outcome::changed(Some(ctx), Feedback::success(done, "")))
             },
             window,
             cx,
@@ -844,11 +874,16 @@ impl PluginManagement {
     ) {
         let id = plugin.info.plugin_id.clone();
         let hash = plugin.info.content_sha256.clone();
+        let ctx = self.platform_ctx.clone();
         self.start(
             "正在核对控制权限范围…",
             "未能核对控制权限",
             move || {
-                plugins::preview_direct_grant(&id, &hash)
+                let ctx = ctx
+                    .as_ref()
+                    .ok_or(ManagementError::LocalData)
+                    .map_err(message)?;
+                plugins::preview_direct_grant_with(ctx, &id, &hash)
                     .map(|preview| Outcome::DirectPreview(Box::new(preview)))
                     .map_err(message)
             },
@@ -866,6 +901,7 @@ impl PluginManagement {
         let page = cx.weak_entity();
         let grant = preview.clone();
         let plugin_id = preview.plugin.plugin_id.clone();
+        let ctx = self.platform_ctx.clone();
         direct_consent::open(
             preview,
             move |selected, window, cx| {
@@ -877,16 +913,22 @@ impl PluginManagement {
                     return;
                 };
                 let grant = grant.clone();
+                let ctx = ctx.clone();
                 let _ = page.update(cx, |view, cx| {
                     view.start(
                         "正在更新设备控制权限…",
                         "未能更新设备控制权限",
                         move || {
-                            plugins::set_direct_permissions(&grant, selected).map_err(message)?;
-                            Ok(Outcome::changed(Feedback::success(
-                                "设备控制权限已更新",
-                                "",
-                            )))
+                            let ctx = ctx
+                                .as_ref()
+                                .ok_or(ManagementError::LocalData)
+                                .map_err(message)?;
+                            plugins::set_direct_permissions_with(ctx, &grant, selected)
+                                .map_err(message)?;
+                            Ok(Outcome::changed(
+                                Some(ctx),
+                                Feedback::success("设备控制权限已更新", ""),
+                            ))
                         },
                         window,
                         cx,
@@ -905,15 +947,25 @@ impl PluginManagement {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let ctx = self.platform_ctx.clone();
         self.start(
             "正在删除插件…",
             "未能删除插件",
-            move || match plugins::delete(&file) {
-                Ok(()) => Ok(Outcome::Deleted(file, id, plugins::list())),
-                Err(error @ ManagementError::DeletePackageAfterRevocation) => Ok(Outcome::changed(
-                    Feedback::error("未能删除插件", message(error)),
-                )),
-                Err(error) => Err(message(error)),
+            move || {
+                let ctx = ctx
+                    .as_ref()
+                    .ok_or(ManagementError::LocalData)
+                    .map_err(message)?;
+                match plugins::delete_with(ctx, &file) {
+                    Ok(()) => Ok(Outcome::Deleted(file, id, plugins::list_with(ctx))),
+                    Err(error @ ManagementError::DeletePackageAfterRevocation) => {
+                        Ok(Outcome::changed(
+                            Some(ctx),
+                            Feedback::error("未能删除插件", message(error)),
+                        ))
+                    }
+                    Err(error) => Err(message(error)),
+                }
             },
             window,
             cx,
@@ -921,11 +973,16 @@ impl PluginManagement {
     }
 
     fn open_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ctx = self.platform_ctx.clone();
         self.start(
             "正在打开插件目录…",
             "未能打开插件目录",
-            || {
-                let dir = plugins::plugin_directory().map_err(message)?;
+            move || {
+                let ctx = ctx
+                    .as_ref()
+                    .ok_or(ManagementError::LocalData)
+                    .map_err(message)?;
+                let dir = plugins::plugin_directory_with(ctx).map_err(message)?;
                 native::open(&dir)?;
                 Ok(Outcome::Cancelled)
             },
@@ -946,11 +1003,16 @@ impl PluginManagement {
                 return;
             }
         };
+        let ctx = self.platform_ctx.clone();
         self.start(
             "正在生成模板…",
             "未能生成模板",
             move || {
-                let path = plugins::create_template(&request).map_err(message)?;
+                let ctx = ctx
+                    .as_ref()
+                    .ok_or(ManagementError::LocalData)
+                    .map_err(message)?;
+                let path = plugins::create_template_with(ctx, &request).map_err(message)?;
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 let detail =
                     format!("已生成 {name} 及 rigpanel.d.luau。填好模板中的设备信息后，刷新列表。");
@@ -958,7 +1020,7 @@ impl PluginManagement {
                     Ok(()) => Feedback::success("插件模板已创建", detail),
                     Err(err) => Feedback::success("插件模板已创建", format!("{detail}\n{err}")),
                 };
-                Ok(Outcome::changed(feedback))
+                Ok(Outcome::changed(Some(ctx), feedback))
             },
             window,
             cx,
@@ -1005,10 +1067,16 @@ impl PluginManagement {
             cx.notify();
             selection
         });
+        let ctx = self.platform_ctx.clone();
         self.start(
             pending,
             "离线操作未完成",
-            move || Ok(Outcome::Offline(ticket, Box::new(run.execute(level)))),
+            move || {
+                Ok(Outcome::Offline(
+                    ticket,
+                    Box::new(run.execute(ctx.as_ref(), level)),
+                ))
+            },
             window,
             cx,
         );
@@ -1079,10 +1147,16 @@ struct OfflineRunResult {
 }
 
 impl OfflineRun {
-    fn execute(self, log_level: plugins::LogLevel) -> OfflineRunResult {
+    fn execute(
+        self,
+        ctx: Option<&rigpanel_platform::PlatformContext>,
+        log_level: plugins::LogLevel,
+    ) -> OfflineRunResult {
         match self {
             Self::Check(plugin) => {
-                let first = plugins::managed_snapshot(&plugin, None)
+                let first = ctx
+                    .ok_or(ManagementError::LocalData)
+                    .and_then(|ctx| plugins::managed_snapshot_with(ctx, &plugin, None))
                     .and_then(|snapshot| check_worker(&snapshot, log_level));
                 let feedback = match &first {
                     Ok(OfflineReport {
@@ -1118,7 +1192,9 @@ impl OfflineRun {
                 }
             }
             Self::Test(plugin, path) => {
-                let first = plugins::managed_snapshot(&plugin, Some(&path))
+                let first = ctx
+                    .ok_or(ManagementError::LocalData)
+                    .and_then(|ctx| plugins::managed_snapshot_with(ctx, &plugin, Some(&path)))
                     .and_then(|snapshot| test_worker(&snapshot, log_level));
                 let feedback = test_feedback(&first, None);
                 OfflineRunResult {
@@ -1128,7 +1204,10 @@ impl OfflineRun {
                 }
             }
             Self::Rerun(plugin, path) => {
-                let (version, snapshot) = match plugins::reload_snapshot(&plugin, &path) {
+                let (version, snapshot) = match ctx
+                    .ok_or(ManagementError::LocalData)
+                    .and_then(|ctx| plugins::reload_snapshot_with(ctx, &plugin, &path))
+                {
                     Ok((version, snapshot)) => {
                         (version.unwrap_or_else(|| "未声明".into()), snapshot)
                     }

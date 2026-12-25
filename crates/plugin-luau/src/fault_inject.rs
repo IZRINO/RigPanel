@@ -6,7 +6,6 @@ use crate::{
         AttemptEvent, AttemptLog, DiagnosticCollector, ExchangeKind, LogLevel, MatchOutcome,
     },
     direct::{ScopedBackend, zero_padded},
-    loader::Package,
     transport::{
         HidPhase, HidTransport, LuauHidReply, MockExchange, MockHidTransport, PlannedReport,
         hid_error,
@@ -17,6 +16,7 @@ use rigpanel_plugin_api::{
     CapabilityError, CapabilityId, CustomValue, DeviceControl, Setting, SettingKey, SettingValue,
     Value,
 };
+use rigpanel_plugin_package::loader::Package;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -959,7 +959,7 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::loader::{self, PackageFormat};
+    use rigpanel_plugin_package::loader::{self, PackageFormat};
 
     fn parse_single(source: &str) -> Package {
         loader::parse(PackageFormat::SingleFile, source.as_bytes()).unwrap()

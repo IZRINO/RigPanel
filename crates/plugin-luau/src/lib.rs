@@ -4,8 +4,6 @@ pub mod adapter;
 pub mod diagnostics;
 mod direct;
 pub mod fault_inject;
-pub mod loader;
-mod resources;
 mod runtime;
 pub mod transport;
 mod vm_diagnostics;

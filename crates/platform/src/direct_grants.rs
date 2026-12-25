@@ -2,7 +2,7 @@
 use super::{external, plugin_management::PluginPermissions, registry, *};
 use rigpanel_devices::{HidCollection, UsbId};
 use rigpanel_plugin_api::valid_plugin_id;
-use rigpanel_plugin_luau::loader::Package;
+use rigpanel_plugin_package::loader::Package;
 
 const MAX_BYTES: usize = 768;
 

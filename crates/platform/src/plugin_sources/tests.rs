@@ -131,7 +131,7 @@ fn source(sources: &PluginSources, id: SourceId) -> SourceRow {
 fn installed_package<'a>(
     registry: &'a crate::Registry,
     id: &str,
-) -> &'a rigpanel_plugin_luau::loader::Package {
+) -> &'a rigpanel_plugin_package::loader::Package {
     registry.find(id).unwrap()
 }
 
@@ -455,7 +455,7 @@ fn offline_import_and_cross_source_or_older_replacement_require_independent_cons
     assert!(!temp.path().join("plugins").exists());
     assert_eq!(sources.confirm(&preview).unwrap(), ImportDisposition::New);
     let grants = temp.path().join("grants");
-    let grant_inspect = |package: &rigpanel_plugin_luau::loader::Package| {
+    let grant_inspect = |package: &rigpanel_plugin_package::loader::Package| {
         let (generation, _) = crate::direct_grants::current(&grants, package).unwrap();
         crate::direct_grants::save(
             &grants,
@@ -468,7 +468,7 @@ fn offline_import_and_cross_source_or_older_replacement_require_independent_cons
         )
         .unwrap();
     };
-    let is_inspect_granted = |package: &rigpanel_plugin_luau::loader::Package| {
+    let is_inspect_granted = |package: &rigpanel_plugin_package::loader::Package| {
         crate::direct_grants::current(&grants, package)
             .unwrap()
             .1
