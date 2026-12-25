@@ -64,7 +64,20 @@ $runKey = "Software\RigPanel\NativeSmoke\$runId"
 $isolationMarker = '.rigpanel-native-smoke'
 $children = [Collections.Generic.List[object]]::new()
 [void][IO.Directory]::CreateDirectory($data)
+function Resize-SmokeWindow([int]$Width, [int]$Height) {
+    [RigPanelWindow]::Resize($handle, $Width, $Height)
+    if ($RenderDpi) {
+        $expectedW = [int][Math]::Ceiling($Width * $uiScale)
+        $expectedH = [int][Math]::Ceiling($Height * $uiScale)
+        $actual = [RigPanelWindow]::WindowBounds($handle)
+        if ($actual.Width -lt $expectedW -or $actual.Height -lt $expectedH) {
+            $work = [RigPanelWindow]::WorkArea($handle)
+            Write-Warning "Window clamped at render scale ${uiScale}: requested ${Width}x${Height} DIP (${expectedW}x${expectedH} px), got $($actual.Width)x$($actual.Height) px (work area $($work.Width)x$($work.Height) px)."
+        }
+    }
+}
 try {
+    [RigPanelWindow]::RenderScale = if ($RenderDpi) { $RenderDpi / 96.0 } else { 0 }
     [IO.File]::WriteAllText((Join-Path $data $isolationMarker), $runId)
     $registry = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($runKey)
     try {
@@ -95,6 +108,17 @@ try {
     $uiScale = if ($RenderDpi) { $RenderDpi / 96.0 } else { [RigPanelWindow]::Scale($handle) }
     $os = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
     Write-Output "Windows $($os.DisplayVersion) $($os.CurrentBuild).$($os.UBR), native scale $([RigPanelWindow]::Scale($handle)), render scale $uiScale, theme $Theme."
+    if ($RenderDpi) {
+        $work = [RigPanelWindow]::WorkArea($handle)
+        Write-Output "Work area: $($work.Width)x$($work.Height) px ($([Math]::Round($work.Width / $uiScale, 1))x$([Math]::Round($work.Height / $uiScale, 1)) DIP at render scale $uiScale)."
+        if (!$AppSettingsOnly -and !$MicrophoneGainOnly -and !$PresetGroupsOnly -and !$PluginSourcesOnly -and !$SharedUiOnly) {
+            $maxW = [int][Math]::Ceiling(1250 * $uiScale)
+            $maxH = [int][Math]::Ceiling(960 * $uiScale)
+            if ($maxW -gt $work.Width -or $maxH -gt $work.Height) {
+                Write-Warning "Full smoke max outer window 1250x960 DIP (${maxW}x${maxH} px at render scale $uiScale) exceeds work area $($work.Width)x$($work.Height) px; Windows may clamp windows during layout checks."
+            }
+        }
+    }
     $quotedExe = '"{0}"' -f $process.MainModule.FileName
     [void](Wait-Node '我的设备')
     if ($AppSettingsOnly) {
@@ -166,7 +190,7 @@ try {
     }
     $amp = '打开 测试耳放 的设置'
     $mouse = '检测 测试无线鼠标 的状态'
-    [RigPanelWindow]::Resize($handle, 540, 700)
+    Resize-SmokeWindow 540 700
     Wait-Condition {
         (Wait-Node $mouse).Current.BoundingRectangle.Top -gt (Wait-Node $amp).Current.BoundingRectangle.Top
     } 'Expected a single column at the narrow viewport'
@@ -178,7 +202,7 @@ try {
     Save-Shot 'home-narrow-scrolled'
     [RigPanelWindow]::Scroll($handle, 12)
 
-    [RigPanelWindow]::Resize($handle, 960, 760)
+    Resize-SmokeWindow 960 760
     Start-Sleep -Milliseconds 220
     $a = (Wait-Node $amp).Current.BoundingRectangle
     $b = (Wait-Node $mouse).Current.BoundingRectangle
@@ -186,7 +210,7 @@ try {
     if ($a.Top -ne $b.Top -or $b.X -le $a.X -or $c.Top -le $a.Bottom) { throw 'Expected two columns' }
     Save-Shot 'home-medium'
 
-    [RigPanelWindow]::Resize($handle, 1250, 800)
+    Resize-SmokeWindow 1250 800
     Start-Sleep -Milliseconds 220
     $a = (Wait-Node $amp).Current.BoundingRectangle
     $b = (Wait-Node $mouse).Current.BoundingRectangle
@@ -445,7 +469,7 @@ try {
     Click-Node '保存到本机'
     [void](Wait-Node '自定义预设已保存到本机')
 
-    [RigPanelWindow]::Resize($handle, 1250, 800)
+    Resize-SmokeWindow 1250 800
     Click-Element (Wait-SmokeId 'settings-direct' -Enabled)
     [void](Wait-SmokeId 'direct-consent-title')
     Set-ConsentCheckbox 'direct-consent-read' $true
@@ -514,7 +538,7 @@ try {
     [void](Wait-Node '选中频段 10')
     Start-Sleep -Milliseconds 200
     if (@(Find-Node '另存为自定义预设').Count -ne 0) { throw 'Escape did not close the save form' }
-    [RigPanelWindow]::Resize($handle, 540, 620)
+    Resize-SmokeWindow 540 620
     [RigPanelWindow]::Scroll($handle, -3)
     Save-Shot 'equalizer-narrow'
     [RigPanelWindow]::Key($handle, 0x1b)
@@ -525,7 +549,7 @@ try {
     Save-Shot 'home-return'
 
     Assert-LivePluginDebug '提交设置'
-    [RigPanelWindow]::Resize($handle, 1100, 830)
+    Resize-SmokeWindow 1100 830
     Click-Node $amp
     Click-Element (Wait-Node '重新读取设备设置' $button -Enabled)
     Click-Element (Wait-Node '返回我的设备' $button -Enabled)
@@ -534,7 +558,7 @@ try {
     Test-PluginManagement
     Test-PluginSources
     [RigPanelWindow]::Scroll($handle, 15)
-    [RigPanelWindow]::Resize($handle, 1250, 800)
+    Resize-SmokeWindow 1250 800
 
     Click-Node $amp
     [void](Wait-Node '设备音量' $slider -Enabled)
@@ -578,7 +602,7 @@ try {
     [RigPanelWindow]::TrayClick($trayHost, $process.Id, 0x202)
     $handle = Wait-VisibleSmokeWindow $process 'tray click after quiet startup'
     [void](Wait-Node '我的设备')
-    [RigPanelWindow]::Resize($handle, 1250, 800)
+    Resize-SmokeWindow 1250 800
     Save-Shot 'app-theme-after-restart' -ExpectedTheme $restartCanvasTheme
     Test-PluginSourceRestart
     Click-Element (Wait-SmokeId 'nav-app-settings' -Enabled)
@@ -621,6 +645,7 @@ try {
             $child.Dispose()
         }
     } finally {
+        [RigPanelWindow]::RenderScale = 0
         [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKey($runKey, $false)
         Remove-SmokeDataDirectory $data $runId
     }

@@ -9,6 +9,12 @@ using System.Text;
 public static class RigPanelWindow {
     [StructLayout(LayoutKind.Sequential)] struct Rect { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)] struct Point { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] struct MonitorInfo {
+        public uint Size;
+        public Rect Monitor;
+        public Rect Work;
+        public uint Flags;
+    }
     [StructLayout(LayoutKind.Sequential)] struct TrayIcon {
         public uint Size;
         public IntPtr Window;
@@ -26,6 +32,8 @@ public static class RigPanelWindow {
     [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr window, ref Point point);
     [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr window, IntPtr target, uint flags);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr window, uint flags);
+    [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
     [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr window);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
@@ -109,13 +117,56 @@ public static class RigPanelWindow {
         if (!PostMessage(w, msg, new IntPtr(key), payload)) throw new InvalidOperationException("PostMessage failed");
     }
 
-    public static void Resize(IntPtr w, int width, int height) {
-        double scale = GetDpiForWindow(w) / 96.0;
+    // Optional simulated render scale (e.g. 1.25 for -RenderDpi 120). Zero uses native window DPI.
+    public static double RenderScale = 0;
+
+    public static Rectangle WorkArea(IntPtr w) {
         var old = SetThreadDpiAwarenessContext(new IntPtr(-4));
         try {
-            if (!SetWindowPos(w, IntPtr.Zero, 16, 16, (int)(width * scale), (int)(height * scale), 0x14))
-                throw new InvalidOperationException("SetWindowPos failed");
+            var info = new MonitorInfo { Size = (uint)Marshal.SizeOf(typeof(MonitorInfo)) };
+            var monitor = MonitorFromWindow(w, 2);
+            if (monitor == IntPtr.Zero || !GetMonitorInfo(monitor, ref info))
+                throw new InvalidOperationException("Could not read the monitor work area");
+            return Rectangle.FromLTRB(info.Work.Left, info.Work.Top, info.Work.Right, info.Work.Bottom);
         } finally { SetThreadDpiAwarenessContext(old); }
+    }
+
+    public static Rectangle WindowBounds(IntPtr w) {
+        var old = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try {
+            Rect r;
+            if (!GetWindowRect(w, out r)) throw new InvalidOperationException("GetWindowRect failed");
+            return Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
+        } finally { SetThreadDpiAwarenessContext(old); }
+    }
+
+    public static void Resize(IntPtr w, int width, int height) {
+        if (RenderScale <= 0) {
+            double scale = GetDpiForWindow(w) / 96.0;
+            var old = SetThreadDpiAwarenessContext(new IntPtr(-4));
+            try {
+                if (!SetWindowPos(w, IntPtr.Zero, 16, 16, (int)(width * scale), (int)(height * scale), 0x14))
+                    throw new InvalidOperationException("SetWindowPos failed");
+            } finally { SetThreadDpiAwarenessContext(old); }
+            return;
+        }
+        var oldCtx = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try {
+            int targetW = (int)Math.Ceiling(width * RenderScale);
+            int targetH = (int)Math.Ceiling(height * RenderScale);
+            int x = 16;
+            int y = 16;
+            var info = new MonitorInfo { Size = (uint)Marshal.SizeOf(typeof(MonitorInfo)) };
+            var monitor = MonitorFromWindow(w, 2);
+            if (monitor != IntPtr.Zero && GetMonitorInfo(monitor, ref info)) {
+                x = info.Work.Left + 16;
+                y = info.Work.Top + 16;
+                if (x + targetW > info.Work.Right) x = Math.Max(info.Work.Left, info.Work.Right - targetW);
+                if (y + targetH > info.Work.Bottom) y = Math.Max(info.Work.Top, info.Work.Bottom - targetH);
+            }
+            if (!SetWindowPos(w, IntPtr.Zero, x, y, targetW, targetH, 0x14))
+                throw new InvalidOperationException("SetWindowPos failed");
+        } finally { SetThreadDpiAwarenessContext(oldCtx); }
     }
 
     public static double Scale(IntPtr w) { return GetDpiForWindow(w) / 96.0; }
