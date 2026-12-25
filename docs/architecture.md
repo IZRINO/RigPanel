@@ -2,43 +2,67 @@
 
 RigPanel 提供控制面。**游戏播放和语音应用采集直接经 Windows 音频路径连接设备**。退出面板、撤销授权或工作进程崩溃时，基础音频须继续可用。[标准能力架构决策](adr/0003-canonical-capabilities-and-protocol-adapters.md) · [PureAural 开发记录](pureaural-development.md)
 
-## 0.2.0 现状基线与架构 2.0 演进目标
+## 现状基线与架构 2.0 演进状态
 
-> **架构 2.0 演进主线（稳定核心 + 可替换执行后端 + 增量实机验证）**：在保持普通用户权限、音频零侵入（[ADR 0001](adr/0001-keep-control-off-the-audio-path.md)）、纯外部插件（[ADR 0009](adr/0009-external-only-device-plugins.md)）与受限直通安全契约的前提下，后续工作按 [架构 2.0 演进蓝图](architecture-v2-blueprint.md) 分阶段演进（`P0`–`P6` + 持续实机验收）：
-> - **`P0` / `P1`（基准与底座 + 预览图并行）**：`criterion` 微基准与 `--fault-inject`、显式 `DataDir`、拆分静态 `plugin-package` 与运行时 `plugin-luau`、Release 裁剪，以及基于既有 Manifest v3 立即交付透明 Blender 建模预览大卡片（[ADR 0014](adr/0014-3d-product-preview-and-d3d11-viewport.md)）。
-> - **`P2` / `P3`（性能引擎与核心收口）**：三摘要内容索引缓存（消除 12× 扫盘）、OS 内核事件总线与零分配原子代次 HID、独立微型 `rigpanel-worker` + 可替换执行后端（`RGP0`/`RGP2`/`RGP3` 按需持久池 + 单事务状态重置 + 预派发围栏）（[ADR 0012](adr/0012-dedicated-persistent-worker-and-event-bus.md)），以及桌面设置/均衡器纯无头状态机抽离与 UI 收口。
-> - **`P4` / `P5`（证据驱动全外设与任务栏电量）**：以首批真实鼠标/磁轴键盘协议证据反向约束 Manifest v4（64 能力/专属设置、五维设备身份、1 拖 N 接收器、多集合 `on_report`、`CoreAudio` 与可选 `BleGatt`）（[ADR 0015](adr/0015-universal-peripheral-plugin-platform.md)），交付原生 Win32 Layered Direct2D 预乘 BGRA 多设备任务栏电量浮窗（[ADR 0013](adr/0013-native-win11-taskbar-battery-widget.md)）。
-> - **`P6`（分阶段 3D 视口、Schema 工作台与自动化）**：先做原生 D3D11 非预乘 BGRA `RenderImage` 最小桥接原型验收，再落地完整 PBR/热点 3D 视口、Schema 模块化工作台、全局 Profile、零轮询前景联动、Macro IR 与安装器签名快照门禁。
+在保持普通用户权限、音频零侵入（[ADR 0001](adr/0001-keep-control-off-the-audio-path.md)）、纯外部插件（[ADR 0009](adr/0009-external-only-device-plugins.md)）与单轨受限直通安全契约（[ADR 0010](adr/0010-single-scoped-direct-hid.md)）的前提下，主线按 [架构 2.0 演进蓝图](architecture-v2-blueprint.md) 分阶段演进。`0.2.0` 已退役全部随附设备插件及永久槽 `1` / `2`，并移除厂商在线预设拉取入口；当前各阶段状态如下：
 
-以下章节描述当前 `main` 上已实现的 `0.2.0` 控制面基线（随 `P0`–`P6` 合入逐步替换为架构 2.0 契约）：
+### 已合入主线（含 Stage 2B）
 
-`0.2.0` 已退役全部随附设备插件及永久槽 `1` / `2`，并移除厂商在线预设拉取入口；同一套本地包接口承载外部设备能力声明和静态资源。桌面、CLI 和 worker 按包 ID、内容指纹、操作授权和会话物理绑定判断可执行的能力。`RGP1` 保留通用发现，实机 Luau 固定检查和设置走 `RGP2` 的受限 HID 直通，离线开发仍走 `RGP0`。宿主监督资源、授权、物理绑定及写前写后顺序，设备协议语义由 Luau 解释。[ADR 0009](adr/0009-external-only-device-plugins.md) · [ADR 0010](adr/0010-single-scoped-direct-hid.md) · [ADR 0011](adr/0011-grouped-plugin-presets.md)
+- **`P0`（`#40`，`f8075ef`）**：`criterion` 微基准套件、EQ `PreparedEqCurve` 预计算与静帧缓存、Q2.30 `proptest` 属性测试与 `plugin test --fault-inject`。
+- **`P1-B`（`#41`，`97fee70` / `069a076`）**：Blender 透明 `preview.webp` 通用导出脚本与基于现有 Manifest v3 的主页大卡片预览、有界 LRU 图片缓存及托盘隐藏时显存释放（[ADR 0014](adr/0014-3d-product-preview-and-d3d11-viewport.md)）。
+- **`P1-A`（`#39`，`384afc9`）**：显式 `PlatformContext` / `DataDir` 上下文（零隐式全局环境变量）、拆分静态 `crates/plugin-package` 与运行时 `crates/plugin-luau`（`rigpanel-desktop` 与 `rigpanel-platform` 依赖树零 `mlua`）、Release/图标裁剪与测试运行器加固。
+- **`P2-A`（`#43`，`f04aaa0`）**：三摘要内容寻址插件索引缓存与 O(1) `Registry::for_id`、OS 内核事件总线（`CM_Register_Notification` / `PowerRegisterSuspendResumeNotification` / `ReadDirectoryChangesW` 溢出全盘重扫兜底）、零分配原子代次 `DirectHidSession` 及多设备电量快照表。
+- **`P2-B`（`#42`，`dbbb160` / `6645316`）**：独立微型 `rigpanel-worker.exe`、可替换 `WorkerSupervisor`（支持 `RGP0` / `RGP2` / `RGP3` 按需持久命名管道池）、单事务 Luau 状态重置、首次派发前持久化 `WorkerFence`（稳态零额外 `FlushFileBuffers`）、`CompareAndCommit`、`PhysicalDeviceKey` 串行化与拔出 worker 驱逐（[ADR 0012](adr/0012-dedicated-persistent-worker-and-event-bus.md)）。
+- **`P3`（`#45`，`2aefe47`）**：桌面设置页与均衡器纯无头状态机抽离（`controls/state.rs`、`equalizer/state.rs`）、统一 `worker_fixture` `RGP3` 烟测与模块化 `scripts/smoke/`。
+- **安装器门禁（`#27`，`052d840`）**：安装器正式签名离线快照验证门禁（`scripts/verify-installer-snapshot.py` / `scripts/smoke-installer-snapshot.ps1`）。
+- **真机采集脚本（`#50` Stage 0，`adcd7ed`）**：脱敏硬件证据采集软件脚本 `scripts/collect-hardware-evidence.py`。
+- **`P6-A`（`#47`，`73db51b` / `b7cbffa` / `4aa8e9d`）**：可选设置页 D3D11 PBR / Studio IBL / AgX 非预乘（Straight）BGRA 3D 视口（`[device_model]` / `[[model_hotspots]]` 契约、内存态 GLB 加载器并支持 `KHR_mesh_quantization`、阻尼轨道相机、射线热点拾取；主页零 D3D11 资源，失败或无模型时无缝回退 `preview.webp`，离开设置页或隐藏至托盘立即释放 GPU 资源）（[ADR 0014](adr/0014-3d-product-preview-and-d3d11-viewport.md)）。
+
+### 待真机硬件验收
+
+- **`#50` / `#43` / `#42`**：PureAural `0.5` 实机检查点（热插拔/休眠/同型号双机隔离、分协议时延实测、强杀与 `WorkerFence` 围栏回收、独立播放与采集连续性）。软件测试与夹具不等价于硬件验收。
+
+### 严格阻塞（等待 `docs/research/` 脱敏真实鼠标/键盘协议证据）
+
+- **`P4`（`#46`）**：Manifest v4 / 五维设备身份 / `CanonicalInputId` / 多集合 `on_report` / `CoreAudio` / 可选 `BleGatt`（[ADR 0015](adr/0015-universal-peripheral-plugin-platform.md)）。
+- **`P5`（`#44`）**：原生 Win11 Layered Direct2D 预乘 BGRA 多设备任务栏电量浮窗（[ADR 0013](adr/0013-native-win11-taskbar-battery-widget.md)）。
+- **`P6-B`（`#48`）**：Schema 驱动多品类全外设工作台 UI（主线基于 `preview.webp` + 2D 归一化热点，不依赖可选 `P6-A`）。
+- **`P6-C`（`#49`）**：全局 Profile、零轮询 `SetWinEventHook` 前景联动、统一 Macro IR 与三层执行后端（[ADR 0016](adr/0016-decoupled-macro-ir-and-execution-backends.md)）。
 
 ## 四层控制面
 
 ```text
 1  动态交互层             GPUI Desktop / CLI
+                          ├─ 主页：Manifest v3 透明 preview.webp 大卡片（零 D3D11）
+                          ├─ 设置页：纯无头状态机（controls/state.rs、equalizer/state.rs）
+                          │          + 可选 D3D11 PBR/IBL/AgX 3D 视口（离开/托盘隐藏即释放）
                           │ 用户意图 ↓   ↑ 能力描述、状态、结果
-2  核心能力与状态引擎     Canonical Engine / Profile / Automation / Grant
+2  核心能力与状态引擎     rigpanel-platform（显式 PlatformContext/DataDir，纯静态 plugin-package，零 mlua）
+                          ├─ 三摘要内容寻址索引缓存 + O(1) for_id + 目录变更溢出全扫兜底
+                          ├─ OS 内核事件总线（CM_Register_Notification / 睡眠唤醒 / ReadDirectoryChangesW）
+                          ├─ Authorization / PhysicalDeviceKey 串行化 / 多设备电量快照
                           │ 已校验的单项操作 + 当次物理绑定
-3  插件宿主与协议适配层   宿主 ── 有界 Worker IPC ──► 短命 worker 内的 Luau 沙箱（Scoped DirectHid）
-                          │                             │ 设备协议 ↔ 标准值
-4  传输与系统抽象层       Windows PnP / Core Audio / HID（仅限已绑定目标）
+3  插件宿主与协议适配层   rigpanel-plugin-host（WorkerSupervisor：RGP0 / RGP2 / RGP3）
+                          ── 有界 IPC / 按需持久命名管道池 ──► 独立 rigpanel-worker.exe（plugin-luau，单事务状态重置）
+                          │                                      │ 设备协议 ↔ 标准值（预派发 WorkerFence）
+4  传输与系统抽象层       Windows PnP / Core Audio / 零分配原子代次 DirectHidSession（仅限已绑定目标）
 
 独立音频路径：游戏 / 语音应用 ↔ Windows 音频 ↔ 目标设备
 ```
 
-启动和刷新时，发现进程读取物理 USB ID，再仅按 `%LOCALAPPDATA%\RigPanel\plugins` 中已通过静态校验的外部 Manifest 匹配（无内置 `CATALOG`）。清单、匹配和能力列表由静态数据产生，只有获准的检查或控制 worker 才初始化设备插件的 Luau VM。发现按型号返回在线数量，有完整证据时附上由本地 PnP 节点、连接时间和系统睡眠、唤醒状态组成的连接代次。桌面按代次保留卡片读数，在证据缺失时清除对应缓存。代次限于本地管道和进程内存。
+静态包解析与运行时执行已在 crate 级真实隔离：`crates/plugin-package` 只负责清单、内容指纹和静态资源预检（图像/GLB 预检由独立 feature 控制），`crates/plugin-luau` 仅由 `rigpanel-worker.exe` 及离线工具依赖；`rigpanel-desktop` 与 `rigpanel-platform` 始终保持零 `mlua`。[ADR 0012](adr/0012-dedicated-persistent-worker-and-event-bus.md)
 
-设备控制统一通过外部包的受限 HID 直通（`DirectHid`）运行，桌面在有读取许可且能绑定唯一目标时自动读回设置，阻塞操作在后台执行。桌面与 CLI 共用类型化观察和错误文案。均衡器预设仅来自已安装包的静态 `eq_presets` 资源与 `%LOCALAPPDATA%\RigPanel\presets\<plugin_id>\custom.json` 中的同 ID 本机自定义曲线；启动、刷新和进入均衡器均不访问厂商预设服务，磁盘上遗留的历史 `official.json` 忽略且原样保留，切换预设分组、点击预览以及本机保存、改名和删除均为纯本地操作（零 HID 写入）。
+启动和刷新时，发现进程读取物理 USB ID，仅按显式 `PlatformContext` / `DataDir` 指向的 `%LOCALAPPDATA%\RigPanel\plugins` 中已通过静态校验的外部 Manifest 匹配（无内置 `CATALOG`）。索引基于三摘要分离的内容寻址缓存构建，`Registry::for_id` 在目录未变更时 O(1) 命中；`ReadDirectoryChangesW` 报告溢出或异常时回退全盘重扫。清单、匹配和能力列表均由静态数据产生，只有获准的检查或控制 worker 才初始化设备插件的 Luau VM。发现按型号返回在线数量，有完整证据时附上由本地 PnP 节点、连接时间和系统睡眠、唤醒状态组成的连接代次。桌面按代次保留卡片读数，在证据缺失时清除对应缓存。代次限于本地管道和进程内存。
+
+设备控制统一通过外部包的受限 HID 直通（`DirectHid`）运行，桌面在有读取许可且能绑定唯一目标时自动读回设置，阻塞操作在后台执行。桌面与 CLI 共用类型化观察和错误文案。均衡器预设仅来自已安装包的静态 `eq_presets` 资源与 `%LOCALAPPDATA%\RigPanel\presets\<plugin_id>\custom.json` 中的同 ID 本机自定义曲线；启动、刷新和进入均衡器均不访问厂商预设服务，磁盘上遗留的历史 `official.json` 忽略且原样保留，切换预设分组、点击预览以及本机保存、改名和删除均为纯本地操作（零 HID 写入）。[ADR 0011](adr/0011-grouped-plugin-presets.md)
 
 | 事项 | 主软件负责 | 设备插件负责 / 不负责 |
 | --- | --- | --- |
-| 设备发现与选择 | `platform` 按清单推荐，`crates/devices` 封装 Win32 枚举。核心区分型号和物理实例，操作目标仅由已验证的物理绑定确定。核心管理绑定、撤销和失效。 | 声明精确 VID/PID、连接方式、接口拓扑和目标角色，并在授权检查中解释本机型证据。 |
-| 能力与呈现 | 核心定义有版本的标准能力、单位和校验规则。`desktop` 据描述负责控件、布局及文案，`cli` 用同一描述校验输入、呈现读回。 | 声明已证实的能力子集、范围、步进、枚举和可执行操作，返回标准值或错误。 |
-| 配置与自动化 | 核心拥有 Profile 的创建、存储及导入导出，游戏监测、应用规则、优先级与退出恢复，Macro IR 的录制、编辑、存储和调度。 | 翻译本次标准补丁或命令。有证据时可把 Macro IR 编译为板载格式。 |
-| 授权、写入与恢复 | 核心核对操作授权、保存本次快照、串行调度、核对读回并决定是否停止或回滚。宿主监督进程。 | 在指定目标上复核接口与拓扑，编码写入、解码读回。适配器状态限于本次工作进程，可在同一已验证句柄和既定时限内补询读回。 |
-| 传输与发布 | 通用系统接口放在传输层，宿主只启动本程序的固定 worker 入口。`crates/plugin-api` 提供静态和外部包清单共用的契约。 | 型号专有的字段、换算及协议差异留在对应的 `.rgp` / `.rgp.luau` 外部包，适配器通过宿主提供的受限 HID 传输通信。 |
+| 设备发现与选择 | `platform` 按三摘要索引缓存与静态清单匹配，`crates/devices` 封装 Win32 枚举与内核事件。核心按 `PhysicalDeviceKey` 区分物理目标并串行调度，拔出时驱逐对应 worker；操作目标仅由已验证的物理绑定确定。 | 声明精确 VID/PID、连接方式、接口拓扑和目标角色，并在授权检查中解释本机型证据。 |
+| 能力与呈现 | 核心定义有版本的标准能力、单位和校验规则。`desktop` 通过无头状态机驱动控件、布局、2D 透明预览卡片及可选设置页 3D 视口，`cli` 用同一描述校验输入、呈现读回。 | 声明已证实的能力子集、范围、步进、枚举、静态资源（`preview.webp` / 可选 `[device_model]`）和可执行操作，返回标准值或错误。 |
+| 配置与自动化 | 规划中的全局 Profile、前景规则与 Macro IR（`P6-C`）由核心拥有创建、存储、调度与退出恢复；当前仅实现本机自定义 EQ 曲线（`custom.json`）。 | 翻译本次标准补丁或命令。有证据时未来可把 Macro IR 编译为板载格式。 |
+| 授权、写入与恢复 | 核心核对操作授权、保存本次快照、串行调度、核对读回并决定是否停止或回滚。宿主监督独立 `rigpanel-worker.exe` 与 `WorkerFence`。 | 在指定目标上复核接口与拓扑，编码写入、解码读回。单次事务重置可变 Luau 状态，不在持久进程间携带脚本缓存。 |
+| 传输与发布 | 通用系统接口放在传输层，宿主只启动同目录的独立 `rigpanel-worker.exe`。`crates/plugin-api` 提供静态和外部包清单共用的契约。 | 型号专有的字段、换算及协议差异留在对应的 `.rgp` / `.rgp.luau` 外部包，适配器通过宿主提供的受限 HID 传输通信。 |
 
 音效优先验证设备自身的处理和标准系统路径，并测量对目标应用的实际效果与旁路。若须增加进入音频处理图的系统模块，另行评审安装、撤销、实时安全和旁路。通用引擎和插件 worker 保持在控制路径内。[ADR 0001](adr/0001-keep-control-off-the-audio-path.md)
 
@@ -46,36 +70,39 @@ RigPanel 提供控制面。**游戏播放和语音应用采集直接经 Windows 
 
 PureAural 桌面调节走单项设置的路径。未来的应用联动与 CLI 写入使用同一控制引擎。型号授权决定允许的操作。会话物理绑定指定目标设备。
 
-1. **能力声明。** 注册表加载 `%LOCALAPPDATA%\RigPanel\plugins` 中通过静态校验的外部包清单。核心共用描述和校验规则，检查标准能力、操作、选择子、单位和约束。设置写入需要已验证的读回和恢复方法。桌面在用户选择或完成有效编辑后提交单项操作；进入设置、切换预设分组、本地预览预设和保存/改名/删除本机自定义曲线均不触发设备写入。
+1. **能力声明。** 注册表通过三摘要索引缓存加载 `%LOCALAPPDATA%\RigPanel\plugins` 中通过静态校验的外部包清单。核心共用描述和校验规则，检查标准能力、操作、选择子、单位和约束。设置写入需要已验证的读回和恢复方法。桌面在用户选择或完成有效编辑后提交单项操作；进入设置、切换预设分组、本地预览预设和保存/改名/删除本机自定义曲线均不触发设备写入。
 2. **操作授权。** 外部授权按当前用户、`plugin_id`、`grant_version`、`content_sha256` 和用途核验。`inspect` 准许固定检查，`read` 准许设置读取，`adjust` 和 `onboard` 代表独立的写入范围，`background_battery` 控制后台电量读取。外部插件的确认框展示完整 ID、目标 HID 集合、操作范围和完整指纹。CLI 通过 `grant-direct` 授予授权并用 `inspect` / `settings --direct-hid` 显式调用。所有写入仍需要读取快照与验证结果的权限。宿主派发前核验，worker 按固定目录和请求指纹重读同一版本，在触及设备前再核验。提交首笔设置报文前复查包和授权。指纹覆盖规范化 Manifest、原始脚本、按路径排序的附属文件和完整分发文件字节。包字节有变化时需要重新授权。
-3. **会话物理目标重验证（Session Binding）。** 在设备设置入口明确选择目标。每个 worker 核实同一物理 USB 节点、复合接口、HID 集合的到达代次及系统睡眠和唤醒时间，再打开已核实的集合。拔出、重插、休眠恢复、归属含混或代次无法证明均须重新绑定。物理标识限于内存和本地进程间管道。
-4. **读回当前状态快照。** 核心对照设备当前值及操作依据的读数，保存当次标准值、绑定和可选比较标记。读不到、值未知或快照无法重新编码时终止。同一型号沿用跨进程宿主锁与 worker 锁，外加按 `plugin_id` 的授权锁。旧进程仍持锁时，后续 worker 返回忙。
-5. **翻译并写入。** 核心再次核对授权、绑定和快照，状态有变化时报告冲突。适配器在同一已验证句柄上编码并提交一项设置；写回调只能按顺序发送该项已预检报文，每帧一次并兑现有限间隔。传输完成后由核心继续核验读回。
+3. **会话物理目标重验证（Session Binding）。** 在设备设置入口明确选择目标。每个事务在打开或复用受限句柄前核实同一物理 USB 节点、复合接口、HID 集合的到达代次及系统睡眠和唤醒时间（由内核事件驱动的原子代次辅助核验）。拔出、重插、休眠恢复、归属含混或代次无法证明均须重新绑定并驱逐旧 worker。物理标识限于内存和本地进程间管道。
+4. **读回当前状态快照。** 核心对照设备当前值及操作依据的读数，保存当次标准值、绑定和可选比较标记。读不到、值未知或快照无法重新编码时终止。同一物理设备按 `PhysicalDeviceKey` 沿用跨进程宿主锁与 worker 锁，外加按 `plugin_id` 的授权锁。旧进程仍持锁时，后续 worker 返回忙。
+5. **翻译并写入（`CompareAndCommit`）。** 核心再次核对授权、绑定和快照，状态有变化时报告冲突。在 `RGP3` 持久后端下，`CompareAndCommit` 在单次重置后的 Luau 事务内执行比较、编码与提交；写回调只能按顺序发送该项已预检报文，每帧一次并兑现有限间隔。传输完成后由核心继续核验读回。
 6. **读回验证 / 失败恢复。** 同句柄读取设备当前值，按能力规则核对。对于无法证明单次改动归属的设备（如 PureAural TTGK 回复），遇到已发送而无法验证的操作时使当前绑定失效，提示核查设备，随后由用户发起新的读取。其他适配器未来要支持自动补偿，必须确认原 worker 已退出、授权仍有效、目标绑定仍有效，且能证明待恢复值由本次操作产生。
 
 **写入超时表示结果待核实。** 丢回复、崩溃和 `CleanupPending` 都会结束本次提交。确认原 worker 退出后，先由用户发起只读核查，并在设备状态已证实后决定下一次写入。面板异常退出时，设备可能保留已经保存的设置，基础音频仍走独立路径。
 
-会话引用由核心创建，物理设备身份由传输层证明。CLI 在同一次调用内选择目标、发起操作并核验。写入需要传输层在短命 worker 之间验证同一连接代次。
+会话引用由核心创建，物理设备身份由传输层证明。CLI 在同一次调用内选择目标、发起操作并核验。写入需要传输层在独立 worker 事务或进程间验证同一连接代次。
 
-`0.2.0` 仅支持单轨受限 HID 直通（`DirectHid`）：外部 Luau 插件通过显式授权访问唯一已绑定的 HID 集合，宿主检查授权、帧边界、调用预算和解码后值域，协议语义及读回解码由 Luau 插件负责。`hid.query` 会先发输出报告，因此直通确认包含读取可能改变目标设备状态的风险。宿主按 VID:PID 确认旧 worker 已退出，才允许继续访问同型号设备（`0.1.0` 随附插件、永久槽 `1`/`2` 与 `Verified` 策略已在 `0.2.0` 退役）。[ADR 0006](adr/0006-scoped-direct-hid-for-luau-plugins.md) · [ADR 0010](adr/0010-single-scoped-direct-hid.md)
+`0.2.0` 起仅支持单轨受限 HID 直通（`DirectHid`）：外部 Luau 插件通过显式授权访问唯一已绑定的 HID 集合，宿主检查授权、帧边界、调用预算和解码后值域，协议语义及读回解码由 Luau 插件负责。`hid.query` 会先发输出报告，因此直通确认包含读取可能改变目标设备状态的风险。宿主按 `PhysicalDeviceKey` / VID:PID 确认旧 worker 已退出，才允许继续访问同型号设备（`0.1.0` 随附插件、永久槽 `1`/`2` 与 `Verified` 策略已退役）。[ADR 0006](adr/0006-scoped-direct-hid-for-luau-plugins.md) · [ADR 0010](adr/0010-single-scoped-direct-hid.md)
 
 ## 应用设置与托盘
 
-桌面宿主将用户偏好原子保存到 `%LOCALAPPDATA%\RigPanel\app-settings.json`，在后台同步当前用户的自启动命令并反馈实际结果。已有窗口由当前用户会话内的单实例机制恢复。托盘与窗口共享生命周期，托盘不可用时保留可访问的主窗口。主程序先处理固定 worker 入口，再处理桌面启动。
+桌面宿主将用户偏好原子保存到 `%LOCALAPPDATA%\RigPanel\app-settings.json`，启动时构造显式 `PlatformContext` 并直接进入单实例窗口生命周期（不再在桌面主程序内承载 worker 入口，所有插件执行均委托同目录独立的 `rigpanel-worker.exe`）。已有窗口由当前用户会话内的单实例机制恢复。托盘与窗口共享生命周期，托盘不可用时保留可访问的主窗口。隐藏至托盘时释放有界 LRU 预览图显存；若设置页打开了可选 D3D11 3D 视口，离开设置页或隐藏至托盘会立即释放全部 D3D11 GPU 资源。
 
-启用托盘电量后，桌面在后台检查支持标准 `power.battery` 的电池供电设备。平台仅对持有设置读取与后台电量许可、可唯一绑定的外部包目标发出 RGP2 电量读取，并核对连接代次。桌面按同一条读数显示设备名、整数百分比和充电状态。检测到设备、授权或读数失效时撤下旧值。有线供电设备沿用普通 RigPanel 图标。
+启用托盘电量后，桌面在后台检查支持标准 `power.battery` 的电池供电设备，并通过多设备电量快照表独立跟踪多台在线设备。平台仅对持有设置读取与后台电量许可、可唯一绑定的外部包目标发出电量读取（走受监督 worker 路由），并核对连接代次。桌面按同一条读数显示设备名、整数百分比和充电状态。检测到设备、授权或读数失效时撤下旧值。有线供电设备沿用普通 RigPanel 图标。基于 Win32 Layered Direct2D 的原生任务栏多设备电量浮窗（`P5` / `#44`）仍阻塞于真实无线鼠键协议证据。
 
 ## 工作进程与能力调用
 
-每次调用启动 `current_exe()` 的固定 worker 入口，加入宿主独占的单进程 Windows Job Object 后才发送请求。外部路由在接收正文前复查当前 Job 的限制。Job 负责进程隔离和回收，Luau VM 的 16 MiB 堆内存上限、截止时间中断和经过审核的宿主接口共同限制脚本行为。脚本只得到当前回调的 `rigpanel.hid`、`rigpanel.err` 和 `rigpanel.dsp` 等白名单接口。当前用户拥有的文件、网络、进程和其他设备句柄位于其访问范围之外。历史内置槽位 `1` 与 `2` 已永久退役，任何健康握手、内置检查或内置控制请求在打开设备前一律拒绝。[外部 Luau 插件架构决策](adr/0004-shareable-luau-device-plugins.md) · [外部纯插件决策](adr/0009-external-only-device-plugins.md) · [插件开发说明](plugin-development.md#可分享-luau-插件)
+宿主通过可替换的 `WorkerSupervisor` 启动同目录的独立微型 **`rigpanel-worker.exe`**（不拉起含 GUI/DX 依赖的桌面主程序），加入宿主独占的单进程 Windows Job Object 后才发送请求。外部路由与持久管道在接收正文前复查当前 Job 的限制。Job 负责进程隔离和回收，Luau VM 的 16 MiB 堆内存上限、截止时间中断和经过审核的宿主接口共同限制脚本行为。脚本只得到当前回调的 `rigpanel.hid`、`rigpanel.err` 和 `rigpanel.dsp` 等白名单接口。当前用户拥有的文件、网络、进程和其他设备句柄位于其访问范围之外。
+
+**持久池、单事务重置与围栏生命周期：** `RGP3` 按需为每个 `WorkerPoolKey`（单插件单进程）启动持久 worker，复用进程、Job 沙箱、预编译 Luau 字节码和同代次 `DirectHidSession`（零分配复用 `OVERLAPPED` 事件与缓冲）。**每次事务必须重置可变 Luau 状态与操作上下文**，绝不跨调用携带可变脚本缓存。每个设备 worker 在**首次派发前**写入一次持久化 `WorkerFence`（防宿主异常崩溃/强杀），稳态 `RGP3` 操作**零额外 `FlushFileBuffers`**；仅在确认 worker 进程退出后清理围栏。设备拔出或连接代次失效时，宿主驱逐对应 `PhysicalDeviceKey` 的 worker。历史内置槽位 `1` 与 `2` 已永久退役，任何健康握手、内置检查或内置控制请求在打开设备前一律拒绝。[外部 Luau 插件架构决策](adr/0004-shareable-luau-device-plugins.md) · [外部纯插件决策](adr/0009-external-only-device-plugins.md) · [独立持久 Worker 决策](adr/0012-dedicated-persistent-worker-and-event-bus.md) · [插件开发说明](plugin-development.md#可分享-luau-插件)
 
 | 路由 | 调用单位 |
 | --- | --- |
 | [RGP1 平台发现与检查](../crates/plugin-host/README.md#ipc-v1) | 发现操作 `1` 使用 6 字节请求返回外部插件匹配型号的在线数量与连接证据；操作 `2`、`3`、`5` 已在 `0.2.0` 退役并拒绝。 |
-| [RGP2 设置控制](../crates/plugin-host/README.md#ipc-v2) | 外部操作 `6` 用槽 `0` 并附上 ID 和指纹，承载固定检查与设备设置控制。设置页在同一会话内获取绑定、批量读取和检查写入兼容性。每次提交仅变更一个物理目标上的一项能力，由同一 worker 复核快照并确认写后读回。操作 `4` 已退役并拒绝。 |
-| [RGP0 离线检查与测试](../crates/plugin-host/README.md#ipc-v0-离线开发) | CLI 和桌面插件管理使用操作 `7` 和槽 `0` 上传本次包与夹具字节，worker 运行假 HID 传输。 |
+| [RGP2 设置控制（兼容短命后端）](../crates/plugin-host/README.md#ipc-v2) | 外部操作 `6` 用槽 `0` 并附上 ID 和指纹，承载固定检查与设备设置控制的单次短命调用（CLI 单次调用与迁移兼容）。每次提交仅变更一个物理目标上的一项能力；操作 `4` 已退役并拒绝。 |
+| [RGP3 按需持久命名管道](../crates/plugin-host/README.md#ipc-v3) | 20 字节 4 字节对齐帧头（`Hello` / `ControlExternal` / `InspectExternal` / `Shutdown` / `Error`）运行于 Overlapped 异步命名管道；单插件一进程、空闲自动回收、单事务 Luau 重置、预派发 `WorkerFence` 稳态零刷盘，承载桌面设置控制与 `CompareAndCommit`。 |
+| [RGP0 离线检查与测试](../crates/plugin-host/README.md#ipc-v0-离线开发) | CLI 和桌面插件管理使用操作 `7` 和槽 `0` 上传本次包与夹具字节，worker 运行假 HID 传输（含 `--fault-inject` 与图像/GLB 资产预检）。 |
 
-所有路由的回复正文上限为 **32 KiB**。RGP1 和 RGP2 请求正文同样限 **32 KiB**，离线上传另限 **5 MiB**。设备调用的宿主期限为 **4 秒**，离线调用含上传为 **8 秒**。外部操作和离线 Luau 执行共用各自最长 **3400 ms** 的 worker 内预算。失败只回收本次进程，另等最多 **1 秒**确认退出。
+所有路由的回复正文上限为 **32 KiB**。RGP1、RGP2 和 RGP3 请求正文同样限 **32 KiB**，离线上传另限 **5 MiB**。设备调用的宿主期限为 **4 秒**，离线调用含上传为 **8 秒**。外部操作和离线 Luau 执行共用各自最长 **3400 ms** 的 worker 内预算。失败只回收本次进程，另等最多 **1 秒**确认退出。
 
 批量读取消耗同一会话的有界时间预算。单项读取失败时保留其他读数。发现目标失效或清理尚未确认时整批停止。写入兼容性探测未通过时，已验证的读数仍可显示为只读。
 
@@ -85,10 +112,10 @@ PureAural 桌面调节走单项设置的路径。未来的应用联动与 CLI �
 
 ## 当前接口与后续工作
 
-| 现有接口 | 后续工作 |
+| 现有接口（已合入主线，含 Stage 2B） | 后续工作与阻塞条件 |
 | --- | --- |
-| Owned `ExternalManifest` 与 `CapabilityDescriptor` 共用值校验，`inspect()` 返回类型化观察，`DirectHid` 读写单项标准与专属设置。[标准接口](../crates/plugin-api/src/settings.rs) | 其他标准能力、按子项选择和通用 Profile。 |
-| 平台双端核验检查和设置权限。外部授权绑定内容指纹。型号行展示在线数量，设置只绑定一台。[控制引擎](../crates/platform/src/controls.rs) | 物理双机选择、连接隔离和断电验收。 |
-| 桌面经读回确认后更新显示，并提供包内预设预览与本机自定义预设管理（`custom.json`）。CLI 提供发现、直通授权、检查、设置读取和离线插件验证。[桌面](../crates/desktop/src/panel/controls.rs) · [CLI](../crates/cli/src/main.rs) | 独立验证 `0.2.0` 正式包实物写入与恢复、桌面详情与均衡器打磨、安装器快照门禁、联动、宏和通用 CLI 写入。 |
+| 显式 `PlatformContext` / `DataDir`、`plugin-package`（静态与资源预检）与 `plugin-luau`（运行时）物理拆分；三摘要内容寻址索引缓存与 O(1) `for_id`；OS 内核事件总线与零分配原子代次 `DirectHidSession`。[平台核心](../crates/platform/src/controls.rs) · [标准接口](../crates/plugin-api/src/settings.rs) | **待真机验证**：PureAural `0.5` 热插拔、休眠唤醒与双机物理隔离检查点（`#50` / `#43`）。 |
+| 独立微型 `rigpanel-worker.exe` 与 `WorkerSupervisor`（`RGP0`/`RGP2`/`RGP3` 按需持久池、单事务 Luau 重置、预派发 `WorkerFence` 稳态零刷盘、`CompareAndCommit`、`PhysicalDeviceKey` 串行化与拔出驱逐）；`criterion` 微基准与 `--fault-inject`。[宿主说明](../crates/plugin-host/README.md) | **待真机验证**：PureAural `0.5` 分协议延迟实测、强杀围栏与独立播放/采集连续性验收（`#50` / `#42`）。 |
+| 桌面无头状态机（`controls/state.rs`、`equalizer/state.rs`）、Manifest v3 透明 `preview.webp` 大卡片与有界 LRU、多设备电量快照、本机自定义 EQ 曲线（`custom.json`）、可选设置页 D3D11 PBR/IBL/AgX 3D 视口（`[device_model]` / `[[model_hotspots]]`、GLB `KHR_mesh_quantization`、回退 `preview.webp` 与离开即释放）、统一 `worker_fixture` `RGP3` 烟测、模块化 `scripts/smoke/`、安装器正式签名快照门禁（`#27`）与 `scripts/collect-hardware-evidence.py`。[桌面](../crates/desktop/src/panel/controls.rs) · [CLI](../crates/cli/src/main.rs) | **待 `docs/research/` 脱敏鼠键协议证据**：`P4`（`#46` Manifest v4 / 五维身份 / `CanonicalInputId` / 多集合 `on_report` / `CoreAudio` / 可选 `BleGatt`）、`P5`（`#44` Win11 Layered 任务栏电量浮窗）、`P6-B`（`#48` Schema 工作台）、`P6-C`（`#49` 全局 Profile / 前景联动 / Macro IR 与三层后端）。 |
 
 新增设备、写入能力和架构演进路线见[插件开发说明](plugin-development.md)与[架构 2.0 演进蓝图](architecture-v2-blueprint.md)。
