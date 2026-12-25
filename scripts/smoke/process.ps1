@@ -31,6 +31,7 @@ function Start-Smoke(
     [string]$RunIdValue = $runId,
     [switch]$ZeroPlugins,
     [switch]$NoSnapshot,
+    [switch]$MicrophoneGain,
     [string]$AppearanceFile = $appearanceFile,
     [string]$BatteryFixtureFile = '',
     [string]$TrayStateFile = ''
@@ -56,7 +57,7 @@ function Start-Smoke(
     $launch.EnvironmentVariables.Remove('RIGPANEL_SMOKE_MINIMIZED')
     if ($Minimized) { $launch.EnvironmentVariables['RIGPANEL_SMOKE_MINIMIZED'] = '1' }
     $launch.EnvironmentVariables.Remove('RIGPANEL_SMOKE_MICROPHONE_GAIN_ONLY')
-    if ($MicrophoneGainOnly) { $launch.EnvironmentVariables['RIGPANEL_SMOKE_MICROPHONE_GAIN_ONLY'] = '1' }
+    if ($MicrophoneGain) { $launch.EnvironmentVariables['RIGPANEL_SMOKE_MICROPHONE_GAIN_ONLY'] = '1' }
     $launch.EnvironmentVariables.Remove('RIGPANEL_SMOKE_ZERO_PLUGINS')
     if ($ZeroPlugins) { $launch.EnvironmentVariables['RIGPANEL_SMOKE_ZERO_PLUGINS'] = '1' }
     $launch.EnvironmentVariables.Remove('RIGPANEL_SMOKE_NO_SNAPSHOT')

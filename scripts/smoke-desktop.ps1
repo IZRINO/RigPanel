@@ -1,6 +1,8 @@
 ﻿param(
     [string]$OutputDir = (Join-Path $env:TEMP ('rigpanel-ui-' + [guid]::NewGuid().ToString('N'))),
     [ValidateSet('system', 'dark', 'light')][string]$Theme = 'system',
+    [string[]]$Suite,
+    [switch]$SkipBuild,
     [switch]$PluginSourcesOnly,
     [switch]$MicrophoneGainOnly,
     [switch]$PresetGroupsOnly,
@@ -11,9 +13,58 @@
 )
 
 $ErrorActionPreference = 'Stop'
-if (@($PluginSourcesOnly, $MicrophoneGainOnly, $PresetGroupsOnly, $SharedUiOnly, $AppSettingsOnly, $ZeroPluginsOnly | Where-Object { $_ }).Count -gt 1) {
+$validSuites = @(
+    'full', 'shared-ui', 'home', 'app-settings', 'about',
+    'controls', 'preset-groups', 'microphone-gain', 'plugins',
+    'plugin-sources', 'lifecycle', 'zero-plugins'
+)
+$legacyModes = @($PluginSourcesOnly, $MicrophoneGainOnly, $PresetGroupsOnly, $SharedUiOnly, $AppSettingsOnly, $ZeroPluginsOnly | Where-Object { $_ })
+if ($legacyModes.Count -gt 1) {
     throw 'Smoke mode switches (-PluginSourcesOnly, -MicrophoneGainOnly, -PresetGroupsOnly, -SharedUiOnly, -AppSettingsOnly, -ZeroPluginsOnly) are mutually exclusive'
 }
+$hasSuite = $PSBoundParameters.ContainsKey('Suite')
+if ($hasSuite -and $legacyModes.Count -gt 0) {
+    throw '-Suite cannot be combined with legacy mode switches (-PluginSourcesOnly, -MicrophoneGainOnly, -PresetGroupsOnly, -SharedUiOnly, -AppSettingsOnly, -ZeroPluginsOnly)'
+}
+$selectedSuites = [Collections.Generic.List[string]]::new()
+if ($hasSuite) {
+    foreach ($entry in $Suite) {
+        if ($null -eq $entry) { continue }
+        foreach ($part in ($entry -split ',')) {
+            $name = $part.Trim().ToLowerInvariant()
+            if (!$name) {
+                throw "Empty suite name in -Suite. Valid suites: $($validSuites -join ', ')"
+            }
+            if ($validSuites -notcontains $name) {
+                throw "Unknown suite '$name'. Valid suites: $($validSuites -join ', ')"
+            }
+            if (!$selectedSuites.Contains($name)) {
+                $selectedSuites.Add($name)
+            }
+        }
+    }
+    if ($selectedSuites.Count -eq 0) {
+        throw "No suites specified in -Suite. Valid suites: $($validSuites -join ', ')"
+    }
+    if ($selectedSuites.Contains('full') -and $selectedSuites.Count -gt 1) {
+        throw "Suite 'full' cannot be combined with other suites"
+    }
+} elseif ($PluginSourcesOnly) {
+    $selectedSuites.Add('plugin-sources')
+} elseif ($MicrophoneGainOnly) {
+    $selectedSuites.Add('microphone-gain')
+} elseif ($PresetGroupsOnly) {
+    $selectedSuites.Add('preset-groups')
+} elseif ($SharedUiOnly) {
+    $selectedSuites.Add('shared-ui')
+} elseif ($AppSettingsOnly) {
+    $selectedSuites.Add('app-settings')
+} elseif ($ZeroPluginsOnly) {
+    $selectedSuites.Add('zero-plugins')
+} else {
+    $selectedSuites.Add('full')
+}
+
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase, System.Drawing, System.Windows.Forms
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 
@@ -29,165 +80,100 @@ Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 
 $root = Split-Path -Parent $PSScriptRoot
 $testName = 'panel::smoke::native_desktop_smoke'
-Push-Location $root
-try {
-    $artifacts = cargo build --locked -p rigpanel-worker --features test-fixtures --bin rigpanel-worker-fixture --message-format json
-    if ($LASTEXITCODE -ne 0) { throw 'Could not build the mock HID worker fixture' }
-    $worker = $artifacts | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
-        Where-Object { $_.executable -and $_.target.name -eq 'rigpanel-worker-fixture' -and !$_.profile.test } |
-        Select-Object -Last 1 -ExpandProperty executable
-    if (!$worker) { throw 'Mock HID worker fixture not found' }
-    $artifacts = cargo test --locked -p rigpanel-desktop --no-run --message-format json
-    if ($LASTEXITCODE -ne 0) { throw 'Could not build the desktop test executable' }
-    $binary = $artifacts | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
-        Where-Object { $_.executable -and $_.target.name -eq 'rigpanel-desktop' -and $_.profile.test } |
-        Select-Object -Last 1 -ExpandProperty executable
-    if (!$binary) { throw 'Desktop test executable not found' }
-} finally {
-    Pop-Location
+if ($SkipBuild) {
+    $worker = Join-Path $root 'target\debug\rigpanel-worker-fixture.exe'
+    if (!(Test-Path -LiteralPath $worker -PathType Leaf)) {
+        throw "SkipBuild requested, but mock HID worker fixture is missing: $worker. Run without -SkipBuild first."
+    }
+    $depsDir = Join-Path $root 'target\debug\deps'
+    $buildOutDir = Join-Path $root 'target\debug\build\rigpanel-desktop'
+    $candidateBins = [Collections.Generic.List[IO.FileInfo]]::new()
+    if (Test-Path -LiteralPath $depsDir -PathType Container) {
+        foreach ($item in (Get-ChildItem -LiteralPath $depsDir -Filter 'rigpanel_desktop-*.exe' -File -ErrorAction SilentlyContinue)) {
+            $candidateBins.Add($item)
+        }
+    }
+    if (Test-Path -LiteralPath $buildOutDir -PathType Container) {
+        foreach ($outDir in (Get-ChildItem -LiteralPath $buildOutDir -Directory -ErrorAction SilentlyContinue)) {
+            $outPath = Join-Path $outDir.FullName 'out'
+            if (Test-Path -LiteralPath $outPath -PathType Container) {
+                foreach ($item in (Get-ChildItem -LiteralPath $outPath -Filter 'rigpanel_desktop-*.exe' -File -ErrorAction SilentlyContinue)) {
+                    $candidateBins.Add($item)
+                }
+            }
+        }
+    }
+    $binaryItem = $candidateBins |
+        Where-Object { $_.Name -cmatch '^rigpanel_desktop-[0-9a-f]+\.exe$' } |
+        Sort-Object LastWriteTimeUtc -Descending |
+        Select-Object -First 1
+    if (!$binaryItem) {
+        throw "SkipBuild requested, but no desktop test executable (rigpanel_desktop-*.exe) was found in '$depsDir' or '$buildOutDir\*\out'. Run without -SkipBuild first."
+    }
+    $binary = $binaryItem.FullName
+    Write-Output "Skipping build; reusing worker='$worker' and test binary='$binary'."
+} else {
+    Push-Location $root
+    try {
+        $artifacts = cargo build --locked -p rigpanel-worker --features test-fixtures --bin rigpanel-worker-fixture --message-format json
+        if ($LASTEXITCODE -ne 0) { throw 'Could not build the mock HID worker fixture' }
+        $worker = $artifacts | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+            Where-Object { $_.executable -and $_.target.name -eq 'rigpanel-worker-fixture' -and !$_.profile.test } |
+            Select-Object -Last 1 -ExpandProperty executable
+        if (!$worker) { throw 'Mock HID worker fixture not found' }
+        $artifacts = cargo test --locked -p rigpanel-desktop --no-run --message-format json
+        if ($LASTEXITCODE -ne 0) { throw 'Could not build the desktop test executable' }
+        $binary = $artifacts | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+            Where-Object { $_.executable -and $_.target.name -eq 'rigpanel-desktop' -and $_.profile.test } |
+            Select-Object -Last 1 -ExpandProperty executable
+        if (!$binary) { throw 'Desktop test executable not found' }
+    } finally {
+        Pop-Location
+    }
 }
 
 $hostThemeBefore = Read-HostAppsUseLightTheme
 $OutputDir = [IO.Path]::GetFullPath($OutputDir)
-$runId = [guid]::NewGuid().ToString('N')
-$data = Join-Path $OutputDir "data-$runId"
-$settingsFile = Join-Path $data 'RigPanel\app-settings.json'
-$importPathFile = Join-Path $data 'plugin-import-path.txt'
-$fixturePathFile = Join-Path $data 'plugin-fixture-path.txt'
-$debugClipboardFile = Join-Path $data 'plugin-debug-clipboard.txt'
-$fingerprintClipboardFile = Join-Path $data 'plugin-fingerprint-clipboard.txt'
-$openUrlFile = Join-Path $data 'plugin-open-url.txt'
-$openPathFile = Join-Path $data 'plugin-open-path.txt'
-$directIoFile = Join-Path $data 'direct-io.txt'
-$appearanceFile = if ($Theme -eq 'system') { Join-Path $data 'smoke-appearance.txt' } else { '' }
-$runKey = "Software\RigPanel\NativeSmoke\$runId"
 $isolationMarker = '.rigpanel-native-smoke'
-$children = [Collections.Generic.List[object]]::new()
-[void][IO.Directory]::CreateDirectory($data)
+
 function Resize-SmokeWindow([int]$Width, [int]$Height) {
-    [RigPanelWindow]::Resize($handle, $Width, $Height)
+    [RigPanelWindow]::Resize($script:handle, $Width, $Height)
     if ($RenderDpi) {
-        $expectedW = [int][Math]::Ceiling($Width * $uiScale)
-        $expectedH = [int][Math]::Ceiling($Height * $uiScale)
-        $actual = [RigPanelWindow]::WindowBounds($handle)
+        $expectedW = [int][Math]::Ceiling($Width * $script:uiScale)
+        $expectedH = [int][Math]::Ceiling($Height * $script:uiScale)
+        $actual = [RigPanelWindow]::WindowBounds($script:handle)
         if ($actual.Width -lt $expectedW -or $actual.Height -lt $expectedH) {
-            $work = [RigPanelWindow]::WorkArea($handle)
-            Write-Warning "Window clamped at render scale ${uiScale}: requested ${Width}x${Height} DIP (${expectedW}x${expectedH} px), got $($actual.Width)x$($actual.Height) px (work area $($work.Width)x$($work.Height) px)."
+            $work = [RigPanelWindow]::WorkArea($script:handle)
+            Write-Warning "Window clamped at render scale $($script:uiScale): requested ${Width}x${Height} DIP (${expectedW}x${expectedH} px), got $($actual.Width)x$($actual.Height) px (work area $($work.Width)x$($work.Height) px)."
         }
     }
 }
-try {
-    [RigPanelWindow]::RenderScale = if ($RenderDpi) { $RenderDpi / 96.0 } else { 0 }
-    [IO.File]::WriteAllText((Join-Path $data $isolationMarker), $runId)
-    $registry = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($runKey)
-    try {
-        $registry.SetValue('KeepForSmoke', 'unchanged')
-    } finally {
-        $registry.Dispose()
-    }
-    if ($ZeroPluginsOnly) {
-        $zeroSources = Join-Path $data 'plugin-source-smoke'
-        $zeroPlugins = Join-Path $data 'RigPanel\plugins'
-        $zeroHold = Join-Path $zeroSources 'initial-scan-hold'
-        [void][IO.Directory]::CreateDirectory($zeroSources)
-        [void][IO.Directory]::CreateDirectory($zeroPlugins)
-        [IO.File]::WriteAllText($zeroHold, '')
-        $process = Start-Smoke -ZeroPlugins
-        $handle = Wait-VisibleSmokeWindow $process 'zero-plugins home'
-        $uiScale = if ($RenderDpi) { $RenderDpi / 96.0 } else { [RigPanelWindow]::Scale($handle) }
-        $os = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
-        Write-Output "Windows $($os.DisplayVersion) $($os.CurrentBuild).$($os.UBR), native scale $([RigPanelWindow]::Scale($handle)), render scale $uiScale, theme $Theme."
-        [void](Wait-Node '我的设备')
-        Test-ZeroPluginsHome $zeroSources $zeroPlugins $zeroHold
-        Assert-HostThemeUnchanged $hostThemeBefore
-        Write-Output "Zero-plugins native smoke passed: $OutputDir"
-        return
-    }
-    $process = Start-Smoke
-    $handle = Wait-VisibleSmokeWindow $process
-    $uiScale = if ($RenderDpi) { $RenderDpi / 96.0 } else { [RigPanelWindow]::Scale($handle) }
+
+function Start-SmokeSession([string]$SuiteName, [switch]$ZeroPlugins, [switch]$MicrophoneGain) {
+    $stage = if ($ZeroPlugins) { 'zero-plugins home' } else { 'start' }
+    $script:process = Start-Smoke -ZeroPlugins:$ZeroPlugins -MicrophoneGain:$MicrophoneGain
+    $script:handle = Wait-VisibleSmokeWindow $script:process $stage
+    $script:uiScale = if ($RenderDpi) { $RenderDpi / 96.0 } else { [RigPanelWindow]::Scale($script:handle) }
     $os = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
-    Write-Output "Windows $($os.DisplayVersion) $($os.CurrentBuild).$($os.UBR), native scale $([RigPanelWindow]::Scale($handle)), render scale $uiScale, theme $Theme."
-    if ($RenderDpi) {
-        $work = [RigPanelWindow]::WorkArea($handle)
-        Write-Output "Work area: $($work.Width)x$($work.Height) px ($([Math]::Round($work.Width / $uiScale, 1))x$([Math]::Round($work.Height / $uiScale, 1)) DIP at render scale $uiScale)."
-        if (!$AppSettingsOnly -and !$MicrophoneGainOnly -and !$PresetGroupsOnly -and !$PluginSourcesOnly -and !$SharedUiOnly) {
-            $maxW = [int][Math]::Ceiling(1250 * $uiScale)
-            $maxH = [int][Math]::Ceiling(960 * $uiScale)
+    Write-Output "Windows $($os.DisplayVersion) $($os.CurrentBuild).$($os.UBR), native scale $([RigPanelWindow]::Scale($script:handle)), render scale $($script:uiScale), theme $Theme."
+    if ($RenderDpi -and !$ZeroPlugins) {
+        $work = [RigPanelWindow]::WorkArea($script:handle)
+        Write-Output "Work area: $($work.Width)x$($work.Height) px ($([Math]::Round($work.Width / $script:uiScale, 1))x$([Math]::Round($work.Height / $script:uiScale, 1)) DIP at render scale $($script:uiScale))."
+        if ($SuiteName -eq 'full') {
+            $maxW = [int][Math]::Ceiling(1250 * $script:uiScale)
+            $maxH = [int][Math]::Ceiling(960 * $script:uiScale)
             if ($maxW -gt $work.Width -or $maxH -gt $work.Height) {
-                Write-Warning "Full smoke max outer window 1250x960 DIP (${maxW}x${maxH} px at render scale $uiScale) exceeds work area $($work.Width)x$($work.Height) px; Windows may clamp windows during layout checks."
+                Write-Warning "Full smoke max outer window 1250x960 DIP (${maxW}x${maxH} px at render scale $($script:uiScale)) exceeds work area $($work.Width)x$($work.Height) px; Windows may clamp windows during layout checks."
             }
         }
     }
-    $quotedExe = '"{0}"' -f $process.MainModule.FileName
+    if (!$ZeroPlugins) {
+        $script:quotedExe = '"{0}"' -f $script:process.MainModule.FileName
+    }
     [void](Wait-Node '我的设备')
-    if ($AppSettingsOnly) {
-        Click-Element (Wait-SmokeId 'nav-app-settings' -Enabled)
-        [void](Wait-Node '应用设置')
-        Save-Shot 'app-settings-defaults'
-        $startupCanvas = [RigPanelWindow]::ReadCanvasPixel($handle, (Join-Path $OutputDir 'app-settings-defaults.png'))
-        Test-SharedTheme
-        if ($Theme -eq 'system') {
-            $startupTheme = if ($startupCanvas.GetBrightness() -lt 0.5) { 'dark' } else { 'light' }
-            Test-SystemAppearanceFollow $startupTheme
-        }
-        [RigPanelWindow]::CloseOwnedWindow($handle, $process.Id)
-        Assert-SmokeExit $process 'app settings only initial exit'
-        Test-AppSettingsDisabledSwitchAndBreakpoints
-        Test-ExternalBatteryTrayGate
-        Assert-HostThemeUnchanged $hostThemeBefore
-        Write-Output "App Settings native smoke passed: $OutputDir"
-        return
-    }
-    if ($MicrophoneGainOnly) {
-        Test-MicrophoneGain
-        Write-Output "Microphone Gain native smoke passed: $OutputDir"
-        return
-    }
-    if ($PresetGroupsOnly) {
-        Open-SmokePresetPackage 'smoke.legacy-presets' '合成旧版耳放'
-        [void](Wait-Node '插件附带' ([System.Windows.Automation.ControlType]::TabItem) -Enabled)
-        [void](Wait-Node '来源：插件附带 · 选择预设开始预览')
-        Assert-OfflinePresetPreview '合成插件曲线'
-        [RigPanelWindow]::Key($handle, 0x1b)
-        [void](Wait-Node '我的设备')
-        Assert-DirectIo @()
-        Test-GroupedPluginPresets
-        Write-Output "Preset Groups native smoke passed: $OutputDir"
-        return
-    }
-    if ($PluginSourcesOnly) {
-        Test-PluginSources
-        [RigPanelWindow]::CloseOwnedWindow($handle, $process.Id)
-        Assert-SmokeExit $process 'source test restart'
-        $process = Start-Smoke
-        $handle = Wait-VisibleSmokeWindow $process
-        Test-PluginSourceRestart
-        [RigPanelWindow]::CloseOwnedWindow($handle, $process.Id)
-        Assert-SmokeExit $process 'source test restart exit'
-        Test-PluginSourcesNoSnapshotStates
-        Write-Output "Plugin Sources native smoke passed: $OutputDir"
-        return
-    }
-    Test-SharedHome
-    if ($SharedUiOnly) {
-        Click-Element (Wait-SmokeId 'nav-app-settings' -Enabled)
-        Test-SharedTheme
-        Click-Element (Wait-SmokeId 'back-from-app-settings')
-        Click-Node '打开 测试耳放 的设置'
-        [void](Wait-SmokeId 'device-tabs')
-        if (@(Find-SmokeId 'direct-consent-cancel').Count -gt 0) {
-            Click-Element (Wait-SmokeId 'direct-consent-cancel' -Enabled)
-            Wait-Condition { @(Find-SmokeId 'direct-consent-title').Count -eq 0 } 'Direct consent dialog did not close on cancel'
-        }
-        Test-SharedDetail
-        Click-Element (Wait-SmokeId 'settings-back')
-        Set-DeveloperMode $true
-        Click-Element (Wait-SmokeId 'nav-plugins' -Enabled)
-        Test-SharedPluginPages
-        Write-Output "Shared UI native smoke passed: $OutputDir"
-        return
-    }
+}
+
+function Invoke-SmokeHomeLayout {
     $amp = '打开 测试耳放 的设置'
     $mouse = '检测 测试无线鼠标 的状态'
     Resize-SmokeWindow 540 700
@@ -217,10 +203,27 @@ try {
     $c = (Wait-Node '测试磁轴键盘').Current.BoundingRectangle
     if ($a.Top -ne $b.Top -or $c.X -le $b.X -or $c.Top -ge $a.Bottom) { throw 'Expected three columns' }
     Save-Shot 'home-wide'
+}
 
+function Set-SmokeAppSettingsForRestart {
     $button = [System.Windows.Automation.ControlType]::Button
-    $text = [System.Windows.Automation.ControlType]::Text
     $radio = [System.Windows.Automation.ControlType]::RadioButton
+    Invoke-NodeKey (Wait-Node '开机自启动' $button -Enabled) 0x20 # Space
+    Assert-SavedSettings $true $false $false 'exit'
+    Click-Element (Wait-Node '自启动时最小化到托盘' $button -Enabled)
+    Assert-SavedSettings $true $true $false 'exit'
+    Click-Element (Wait-Node '任务栏显示设备电量' $button -Enabled)
+    Assert-SavedSettings $true $true $true 'exit'
+    Invoke-NodeKey (Wait-Node '隐藏到任务栏托盘' $radio -Enabled) 0x20
+    Assert-SavedSettings $true $true $true 'minimize_to_tray'
+    Click-Element (Wait-Node '开机自启动' $button -Enabled)
+    Assert-SavedSettings $false $true $true 'minimize_to_tray'
+    Click-Element (Wait-Node '开机自启动' $button -Enabled)
+    Assert-SavedSettings $true $true $true 'minimize_to_tray'
+}
+
+function Invoke-SmokeAppSettingsFlow {
+    $button = [System.Windows.Automation.ControlType]::Button
     $gear = Wait-SmokeId 'nav-app-settings' -Enabled
     [void](Wait-Node '刷新' $button -Enabled)
     Focus-SmokeNode $gear
@@ -239,18 +242,7 @@ try {
     Click-Element (Wait-SmokeId 'back-from-app-settings' -Enabled)
     [void](Wait-Node '我的设备')
     Click-Element (Wait-SmokeId 'nav-app-settings' -Enabled)
-    Invoke-NodeKey (Wait-Node '开机自启动' $button -Enabled) 0x20 # Space
-    Assert-SavedSettings $true $false $false 'exit'
-    Click-Element (Wait-Node '自启动时最小化到托盘' $button -Enabled)
-    Assert-SavedSettings $true $true $false 'exit'
-    Click-Element (Wait-Node '任务栏显示设备电量' $button -Enabled)
-    Assert-SavedSettings $true $true $true 'exit'
-    Invoke-NodeKey (Wait-Node '隐藏到任务栏托盘' $radio -Enabled) 0x20
-    Assert-SavedSettings $true $true $true 'minimize_to_tray'
-    Click-Element (Wait-Node '开机自启动' $button -Enabled)
-    Assert-SavedSettings $false $true $true 'minimize_to_tray'
-    Click-Element (Wait-Node '开机自启动' $button -Enabled)
-    Assert-SavedSettings $true $true $true 'minimize_to_tray'
+    Set-SmokeAppSettingsForRestart
     Save-Shot 'app-settings-saved'
     Write-Output 'App settings verified with keyboard and UI Automation, versioned persistence, and isolated Run enable/update/remove.'
 
@@ -280,7 +272,12 @@ try {
     Assert-SavedSettings $true $true $true 'minimize_to_tray' $restartTheme
     Save-Shot 'app-theme-before-restart' -ExpectedTheme $restartCanvasTheme
     Write-Output "Theme verified with exclusive radio selection, Space activation, saved $restartTheme preference and $restartCanvasTheme canvas."
+    return @{ RestartTheme = $restartTheme; RestartCanvasTheme = $restartCanvasTheme }
+}
 
+function Invoke-SmokeAboutFlow {
+    $button = [System.Windows.Automation.ControlType]::Button
+    $text = [System.Windows.Automation.ControlType]::Text
     [void](Scroll-ToSettingsNode '关于 RigPanel')
     $version = [regex]::Match(
         [IO.File]::ReadAllText((Join-Path $root 'Cargo.toml')),
@@ -335,6 +332,14 @@ try {
     [void](Wait-Node '我的设备')
     Wait-NodeGone '应用设置'
     Write-Output 'About verified the repository link, version, project license, read-only notices, scrolling, and Escape navigation.'
+}
+
+function Invoke-SmokeControlsFlow {
+    $amp = '打开 测试耳放 的设置'
+    $button = [System.Windows.Automation.ControlType]::Button
+    $text = [System.Windows.Automation.ControlType]::Text
+    $radio = [System.Windows.Automation.ControlType]::RadioButton
+    $slider = [System.Windows.Automation.ControlType]::Slider
 
     $keyboardPlugin = "fixture.keyboard.$('m' * 63)"
     $keyboardActions = '测试磁轴键盘 的更多操作'
@@ -352,7 +357,7 @@ try {
     if ($actualPlugin -cne $wrappedId) {
         throw "Home direct consent wrapped plugin ID unexpectedly: $actualPlugin"
     }
-    Click-Element (Wait-Node '技术端点与完整指纹' ([System.Windows.Automation.ControlType]::Button) -Enabled)
+    Click-Element (Wait-Node '技术端点与完整指纹' $button -Enabled)
     if (((Wait-SmokeId 'direct-consent-sha256').Current.Name -replace '\s', '') -cne 'a536c2f759e1bc84367a3d5b9dfe8434a8bc012c3b458a27cc8fd5d9f5e11976') {
         throw 'Home direct consent did not display the complete plugin SHA-256'
     }
@@ -409,7 +414,6 @@ try {
     Click-Node '关闭设备列表提示'
     Wait-NodeGone '关闭设备列表提示'
 
-    $slider = [System.Windows.Automation.ControlType]::Slider
     $music = @('烟测曲线', '烟测音乐二', '烟测音乐三', '烟测音乐四')
     $game = @('烟测脚步', '烟测枪声', '烟测语音', '烟测氛围')
 
@@ -555,11 +559,11 @@ try {
     Click-Element (Wait-Node '返回我的设备' $button -Enabled)
     [void](Wait-Node '我的设备')
     Assert-LivePluginDebug '读取设置'
-    Test-PluginManagement
-    Test-PluginSources
-    [RigPanelWindow]::Scroll($handle, 15)
-    Resize-SmokeWindow 1250 800
+}
 
+function Invoke-SmokeRevokeDirectRead {
+    $amp = '打开 测试耳放 的设置'
+    $slider = [System.Windows.Automation.ControlType]::Slider
     Click-Node $amp
     [void](Wait-Node '设备音量' $slider -Enabled)
     Click-Element (Wait-SmokeId 'settings-direct' -Enabled)
@@ -571,84 +575,291 @@ try {
     if (@(Find-Node '设备音量' $slider).Count -ne 0) {
         throw 'Revoking Direct HID read left device volume controls visible'
     }
+}
 
-    $trayHost = Find-TrayHost $process
+function Invoke-SmokeLifecycleFlow(
+    [string]$RestartTheme,
+    [string]$RestartCanvasTheme,
+    [string]$ExpectedDuplicateNode,
+    [switch]$VerifySourceRestart
+) {
+    $button = [System.Windows.Automation.ControlType]::Button
+    $radio = [System.Windows.Automation.ControlType]::RadioButton
+    $trayHost = Find-TrayHost $script:process
     if (![RigPanelWindow]::HasTrayIcon($trayHost)) { throw 'The desktop has no shell notification icon' }
     Hide-SmokeWindow $trayHost
     Assert-SmokeExit (Start-Smoke -Minimized) 'quiet duplicate launch'
-    Assert-QuietWindow $process $handle
+    Assert-QuietWindow $script:process $script:handle
     Assert-SmokeExit (Start-Smoke) 'normal duplicate launch'
-    if ((Wait-VisibleSmokeWindow $process 'normal duplicate launch') -ne $handle) { throw 'Duplicate launch created a replacement window' }
-    [void](Wait-Node '设备控制权限已更新')
+    if ((Wait-VisibleSmokeWindow $script:process 'normal duplicate launch') -ne $script:handle) { throw 'Duplicate launch created a replacement window' }
+    [void](Wait-Node $ExpectedDuplicateNode)
 
     Hide-SmokeWindow $trayHost
-    [RigPanelWindow]::TrayClick($trayHost, $process.Id, 0x202)
-    if ((Wait-VisibleSmokeWindow $process 'tray click') -ne $handle) { throw 'Tray click did not reveal the original window' }
+    [RigPanelWindow]::TrayClick($trayHost, $script:process.Id, 0x202)
+    if ((Wait-VisibleSmokeWindow $script:process 'tray click') -ne $script:handle) { throw 'Tray click did not reveal the original window' }
     Hide-SmokeWindow $trayHost
-    [RigPanelWindow]::TrayClick($trayHost, $process.Id, 0x203)
-    if ((Wait-VisibleSmokeWindow $process 'tray double-click') -ne $handle) { throw 'Tray double-click did not reveal the original window' }
+    [RigPanelWindow]::TrayClick($trayHost, $script:process.Id, 0x203)
+    if ((Wait-VisibleSmokeWindow $script:process 'tray double-click') -ne $script:handle) { throw 'Tray double-click did not reveal the original window' }
     Hide-SmokeWindow $trayHost
     Invoke-TrayMenu $trayHost '打开 RigPanel'
-    if ((Wait-VisibleSmokeWindow $process 'tray menu Open') -ne $handle) { throw 'Tray Open did not reveal the original window' }
+    if ((Wait-VisibleSmokeWindow $script:process 'tray menu Open') -ne $script:handle) { throw 'Tray Open did not reveal the original window' }
     Hide-SmokeWindow $trayHost
     Invoke-TrayMenu $trayHost '退出 RigPanel'
-    Assert-SmokeExit $process 'tray Exit' $trayHost
+    Assert-SmokeExit $script:process 'tray Exit' $trayHost
 
-    $process = Start-Smoke -Minimized
-    Assert-QuietWindow $process
-    Wait-Condition { [RigPanelWindow]::HasTrayIcon((Find-TrayHost $process)) } 'Quiet startup did not register a shell icon'
-    Assert-QuietWindow $process
-    $trayHost = Find-TrayHost $process
-    [RigPanelWindow]::TrayClick($trayHost, $process.Id, 0x202)
-    $handle = Wait-VisibleSmokeWindow $process 'tray click after quiet startup'
+    $script:process = Start-Smoke -Minimized
+    Assert-QuietWindow $script:process
+    Wait-Condition { [RigPanelWindow]::HasTrayIcon((Find-TrayHost $script:process)) } 'Quiet startup did not register a shell icon'
+    Assert-QuietWindow $script:process
+    $trayHost = Find-TrayHost $script:process
+    [RigPanelWindow]::TrayClick($trayHost, $script:process.Id, 0x202)
+    $script:handle = Wait-VisibleSmokeWindow $script:process 'tray click after quiet startup'
     [void](Wait-Node '我的设备')
     Resize-SmokeWindow 1250 800
-    Save-Shot 'app-theme-after-restart' -ExpectedTheme $restartCanvasTheme
-    Test-PluginSourceRestart
+    Save-Shot 'app-theme-after-restart' -ExpectedTheme $RestartCanvasTheme
+    if ($VerifySourceRestart) {
+        Test-PluginSourceRestart
+    }
     Click-Element (Wait-SmokeId 'nav-app-settings' -Enabled)
     Assert-SettingsControls $true $true $true $false
-    Assert-ThemeChoices $restartTheme
+    Assert-ThemeChoices $RestartTheme
     Click-Element (Wait-Node '退出程序' $radio -Enabled)
-    Assert-SavedSettings $true $true $true 'exit' $restartTheme
+    Assert-SavedSettings $true $true $true 'exit' $RestartTheme
     Click-Element (Wait-Node '开机自启动' $button -Enabled)
-    Assert-SavedSettings $false $true $true 'exit' $restartTheme
-    [RigPanelWindow]::CloseOwnedWindow($handle, $process.Id)
-    Assert-SmokeExit $process 'window close with Exit selected' $trayHost
+    Assert-SavedSettings $false $true $true 'exit' $RestartTheme
+    [RigPanelWindow]::CloseOwnedWindow($script:handle, $script:process.Id)
+    Assert-SmokeExit $script:process 'window close with Exit selected' $trayHost
     Write-Output 'Lifecycle verified quiet and normal duplicate launches, both tray callbacks, quiet startup, theme restoration, and process/icon cleanup.'
-    Test-AppSettingsDisabledSwitchAndBreakpoints
-    Test-ExternalBatteryTrayGate
-    Test-PluginSourcesNoSnapshotStates
-} catch {
-    Write-Warning $_.ScriptStackTrace
-    if ($handle -and [RigPanelWindow]::IsWindow($handle)) {
-        try { Save-Shot 'failure' } catch { Write-Warning $_ }
-    }
-    throw
-} finally {
+}
+
+function Invoke-SmokeSuite([string]$SuiteName) {
+    $script:runId = [guid]::NewGuid().ToString('N')
+    $script:data = Join-Path $OutputDir "data-$($script:runId)"
+    $script:settingsFile = Join-Path $script:data 'RigPanel\app-settings.json'
+    $script:importPathFile = Join-Path $script:data 'plugin-import-path.txt'
+    $script:fixturePathFile = Join-Path $script:data 'plugin-fixture-path.txt'
+    $script:debugClipboardFile = Join-Path $script:data 'plugin-debug-clipboard.txt'
+    $script:fingerprintClipboardFile = Join-Path $script:data 'plugin-fingerprint-clipboard.txt'
+    $script:openUrlFile = Join-Path $script:data 'plugin-open-url.txt'
+    $script:openPathFile = Join-Path $script:data 'plugin-open-path.txt'
+    $script:directIoFile = Join-Path $script:data 'direct-io.txt'
+    $script:appearanceFile = if ($Theme -eq 'system') { Join-Path $script:data 'smoke-appearance.txt' } else { '' }
+    $script:runKey = "Software\RigPanel\NativeSmoke\$($script:runId)"
+    $script:children = [Collections.Generic.List[object]]::new()
+    $script:process = $null
+    $script:handle = [IntPtr]::Zero
+    $script:uiScale = 1
+    $script:quotedExe = ''
+    [void][IO.Directory]::CreateDirectory($script:data)
     try {
-        foreach ($record in $children) {
-            $child = $record.Process
-            if (!$child.HasExited) {
-                $ownedHost = Find-TrayHost $child
-                if ([RigPanelWindow]::IsOwned($ownedHost, $child.Id)) {
-                    [RigPanelWindow]::CloseOwnedWindow($ownedHost, $child.Id)
-                } else {
-                    [void]$child.CloseMainWindow()
-                }
-                if (!$child.WaitForExit(3000)) {
-                    Stop-Process -Id $child.Id
-                    $child.WaitForExit()
-                }
-            }
-            if ($record.Output -and $record.Output.Result) { Write-Output $record.Output.Result }
-            if ($record.Errors -and $record.Errors.Result) { Write-Output $record.Errors.Result }
-            $child.Dispose()
+        [RigPanelWindow]::RenderScale = if ($RenderDpi) { $RenderDpi / 96.0 } else { 0 }
+        [IO.File]::WriteAllText((Join-Path $script:data $isolationMarker), $script:runId)
+        $registry = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($script:runKey)
+        try {
+            $registry.SetValue('KeepForSmoke', 'unchanged')
+        } finally {
+            $registry.Dispose()
         }
+
+        switch ($SuiteName) {
+            'zero-plugins' {
+                $zeroSources = Join-Path $script:data 'plugin-source-smoke'
+                $zeroPlugins = Join-Path $script:data 'RigPanel\plugins'
+                $zeroHold = Join-Path $zeroSources 'initial-scan-hold'
+                [void][IO.Directory]::CreateDirectory($zeroSources)
+                [void][IO.Directory]::CreateDirectory($zeroPlugins)
+                [IO.File]::WriteAllText($zeroHold, '')
+                Start-SmokeSession $SuiteName -ZeroPlugins
+                Test-ZeroPluginsHome $zeroSources $zeroPlugins $zeroHold
+                $label = 'Zero-plugins'
+            }
+            'app-settings' {
+                Start-SmokeSession $SuiteName
+                Click-Element (Wait-SmokeId 'nav-app-settings' -Enabled)
+                [void](Wait-Node '应用设置')
+                Save-Shot 'app-settings-defaults'
+                $startupCanvas = [RigPanelWindow]::ReadCanvasPixel($script:handle, (Join-Path $OutputDir 'app-settings-defaults.png'))
+                Test-SharedTheme
+                if ($Theme -eq 'system') {
+                    $startupTheme = if ($startupCanvas.GetBrightness() -lt 0.5) { 'dark' } else { 'light' }
+                    Test-SystemAppearanceFollow $startupTheme
+                }
+                [RigPanelWindow]::CloseOwnedWindow($script:handle, $script:process.Id)
+                Assert-SmokeExit $script:process 'app settings only initial exit'
+                Test-AppSettingsDisabledSwitchAndBreakpoints
+                Test-ExternalBatteryTrayGate
+                $label = 'App Settings'
+            }
+            'about' {
+                Start-SmokeSession $SuiteName
+                Resize-SmokeWindow 1250 800
+                Click-Element (Wait-SmokeId 'nav-app-settings' -Enabled)
+                [void](Wait-Node '应用设置')
+                Invoke-SmokeAboutFlow
+                $label = 'About'
+            }
+            'home' {
+                Start-SmokeSession $SuiteName
+                Test-SharedHome
+                Invoke-SmokeHomeLayout
+                $label = 'Home'
+            }
+            'shared-ui' {
+                Start-SmokeSession $SuiteName
+                Test-SharedHome
+                Click-Element (Wait-SmokeId 'nav-app-settings' -Enabled)
+                Test-SharedTheme
+                Click-Element (Wait-SmokeId 'back-from-app-settings')
+                Click-Node '打开 测试耳放 的设置'
+                [void](Wait-SmokeId 'device-tabs')
+                if (@(Find-SmokeId 'direct-consent-cancel').Count -gt 0) {
+                    Click-Element (Wait-SmokeId 'direct-consent-cancel' -Enabled)
+                    Wait-Condition { @(Find-SmokeId 'direct-consent-title').Count -eq 0 } 'Direct consent dialog did not close on cancel'
+                }
+                Test-SharedDetail
+                Click-Element (Wait-SmokeId 'settings-back')
+                Set-DeveloperMode $true
+                Click-Element (Wait-SmokeId 'nav-plugins' -Enabled)
+                Test-SharedPluginPages
+                $label = 'Shared UI'
+            }
+            'controls' {
+                Start-SmokeSession $SuiteName
+                Invoke-SmokeControlsFlow
+                [RigPanelWindow]::Scroll($script:handle, 15)
+                Resize-SmokeWindow 1250 800
+                Invoke-SmokeRevokeDirectRead
+                $label = 'Controls'
+            }
+            'microphone-gain' {
+                Start-SmokeSession $SuiteName -MicrophoneGain
+                Test-MicrophoneGain
+                $label = 'Microphone Gain'
+            }
+            'preset-groups' {
+                Start-SmokeSession $SuiteName
+                Open-SmokePresetPackage 'smoke.legacy-presets' '合成旧版耳放'
+                [void](Wait-Node '插件附带' ([System.Windows.Automation.ControlType]::TabItem) -Enabled)
+                [void](Wait-Node '来源：插件附带 · 选择预设开始预览')
+                Assert-OfflinePresetPreview '合成插件曲线'
+                [RigPanelWindow]::Key($script:handle, 0x1b)
+                [void](Wait-Node '我的设备')
+                Assert-DirectIo @()
+                Test-GroupedPluginPresets
+                $label = 'Preset Groups'
+            }
+            'plugins' {
+                Start-SmokeSession $SuiteName
+                Set-DeveloperMode $true
+                Test-PluginManagement
+                $label = 'Plugins'
+            }
+            'plugin-sources' {
+                Start-SmokeSession $SuiteName
+                Test-PluginSources
+                [RigPanelWindow]::CloseOwnedWindow($script:handle, $script:process.Id)
+                Assert-SmokeExit $script:process 'source test restart'
+                $script:process = Start-Smoke
+                $script:handle = Wait-VisibleSmokeWindow $script:process
+                Test-PluginSourceRestart
+                [RigPanelWindow]::CloseOwnedWindow($script:handle, $script:process.Id)
+                Assert-SmokeExit $script:process 'source test restart exit'
+                Test-PluginSourcesNoSnapshotStates
+                $label = 'Plugin Sources'
+            }
+            'lifecycle' {
+                Start-SmokeSession $SuiteName
+                Resize-SmokeWindow 1250 800
+                Click-Element (Wait-SmokeId 'nav-app-settings' -Enabled)
+                [void](Wait-Node '应用设置')
+                if ($Theme -eq 'system') {
+                    $probe = Join-Path $script:data 'canvas-probe.png'
+                    try {
+                        [void][RigPanelWindow]::Capture($script:handle, $probe, 'system')
+                        $startupCanvas = [RigPanelWindow]::ReadCanvasPixel($script:handle, $probe)
+                    } finally {
+                        if ([IO.File]::Exists($probe)) { [IO.File]::Delete($probe) }
+                    }
+                    $startupTheme = if ($startupCanvas.GetBrightness() -lt 0.5) { 'dark' } else { 'light' }
+                    $restartTheme = if ($startupTheme -eq 'dark') { 'light' } else { 'dark' }
+                    $restartCanvasTheme = $restartTheme
+                } else {
+                    $restartTheme = if ($Theme -eq 'dark') { 'light' } else { 'dark' }
+                    $restartCanvasTheme = $Theme
+                }
+                Set-SmokeAppSettingsForRestart
+                Invoke-NodeKey (Wait-SmokeId "app-theme-$restartTheme" -Enabled) 0x20 # Space
+                Assert-SavedSettings $true $true $true 'minimize_to_tray' $restartTheme
+                Invoke-SmokeLifecycleFlow -RestartTheme $restartTheme -RestartCanvasTheme $restartCanvasTheme -ExpectedDuplicateNode '应用设置已保存'
+                $label = 'Lifecycle'
+            }
+            'full' {
+                Start-SmokeSession $SuiteName
+                Test-SharedHome
+                Invoke-SmokeHomeLayout
+                $themeState = Invoke-SmokeAppSettingsFlow
+                Invoke-SmokeAboutFlow
+                Invoke-SmokeControlsFlow
+                Test-PluginManagement
+                Test-PluginSources
+                [RigPanelWindow]::Scroll($script:handle, 15)
+                Resize-SmokeWindow 1250 800
+                Invoke-SmokeRevokeDirectRead
+                Invoke-SmokeLifecycleFlow -RestartTheme $themeState.RestartTheme -RestartCanvasTheme $themeState.RestartCanvasTheme -ExpectedDuplicateNode '设备控制权限已更新' -VerifySourceRestart
+                Test-AppSettingsDisabledSwitchAndBreakpoints
+                Test-ExternalBatteryTrayGate
+                Test-PluginSourcesNoSnapshotStates
+                $label = 'Native'
+            }
+        }
+    } catch {
+        Write-Warning $_.ScriptStackTrace
+        if ($script:handle -and [RigPanelWindow]::IsWindow($script:handle)) {
+            try { Save-Shot 'failure' } catch { Write-Warning $_ }
+        }
+        throw
     } finally {
-        [RigPanelWindow]::RenderScale = 0
-        [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKey($runKey, $false)
-        Remove-SmokeDataDirectory $data $runId
+        try {
+            foreach ($record in $script:children) {
+                $child = $record.Process
+                if (!$child.HasExited) {
+                    $ownedHost = Find-TrayHost $child
+                    if ([RigPanelWindow]::IsOwned($ownedHost, $child.Id)) {
+                        [RigPanelWindow]::CloseOwnedWindow($ownedHost, $child.Id)
+                    } else {
+                        [void]$child.CloseMainWindow()
+                    }
+                    if (!$child.WaitForExit(3000)) {
+                        Stop-Process -Id $child.Id
+                        $child.WaitForExit()
+                    }
+                }
+                if ($record.Output -and $record.Output.Result) { Write-Output $record.Output.Result }
+                if ($record.Errors -and $record.Errors.Result) { Write-Output $record.Errors.Result }
+                $child.Dispose()
+            }
+        } finally {
+            $script:handle = [IntPtr]::Zero
+            $script:process = $null
+            [RigPanelWindow]::RenderScale = 0
+            [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKey($script:runKey, $false)
+            Remove-SmokeDataDirectory $script:data $script:runId
+        }
+    }
+    Assert-HostThemeUnchanged $hostThemeBefore
+    if ($SuiteName -eq 'full') {
+        Write-Output "Native smoke passed: $OutputDir"
+    } else {
+        Write-Output "$label native smoke passed: $OutputDir"
     }
 }
-Assert-HostThemeUnchanged $hostThemeBefore
-Write-Output "Native smoke passed: $OutputDir"
+
+foreach ($suiteName in $selectedSuites) {
+    if ($selectedSuites.Count -gt 1) {
+        Write-Output "=== Running smoke suite: $suiteName ==="
+    }
+    Invoke-SmokeSuite $suiteName
+}
+if ($selectedSuites.Count -gt 1) {
+    Write-Output "Selected smoke suites passed ($($selectedSuites -join ', ')): $OutputDir"
+}
