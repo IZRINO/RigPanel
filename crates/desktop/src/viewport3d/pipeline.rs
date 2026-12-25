@@ -1,0 +1,1655 @@
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::sync::Arc;
+
+use bytemuck::{Pod, Zeroable};
+use gpui_kit::RenderImage;
+use image::{Frame, RgbaImage};
+use smallvec::SmallVec;
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::{
+    D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL,
+    D3D11_BIND_INDEX_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_BIND_VERTEX_BUFFER, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE,
+    D3D11_BLEND_OP_ADD, D3D11_BLEND_SRC_ALPHA, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL,
+    D3D11_COMPARISON_LESS_EQUAL, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE, D3D11_CULL_BACK,
+    D3D11_CULL_NONE, D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_WRITE_MASK_ALL,
+    D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_FILL_SOLID, D3D11_INPUT_ELEMENT_DESC,
+    D3D11_INPUT_PER_VERTEX_DATA, D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT, D3D11_QUERY_DESC, D3D11_QUERY_TIMESTAMP,
+    D3D11_QUERY_TIMESTAMP_DISJOINT, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
+    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_SUBRESOURCE_DATA,
+    D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
+    D3D11_USAGE_IMMUTABLE, D3D11_USAGE_STAGING, D3D11_VIEWPORT, ID3D11Asynchronous,
+    ID3D11BlendState, ID3D11Buffer, ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device,
+    ID3D11DeviceContext, ID3D11InputLayout, ID3D11PixelShader, ID3D11Query, ID3D11RasterizerState,
+    ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R16_UINT,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT,
+    DXGI_SAMPLE_DESC,
+};
+use windows::core::{Interface, PCSTR, s};
+
+use crate::viewport3d::device::{D3D11Device, ViewportError, classify_dx_error};
+use crate::viewport3d::metrics::{FrameTimings, Stopwatch};
+
+const PREFERRED_MSAA_SAMPLES: u32 = 4;
+
+const PASS1_HLSL: &str = r#"
+cbuffer SceneConstants : register(b0) {
+    row_major float4x4 mvp;
+    row_major float4x4 model;
+    float4 solid_color_and_mode; // rgb = linear color, w = mode (0=lit, 1=flat_unlit, 2=contact_shadow)
+};
+
+struct VsIn {
+    float3 pos : POSITION;
+    float3 normal : NORMAL;
+    float2 uv : TEXCOORD0;
+};
+
+struct VsOut {
+    float4 clip_pos : SV_Position;
+    float3 world_normal : NORMAL;
+    float3 world_pos : TEXCOORD0;
+    float2 uv : TEXCOORD1;
+};
+
+VsOut vs_main(VsIn input) {
+    VsOut output;
+    output.clip_pos = mul(float4(input.pos, 1.0), mvp);
+    output.world_normal = mul(float4(input.normal, 0.0), model).xyz;
+    output.world_pos = mul(float4(input.pos, 1.0), model).xyz;
+    output.uv = input.uv;
+    return output;
+}
+
+float4 ps_main(VsOut input) : SV_Target {
+    float mode = solid_color_and_mode.w;
+    if (mode > 1.5) {
+        // Soft radial contact shadow in linear space (Porter-Duff Over via separate alpha blend).
+        float2 p = input.uv * 2.0 - 1.0;
+        float dist = length(p);
+        float alpha = saturate(1.0 - smoothstep(0.18, 0.98, dist));
+        alpha = alpha * alpha * 0.44;
+        return float4(solid_color_and_mode.rgb, alpha);
+    }
+    if (mode > 0.5) {
+        return float4(solid_color_and_mode.rgb, 1.0);
+    }
+
+    float3 n = normalize(input.world_normal);
+    float3 view_pos = float3(0.0, 1.45, -4.4);
+    float3 v = normalize(view_pos - input.world_pos);
+    float3 key_dir = normalize(float3(0.55, 0.85, -0.55));
+    float3 rim_dir = normalize(float3(-0.7, 0.4, 0.6));
+
+    float ndl = saturate(dot(n, key_dir));
+    float3 h = normalize(key_dir + v);
+    float spec = pow(saturate(dot(n, h)), 44.0);
+    float rim = pow(saturate(1.0 - saturate(dot(n, v))), 3.0) * saturate(dot(n, rim_dir) * 0.5 + 0.5);
+    float hemi = n.y * 0.5 + 0.5;
+
+    float3 base_albedo = solid_color_and_mode.rgb;
+    float3 ambient = base_albedo * lerp(float3(0.08, 0.10, 0.14), float3(0.32, 0.36, 0.44), hemi);
+    float3 key = base_albedo * float3(1.15, 1.10, 1.04) * ndl;
+    float3 specular = float3(0.85, 0.90, 1.0) * spec * 0.65;
+    float3 rim_light = float3(0.35, 0.55, 0.95) * rim * 0.55;
+
+    return float4(ambient + key + specular + rim_light, 1.0);
+}
+"#;
+
+const PASS2_RESOLVE_HLSL_SINGLE: &str = r#"
+cbuffer ResolveParams : register(b0) {
+    uint sample_count;
+    uint3 _pad;
+};
+
+Texture2D<float4> msaa_tex : register(t0);
+
+float4 vs_fullscreen(uint id : SV_VertexID) : SV_Position {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+}
+
+float3 linear_to_srgb(float3 c) {
+    c = saturate(c);
+    float3 lo = c * 12.92;
+    float3 hi = 1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055;
+    return lerp(lo, hi, step(0.0031308, c));
+}
+
+float4 ps_resolve(float4 pos : SV_Position) : SV_Target {
+    int2 coord = int2(pos.xy);
+    float4 avg = msaa_tex.Load(int3(coord, 0));
+    if (avg.a <= 1e-4) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+    float3 straight = avg.rgb / avg.a;
+    return float4(linear_to_srgb(straight), saturate(avg.a));
+}
+"#;
+
+const PASS2_RESOLVE_HLSL_MSAA: &str = r#"
+cbuffer ResolveParams : register(b0) {
+    uint sample_count;
+    uint3 _pad;
+};
+
+Texture2DMS<float4> msaa_tex : register(t0);
+
+float4 vs_fullscreen(uint id : SV_VertexID) : SV_Position {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+}
+
+float3 linear_to_srgb(float3 c) {
+    c = saturate(c);
+    float3 lo = c * 12.92;
+    float3 hi = 1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055;
+    return lerp(lo, hi, step(0.0031308, c));
+}
+
+float4 ps_resolve(float4 pos : SV_Position) : SV_Target {
+    int2 coord = int2(pos.xy);
+    float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+    [loop]
+    for (uint i = 0; i < sample_count; ++i) {
+        sum += msaa_tex.Load(coord, int(i));
+    }
+    float4 avg = sum / float(sample_count);
+    if (avg.a <= 1e-4) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+    float3 straight = avg.rgb / avg.a;
+    return float4(linear_to_srgb(straight), saturate(avg.a));
+}
+"#;
+
+/// Exact IEC 61966-2-1 sRGB byte (`0..=255`) to linear float conversion.
+pub fn srgb_u8_to_linear(value: u8) -> f32 {
+    let c = value as f32 / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Scene variant rendered by Pass 1.
+#[derive(Debug, Clone, Copy)]
+pub enum SceneMode {
+    /// Lit rotating beveled cube + soft translucent ground contact shadow quad.
+    Showcase { yaw_rad: f32, pitch_rad: f32 },
+    /// Solid unlit slanted quad over transparent `(0,0,0,0)` for straight-alpha anti-halo tests.
+    SolidQuad {
+        linear_rgb: [f32; 3],
+        angle_rad: f32,
+        scale: f32,
+    },
+}
+
+/// Output returned by [`ViewportPipeline::render_frame`].
+pub struct RenderedFrame {
+    pub image: Option<Arc<RenderImage>>,
+    pub timings: FrameTimings,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct Vertex {
+    pub(crate) pos: [f32; 3],
+    pub(crate) normal: [f32; 3],
+    pub(crate) uv: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SceneConstants {
+    mvp: [[f32; 4]; 4],
+    model: [[f32; 4]; 4],
+    solid_color_and_mode: [f32; 4],
+}
+
+const _: () = assert!(size_of::<SceneConstants>() % 16 == 0);
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ResolveConstants {
+    sample_count: u32,
+    _pad: [u32; 3],
+}
+
+const _: () = assert!(size_of::<ResolveConstants>() % 16 == 0);
+
+struct TimestampSlot {
+    disjoint: ID3D11Query,
+    t_start: ID3D11Query,
+    t_after_pass1: ID3D11Query,
+    t_after_pass2: ID3D11Query,
+    t_after_copy: ID3D11Query,
+    in_flight: bool,
+}
+
+struct MappedTexture<'a> {
+    context: &'a ID3D11DeviceContext,
+    texture: &'a ID3D11Texture2D,
+    mapped: D3D11_MAPPED_SUBRESOURCE,
+}
+
+impl Drop for MappedTexture<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            self.context.Unmap(self.texture, 0);
+        }
+    }
+}
+
+/// Two-pass MSAA HDR -> Straight-BGRA sRGB resolve + configurable staging ring pipeline.
+pub struct ViewportPipeline {
+    width: u32,
+    height: u32,
+    ring_depth: usize,
+    sample_count: u32,
+    frame_index: u64,
+    slots_written: usize,
+
+    msaa_rtv: ID3D11RenderTargetView,
+    msaa_srv: ID3D11ShaderResourceView,
+    msaa_dsv: ID3D11DepthStencilView,
+    resolved_rtv: ID3D11RenderTargetView,
+    _msaa_color: ID3D11Texture2D,
+    _msaa_depth: ID3D11Texture2D,
+    resolved_bgra: ID3D11Texture2D,
+    staging_ring: Vec<ID3D11Texture2D>,
+    timestamp_ring: Vec<TimestampSlot>,
+
+    pass1_vs: ID3D11VertexShader,
+    pass1_ps: ID3D11PixelShader,
+    input_layout: ID3D11InputLayout,
+    pass2_vs: ID3D11VertexShader,
+    pass2_ps: ID3D11PixelShader,
+
+    scene_cb: ID3D11Buffer,
+    resolve_cb: ID3D11Buffer,
+    cube_vb: ID3D11Buffer,
+    cube_ib: ID3D11Buffer,
+    cube_index_count: u32,
+    quad_vb: ID3D11Buffer,
+    quad_ib: ID3D11Buffer,
+    quad_index_count: u32,
+
+    raster_cull_back: ID3D11RasterizerState,
+    raster_no_cull: ID3D11RasterizerState,
+    depth_write: ID3D11DepthStencilState,
+    depth_no_write: ID3D11DepthStencilState,
+    depth_disabled: ID3D11DepthStencilState,
+    blend_opaque: ID3D11BlendState,
+    blend_straight_over: ID3D11BlendState,
+}
+
+impl ViewportPipeline {
+    pub fn new(
+        d3d: &D3D11Device,
+        width: u32,
+        height: u32,
+        ring_depth: usize,
+    ) -> Result<Self, ViewportError> {
+        if width == 0 || height == 0 {
+            return Err(ViewportError::InvalidConfig("width and height must be > 0"));
+        }
+        if ring_depth == 0 {
+            return Err(ViewportError::InvalidConfig("ring_depth must be >= 1"));
+        }
+
+        let dev = d3d.device();
+        let sample_count = choose_msaa_sample_count(dev);
+        let (vs_target, ps_target) = if d3d.adapter_info().feature_level == D3D_FEATURE_LEVEL_11_0 {
+            (s!("vs_5_0"), s!("ps_5_0"))
+        } else {
+            (s!("vs_4_1"), s!("ps_4_1"))
+        };
+
+        let (msaa_color, msaa_rtv, msaa_srv) =
+            create_msaa_color_target(dev, width, height, sample_count)?;
+        let (msaa_depth, msaa_dsv) = create_msaa_depth_target(dev, width, height, sample_count)?;
+        let (resolved_bgra, resolved_rtv) = create_resolved_target(dev, width, height)?;
+
+        let mut staging_ring = Vec::with_capacity(ring_depth);
+        for _ in 0..ring_depth {
+            staging_ring.push(create_staging_texture(dev, width, height)?);
+        }
+
+        let timestamp_ring = create_timestamp_ring(dev, ring_depth);
+
+        let pass1_vs_blob = compile_shader("pass1_vs", PASS1_HLSL, s!("vs_main"), vs_target)?;
+        let pass1_ps_blob = compile_shader("pass1_ps", PASS1_HLSL, s!("ps_main"), ps_target)?;
+        let pass2_src = if sample_count == 1 {
+            PASS2_RESOLVE_HLSL_SINGLE
+        } else {
+            PASS2_RESOLVE_HLSL_MSAA
+        };
+        let pass2_vs_blob = compile_shader("pass2_vs", pass2_src, s!("vs_fullscreen"), vs_target)?;
+        let pass2_ps_blob = compile_shader("pass2_ps", pass2_src, s!("ps_resolve"), ps_target)?;
+
+        let pass1_vs = create_vertex_shader(dev, &pass1_vs_blob)?;
+        let pass1_ps = create_pixel_shader(dev, &pass1_ps_blob)?;
+        let input_layout = create_input_layout(dev, &pass1_vs_blob)?;
+        let pass2_vs = create_vertex_shader(dev, &pass2_vs_blob)?;
+        let pass2_ps = create_pixel_shader(dev, &pass2_ps_blob)?;
+
+        let scene_cb = create_dynamic_cb(dev, size_of::<SceneConstants>() as u32)?;
+        let resolve_cb = create_immutable_cb(
+            dev,
+            bytemuck::bytes_of(&ResolveConstants {
+                sample_count,
+                _pad: [0; 3],
+            }),
+        )?;
+
+        let (cube_verts, cube_indices) = build_beveled_cube(0.14);
+        let cube_vb = create_immutable_buffer(
+            dev,
+            bytemuck::cast_slice(&cube_verts),
+            D3D11_BIND_VERTEX_BUFFER.0 as u32,
+        )?;
+        let cube_ib = create_immutable_buffer(
+            dev,
+            bytemuck::cast_slice(&cube_indices),
+            D3D11_BIND_INDEX_BUFFER.0 as u32,
+        )?;
+        let cube_index_count = cube_indices.len() as u32;
+
+        let (quad_verts, quad_indices) = build_unit_quad();
+        let quad_vb = create_immutable_buffer(
+            dev,
+            bytemuck::cast_slice(&quad_verts),
+            D3D11_BIND_VERTEX_BUFFER.0 as u32,
+        )?;
+        let quad_ib = create_immutable_buffer(
+            dev,
+            bytemuck::cast_slice(&quad_indices),
+            D3D11_BIND_INDEX_BUFFER.0 as u32,
+        )?;
+        let quad_index_count = quad_indices.len() as u32;
+
+        let raster_cull_back = create_rasterizer_state(dev, D3D11_CULL_BACK)?;
+        let raster_no_cull = create_rasterizer_state(dev, D3D11_CULL_NONE)?;
+        let depth_write = create_depth_state(dev, true, D3D11_DEPTH_WRITE_MASK_ALL)?;
+        let depth_no_write = create_depth_state(dev, true, D3D11_DEPTH_WRITE_MASK_ZERO)?;
+        let depth_disabled = create_depth_state(dev, false, D3D11_DEPTH_WRITE_MASK_ZERO)?;
+        let blend_opaque = create_blend_state(dev, false)?;
+        let blend_straight_over = create_blend_state(dev, true)?;
+
+        Ok(Self {
+            width,
+            height,
+            ring_depth,
+            sample_count,
+            frame_index: 0,
+            slots_written: 0,
+            msaa_rtv,
+            msaa_srv,
+            msaa_dsv,
+            resolved_rtv,
+            _msaa_color: msaa_color,
+            _msaa_depth: msaa_depth,
+            resolved_bgra,
+            staging_ring,
+            timestamp_ring,
+            pass1_vs,
+            pass1_ps,
+            input_layout,
+            pass2_vs,
+            pass2_ps,
+            scene_cb,
+            resolve_cb,
+            cube_vb,
+            cube_ib,
+            cube_index_count,
+            quad_vb,
+            quad_ib,
+            quad_index_count,
+            raster_cull_back,
+            raster_no_cull,
+            depth_write,
+            depth_no_write,
+            depth_disabled,
+            blend_opaque,
+            blend_straight_over,
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn ring_depth(&self) -> usize {
+        self.ring_depth
+    }
+
+    pub fn sample_count(&self) -> u32 {
+        self.sample_count
+    }
+
+    /// Executes Pass 1 (MSAA HDR geometry), Pass 2 (unpremultiply + sRGB resolve to BGRA),
+    /// copies into `staging_ring[frame % ring_depth]`, and maps either the current slot
+    /// (`sync_readback = true` or `ring_depth == 1`) or the oldest completed slot once primed.
+    pub fn render_frame(
+        &mut self,
+        d3d: &D3D11Device,
+        scene: SceneMode,
+        sync_readback: bool,
+    ) -> Result<RenderedFrame, ViewportError> {
+        let total_sw = Stopwatch::start();
+        let ctx = d3d.context();
+        let write_slot = (self.frame_index as usize) % self.ring_depth;
+
+        let viewport = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: self.width as f32,
+            Height: self.height as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+
+        // Poll any completed GPU timestamp slot BEFORE overwriting write_slot.
+        let mut gpu_times = (None, None, None, None);
+        if let Some(ts) = self.timestamp_ring.get_mut(write_slot) {
+            if ts.in_flight {
+                gpu_times = poll_timestamp_slot(ctx, ts);
+            }
+            unsafe {
+                ctx.Begin(&ts.disjoint);
+                ctx.End(&ts.t_start);
+            }
+        }
+
+        // --- Pass 1: Geometry into MSAA R16G16B16A16_FLOAT + D32_FLOAT ---
+        let p1_sw = Stopwatch::start();
+        unsafe {
+            ctx.OMSetRenderTargets(Some(&[Some(self.msaa_rtv.clone())]), &self.msaa_dsv);
+            ctx.RSSetViewports(Some(&[viewport]));
+            ctx.ClearRenderTargetView(&self.msaa_rtv, &[0.0, 0.0, 0.0, 0.0]);
+            ctx.ClearDepthStencilView(&self.msaa_dsv, 1, 1.0, 0);
+
+            ctx.IASetInputLayout(&self.input_layout);
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.VSSetShader(&self.pass1_vs, None);
+            ctx.PSSetShader(&self.pass1_ps, None);
+            ctx.VSSetConstantBuffers(0, Some(&[Some(self.scene_cb.clone())]));
+            ctx.PSSetConstantBuffers(0, Some(&[Some(self.scene_cb.clone())]));
+        }
+
+        match scene {
+            SceneMode::Showcase { yaw_rad, pitch_rad } => {
+                self.draw_showcase(ctx, yaw_rad, pitch_rad)?;
+            }
+            SceneMode::SolidQuad {
+                linear_rgb,
+                angle_rad,
+                scale,
+            } => {
+                self.draw_solid_quad(ctx, linear_rgb, angle_rad, scale)?;
+            }
+        }
+        let pass1_draw_ms = p1_sw.elapsed_ms();
+
+        if let Some(ts) = self.timestamp_ring.get(write_slot) {
+            unsafe { ctx.End(&ts.t_after_pass1) };
+        }
+
+        // --- Pass 2: Fullscreen Resolve + Unpremultiply + Linear->sRGB into B8G8R8A8_UNORM ---
+        let p2_sw = Stopwatch::start();
+        unsafe {
+            ctx.OMSetRenderTargets(Some(&[Some(self.resolved_rtv.clone())]), None);
+            ctx.RSSetState(&self.raster_no_cull);
+            ctx.OMSetDepthStencilState(&self.depth_disabled, 0);
+            ctx.OMSetBlendState(&self.blend_opaque, None, 0xFFFF_FFFF);
+            ctx.IASetInputLayout(None);
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.VSSetShader(&self.pass2_vs, None);
+            ctx.PSSetShader(&self.pass2_ps, None);
+            ctx.PSSetConstantBuffers(0, Some(&[Some(self.resolve_cb.clone())]));
+            ctx.PSSetShaderResources(0, Some(&[Some(self.msaa_srv.clone())]));
+            ctx.Draw(3, 0);
+            // Unbind SRV slot 0 immediately to prevent RTV/SRV hazard on the next frame.
+            ctx.PSSetShaderResources(0, Some(&[None]));
+        }
+        let pass2_resolve_ms = p2_sw.elapsed_ms();
+
+        if let Some(ts) = self.timestamp_ring.get(write_slot) {
+            unsafe { ctx.End(&ts.t_after_pass2) };
+        }
+
+        // --- Copy resolved BGRA to staging ring ---
+        let copy_sw = Stopwatch::start();
+        unsafe {
+            ctx.CopyResource(&self.staging_ring[write_slot], &self.resolved_bgra);
+        }
+        let copy_to_staging_ms = copy_sw.elapsed_ms();
+
+        if let Some(ts) = self.timestamp_ring.get_mut(write_slot) {
+            unsafe {
+                ctx.End(&ts.t_after_copy);
+                ctx.End(&ts.disjoint);
+            }
+            ts.in_flight = true;
+        }
+
+        self.frame_index += 1;
+        self.slots_written = (self.slots_written + 1).min(self.ring_depth);
+
+        // Determine which slot to map.
+        let read_slot = if sync_readback || self.ring_depth == 1 {
+            Some(write_slot)
+        } else if self.slots_written >= self.ring_depth {
+            Some((write_slot + 1) % self.ring_depth)
+        } else {
+            None
+        };
+
+        let mut map_and_cpu_copy_ms = 0.0;
+        let mut render_image_wrap_ms = 0.0;
+        let mut image = None;
+
+        if let Some(slot) = read_slot {
+            let map_sw = Stopwatch::start();
+            let bgra = self.read_staging_slot(ctx, slot)?;
+            map_and_cpu_copy_ms = map_sw.elapsed_ms();
+
+            let wrap_sw = Stopwatch::start();
+            image = Some(wrap_straight_bgra_render_image(
+                self.width,
+                self.height,
+                bgra,
+            )?);
+            render_image_wrap_ms = wrap_sw.elapsed_ms();
+        }
+
+        let total_bridge_ms = total_sw.elapsed_ms();
+        d3d.check_device_status()?;
+
+        Ok(RenderedFrame {
+            image,
+            timings: FrameTimings {
+                pass1_draw_ms,
+                pass2_resolve_ms,
+                copy_to_staging_ms,
+                map_and_cpu_copy_ms,
+                render_image_wrap_ms,
+                total_bridge_ms,
+                gpu_pass1_ms: gpu_times.0,
+                gpu_pass2_ms: gpu_times.1,
+                gpu_copy_ms: gpu_times.2,
+                gpu_total_ms: gpu_times.3,
+                readback_produced_frame: read_slot.is_some(),
+            },
+        })
+    }
+
+    fn draw_showcase(
+        &self,
+        ctx: &ID3D11DeviceContext,
+        yaw_rad: f32,
+        pitch_rad: f32,
+    ) -> Result<(), ViewportError> {
+        let aspect = self.width as f32 / self.height as f32;
+        let proj = mat4_perspective_lh(42.0_f32.to_radians(), aspect, 0.1, 20.0);
+        let view = mat4_look_at_lh([0.0, 1.45, -4.4], [0.0, -0.08, 0.0], [0.0, 1.0, 0.0]);
+        let vp = mat4_mul(view, proj);
+
+        // 1. Opaque lit beveled cube.
+        let model = mat4_mul(mat4_rotation_x(pitch_rad), mat4_rotation_y(yaw_rad));
+        let mvp = mat4_mul(model, vp);
+        upload_cb(
+            ctx,
+            &self.scene_cb,
+            &SceneConstants {
+                mvp,
+                model,
+                solid_color_and_mode: [0.32, 0.56, 0.88, 0.0],
+            },
+        )?;
+        let stride = size_of::<Vertex>() as u32;
+        let offset = 0u32;
+        unsafe {
+            ctx.RSSetState(&self.raster_cull_back);
+            ctx.OMSetDepthStencilState(&self.depth_write, 0);
+            ctx.OMSetBlendState(&self.blend_opaque, None, 0xFFFF_FFFF);
+            ctx.IASetVertexBuffers(
+                0,
+                1,
+                Some(&Some(self.cube_vb.clone())),
+                Some(&stride),
+                Some(&offset),
+            );
+            ctx.IASetIndexBuffer(&self.cube_ib, DXGI_FORMAT_R16_UINT, 0);
+            ctx.DrawIndexed(self.cube_index_count, 0, 0);
+        }
+
+        // 2. Soft translucent ground contact shadow quad (depth test ON, depth write OFF).
+        let shadow_model = mat4_mul(
+            mat4_scale(1.85, 1.85, 1.0),
+            mat4_mul(
+                mat4_rotation_x(std::f32::consts::FRAC_PI_2),
+                mat4_translation(0.0, -1.28, 0.0),
+            ),
+        );
+        let shadow_mvp = mat4_mul(shadow_model, vp);
+        upload_cb(
+            ctx,
+            &self.scene_cb,
+            &SceneConstants {
+                mvp: shadow_mvp,
+                model: shadow_model,
+                solid_color_and_mode: [0.012, 0.016, 0.024, 2.0],
+            },
+        )?;
+        unsafe {
+            ctx.RSSetState(&self.raster_no_cull);
+            ctx.OMSetDepthStencilState(&self.depth_no_write, 0);
+            ctx.OMSetBlendState(&self.blend_straight_over, None, 0xFFFF_FFFF);
+            ctx.IASetVertexBuffers(
+                0,
+                1,
+                Some(&Some(self.quad_vb.clone())),
+                Some(&stride),
+                Some(&offset),
+            );
+            ctx.IASetIndexBuffer(&self.quad_ib, DXGI_FORMAT_R16_UINT, 0);
+            ctx.DrawIndexed(self.quad_index_count, 0, 0);
+        }
+        Ok(())
+    }
+
+    fn draw_solid_quad(
+        &self,
+        ctx: &ID3D11DeviceContext,
+        linear_rgb: [f32; 3],
+        angle_rad: f32,
+        scale: f32,
+    ) -> Result<(), ViewportError> {
+        let aspect = self.width as f32 / self.height as f32;
+        let model = mat4_mul(mat4_scale(scale, scale, 1.0), mat4_rotation_z(angle_rad));
+        let ortho = mat4_scale(1.0 / aspect.max(1e-4), 1.0, 1.0);
+        let mvp = mat4_mul(model, ortho);
+        upload_cb(
+            ctx,
+            &self.scene_cb,
+            &SceneConstants {
+                mvp,
+                model,
+                solid_color_and_mode: [linear_rgb[0], linear_rgb[1], linear_rgb[2], 1.0],
+            },
+        )?;
+        let stride = size_of::<Vertex>() as u32;
+        let offset = 0u32;
+        unsafe {
+            ctx.RSSetState(&self.raster_no_cull);
+            ctx.OMSetDepthStencilState(&self.depth_disabled, 0);
+            ctx.OMSetBlendState(&self.blend_opaque, None, 0xFFFF_FFFF);
+            ctx.IASetVertexBuffers(
+                0,
+                1,
+                Some(&Some(self.quad_vb.clone())),
+                Some(&stride),
+                Some(&offset),
+            );
+            ctx.IASetIndexBuffer(&self.quad_ib, DXGI_FORMAT_R16_UINT, 0);
+            ctx.DrawIndexed(self.quad_index_count, 0, 0);
+        }
+        Ok(())
+    }
+
+    fn read_staging_slot(
+        &self,
+        ctx: &ID3D11DeviceContext,
+        slot: usize,
+    ) -> Result<Vec<u8>, ViewportError> {
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            ctx.Map(
+                &self.staging_ring[slot],
+                0,
+                D3D11_MAP_READ,
+                0,
+                Some(&mut mapped),
+            )
+        }
+        .map_err(|e| classify_dx_error("ID3D11DeviceContext::Map", e))?;
+
+        let guard = MappedTexture {
+            context: ctx,
+            texture: &self.staging_ring[slot],
+            mapped,
+        };
+
+        let row_bytes = (self.width as usize) * 4;
+        let height = self.height as usize;
+        let pitch = guard.mapped.RowPitch as usize;
+        let mut out = vec![0u8; row_bytes * height];
+
+        if pitch < row_bytes {
+            return Err(ViewportError::Dx {
+                op: "staging RowPitch check",
+                hresult: -1,
+                message: format!("RowPitch {pitch} < row_bytes {row_bytes}"),
+            });
+        }
+
+        let src_base = guard.mapped.pData.cast::<u8>();
+        if pitch == row_bytes {
+            unsafe {
+                std::ptr::copy_nonoverlapping(src_base, out.as_mut_ptr(), row_bytes * height);
+            }
+        } else {
+            for row in 0..height {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src_base.add(row * pitch),
+                        out.as_mut_ptr().add(row * row_bytes),
+                        row_bytes,
+                    );
+                }
+            }
+        }
+        drop(guard);
+        Ok(out)
+    }
+}
+
+/// Wraps contiguous `[B, G, R, A]` straight-alpha sRGB bytes directly into GPUI `RenderImage`
+/// without byte reordering or alpha premultiplication.
+pub(crate) fn wrap_straight_bgra_render_image(
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+) -> Result<Arc<RenderImage>, ViewportError> {
+    let img = RgbaImage::from_raw(width, height, bgra).ok_or(ViewportError::InvalidConfig(
+        "BGRA buffer length does not match width * height * 4",
+    ))?;
+    let mut frames = SmallVec::<[Frame; 1]>::new();
+    frames.push(Frame::new(img));
+    Ok(Arc::new(RenderImage::new(frames)))
+}
+
+fn choose_msaa_sample_count(dev: &ID3D11Device) -> u32 {
+    let color_levels = unsafe {
+        dev.CheckMultisampleQualityLevels(DXGI_FORMAT_R16G16B16A16_FLOAT, PREFERRED_MSAA_SAMPLES)
+    }
+    .unwrap_or(0);
+    let depth_levels =
+        unsafe { dev.CheckMultisampleQualityLevels(DXGI_FORMAT_D32_FLOAT, PREFERRED_MSAA_SAMPLES) }
+            .unwrap_or(0);
+    if color_levels > 0 && depth_levels > 0 {
+        PREFERRED_MSAA_SAMPLES
+    } else {
+        1
+    }
+}
+
+fn create_msaa_color_target(
+    dev: &ID3D11Device,
+    width: u32,
+    height: u32,
+    sample_count: u32,
+) -> Result<
+    (
+        ID3D11Texture2D,
+        ID3D11RenderTargetView,
+        ID3D11ShaderResourceView,
+    ),
+    ViewportError,
+> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: sample_count,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut tex = None;
+    unsafe { dev.CreateTexture2D(&desc, None, Some(&mut tex)) }
+        .map_err(|e| classify_dx_error("CreateTexture2D(msaa_color)", e))?;
+    let tex = tex.ok_or(ViewportError::Dx {
+        op: "CreateTexture2D(msaa_color)",
+        hresult: -1,
+        message: "returned null texture".to_string(),
+    })?;
+
+    let mut rtv = None;
+    unsafe { dev.CreateRenderTargetView(&tex, None, Some(&mut rtv)) }
+        .map_err(|e| classify_dx_error("CreateRenderTargetView(msaa_color)", e))?;
+    let rtv = rtv.ok_or(ViewportError::Dx {
+        op: "CreateRenderTargetView(msaa_color)",
+        hresult: -1,
+        message: "returned null RTV".to_string(),
+    })?;
+
+    let srv_desc = if sample_count == 1 {
+        D3D11_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            ViewDimension: windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                },
+            },
+        }
+    } else {
+        D3D11_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            ViewDimension: windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_TEXTURE2DMS,
+            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DMS: Default::default(),
+            },
+        }
+    };
+    let mut srv = None;
+    unsafe { dev.CreateShaderResourceView(&tex, Some(&srv_desc), Some(&mut srv)) }
+        .map_err(|e| classify_dx_error("CreateShaderResourceView(msaa_color)", e))?;
+    let srv = srv.ok_or(ViewportError::Dx {
+        op: "CreateShaderResourceView(msaa_color)",
+        hresult: -1,
+        message: "returned null SRV".to_string(),
+    })?;
+    Ok((tex, rtv, srv))
+}
+
+fn create_msaa_depth_target(
+    dev: &ID3D11Device,
+    width: u32,
+    height: u32,
+    sample_count: u32,
+) -> Result<(ID3D11Texture2D, ID3D11DepthStencilView), ViewportError> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_D32_FLOAT,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: sample_count,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_DEPTH_STENCIL.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut tex = None;
+    unsafe { dev.CreateTexture2D(&desc, None, Some(&mut tex)) }
+        .map_err(|e| classify_dx_error("CreateTexture2D(msaa_depth)", e))?;
+    let tex = tex.ok_or(ViewportError::Dx {
+        op: "CreateTexture2D(msaa_depth)",
+        hresult: -1,
+        message: "returned null depth texture".to_string(),
+    })?;
+
+    let mut dsv = None;
+    unsafe { dev.CreateDepthStencilView(&tex, None, Some(&mut dsv)) }
+        .map_err(|e| classify_dx_error("CreateDepthStencilView", e))?;
+    let dsv = dsv.ok_or(ViewportError::Dx {
+        op: "CreateDepthStencilView",
+        hresult: -1,
+        message: "returned null DSV".to_string(),
+    })?;
+    Ok((tex, dsv))
+}
+
+fn create_resolved_target(
+    dev: &ID3D11Device,
+    width: u32,
+    height: u32,
+) -> Result<(ID3D11Texture2D, ID3D11RenderTargetView), ViewportError> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut tex = None;
+    unsafe { dev.CreateTexture2D(&desc, None, Some(&mut tex)) }
+        .map_err(|e| classify_dx_error("CreateTexture2D(resolved_bgra)", e))?;
+    let tex = tex.ok_or(ViewportError::Dx {
+        op: "CreateTexture2D(resolved_bgra)",
+        hresult: -1,
+        message: "returned null resolved texture".to_string(),
+    })?;
+
+    let mut rtv = None;
+    unsafe { dev.CreateRenderTargetView(&tex, None, Some(&mut rtv)) }
+        .map_err(|e| classify_dx_error("CreateRenderTargetView(resolved_bgra)", e))?;
+    let rtv = rtv.ok_or(ViewportError::Dx {
+        op: "CreateRenderTargetView(resolved_bgra)",
+        hresult: -1,
+        message: "returned null resolved RTV".to_string(),
+    })?;
+    Ok((tex, rtv))
+}
+
+fn create_staging_texture(
+    dev: &ID3D11Device,
+    width: u32,
+    height: u32,
+) -> Result<ID3D11Texture2D, ViewportError> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        MiscFlags: 0,
+    };
+    let mut tex = None;
+    unsafe { dev.CreateTexture2D(&desc, None, Some(&mut tex)) }
+        .map_err(|e| classify_dx_error("CreateTexture2D(staging)", e))?;
+    tex.ok_or(ViewportError::Dx {
+        op: "CreateTexture2D(staging)",
+        hresult: -1,
+        message: "returned null staging texture".to_string(),
+    })
+}
+
+fn create_timestamp_ring(dev: &ID3D11Device, ring_depth: usize) -> Vec<TimestampSlot> {
+    let create = |query_type| -> Option<ID3D11Query> {
+        let desc = D3D11_QUERY_DESC {
+            Query: query_type,
+            MiscFlags: 0,
+        };
+        let mut q = None;
+        unsafe { dev.CreateQuery(&desc, Some(&mut q)) }.ok()?;
+        q
+    };
+
+    let mut ring = Vec::with_capacity(ring_depth);
+    for _ in 0..ring_depth {
+        let (
+            Some(disjoint),
+            Some(t_start),
+            Some(t_after_pass1),
+            Some(t_after_pass2),
+            Some(t_after_copy),
+        ) = (
+            create(D3D11_QUERY_TIMESTAMP_DISJOINT),
+            create(D3D11_QUERY_TIMESTAMP),
+            create(D3D11_QUERY_TIMESTAMP),
+            create(D3D11_QUERY_TIMESTAMP),
+            create(D3D11_QUERY_TIMESTAMP),
+        )
+        else {
+            return Vec::new();
+        };
+        ring.push(TimestampSlot {
+            disjoint,
+            t_start,
+            t_after_pass1,
+            t_after_pass2,
+            t_after_copy,
+            in_flight: false,
+        });
+    }
+    ring
+}
+
+fn query_get_data_exact(
+    ctx: &ID3D11DeviceContext,
+    query: &ID3D11Query,
+    data: *mut c_void,
+    size: u32,
+    flags: u32,
+) -> bool {
+    // Call vtable directly because windows::core::HRESULT::ok() treats S_FALSE (pending) as Ok(()).
+    let Ok(async_q) = query.cast::<ID3D11Asynchronous>() else {
+        return false;
+    };
+    let hr = unsafe {
+        (Interface::vtable(ctx).GetData)(
+            Interface::as_raw(ctx),
+            Interface::as_raw(&async_q),
+            data,
+            size,
+            flags,
+        )
+    };
+    hr == windows::Win32::Foundation::S_OK
+}
+
+fn poll_timestamp_slot(
+    ctx: &ID3D11DeviceContext,
+    slot: &mut TimestampSlot,
+) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
+    let flags = D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32;
+    let mut disjoint_data = D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default();
+    if !query_get_data_exact(
+        ctx,
+        &slot.disjoint,
+        (&raw mut disjoint_data).cast::<c_void>(),
+        size_of::<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT>() as u32,
+        flags,
+    ) {
+        return (None, None, None, None);
+    }
+
+    let read_u64 = |q: &ID3D11Query| -> Option<u64> {
+        let mut val = 0u64;
+        query_get_data_exact(
+            ctx,
+            q,
+            (&raw mut val).cast::<c_void>(),
+            size_of::<u64>() as u32,
+            flags,
+        )
+        .then_some(val)
+    };
+
+    let (Some(t0), Some(t1), Some(t2), Some(t3)) = (
+        read_u64(&slot.t_start),
+        read_u64(&slot.t_after_pass1),
+        read_u64(&slot.t_after_pass2),
+        read_u64(&slot.t_after_copy),
+    ) else {
+        return (None, None, None, None);
+    };
+    slot.in_flight = false;
+
+    if disjoint_data.Disjoint.as_bool() || disjoint_data.Frequency == 0 {
+        return (None, None, None, None);
+    }
+    let freq = disjoint_data.Frequency as f64;
+    let to_ms = |a: u64, b: u64| b.saturating_sub(a) as f64 * 1000.0 / freq;
+    (
+        Some(to_ms(t0, t1)),
+        Some(to_ms(t1, t2)),
+        Some(to_ms(t2, t3)),
+        Some(to_ms(t0, t3)),
+    )
+}
+
+fn compile_shader(
+    stage: &'static str,
+    source: &str,
+    entry: PCSTR,
+    target: PCSTR,
+) -> Result<ID3DBlob, ViewportError> {
+    let mut code = None;
+    let mut errors = None;
+    let res = unsafe {
+        D3DCompile(
+            source.as_ptr().cast::<c_void>(),
+            source.len(),
+            PCSTR::null(),
+            None,
+            None,
+            entry,
+            target,
+            0,
+            0,
+            &mut code,
+            Some(&mut errors),
+        )
+    };
+    if let Err(err) = res {
+        let msg = errors
+            .map(|blob| unsafe {
+                let slice = std::slice::from_raw_parts(
+                    blob.GetBufferPointer().cast::<u8>(),
+                    blob.GetBufferSize(),
+                );
+                String::from_utf8_lossy(slice).trim().to_string()
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| err.message().to_string());
+        return Err(ViewportError::ShaderCompile {
+            stage,
+            message: msg,
+        });
+    }
+    code.ok_or(ViewportError::ShaderCompile {
+        stage,
+        message: "D3DCompile succeeded with null bytecode blob".to_string(),
+    })
+}
+
+fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
+    unsafe {
+        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+    }
+}
+
+fn create_vertex_shader(
+    dev: &ID3D11Device,
+    blob: &ID3DBlob,
+) -> Result<ID3D11VertexShader, ViewportError> {
+    let mut shader = None;
+    unsafe { dev.CreateVertexShader(blob_bytes(blob), None, Some(&mut shader)) }
+        .map_err(|e| classify_dx_error("CreateVertexShader", e))?;
+    shader.ok_or(ViewportError::Dx {
+        op: "CreateVertexShader",
+        hresult: -1,
+        message: "returned null VS".to_string(),
+    })
+}
+
+fn create_pixel_shader(
+    dev: &ID3D11Device,
+    blob: &ID3DBlob,
+) -> Result<ID3D11PixelShader, ViewportError> {
+    let mut shader = None;
+    unsafe { dev.CreatePixelShader(blob_bytes(blob), None, Some(&mut shader)) }
+        .map_err(|e| classify_dx_error("CreatePixelShader", e))?;
+    shader.ok_or(ViewportError::Dx {
+        op: "CreatePixelShader",
+        hresult: -1,
+        message: "returned null PS".to_string(),
+    })
+}
+
+fn create_input_layout(
+    dev: &ID3D11Device,
+    vs_blob: &ID3DBlob,
+) -> Result<ID3D11InputLayout, ViewportError> {
+    let elems = [
+        D3D11_INPUT_ELEMENT_DESC {
+            SemanticName: s!("POSITION"),
+            SemanticIndex: 0,
+            Format: DXGI_FORMAT_R32G32B32_FLOAT,
+            InputSlot: 0,
+            AlignedByteOffset: 0,
+            InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
+            InstanceDataStepRate: 0,
+        },
+        D3D11_INPUT_ELEMENT_DESC {
+            SemanticName: s!("NORMAL"),
+            SemanticIndex: 0,
+            Format: DXGI_FORMAT_R32G32B32_FLOAT,
+            InputSlot: 0,
+            AlignedByteOffset: 12,
+            InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
+            InstanceDataStepRate: 0,
+        },
+        D3D11_INPUT_ELEMENT_DESC {
+            SemanticName: s!("TEXCOORD"),
+            SemanticIndex: 0,
+            Format: DXGI_FORMAT_R32G32_FLOAT,
+            InputSlot: 0,
+            AlignedByteOffset: 24,
+            InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
+            InstanceDataStepRate: 0,
+        },
+    ];
+    let mut layout = None;
+    unsafe { dev.CreateInputLayout(&elems, blob_bytes(vs_blob), Some(&mut layout)) }
+        .map_err(|e| classify_dx_error("CreateInputLayout", e))?;
+    layout.ok_or(ViewportError::Dx {
+        op: "CreateInputLayout",
+        hresult: -1,
+        message: "returned null input layout".to_string(),
+    })
+}
+
+fn create_dynamic_cb(dev: &ID3D11Device, byte_width: u32) -> Result<ID3D11Buffer, ViewportError> {
+    let desc = D3D11_BUFFER_DESC {
+        ByteWidth: byte_width,
+        Usage: D3D11_USAGE_DYNAMIC,
+        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+        CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+        MiscFlags: 0,
+        StructureByteStride: 0,
+    };
+    let mut buf = None;
+    unsafe { dev.CreateBuffer(&desc, None, Some(&mut buf)) }
+        .map_err(|e| classify_dx_error("CreateBuffer(dynamic_cb)", e))?;
+    buf.ok_or(ViewportError::Dx {
+        op: "CreateBuffer(dynamic_cb)",
+        hresult: -1,
+        message: "returned null CB".to_string(),
+    })
+}
+
+fn create_immutable_cb(dev: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11Buffer, ViewportError> {
+    create_immutable_buffer(dev, bytes, D3D11_BIND_CONSTANT_BUFFER.0 as u32)
+}
+
+fn create_immutable_buffer(
+    dev: &ID3D11Device,
+    bytes: &[u8],
+    bind_flags: u32,
+) -> Result<ID3D11Buffer, ViewportError> {
+    let desc = D3D11_BUFFER_DESC {
+        ByteWidth: bytes.len() as u32,
+        Usage: D3D11_USAGE_IMMUTABLE,
+        BindFlags: bind_flags,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+        StructureByteStride: 0,
+    };
+    let init = D3D11_SUBRESOURCE_DATA {
+        pSysMem: bytes.as_ptr().cast::<c_void>(),
+        SysMemPitch: 0,
+        SysMemSlicePitch: 0,
+    };
+    let mut buf = None;
+    unsafe { dev.CreateBuffer(&desc, Some(&init), Some(&mut buf)) }
+        .map_err(|e| classify_dx_error("CreateBuffer(immutable)", e))?;
+    buf.ok_or(ViewportError::Dx {
+        op: "CreateBuffer(immutable)",
+        hresult: -1,
+        message: "returned null buffer".to_string(),
+    })
+}
+
+fn upload_cb<T: Pod>(
+    ctx: &ID3D11DeviceContext,
+    buf: &ID3D11Buffer,
+    value: &T,
+) -> Result<(), ViewportError> {
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    unsafe { ctx.Map(buf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)) }
+        .map_err(|e| classify_dx_error("Map(constant_buffer)", e))?;
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytemuck::bytes_of(value).as_ptr(),
+            mapped.pData.cast::<u8>(),
+            size_of::<T>(),
+        );
+        ctx.Unmap(buf, 0);
+    }
+    Ok(())
+}
+
+fn create_rasterizer_state(
+    dev: &ID3D11Device,
+    cull_mode: windows::Win32::Graphics::Direct3D11::D3D11_CULL_MODE,
+) -> Result<ID3D11RasterizerState, ViewportError> {
+    let desc = D3D11_RASTERIZER_DESC {
+        FillMode: D3D11_FILL_SOLID,
+        CullMode: cull_mode,
+        FrontCounterClockwise: false.into(),
+        DepthClipEnable: true.into(),
+        ..Default::default()
+    };
+    let mut state = None;
+    unsafe { dev.CreateRasterizerState(&desc, Some(&mut state)) }
+        .map_err(|e| classify_dx_error("CreateRasterizerState", e))?;
+    state.ok_or(ViewportError::Dx {
+        op: "CreateRasterizerState",
+        hresult: -1,
+        message: "returned null rasterizer state".to_string(),
+    })
+}
+
+fn create_depth_state(
+    dev: &ID3D11Device,
+    depth_enable: bool,
+    write_mask: windows::Win32::Graphics::Direct3D11::D3D11_DEPTH_WRITE_MASK,
+) -> Result<ID3D11DepthStencilState, ViewportError> {
+    let desc = D3D11_DEPTH_STENCIL_DESC {
+        DepthEnable: depth_enable.into(),
+        DepthWriteMask: write_mask,
+        DepthFunc: D3D11_COMPARISON_LESS_EQUAL,
+        ..Default::default()
+    };
+    let mut state = None;
+    unsafe { dev.CreateDepthStencilState(&desc, Some(&mut state)) }
+        .map_err(|e| classify_dx_error("CreateDepthStencilState", e))?;
+    state.ok_or(ViewportError::Dx {
+        op: "CreateDepthStencilState",
+        hresult: -1,
+        message: "returned null depth state".to_string(),
+    })
+}
+
+fn create_blend_state(
+    dev: &ID3D11Device,
+    enable_over: bool,
+) -> Result<ID3D11BlendState, ViewportError> {
+    let mut rt0 = D3D11_RENDER_TARGET_BLEND_DESC {
+        BlendEnable: enable_over.into(),
+        RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        ..Default::default()
+    };
+    if enable_over {
+        // Produce premultiplied linear Porter-Duff Over inside the MSAA float target:
+        // dst.rgb = src.rgb * src.a + dst.rgb * (1 - src.a)
+        // dst.a   = src.a * 1       + dst.a   * (1 - src.a)
+        rt0.SrcBlend = D3D11_BLEND_SRC_ALPHA;
+        rt0.DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        rt0.BlendOp = D3D11_BLEND_OP_ADD;
+        rt0.SrcBlendAlpha = D3D11_BLEND_ONE;
+        rt0.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+        rt0.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    }
+    let mut desc = D3D11_BLEND_DESC::default();
+    desc.RenderTarget[0] = rt0;
+    let mut state = None;
+    unsafe { dev.CreateBlendState(&desc, Some(&mut state)) }
+        .map_err(|e| classify_dx_error("CreateBlendState", e))?;
+    state.ok_or(ViewportError::Dx {
+        op: "CreateBlendState",
+        hresult: -1,
+        message: "returned null blend state".to_string(),
+    })
+}
+
+/// Builds a unit quad in XY spanning `[-1, 1]` with normal `-Z` and UV `[0, 1]`.
+pub(crate) fn build_unit_quad() -> (Vec<Vertex>, Vec<u16>) {
+    let verts = vec![
+        Vertex {
+            pos: [-1.0, 1.0, 0.0],
+            normal: [0.0, 0.0, -1.0],
+            uv: [0.0, 0.0],
+        },
+        Vertex {
+            pos: [1.0, 1.0, 0.0],
+            normal: [0.0, 0.0, -1.0],
+            uv: [1.0, 0.0],
+        },
+        Vertex {
+            pos: [1.0, -1.0, 0.0],
+            normal: [0.0, 0.0, -1.0],
+            uv: [1.0, 1.0],
+        },
+        Vertex {
+            pos: [-1.0, -1.0, 0.0],
+            normal: [0.0, 0.0, -1.0],
+            uv: [0.0, 1.0],
+        },
+    ];
+    let indices = vec![0, 1, 2, 0, 2, 3];
+    (verts, indices)
+}
+
+/// Builds a chamfered cube (`half_extent = 1.0`, `bevel` inset) with CW outward winding
+/// matching D3D11 default `FrontCounterClockwise = false`.
+pub(crate) fn build_beveled_cube(bevel: f32) -> (Vec<Vertex>, Vec<u16>) {
+    let h = 1.0_f32;
+    let i = h - bevel;
+    let mut verts = Vec::<Vertex>::new();
+    let mut indices = Vec::<u16>::new();
+
+    let push_tri_outward = |verts: &mut Vec<Vertex>,
+                            indices: &mut Vec<u16>,
+                            p0: [f32; 3],
+                            p1: [f32; 3],
+                            p2: [f32; 3],
+                            n0: [f32; 3],
+                            n1: [f32; 3],
+                            n2: [f32; 3],
+                            outward: [f32; 3]| {
+        let base = verts.len() as u16;
+        let e1 = vec3_sub(p1, p0);
+        let e2 = vec3_sub(p2, p0);
+        if vec3_dot(vec3_cross(e1, e2), outward) >= 0.0 {
+            verts.push(Vertex {
+                pos: p0,
+                normal: n0,
+                uv: [0.0, 0.0],
+            });
+            verts.push(Vertex {
+                pos: p1,
+                normal: n1,
+                uv: [1.0, 0.0],
+            });
+            verts.push(Vertex {
+                pos: p2,
+                normal: n2,
+                uv: [1.0, 1.0],
+            });
+        } else {
+            verts.push(Vertex {
+                pos: p0,
+                normal: n0,
+                uv: [0.0, 0.0],
+            });
+            verts.push(Vertex {
+                pos: p2,
+                normal: n2,
+                uv: [1.0, 1.0],
+            });
+            verts.push(Vertex {
+                pos: p1,
+                normal: n1,
+                uv: [1.0, 0.0],
+            });
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2]);
+    };
+
+    let push_quad_outward = |verts: &mut Vec<Vertex>,
+                             indices: &mut Vec<u16>,
+                             c: [[f32; 3]; 4],
+                             n: [[f32; 3]; 4],
+                             outward: [f32; 3]| {
+        push_tri_outward(verts, indices, c[0], c[1], c[2], n[0], n[1], n[2], outward);
+        push_tri_outward(verts, indices, c[0], c[2], c[3], n[0], n[2], n[3], outward);
+    };
+
+    // Helper returning the chamfered vertex on face `axis` (0=X,1=Y,2=Z) with sign `s` (+1/-1).
+    let face_corner = |axis: usize, s: f32, u: f32, v: f32| -> [f32; 3] {
+        match axis {
+            0 => [s * h, u, v],
+            1 => [u, s * h, v],
+            _ => [u, v, s * h],
+        }
+    };
+
+    // 6 inset main faces.
+    for axis in 0..3 {
+        for &s in &[-1.0_f32, 1.0_f32] {
+            let mut n = [0.0; 3];
+            n[axis] = s;
+            let corners = [
+                face_corner(axis, s, -i, i),
+                face_corner(axis, s, i, i),
+                face_corner(axis, s, i, -i),
+                face_corner(axis, s, -i, -i),
+            ];
+            push_quad_outward(&mut verts, &mut indices, corners, [n; 4], n);
+        }
+    }
+
+    // 12 edge bevel quads connecting each pair of orthogonal axes.
+    let pairs = [(0usize, 1usize, 2usize), (0, 2, 1), (1, 2, 0)];
+    for (a, b, c) in pairs {
+        for &sa in &[-1.0_f32, 1.0_f32] {
+            for &sb in &[-1.0_f32, 1.0_f32] {
+                let pt = |va: f32, vb: f32, vc: f32| -> [f32; 3] {
+                    let mut p = [0.0; 3];
+                    p[a] = va;
+                    p[b] = vb;
+                    p[c] = vc;
+                    p
+                };
+                let mut outward = [0.0; 3];
+                outward[a] = sa;
+                outward[b] = sb;
+                let outward = vec3_norm(outward);
+                let corners = [
+                    pt(sa * h, sb * i, -i),
+                    pt(sa * h, sb * i, i),
+                    pt(sa * i, sb * h, i),
+                    pt(sa * i, sb * h, -i),
+                ];
+                let normals = [
+                    vec3_norm(pt(sa * h, sb * i, 0.0)),
+                    vec3_norm(pt(sa * h, sb * i, 0.0)),
+                    vec3_norm(pt(sa * i, sb * h, 0.0)),
+                    vec3_norm(pt(sa * i, sb * h, 0.0)),
+                ];
+                let _ = normals;
+                push_quad_outward(&mut verts, &mut indices, corners, [outward; 4], outward);
+            }
+        }
+    }
+
+    // 8 corner bevel triangles.
+    for &sx in &[-1.0_f32, 1.0_f32] {
+        for &sy in &[-1.0_f32, 1.0_f32] {
+            for &sz in &[-1.0_f32, 1.0_f32] {
+                let p0 = [sx * h, sy * i, sz * i];
+                let p1 = [sx * i, sy * h, sz * i];
+                let p2 = [sx * i, sy * i, sz * h];
+                let outward = vec3_norm([sx, sy, sz]);
+                push_tri_outward(
+                    &mut verts,
+                    &mut indices,
+                    p0,
+                    p1,
+                    p2,
+                    outward,
+                    outward,
+                    outward,
+                    outward,
+                );
+            }
+        }
+    }
+
+    (verts, indices)
+}
+
+fn vec3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn vec3_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn vec3_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn vec3_norm(v: [f32; 3]) -> [f32; 3] {
+    let len = vec3_dot(v, v).sqrt();
+    if len <= 1e-6 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [v[0] / len, v[1] / len, v[2] / len]
+    }
+}
+
+fn mat4_mul(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let mut out = [[0.0; 4]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            out[r][c] =
+                a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c] + a[r][3] * b[3][c];
+        }
+    }
+    out
+}
+
+fn mat4_scale(x: f32, y: f32, z: f32) -> [[f32; 4]; 4] {
+    [
+        [x, 0.0, 0.0, 0.0],
+        [0.0, y, 0.0, 0.0],
+        [0.0, 0.0, z, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+fn mat4_translation(x: f32, y: f32, z: f32) -> [[f32; 4]; 4] {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [x, y, z, 1.0],
+    ]
+}
+
+fn mat4_rotation_x(rad: f32) -> [[f32; 4]; 4] {
+    let (s, c) = rad.sin_cos();
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, c, s, 0.0],
+        [0.0, -s, c, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+fn mat4_rotation_y(rad: f32) -> [[f32; 4]; 4] {
+    let (s, c) = rad.sin_cos();
+    [
+        [c, 0.0, -s, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [s, 0.0, c, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+fn mat4_rotation_z(rad: f32) -> [[f32; 4]; 4] {
+    let (s, c) = rad.sin_cos();
+    [
+        [c, s, 0.0, 0.0],
+        [-s, c, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+fn mat4_perspective_lh(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> [[f32; 4]; 4] {
+    let y_scale = 1.0 / (fov_y_rad * 0.5).tan();
+    let x_scale = y_scale / aspect.max(1e-4);
+    let q = far / (far - near);
+    [
+        [x_scale, 0.0, 0.0, 0.0],
+        [0.0, y_scale, 0.0, 0.0],
+        [0.0, 0.0, q, 1.0],
+        [0.0, 0.0, -near * q, 0.0],
+    ]
+}
+
+fn mat4_look_at_lh(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> [[f32; 4]; 4] {
+    let z = vec3_norm(vec3_sub(target, eye));
+    let x = vec3_norm(vec3_cross(up, z));
+    let y = vec3_cross(z, x);
+    [
+        [x[0], y[0], z[0], 0.0],
+        [x[1], y[1], z[1], 0.0],
+        [x[2], y[2], z[2], 0.0],
+        [-vec3_dot(x, eye), -vec3_dot(y, eye), -vec3_dot(z, eye), 1.0],
+    ]
+}

@@ -17,6 +17,10 @@ mod panel;
 #[cfg(windows)]
 mod theme;
 
+#[cfg(windows)]
+#[allow(dead_code, unused_imports)]
+mod viewport3d;
+
 fn main() -> ExitCode {
     let local_app_data = std::env::var_os("LOCALAPPDATA");
     let platform_ctx = local_app_data

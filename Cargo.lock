@@ -5894,14 +5894,18 @@ dependencies = [
 name = "rigpanel-desktop"
 version = "0.2.0"
 dependencies = [
+ "bytemuck",
  "embed-resource",
  "gpui-kit",
+ "image",
  "raw-window-handle",
  "rigpanel-platform",
  "rigpanel-presentation",
  "serde",
  "serde_json",
+ "smallvec",
  "tempfile",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
  "winreg",
 ]
