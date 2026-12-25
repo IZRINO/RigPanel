@@ -112,6 +112,12 @@ fn main() {
             "Correctness: msaa={}x | straight_alpha_edges={edge_count} (min_bgr={edge_min}, max_bgr={edge_max}, halo_fail={halo_fail}, bad_zero_alpha={zero_alpha_bad}) | bgra_center=[B={cb},G={cg},R={cr},A={ca}] ok={bgra_ok}",
             check_pipe.sample_count()
         );
+        assert_eq!(halo_fail, 0, "straight-alpha halo detected on {label}");
+        assert_eq!(
+            zero_alpha_bad, 0,
+            "non-zero RGB on alpha=0 pixel on {label}"
+        );
+        assert!(bgra_ok, "BGRA channel order mismatch on {label}");
         drop(check_pipe);
 
         // 2. Idle 0-frame confirmation.

@@ -2035,6 +2035,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "glam"
+version = "0.34.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b93da4f759d49f7398a60c73c09a2a417115ca8056950037a3a7a8fa236ae73c"
+dependencies = [
+ "bytemuck",
+]
+
+[[package]]
 name = "glob"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5938,6 +5947,8 @@ version = "0.2.0"
 dependencies = [
  "bytemuck",
  "embed-resource",
+ "glam",
+ "gltf",
  "gpui-kit",
  "image",
  "raw-window-handle",

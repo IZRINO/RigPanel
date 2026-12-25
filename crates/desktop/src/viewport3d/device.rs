@@ -21,7 +21,41 @@ const FEATURE_LEVELS: [D3D_FEATURE_LEVEL; 3] = [
     D3D_FEATURE_LEVEL_10_0,
 ];
 
+/// Locked Stage 1 empirical viewport bounds and staging ring depths.
+pub const MAX_HW_WIDTH: u32 = 1280;
+pub const MAX_HW_HEIGHT: u32 = 720;
+pub const DEFAULT_STAGE_WIDTH: u32 = 960;
+pub const DEFAULT_STAGE_HEIGHT: u32 = 480;
+pub const HW_RING_DEPTH: usize = 3;
+
+pub const MAX_WARP_WIDTH: u32 = 640;
+pub const MAX_WARP_HEIGHT: u32 = 360;
+pub const WARP_RING_DEPTH: usize = 2;
+
+/// Clamps requested dimensions preserving aspect ratio (min `1x1`) and selects the
+/// locked staging ring depth for hardware vs WARP adapters.
+pub fn recommended_viewport_params(
+    is_software: bool,
+    requested_w: u32,
+    requested_h: u32,
+) -> (u32, u32, usize) {
+    let (max_w, max_h, ring_depth) = if is_software {
+        (MAX_WARP_WIDTH, MAX_WARP_HEIGHT, WARP_RING_DEPTH)
+    } else {
+        (MAX_HW_WIDTH, MAX_HW_HEIGHT, HW_RING_DEPTH)
+    };
+    let w = requested_w.max(1);
+    let h = requested_h.max(1);
+    let scale = (max_w as f32 / w as f32)
+        .min(max_h as f32 / h as f32)
+        .min(1.0);
+    let out_w = ((w as f32 * scale).round() as u32).clamp(1, max_w);
+    let out_h = ((h as f32 * scale).round() as u32).clamp(1, max_h);
+    (out_w, out_h, ring_depth)
+}
+
 /// Adapter selection strategy for offscreen D3D11 device creation.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdapterPreference {
     /// Prefer the first enumerated hardware adapter, falling back to WARP if unavailable.
@@ -31,6 +65,7 @@ pub enum AdapterPreference {
 }
 
 /// Sanitized, model-level DXGI adapter metadata (no instance paths or personal info).
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct AdapterInfo {
     pub description: String,
@@ -41,6 +76,7 @@ pub struct AdapterInfo {
     pub feature_level: D3D_FEATURE_LEVEL,
 }
 
+#[allow(dead_code)]
 impl AdapterInfo {
     pub fn feature_level_label(&self) -> &'static str {
         match self.feature_level {
@@ -52,7 +88,7 @@ impl AdapterInfo {
     }
 }
 
-/// Errors emitted by the Stage 1 offscreen D3D11 bridge.
+/// Errors emitted by the offscreen D3D11 bridge and renderer.
 #[derive(Debug, Clone)]
 pub enum ViewportError {
     InvalidConfig(&'static str),
@@ -142,12 +178,14 @@ pub fn classify_dx_error(op: &'static str, err: windows::core::Error) -> Viewpor
 
 /// Owned D3D11 device, immediate context, and sanitized adapter metadata.
 pub struct D3D11Device {
+    #[allow(dead_code)]
     preference: AdapterPreference,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     adapter_info: AdapterInfo,
 }
 
+#[allow(dead_code)]
 impl D3D11Device {
     pub fn create(preference: AdapterPreference) -> Result<Self, ViewportError> {
         let (device, context, adapter_info) = match preference {

@@ -18,7 +18,6 @@ mod panel;
 mod theme;
 
 #[cfg(windows)]
-#[allow(dead_code, unused_imports)]
 mod viewport3d;
 
 fn main() -> ExitCode {

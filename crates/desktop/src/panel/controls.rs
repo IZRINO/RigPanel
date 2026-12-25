@@ -37,6 +37,7 @@ mod scalars;
 #[cfg(test)]
 mod smoke;
 mod state;
+mod viewport;
 use custom::CustomInputs;
 use equalizer::EqualizerEditor;
 use scalars::ScalarDrafts;
@@ -48,6 +49,7 @@ use state::{
     apply_failure, read_errors,
 };
 pub(super) use state::{ReadRecovery, TargetStateUnknown};
+use viewport::DeviceViewport;
 
 impl From<StatusNotice> for Notice {
     fn from(notice: StatusNotice) -> Self {
@@ -361,6 +363,7 @@ pub(super) struct SettingsPanel {
     custom_inputs: CustomInputs,
     readback_watch: Option<Task<()>>,
     equalizer: EqualizerEditor,
+    viewport: DeviceViewport,
     debug_output: Entity<DebugOutput>,
     platform_ctx: Option<rigpanel_platform::PlatformContext>,
     #[cfg(test)]
@@ -406,6 +409,7 @@ impl SettingsPanel {
             custom_inputs: CustomInputs::default(),
             readback_watch: None,
             equalizer: EqualizerEditor::new(device.package_presets_declared),
+            viewport: DeviceViewport::new(cx),
             debug_output,
             platform_ctx,
             #[cfg(test)]
@@ -415,6 +419,7 @@ impl SettingsPanel {
 
     fn activate(&mut self, prompt_on_entry: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
+        self.start_viewport_load(window, cx);
         if self.has_equalizer() {
             self.begin(Command::LoadPresets, window, cx);
         }
@@ -1220,6 +1225,7 @@ impl Render for SettingsPanel {
         let full_width = window.viewport_size().width;
         let shell = PageShell::for_viewport(full_width, rail::rail_width(full_width));
         let active = self.state.tab;
+        let viewport_section = self.render_device_viewport(window, cx);
         let mut body = div()
             .id("detail-body")
             .accessibility_id("detail-body")
@@ -1232,7 +1238,8 @@ impl Render for SettingsPanel {
             .flex_col()
             .gap_4()
             .py_4()
-            .w_full();
+            .w_full()
+            .children(viewport_section);
         body = match active {
             Tab::Adjust => body
                 .when(self.has_standard_scalars(), |body| {

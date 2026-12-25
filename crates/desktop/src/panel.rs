@@ -591,6 +591,9 @@ impl Panel {
     fn handle_window_hidden(&mut self, cx: &mut Context<Self>) {
         self.window_hidden = true;
         self.home_readback_watch = None;
+        if let Some(settings) = &self.settings {
+            settings.update(cx, |settings, cx| settings.release_viewport_gpu(cx));
+        }
         if self.device_images.release_all(cx) {
             self.device_images_released = true;
         }
@@ -919,6 +922,7 @@ impl Panel {
         let mut needs_refresh = false;
         if let Some(settings) = self.settings.take() {
             self._settings_events = None;
+            settings.update(cx, |settings, cx| settings.release_viewport_gpu(cx));
             self.commit_leaving_settings(&settings, cx);
             needs_refresh = true;
         }
@@ -1461,13 +1465,14 @@ impl Panel {
             && self
                 .prompted_controls
                 .insert((id.to_owned(), device.content_sha256.clone()));
+        let fallback_image = self.device_images.get(device);
         let settings = cx.new(|cx| {
             #[cfg(test)]
             if self.synthetic
                 && (!device.package_presets_declared
                     || matches!(device.plugin_id.as_str(), "fixture.amp" | "smoke.webp"))
             {
-                return SettingsPanel::smoke(
+                let mut panel = SettingsPanel::smoke(
                     device,
                     firmware,
                     prompt_on_entry,
@@ -1476,8 +1481,10 @@ impl Panel {
                     window,
                     cx,
                 );
+                panel.set_viewport_fallback_image(fallback_image.clone());
+                return panel;
             }
-            SettingsPanel::new(
+            let mut panel = SettingsPanel::new(
                 device,
                 firmware,
                 prompt_on_entry,
@@ -1486,7 +1493,9 @@ impl Panel {
                 self.platform_ctx.clone(),
                 window,
                 cx,
-            )
+            );
+            panel.set_viewport_fallback_image(fallback_image);
+            panel
         });
         let id = id.to_owned();
         let permission_id = id.clone();
@@ -1514,6 +1523,7 @@ impl Panel {
             &settings,
             window,
             move |view, source, _: &BackToDevices, window, cx| {
+                source.update(cx, |settings, cx| settings.release_viewport_gpu(cx));
                 view.commit_leaving_settings(source, cx);
                 view.settings = None;
                 view._settings_events = None;
@@ -1597,6 +1607,9 @@ impl Render for Panel {
             }
         } else {
             self.window_hidden = true;
+            if let Some(settings) = &self.settings {
+                settings.update(cx, |settings, cx| settings.release_viewport_gpu(cx));
+            }
             if self.device_images.release_all(cx) {
                 self.device_images_released = true;
             }

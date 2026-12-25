@@ -2,9 +2,12 @@ use std::sync::Arc;
 
 use gpui_kit::RenderImage;
 
-use crate::viewport3d::device::{AdapterInfo, AdapterPreference, D3D11Device, ViewportError};
+use crate::viewport3d::device::{
+    AdapterInfo, AdapterPreference, D3D11Device, ViewportError, recommended_viewport_params,
+};
 use crate::viewport3d::metrics::FrameTimings;
 use crate::viewport3d::pipeline::{SceneMode, ViewportPipeline};
+use crate::viewport3d::scene::LoadedScene;
 
 /// Readback scheduling strategy for [`ViewportBridge::tick`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,31 +30,83 @@ struct GpuRuntime {
 /// - When `!dirty`, [`Self::tick`] submits **0** draw calls (`frames_rendered` unchanged).
 /// - Every replaced or released `Arc<RenderImage>` is passed to caller `on_drop` so GPUI
 ///   can invoke `window.drop_image` / `cx.drop_image`.
+/// - Uploaded [`LoadedScene`] data is retained on CPU so `DEVICE_REMOVED` / `DEVICE_RESET`
+///   recovery automatically re-uploads geometry and textures.
 pub struct ViewportBridge {
     preference: AdapterPreference,
-    width: u32,
-    height: u32,
+    requested_width: u32,
+    requested_height: u32,
     ring_depth: usize,
+    enforce_adapter_caps: bool,
+    active_width: u32,
+    active_height: u32,
+    active_ring_depth: usize,
     dirty: bool,
     gpu_active: bool,
     frames_rendered: u64,
     current_frame: Option<Arc<RenderImage>>,
+    scene: Option<Arc<LoadedScene>>,
     runtime: Option<GpuRuntime>,
 }
 
+#[allow(dead_code)]
 impl ViewportBridge {
+    /// Creates a bridge using explicit dimensions and ring depth (used by benchmarks and tests).
     pub fn new(preference: AdapterPreference, width: u32, height: u32, ring_depth: usize) -> Self {
         Self {
             preference,
-            width,
-            height,
+            requested_width: width,
+            requested_height: height,
             ring_depth,
+            enforce_adapter_caps: false,
+            active_width: width,
+            active_height: height,
+            active_ring_depth: ring_depth,
             dirty: false,
             gpu_active: false,
             frames_rendered: 0,
             current_frame: None,
+            scene: None,
             runtime: None,
         }
+    }
+
+    /// Creates a production UI bridge that enforces the locked Stage 1 adapter caps
+    /// (`HW <= 1280x720 ring=3`, `WARP <= 640x360 ring=2`) upon device initialization.
+    pub fn new_capped(preference: AdapterPreference, width: u32, height: u32) -> Self {
+        Self {
+            preference,
+            requested_width: width,
+            requested_height: height,
+            ring_depth: 0,
+            enforce_adapter_caps: true,
+            active_width: width,
+            active_height: height,
+            active_ring_depth: 0,
+            dirty: false,
+            gpu_active: false,
+            frames_rendered: 0,
+            current_frame: None,
+            scene: None,
+            runtime: None,
+        }
+    }
+
+    /// Attaches a decoded GLB scene to be uploaded lazily and re-uploaded on device reset.
+    pub fn set_scene(&mut self, scene: Option<Arc<LoadedScene>>) -> Result<(), ViewportError> {
+        self.scene = scene;
+        if let Some(rt) = self.runtime.as_mut() {
+            match &self.scene {
+                Some(loaded) => rt.pipeline.upload_scene(&rt.device, loaded)?,
+                None => rt.pipeline.clear_scene(),
+            }
+        }
+        self.dirty = self.scene.is_some();
+        Ok(())
+    }
+
+    pub fn scene(&self) -> Option<&Arc<LoadedScene>> {
+        self.scene.as_ref()
     }
 
     pub fn mark_dirty(&mut self) {
@@ -64,6 +119,14 @@ impl ViewportBridge {
 
     pub fn is_gpu_active(&self) -> bool {
         self.gpu_active
+    }
+
+    pub fn active_dimensions(&self) -> (u32, u32) {
+        (self.active_width, self.active_height)
+    }
+
+    pub fn active_ring_depth(&self) -> usize {
+        self.active_ring_depth
     }
 
     pub fn frames_rendered(&self) -> u64 {
@@ -88,7 +151,22 @@ impl ViewportBridge {
             return Ok(());
         }
         let device = D3D11Device::create(self.preference)?;
-        let pipeline = ViewportPipeline::new(&device, self.width, self.height, self.ring_depth)?;
+        let (width, height, ring_depth) = if self.enforce_adapter_caps {
+            recommended_viewport_params(
+                device.adapter_info().is_software,
+                self.requested_width,
+                self.requested_height,
+            )
+        } else {
+            (self.requested_width, self.requested_height, self.ring_depth)
+        };
+        let mut pipeline = ViewportPipeline::new(&device, width, height, ring_depth)?;
+        if let Some(scene) = &self.scene {
+            pipeline.upload_scene(&device, scene)?;
+        }
+        self.active_width = width;
+        self.active_height = height;
+        self.active_ring_depth = ring_depth;
         self.runtime = Some(GpuRuntime { device, pipeline });
         self.gpu_active = true;
         Ok(())
@@ -113,19 +191,23 @@ impl ViewportBridge {
             rt.pipeline.render_frame(&rt.device, scene, sync_readback)
         };
 
-        let rendered = match outcome {
-            Ok(rendered) => rendered,
+        let (rendered, recovered_device_lost) = match outcome {
+            Ok(rendered) => (rendered, false),
             Err(ViewportError::DeviceLost { .. }) => {
                 self.runtime = None;
                 self.gpu_active = false;
                 self.ensure_gpu()?;
                 let rt = self.runtime.as_mut().expect("ensure_gpu rebuilt runtime");
-                rt.pipeline.render_frame(&rt.device, scene, sync_readback)?
+                (
+                    rt.pipeline.render_frame(&rt.device, scene, sync_readback)?,
+                    true,
+                )
             }
             Err(err) => return Err(err),
         };
 
-        self.dirty = false;
+        // Keep dirty if DeviceLost recovery primed a pipelined ring without yielding a frame.
+        self.dirty = recovered_device_lost && rendered.image.is_none();
         self.frames_rendered += 1;
 
         if let Some(new_image) = rendered.image
@@ -137,7 +219,7 @@ impl ViewportBridge {
     }
 
     /// Drops all D3D11 resources and releases `current_frame` via `on_drop`.
-    /// The next [`Self::mark_dirty`] + [`Self::tick`] lazily recreates the runtime.
+    /// Retains CPU `scene` so the next [`Self::mark_dirty`] + [`Self::tick`] lazily restores it.
     pub fn release_gpu_resources(&mut self, on_drop: impl FnOnce(Arc<RenderImage>)) {
         self.runtime = None;
         self.gpu_active = false;
@@ -147,7 +229,8 @@ impl ViewportBridge {
         }
     }
 
-    /// Tears down and recreates the underlying D3D11 device and pipeline, dropping any old frame.
+    /// Tears down the existing runtime BEFORE rebuilding so a failed rebuild never retains
+    /// a stale pipeline bound to a replaced device.
     pub fn reset_device(
         &mut self,
         on_drop: impl FnOnce(Arc<RenderImage>),
@@ -155,17 +238,8 @@ impl ViewportBridge {
         if let Some(old_image) = self.current_frame.take() {
             on_drop(old_image);
         }
-        match self.runtime.as_mut() {
-            Some(rt) => {
-                rt.device.reset()?;
-                rt.pipeline =
-                    ViewportPipeline::new(&rt.device, self.width, self.height, self.ring_depth)?;
-                self.gpu_active = true;
-            }
-            None => {
-                self.ensure_gpu()?;
-            }
-        }
-        Ok(())
+        self.runtime = None;
+        self.gpu_active = false;
+        self.ensure_gpu()
     }
 }
