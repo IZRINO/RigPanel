@@ -17,6 +17,12 @@ use crate::theme::controls::{
 };
 use crate::theme::{BODY, CAPTION, LH_BODY, Palette, RADIUS_SHARP, mono_font, ui_font};
 
+fn dialog_metrics(viewport: Size<Pixels>) -> (Pixels, Pixels) {
+    let dialog_width = (viewport.width - px(32.)).max(px(280.)).min(px(624.));
+    let max_body_height = (viewport.height - px(180.)).max(px(120.)).min(px(660.));
+    (dialog_width, max_body_height)
+}
+
 pub(super) fn open(
     preview: DirectGrantPreview,
     on_finish: impl Fn(Option<PluginPermissions>, &mut Window, &mut App) + 'static,
@@ -33,9 +39,7 @@ pub(super) fn open(
         let p = Palette::new(cx);
         let warn = NoticeTone::Warning.paint(p);
         let state = selected.get();
-        let viewport = window.viewport_size();
-        let dialog_width = (viewport.width - px(32.)).max(px(280.)).min(px(624.));
-        let max_body_height = (viewport.height - px(160.)).max(px(120.)).min(px(460.));
+        let (dialog_width, max_body_height) = dialog_metrics(window.viewport_size());
         if !did_focus.replace(true) {
             window.focus(&cancel_focus, cx);
         }
@@ -111,7 +115,7 @@ pub(super) fn open(
                     .pr_1()
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .gap_2()
                     .text_size(BODY)
                     .child(
                         div()
@@ -119,7 +123,8 @@ pub(super) fn open(
                             .role(Role::Alert)
                             .flex()
                             .gap_2()
-                            .p_3()
+                            .px_3()
+                            .py_2()
                             .rounded(RADIUS_SHARP)
                             .border_1()
                             .border_color(warn.border)
@@ -519,7 +524,8 @@ fn value_with_prefix_split(
 
 #[cfg(test)]
 mod tests {
-    use super::{direct_scope_text, wrap_ascii};
+    use super::{dialog_metrics, direct_scope_text, wrap_ascii};
+    use gpui_kit::{px, size};
     use rigpanel_platform::{
         CapabilityId, Connection, ControlPermissions, CustomSettingKey, DirectCustomSetting,
         DirectSetting, GrantClass, HidCollectionSpec,
@@ -630,5 +636,21 @@ mod tests {
         assert_eq!(lines[0].len(), 32);
         assert_eq!(lines[1].len(), 32);
         assert_eq!(lines.concat(), digest);
+    }
+
+    #[test]
+    fn dialog_metrics_clamps_width_and_body_height_across_viewports() {
+        assert_eq!(
+            dialog_metrics(size(px(520.), px(400.))),
+            (px(488.), px(220.))
+        );
+        let (width_1250, body_800) = dialog_metrics(size(px(1250.), px(800.)));
+        assert_eq!(width_1250, px(624.));
+        assert_eq!(body_800, px(620.));
+        assert!(body_800 >= px(600.));
+        assert_eq!(
+            dialog_metrics(size(px(1920.), px(1080.))),
+            (px(624.), px(660.))
+        );
     }
 }

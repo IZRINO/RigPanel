@@ -15,7 +15,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 45
     env:
-      RUSTUP_TOOLCHAIN: 1.100.1-x86_64-pc-windows-msvc
+      RUSTUP_TOOLCHAIN: 1.101.0-x86_64-pc-windows-msvc
       CARGO_INCREMENTAL: "0"
     outputs:
       release-tag: ${{ steps.version.outputs.release-tag }}
@@ -50,8 +50,11 @@ jobs:
       - name: Lint all targets
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Test workspace
-        run: cargo test --workspace --locked
+      - name: Build worker and test workspace
+        run: |
+          cargo build --locked -p rigpanel-worker --bin rigpanel-worker
+          cargo build --locked -p rigpanel-worker --features test-fixtures --bin rigpanel-worker-fixture
+          cargo test --workspace --locked
 
       - name: Validate optional official snapshot pin
         id: snapshot
@@ -225,7 +228,7 @@ jobs:
                   -not (Select-String -LiteralPath $log -SimpleMatch '64-bit install mode: Yes' -Quiet)) {
                 throw 'The installer did not use per-user 64-bit install mode.'
               }
-              foreach ($exe in @('rigpanel-desktop.exe', 'rigpanel-cli.exe')) {
+              foreach ($exe in @('rigpanel-desktop.exe', 'rigpanel-worker.exe', 'rigpanel-cli.exe')) {
                 $installed = Get-FileHash -LiteralPath (Join-Path $appDir $exe) -Algorithm SHA256
                 $original = Get-FileHash -LiteralPath "target/release/$exe" -Algorithm SHA256
                 if ($installed.Hash -ne $original.Hash) { throw "Unexpected installed payload: $exe." }

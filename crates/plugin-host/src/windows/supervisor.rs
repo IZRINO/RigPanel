@@ -262,6 +262,154 @@ struct PoolInner {
     gates: Mutex<BTreeMap<PhysicalDeviceKey, Arc<DeviceGate>>>,
     workers: Mutex<BTreeMap<PhysicalDeviceKey, PersistentWorker>>,
     reaper_running: Mutex<bool>,
+    // Independent leaf wakeup signal so Drop wakes a sleeping reaper immediately
+    // without holding a strong Arc<PoolInner> reference in the reaper thread.
+    reaper_wake: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl PoolInner {
+    fn gate_for(&self, device: PhysicalDeviceKey) -> Arc<DeviceGate> {
+        let mut gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            gates
+                .entry(device)
+                .or_insert_with(|| Arc::new(DeviceGate::new())),
+        )
+    }
+
+    fn spawn_reaper(inner: &Arc<PoolInner>) {
+        let weak = Arc::downgrade(inner);
+        let wake = Arc::clone(&inner.reaper_wake);
+        let spawned = thread::Builder::new()
+            .name("rigpanel-worker-reaper".into())
+            .spawn(move || {
+                loop {
+                    let sleep_for = {
+                        let Some(inner) = weak.upgrade() else {
+                            break;
+                        };
+                        inner
+                            .idle_timeout
+                            .min(Duration::from_millis(250))
+                            .max(Duration::from_millis(10))
+                    };
+                    {
+                        let (lock, cv) = &*wake;
+                        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if *guard {
+                            break;
+                        }
+                        let (guard, _) = cv
+                            .wait_timeout(guard, sleep_for)
+                            .unwrap_or_else(|e| e.into_inner());
+                        if *guard {
+                            break;
+                        }
+                    }
+                    let Some(inner) = weak.upgrade() else {
+                        break;
+                    };
+                    let should_exit = inner.sweep_idle_and_check_empty();
+                    drop(inner);
+                    if should_exit {
+                        break;
+                    }
+                }
+            });
+        if spawned.is_err() {
+            let mut running = inner
+                .reaper_running
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *running = false;
+        }
+    }
+
+    fn sweep_idle_and_check_empty(&self) -> bool {
+        let keys: Vec<PhysicalDeviceKey> = {
+            let workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            if workers.is_empty() {
+                // Lock order: always `workers` -> `reaper_running` so a concurrent
+                // insert cannot observe `running == true` right before we exit.
+                let mut running = self
+                    .reaper_running
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *running = false;
+                return true;
+            }
+            workers.keys().copied().collect()
+        };
+        for key in keys {
+            let gate = {
+                let gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+                gates.get(&key).cloned()
+            };
+            let Some(gate) = gate else { continue };
+            let Some(_guard) = gate.try_lock() else {
+                continue;
+            };
+            let evicted = {
+                let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+                let should_evict = workers
+                    .get(&key)
+                    .is_some_and(|worker| worker.last_used.elapsed() >= self.idle_timeout);
+                if should_evict {
+                    workers.remove(&key)
+                } else {
+                    None
+                }
+            };
+            if let Some(worker) = evicted {
+                let _ = worker.shutdown(true);
+            }
+        }
+        let workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        if workers.is_empty() {
+            let mut running = self
+                .reaper_running
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *running = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn shutdown_all(&self) {
+        let keys: Vec<PhysicalDeviceKey> = self
+            .workers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .copied()
+            .collect();
+        for key in keys {
+            let gate = self.gate_for(key);
+            let _guard = gate.lock_until(Instant::now() + Duration::from_secs(2));
+            let evicted = self
+                .workers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+            if let Some(worker) = evicted {
+                let _ = worker.shutdown(true);
+            }
+        }
+    }
+}
+
+impl Drop for PoolInner {
+    fn drop(&mut self) {
+        {
+            let (lock, cv) = &*self.reaper_wake;
+            let mut stop = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stop = true;
+            cv.notify_all();
+        }
+        self.shutdown_all();
+    }
 }
 
 /// Supervises short-lived `RGP0`/`RGP2` workers and an on-demand persistent
@@ -286,6 +434,7 @@ impl WorkerSupervisor {
                 gates: Mutex::new(BTreeMap::new()),
                 workers: Mutex::new(BTreeMap::new()),
                 reaper_running: Mutex::new(false),
+                reaper_wake: Arc::new((Mutex::new(false), Condvar::new())),
             }),
         }
     }
@@ -300,84 +449,7 @@ impl WorkerSupervisor {
     }
 
     fn gate_for(&self, device: PhysicalDeviceKey) -> Arc<DeviceGate> {
-        let mut gates = self.inner.gates.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(
-            gates
-                .entry(device)
-                .or_insert_with(|| Arc::new(DeviceGate::new())),
-        )
-    }
-
-    fn ensure_reaper(&self) {
-        let mut running = self
-            .inner
-            .reaper_running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if *running {
-            return;
-        }
-        *running = true;
-        let inner = Arc::clone(&self.inner);
-        let spawned = thread::Builder::new()
-            .name("rigpanel-worker-reaper".into())
-            .spawn(move || {
-                loop {
-                    let sleep_for = inner
-                        .idle_timeout
-                        .min(Duration::from_millis(250))
-                        .max(Duration::from_millis(10));
-                    thread::sleep(sleep_for);
-                    let keys: Vec<PhysicalDeviceKey> = {
-                        let workers = inner.workers.lock().unwrap_or_else(|e| e.into_inner());
-                        if workers.is_empty() {
-                            break;
-                        }
-                        workers.keys().copied().collect()
-                    };
-                    for key in keys {
-                        let gate = {
-                            let gates = inner.gates.lock().unwrap_or_else(|e| e.into_inner());
-                            gates.get(&key).cloned()
-                        };
-                        let Some(gate) = gate else { continue };
-                        let Some(_guard) = gate.try_lock() else {
-                            continue;
-                        };
-                        let evicted = {
-                            let mut workers =
-                                inner.workers.lock().unwrap_or_else(|e| e.into_inner());
-                            let should_evict = workers.get(&key).is_some_and(|worker| {
-                                worker.last_used.elapsed() >= inner.idle_timeout
-                            });
-                            if should_evict {
-                                workers.remove(&key)
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some(worker) = evicted {
-                            let _ = worker.shutdown(true);
-                        }
-                    }
-                    let empty = inner
-                        .workers
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .is_empty();
-                    if empty {
-                        break;
-                    }
-                }
-                let mut running = inner
-                    .reaper_running
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                *running = false;
-            });
-        if spawned.is_err() {
-            *running = false;
-        }
+        self.inner.gate_for(device)
     }
 
     pub fn active_worker_count(&self) -> usize {
@@ -552,12 +624,24 @@ impl WorkerSupervisor {
         let result = worker.exchange(msg_type, payload, deadline);
         match result {
             Ok(reply) => {
-                self.inner
-                    .workers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(pool_key.device, worker);
-                self.ensure_reaper();
+                let should_spawn = {
+                    let mut workers = self.inner.workers.lock().unwrap_or_else(|e| e.into_inner());
+                    workers.insert(pool_key.device, worker);
+                    let mut running = self
+                        .inner
+                        .reaper_running
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if *running {
+                        false
+                    } else {
+                        *running = true;
+                        true
+                    }
+                };
+                if should_spawn {
+                    PoolInner::spawn_reaper(&self.inner);
+                }
                 Ok(reply)
             }
             Err(err) => {
@@ -654,34 +738,6 @@ impl WorkerSupervisor {
 
     /// Shut down all persistent workers (called on desktop exit).
     pub fn shutdown_all(&self) {
-        let keys: Vec<PhysicalDeviceKey> = self
-            .inner
-            .workers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .copied()
-            .collect();
-        for key in keys {
-            let gate = self.gate_for(key);
-            let _guard = gate.lock_until(Instant::now() + Duration::from_secs(2));
-            let evicted = self
-                .inner
-                .workers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&key);
-            if let Some(worker) = evicted {
-                let _ = worker.shutdown(true);
-            }
-        }
-    }
-}
-
-impl Drop for WorkerSupervisor {
-    fn drop(&mut self) {
-        if Arc::strong_count(&self.inner) == 1 {
-            self.shutdown_all();
-        }
+        self.inner.shutdown_all();
     }
 }

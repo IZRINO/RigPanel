@@ -30,9 +30,11 @@ mod suite {
         time::{Duration, Instant},
     };
     use windows_sys::Win32::{
-        Foundation::FILETIME,
+        Foundation::{CloseHandle, FILETIME, WAIT_OBJECT_0},
         Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW},
-        System::Threading::GetProcessTimes,
+        System::Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        },
     };
 
     const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -634,6 +636,53 @@ return {
         sup.shutdown_all();
     }
 
+    fn drop_supervisor_terminates_persistent_rgp3_worker_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        // Long idle timeout proves shutdown was triggered by Drop, not idle reaping.
+        let sup = new_supervisor(Duration::from_secs(60));
+        let key = WorkerPoolKey::new(
+            "example.drop",
+            SHA_A,
+            PhysicalDeviceKey::new(0xfffe, 0x7009),
+        );
+        let _ = sup
+            .control_external_rgp3(key.clone(), dir.path(), "ping", Duration::from_secs(5))
+            .unwrap();
+        let pid = sup.worker_pid(&key).expect("persistent worker alive");
+        let fence_path = dir.path().join("hid-fffe-7009.worker.fence");
+        assert!(fence_path.exists());
+
+        // Hold a synchronized handle before dropping to observe real exit without PID reuse.
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        assert!(!handle.is_null(), "failed to open live worker process");
+
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(3);
+        drop(sup);
+
+        let wait_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u32;
+        let wait = unsafe { WaitForSingleObject(handle, wait_ms) };
+        unsafe { CloseHandle(handle) };
+        assert_eq!(
+            wait, WAIT_OBJECT_0,
+            "dropping last WorkerSupervisor must terminate persistent RGP3 worker within 3s"
+        );
+        while fence_path.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !fence_path.exists(),
+            "WorkerFence must be removed within 3s of dropping WorkerSupervisor"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "Drop shutdown exceeded 3s: {:?}",
+            started.elapsed()
+        );
+    }
+
     const CASES: &[(&str, fn())] = &[
         (
             "steady_state_rgp3_zero_extra_flush_file_buffers",
@@ -662,6 +711,10 @@ return {
         (
             "unplug_evict_device_terminates_persistent_rgp3_worker_immediately",
             unplug_evict_device_terminates_persistent_rgp3_worker_immediately,
+        ),
+        (
+            "drop_supervisor_terminates_persistent_rgp3_worker_immediately",
+            drop_supervisor_terminates_persistent_rgp3_worker_immediately,
         ),
     ];
 
