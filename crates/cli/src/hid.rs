@@ -4,8 +4,8 @@ use std::{
 };
 
 use rigpanel_devices::{
-    HidCollectionMetadata, HidListError, HidMetadataGroup, HidMetadataIssue, HidReportMetadata,
-    list_hid_collections,
+    HidCollectionMetadata, HidListError, HidMetadataGroup, HidMetadataIssue, HidParentKind,
+    HidReportMetadata, list_hid_collections,
 };
 use rigpanel_plugin_api::{Connection, ExternalMatch, HidCollectionSpec};
 
@@ -84,9 +84,18 @@ fn manifest_fragment(
 ) -> Result<(ExternalMatch, HidCollectionSpec), &'static str> {
     let model = metadata.model.ok_or("VID/PID 未知")?;
     if !metadata.usb {
-        return Err("USB 父链未证实");
+        return Err(match metadata.parent {
+            HidParentKind::UsbDeeper => "USB 父链超过两层，暂不支持清单匹配",
+            HidParentKind::Bluetooth => "蓝牙 HID 父链，非 USB 复合设备",
+            HidParentKind::Acpi => "ACPI/平台总线 HID，非 USB 复合设备",
+            _ => "USB 父链未证实",
+        });
     }
-    let interface = metadata.interface_number.ok_or("接口号未知")?;
+    let interface = metadata.interface_number.ok_or(match metadata.parent {
+        HidParentKind::UsbDirect => "单接口/非复合 USB 设备（无 MI 接口号）",
+        HidParentKind::UsbComposite => "复合 USB 接口号未知或存在歧义",
+        _ => "接口号未知",
+    })?;
     let descriptor = metadata.descriptor.as_ref().ok_or("报告描述符不可用")?;
     if descriptor.input.bytes == 0 || descriptor.output.bytes == 0 {
         return Err("缺少双向报告");
@@ -147,19 +156,32 @@ fn metadata_line(group: &HidMetadataGroup) -> String {
         || "VID=未知 PID=未知".into(),
         |id| format!("VID=0x{:04X} PID=0x{:04X}", id.vid, id.pid),
     );
-    let connection = if metadata.usb { "usb" } else { "未知" };
-    let interface = metadata
-        .interface_number
-        .map_or_else(|| "未知".into(), |n| n.to_string());
+    let connection = if metadata.usb {
+        "usb"
+    } else {
+        match metadata.parent {
+            HidParentKind::UsbDeeper => "未知（USB 父链深度>2）",
+            HidParentKind::Bluetooth => "未知（蓝牙父链）",
+            HidParentKind::Acpi => "未知（ACPI/平台总线）",
+            _ => "未知",
+        }
+    };
+    let interface = match (metadata.interface_number, metadata.parent) {
+        (Some(n), _) => n.to_string(),
+        (None, HidParentKind::UsbDirect) => "无（非复合 USB）".into(),
+        (None, HidParentKind::UsbComposite) => "未知（复合接口号缺失或歧义）".into(),
+        (None, _) => "未知".into(),
+    };
     let descriptor = metadata.descriptor.as_ref().map_or_else(
-        || "UsagePage=未知 Usage=未知 | Input=未知 | Output=未知".into(),
+        || "UsagePage=未知 Usage=未知 | Input=未知 | Output=未知 | Feature=未知".into(),
         |caps| {
             format!(
-                "UsagePage=0x{:04X} Usage=0x{:04X} | Input={} | Output={}",
+                "UsagePage=0x{:04X} Usage=0x{:04X} | Input={} | Output={} | Feature={}",
                 caps.usage_page,
                 caps.usage,
                 report_text(&caps.input),
                 report_text(&caps.output),
+                report_text(&caps.feature),
             )
         },
     );
@@ -218,6 +240,7 @@ mod tests {
                 }),
                 usb: true,
                 interface_number: Some(4),
+                parent: HidParentKind::UsbComposite,
                 descriptor: Some(HidDescriptorMetadata {
                     usage_page: 0xff00,
                     usage: 0x01,
@@ -229,6 +252,11 @@ mod tests {
                     output: HidReportMetadata {
                         bytes: 64,
                         ids: vec![0x4b],
+                        ids_complete: true,
+                    },
+                    feature: HidReportMetadata {
+                        bytes: 0,
+                        ids: Vec::new(),
                         ids_complete: true,
                     },
                 }),
@@ -261,11 +289,120 @@ mod tests {
     }
 
     #[test]
+    fn complete_usb_evidence_keeps_toml_schema_unchanged_with_feature_reports() {
+        let mut with_feature = complete_collection();
+        with_feature.metadata.descriptor.as_mut().unwrap().feature = HidReportMetadata {
+            bytes: 8,
+            ids: vec![0x06],
+            ids_complete: true,
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        write_list(&[with_feature], true, &mut out, &mut err).unwrap();
+        let fragment = String::from_utf8(out).unwrap();
+        assert_eq!(
+            fragment,
+            "# 集合数量 = 2\n[match]\nvid = 0x3302\npid = 0x4322\nconnection = \"usb\"\n\n[hid]\ninterface = 4\nusage_page = 0xFF00\nusage = 0x0001\ninput_bytes = 64\noutput_bytes = 64\ninput_report_id = 0x4B\noutput_report_id = 0x4B\n"
+        );
+        assert!(err.is_empty());
+    }
+
+    #[test]
+    fn feature_reports_and_parent_diagnostics_display_without_unsafe_toml() {
+        let mut feature_only = complete_collection();
+        feature_only.metadata.descriptor.as_mut().unwrap().input = HidReportMetadata {
+            bytes: 0,
+            ids: Vec::new(),
+            ids_complete: true,
+        };
+        feature_only.metadata.descriptor.as_mut().unwrap().output = HidReportMetadata {
+            bytes: 0,
+            ids: Vec::new(),
+            ids_complete: true,
+        };
+        feature_only.metadata.descriptor.as_mut().unwrap().feature = HidReportMetadata {
+            bytes: 8,
+            ids: vec![0x06],
+            ids_complete: true,
+        };
+
+        let mut direct_usb = complete_collection();
+        direct_usb.metadata.interface_number = None;
+        direct_usb.metadata.parent = HidParentKind::UsbDirect;
+
+        let mut ambiguous_composite = complete_collection();
+        ambiguous_composite.metadata.interface_number = None;
+        ambiguous_composite.metadata.parent = HidParentKind::UsbComposite;
+
+        let mut deeper = complete_collection();
+        deeper.metadata.usb = false;
+        deeper.metadata.interface_number = None;
+        deeper.metadata.parent = HidParentKind::UsbDeeper;
+
+        let mut bluetooth = complete_collection();
+        bluetooth.metadata.usb = false;
+        bluetooth.metadata.interface_number = None;
+        bluetooth.metadata.parent = HidParentKind::Bluetooth;
+
+        let mut acpi = complete_collection();
+        acpi.metadata.usb = false;
+        acpi.metadata.interface_number = None;
+        acpi.metadata.parent = HidParentKind::Acpi;
+        acpi.metadata.descriptor.as_mut().unwrap().feature = HidReportMetadata {
+            bytes: 257,
+            ids: vec![0x02, 0x04, 0x07],
+            ids_complete: false,
+        };
+
+        let groups = [
+            feature_only,
+            direct_usb,
+            ambiguous_composite,
+            deeper,
+            bluetooth,
+            acpi,
+        ];
+        let mut list_out = Vec::new();
+        let mut list_err = Vec::new();
+        write_list(&groups, false, &mut list_out, &mut list_err).unwrap();
+        let list_out = String::from_utf8(list_out).unwrap();
+        for text in [
+            "Feature=8 字节，ID=[0x06]",
+            "interface=无（非复合 USB）",
+            "interface=未知（复合接口号缺失或歧义）",
+            "connection=未知（USB 父链深度>2）",
+            "connection=未知（蓝牙父链）",
+            "connection=未知（ACPI/平台总线）",
+            "Feature=257 字节，ID=[0x02, 0x04, 0x07]（可能不全）",
+        ] {
+            assert!(list_out.contains(text), "missing in list output: {text}");
+        }
+
+        let mut toml_out = Vec::new();
+        let mut toml_err = Vec::new();
+        write_list(&groups, true, &mut toml_out, &mut toml_err).unwrap();
+        assert!(toml_out.is_empty());
+        let toml_err = String::from_utf8(toml_err).unwrap();
+        for text in [
+            "缺少双向报告",
+            "单接口/非复合 USB 设备（无 MI 接口号）",
+            "复合 USB 接口号未知或存在歧义",
+            "USB 父链超过两层，暂不支持清单匹配",
+            "蓝牙 HID 父链，非 USB 复合设备",
+            "ACPI/平台总线 HID，非 USB 复合设备",
+        ] {
+            assert!(toml_err.contains(text), "missing in toml stderr: {text}");
+        }
+    }
+
+    #[test]
     fn incomplete_evidence_is_reported_without_any_unverified_fragment() {
         let mut no_usb = complete_collection();
         no_usb.metadata.usb = false;
+        no_usb.metadata.parent = HidParentKind::Unproven;
         let mut no_interface = complete_collection();
         no_interface.metadata.interface_number = None;
+        no_interface.metadata.parent = HidParentKind::Unproven;
         let mut one_way = complete_collection();
         let caps = one_way.metadata.descriptor.as_mut().unwrap();
         caps.output.bytes = 0;
@@ -321,7 +458,7 @@ mod tests {
             "Input=64 字节，ID=[0x4B, 0x4C]",
             "存在多个报告 ID",
             "报告 ID 未证实",
-            "UsagePage=未知 Usage=未知 | Input=未知 | Output=未知",
+            "UsagePage=未知 Usage=未知 | Input=未知 | Output=未知 | Feature=未知",
             "Windows HID 预解析描述符不可用",
             "用途或报告长度不符合清单约束",
         ] {

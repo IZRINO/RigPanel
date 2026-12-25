@@ -2,11 +2,29 @@
 
 use crate::UsbId;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HidParentKind {
+    /// USB parent chain was not proven within the two-hop physical USB check.
+    #[default]
+    Unproven,
+    /// Immediate parent is the matching physical USB device (single-interface / non-composite).
+    UsbDirect,
+    /// Grandparent is the matching physical USB device via an interface node.
+    UsbComposite,
+    /// Parent chain passes through more than two hops beneath a matching physical USB device.
+    UsbDeeper,
+    /// Parent chain passes through a Bluetooth (`BTHLE`/`BTHENUM`/`BTH`) transport node.
+    Bluetooth,
+    /// Parent chain includes an `ACPI` platform bus node without a matching USB/Bluetooth node.
+    Acpi,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct HidCollectionMetadata {
     pub model: Option<UsbId>,
     pub usb: bool,
     pub interface_number: Option<u8>,
+    pub parent: HidParentKind,
     pub descriptor: Option<HidDescriptorMetadata>,
 }
 
@@ -16,6 +34,7 @@ pub struct HidDescriptorMetadata {
     pub usage: u16,
     pub input: HidReportMetadata,
     pub output: HidReportMetadata,
+    pub feature: HidReportMetadata,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]

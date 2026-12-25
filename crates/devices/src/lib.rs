@@ -15,7 +15,7 @@ pub use hid::{
 mod hid_metadata;
 pub use hid_metadata::{
     HidCollectionMetadata, HidDescriptorMetadata, HidListError, HidMetadataGroup, HidMetadataIssue,
-    HidReportMetadata, list_hid_collections,
+    HidParentKind, HidReportMetadata, list_hid_collections,
 };
 
 #[cfg(windows)]

@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use windows_sys::Win32::{
     Devices::{
-        HumanInterfaceDevice::{HIDP_STATUS_REPORT_DOES_NOT_EXIST, HidP_InitializeReportForID},
+        HumanInterfaceDevice::{
+            HIDP_STATUS_REPORT_DOES_NOT_EXIST, HidP_Feature, HidP_InitializeReportForID,
+        },
         Usb::GUID_DEVINTERFACE_USB_DEVICE,
     },
     Foundation::{ERROR_NO_MORE_ITEMS, NTSTATUS},
@@ -17,7 +19,7 @@ use super::{
 };
 use crate::{
     DiscoveryError, HidCollectionMetadata, HidDescriptorMetadata, HidListError, HidMetadataGroup,
-    HidMetadataIssue, HidReportMetadata, UsbId,
+    HidMetadataIssue, HidParentKind, HidReportMetadata, UsbId,
 };
 
 #[derive(Default)]
@@ -60,8 +62,11 @@ pub(crate) fn list_hid_collections() -> Result<Vec<HidMetadataGroup>, HidListErr
             Ok((node, path)) => {
                 let mut entry = inspect_descriptor(&path);
                 if let Some(model) = entry.metadata.model {
-                    (entry.metadata.usb, entry.metadata.interface_number) =
-                        usb_parent_evidence(node, model, &usb, parent, interface_ids);
+                    (
+                        entry.metadata.usb,
+                        entry.metadata.interface_number,
+                        entry.metadata.parent,
+                    ) = usb_parent_evidence(node, model, &usb, parent, interface_ids);
                 }
                 entry
             }
@@ -242,7 +247,15 @@ fn inspect_descriptor_from_source(path: &[u16], source: &impl DescriptorSource) 
         caps.NumberOutputButtonCaps,
         caps.NumberOutputValueCaps,
     );
-    if !input.ids_complete || !output.ids_complete {
+    let feature = describe_direction(
+        source,
+        &preparsed,
+        HidP_Feature,
+        caps.FeatureReportByteLength,
+        caps.NumberFeatureButtonCaps,
+        caps.NumberFeatureValueCaps,
+    );
+    if !input.ids_complete || !output.ids_complete || !feature.ids_complete {
         entry.issues.push(HidMetadataIssue::ReportIds);
     }
     entry.metadata.descriptor = Some(HidDescriptorMetadata {
@@ -250,6 +263,7 @@ fn inspect_descriptor_from_source(path: &[u16], source: &impl DescriptorSource) 
         usage: caps.Usage,
         input,
         output,
+        feature,
     });
     entry
 }
@@ -281,6 +295,12 @@ fn describe_direction<S: DescriptorSource>(
 
     // Capability arrays also prove individual IDs. They can disagree with
     // initialization and omit reports that carry only constant fields.
+    // On Windows 11, HidP_InitializeReportForID for HidP_Output/HidP_Feature
+    // can validate against an Input report ID when Input caps exist, returning
+    // SUCCESS for an Input ID and REPORT_DOES_NOT_EXIST for Output/Feature IDs
+    // proved by capability arrays. Because button/value caps omit constant-only
+    // reports, any disagreement must stay ids_complete=false rather than
+    // fabricating completeness from capability arrays alone.
     let mut capability_ids = BTreeSet::new();
     if button_count != 0 {
         let mut caps = vec![HIDP_BUTTON_CAPS::default(); usize::from(button_count)];
@@ -328,45 +348,114 @@ fn interface_ids(node: u32) -> Vec<String> {
     .unwrap_or_default()
 }
 
+const MAX_PARENT_HOPS: usize = 6;
+
 fn usb_parent_evidence(
     collection: u32,
     model: UsbId,
     usb_nodes: &BTreeMap<u32, Vec<String>>,
     parent: impl Fn(u32) -> Option<u32>,
     interface_ids: impl Fn(u32) -> Vec<String>,
-) -> (bool, Option<u8>) {
+) -> (bool, Option<u8>, HidParentKind) {
     let model_id = format!(r"USB\VID_{:04X}&PID_{:04X}", model.vid, model.pid);
     let belongs_to_model = |ids: &[String]| ids.iter().any(|id| id.eq_ignore_ascii_case(&model_id));
     let Some(interface) = parent(collection) else {
-        return (false, None);
+        return (false, None, HidParentKind::Unproven);
     };
     if let Some(physical) = usb_nodes.get(&interface) {
-        return (belongs_to_model(physical), None);
-    }
-    let Some(physical) = parent(interface).and_then(|node| usb_nodes.get(&node)) else {
-        return (false, None);
-    };
-    if !belongs_to_model(physical) {
-        return (false, None);
-    }
-    // A composite interface must use the same exact hardware ID form as the
-    // verified transport. Collection path fragments are not interface evidence.
-    let prefix = format!("{model_id}&MI_");
-    let mut interface_numbers = interface_ids(interface).into_iter().filter_map(|id| {
-        let (candidate, number) = id.split_at_checked(prefix.len())?;
-        if candidate.eq_ignore_ascii_case(&prefix)
-            && number.len() == 2
-            && number.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
-            u8::from_str_radix(number, 16).ok()
+        return if belongs_to_model(physical) {
+            (true, None, HidParentKind::UsbDirect)
         } else {
-            None
+            (false, None, HidParentKind::Unproven)
+        };
+    }
+    let next = parent(interface);
+    if let Some(physical) = next.and_then(|node| usb_nodes.get(&node)) {
+        if !belongs_to_model(physical) {
+            return (false, None, HidParentKind::Unproven);
         }
-    });
-    let number = interface_numbers
-        .next()
-        .filter(|number| interface_numbers.all(|other| other == *number));
-    (true, number)
+        // A composite interface must use the same exact hardware ID form as the
+        // verified transport. Collection path fragments are not interface evidence.
+        let prefix = format!("{model_id}&MI_");
+        let mut interface_numbers = interface_ids(interface).into_iter().filter_map(|id| {
+            let (candidate, number) = id.split_at_checked(prefix.len())?;
+            if candidate.eq_ignore_ascii_case(&prefix)
+                && number.len() == 2
+                && number.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                u8::from_str_radix(number, 16).ok()
+            } else {
+                None
+            }
+        });
+        let number = interface_numbers
+            .next()
+            .filter(|number| interface_numbers.all(|other| other == *number));
+        return (true, number, HidParentKind::UsbComposite);
+    }
+    let kind = classify_non_direct_parent(
+        interface,
+        next,
+        usb_nodes,
+        belongs_to_model,
+        parent,
+        interface_ids,
+    );
+    (false, None, kind)
+}
+
+fn classify_non_direct_parent(
+    first_parent: u32,
+    second_parent: Option<u32>,
+    usb_nodes: &BTreeMap<u32, Vec<String>>,
+    belongs_to_model: impl Fn(&[String]) -> bool,
+    parent: impl Fn(u32) -> Option<u32>,
+    interface_ids: impl Fn(u32) -> Vec<String>,
+) -> HidParentKind {
+    let mut saw_bt = false;
+    let mut saw_acpi = false;
+    let mut current = Some(first_parent);
+    for hop in 0..MAX_PARENT_HOPS {
+        let Some(node) = current else {
+            break;
+        };
+        if hop >= 2
+            && let Some(physical) = usb_nodes.get(&node)
+        {
+            if belongs_to_model(physical) {
+                return HidParentKind::UsbDeeper;
+            }
+            break;
+        }
+        for id in interface_ids(node) {
+            if starts_with_ascii_ignore_case(&id, r"BTHLE\")
+                || starts_with_ascii_ignore_case(&id, r"BTHENUM\")
+                || starts_with_ascii_ignore_case(&id, r"BTH\")
+            {
+                saw_bt = true;
+            } else if starts_with_ascii_ignore_case(&id, r"ACPI\") {
+                saw_acpi = true;
+            }
+        }
+        current = if hop == 0 {
+            second_parent
+        } else {
+            parent(node)
+        };
+    }
+    if saw_bt {
+        HidParentKind::Bluetooth
+    } else if saw_acpi {
+        HidParentKind::Acpi
+    } else {
+        HidParentKind::Unproven
+    }
+}
+
+fn starts_with_ascii_ignore_case(value: &str, prefix: &str) -> bool {
+    value
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
 #[cfg(test)]
@@ -412,6 +501,11 @@ mod tests {
                             bytes: 16,
                             ids: expected_output_ids,
                             ids_complete: output_id.is_some(),
+                        },
+                        feature: HidReportMetadata {
+                            bytes: 0,
+                            ids: Vec::new(),
+                            ids_complete: true,
                         },
                     }),
                     ..HidCollectionMetadata::default()
@@ -505,6 +599,112 @@ mod tests {
         assert_eq!(calls.report_writes, 0);
     }
 
+    #[test]
+    fn feature_only_collection_reports_feature_ids_without_report_io() {
+        let source = SyntheticDescriptor {
+            input_bytes: Some(0),
+            output_bytes: Some(0),
+            feature_bytes: 8,
+            feature_id: Some(0x06),
+            ..SyntheticDescriptor::default()
+        };
+        let (entry, calls) = super::super::probe::observe(|| inspect_synthetic(&source));
+        let caps = entry.metadata.descriptor.unwrap();
+
+        assert_eq!(
+            caps.input,
+            HidReportMetadata {
+                bytes: 0,
+                ids: Vec::new(),
+                ids_complete: true,
+            }
+        );
+        assert_eq!(
+            caps.output,
+            HidReportMetadata {
+                bytes: 0,
+                ids: Vec::new(),
+                ids_complete: true,
+            }
+        );
+        assert_eq!(
+            caps.feature,
+            HidReportMetadata {
+                bytes: 8,
+                ids: vec![0x06],
+                ids_complete: true,
+            }
+        );
+        assert!(entry.issues.is_empty());
+        assert_eq!(calls.desired_access, [0]);
+        assert_eq!(calls.report_reads, 0);
+        assert_eq!(calls.report_writes, 0);
+    }
+
+    #[test]
+    fn feature_report_conflict_preserves_ids_as_incomplete() {
+        // Models the observed Windows 11 HidP_InitializeReportForID behavior
+        // when Input caps exist alongside distinct Feature report IDs.
+        let source = SyntheticDescriptor {
+            input_bytes: Some(10),
+            output_bytes: Some(0),
+            feature_bytes: 257,
+            feature_init_only_id: Some(0x04),
+            feature_button_cap_id: Some(0x07),
+            capability_only_feature_id: Some(0x02),
+            ..SyntheticDescriptor::default()
+        };
+        let (entry, calls) = super::super::probe::observe(|| inspect_synthetic(&source));
+        let caps = entry.metadata.descriptor.unwrap();
+
+        assert_eq!(caps.input.ids, [0x4b]);
+        assert!(caps.input.ids_complete);
+        assert_eq!(caps.output.bytes, 0);
+        assert_eq!(caps.feature.bytes, 257);
+        assert_eq!(caps.feature.ids, [0x02, 0x04, 0x07]);
+        assert!(!caps.feature.ids_complete);
+        assert_eq!(entry.issues, [HidMetadataIssue::ReportIds]);
+        assert_eq!(calls.desired_access, [0]);
+        assert_eq!(calls.report_reads, 0);
+        assert_eq!(calls.report_writes, 0);
+    }
+
+    #[test]
+    fn feature_constant_only_id_and_failed_caps_are_handled_strictly() {
+        let constant = SyntheticDescriptor {
+            input_bytes: Some(0),
+            output_bytes: Some(0),
+            feature_bytes: 4,
+            constant_feature_id: Some(0x09),
+            ..SyntheticDescriptor::default()
+        };
+        let (entry, calls) = super::super::probe::observe(|| inspect_synthetic(&constant));
+        let caps = entry.metadata.descriptor.unwrap();
+        assert_eq!(caps.feature.ids, [0x09]);
+        assert!(caps.feature.ids_complete);
+        assert!(entry.issues.is_empty());
+        assert_eq!(calls.desired_access, [0]);
+        assert_eq!(calls.report_reads, 0);
+        assert_eq!(calls.report_writes, 0);
+
+        let failed = SyntheticDescriptor {
+            input_bytes: Some(0),
+            output_bytes: Some(0),
+            feature_bytes: 8,
+            feature_id: Some(0x06),
+            failed_feature_caps: true,
+            ..SyntheticDescriptor::default()
+        };
+        let (entry, calls) = super::super::probe::observe(|| inspect_synthetic(&failed));
+        let caps = entry.metadata.descriptor.unwrap();
+        assert_eq!(caps.feature.ids, [0x06]);
+        assert!(!caps.feature.ids_complete);
+        assert_eq!(entry.issues, [HidMetadataIssue::ReportIds]);
+        assert_eq!(calls.desired_access, [0]);
+        assert_eq!(calls.report_reads, 0);
+        assert_eq!(calls.report_writes, 0);
+    }
+
     fn inspect_synthetic(source: &SyntheticDescriptor) -> Entry {
         use std::os::windows::ffi::OsStrExt;
 
@@ -515,6 +715,9 @@ mod tests {
 
     #[derive(Default)]
     struct SyntheticDescriptor {
+        input_bytes: Option<u16>,
+        output_bytes: Option<u16>,
+        feature_bytes: u16,
         extra_input_id: Option<u8>,
         output_id: Option<u8>,
         capability_only_output_id: Option<u8>,
@@ -522,6 +725,22 @@ mod tests {
         constant_output_id: Option<u8>,
         failed_input_id: Option<u8>,
         failed_output_caps: bool,
+        feature_id: Option<u8>,
+        feature_init_only_id: Option<u8>,
+        feature_button_cap_id: Option<u8>,
+        capability_only_feature_id: Option<u8>,
+        constant_feature_id: Option<u8>,
+        failed_feature_caps: bool,
+    }
+
+    impl SyntheticDescriptor {
+        fn input_len(&self) -> u16 {
+            self.input_bytes.unwrap_or(64)
+        }
+
+        fn output_len(&self) -> u16 {
+            self.output_bytes.unwrap_or(16)
+        }
     }
 
     impl DescriptorSource for SyntheticDescriptor {
@@ -539,16 +758,30 @@ mod tests {
         }
 
         fn caps(&self, _: &Self::Preparsed) -> Option<HIDP_CAPS> {
+            let input_len = self.input_len();
+            let output_len = self.output_len();
             Some(HIDP_CAPS {
                 UsagePage: 0xff00,
                 Usage: 1,
-                InputReportByteLength: 64,
-                OutputReportByteLength: 16,
-                NumberInputButtonCaps: 1 + u16::from(self.extra_input_id.is_some()),
-                NumberInputValueCaps: 1,
+                InputReportByteLength: input_len,
+                OutputReportByteLength: output_len,
+                FeatureReportByteLength: self.feature_bytes,
+                NumberInputButtonCaps: if input_len == 0 {
+                    0
+                } else {
+                    1 + u16::from(self.extra_input_id.is_some())
+                },
+                NumberInputValueCaps: u16::from(input_len != 0),
                 NumberOutputButtonCaps: 0,
-                NumberOutputValueCaps: u16::from(self.output_id.is_some())
-                    + u16::from(self.capability_only_output_id.is_some()),
+                NumberOutputValueCaps: if output_len == 0 {
+                    0
+                } else {
+                    u16::from(self.output_id.is_some())
+                        + u16::from(self.capability_only_output_id.is_some())
+                },
+                NumberFeatureButtonCaps: u16::from(self.feature_button_cap_id.is_some()),
+                NumberFeatureValueCaps: u16::from(self.feature_id.is_some())
+                    + u16::from(self.capability_only_feature_id.is_some()),
                 ..HIDP_CAPS::default()
             })
         }
@@ -564,15 +797,20 @@ mod tests {
 
             assert!(scratch.iter().all(|&byte| byte == 0));
             let present = if direction == HidP_Input {
-                assert_eq!(scratch.len(), 64);
+                assert_eq!(scratch.len(), usize::from(self.input_len()));
                 if self.failed_input_id == Some(id) {
                     return HIDP_STATUS_INVALID_PREPARSED_DATA;
                 }
                 id == 0x4b || self.extra_input_id == Some(id) || self.constant_input_id == Some(id)
-            } else {
-                assert_eq!(direction, HidP_Output);
-                assert_eq!(scratch.len(), 16);
+            } else if direction == HidP_Output {
+                assert_eq!(scratch.len(), usize::from(self.output_len()));
                 self.output_id == Some(id) || self.constant_output_id == Some(id)
+            } else {
+                assert_eq!(direction, HidP_Feature);
+                assert_eq!(scratch.len(), usize::from(self.feature_bytes));
+                self.feature_id == Some(id)
+                    || self.feature_init_only_id == Some(id)
+                    || self.constant_feature_id == Some(id)
             };
             if present {
                 scratch[0] = id;
@@ -588,6 +826,12 @@ mod tests {
             direction: HIDP_REPORT_TYPE,
             caps: &mut [HIDP_BUTTON_CAPS],
         ) -> bool {
+            if direction == HidP_Feature {
+                if let Some(id) = self.feature_button_cap_id {
+                    caps[0].ReportID = id;
+                }
+                return true;
+            }
             assert_eq!(direction, HidP_Input);
             caps[0].ReportID = 0x4b;
             if let Some(id) = self.extra_input_id {
@@ -604,11 +848,22 @@ mod tests {
         ) -> bool {
             if direction == HidP_Input {
                 caps[0].ReportID = 0x4b;
-            } else {
+            } else if direction == HidP_Output {
                 if self.failed_output_caps {
                     return false;
                 }
                 let ids = [self.output_id, self.capability_only_output_id]
+                    .into_iter()
+                    .flatten();
+                for (cap, id) in caps.iter_mut().zip(ids) {
+                    cap.ReportID = id;
+                }
+            } else {
+                assert_eq!(direction, HidP_Feature);
+                if self.failed_feature_caps {
+                    return false;
+                }
+                let ids = [self.feature_id, self.capability_only_feature_id]
                     .into_iter()
                     .flatten();
                 for (cap, id) in caps.iter_mut().zip(ids) {
@@ -628,30 +883,63 @@ mod tests {
         let usb = BTreeMap::from([
             (10, vec![r"USB\VID_3302&PID_4322".into()]),
             (20, vec![r"USB\VID_9999&PID_4322".into()]),
+            (50, vec![r"USB\VID_8087&PID_0026".into()]),
         ]);
         let parents = |node| match node {
             12 => Some(11),
             11 | 14 => Some(10),
+            16 => Some(15),
+            15 => Some(10),
             22 => Some(21),
             21 => Some(20),
+            33 => Some(32),
+            32 => Some(31),
+            31 => Some(10),
+            43 => Some(42),
+            42 => Some(41),
+            41 => Some(50),
+            61 => Some(60),
             _ => None,
         };
         let ids = |node| match node {
             11 | 21 => vec![r"usb\vid_3302&pid_4322&mi_04".into()],
+            15 => vec![
+                r"usb\vid_3302&pid_4322&mi_01".into(),
+                r"usb\vid_3302&pid_4322&mi_02".into(),
+            ],
+            31 => vec![r"usb\vid_3302&pid_4322&mi_00".into()],
+            41 => vec![r"BTHLE\dev".into()],
+            60 => vec![r"ACPI\device".into()],
             _ => Vec::new(),
         };
 
         assert_eq!(
             usb_parent_evidence(12, model, &usb, parents, ids),
-            (true, Some(4))
+            (true, Some(4), HidParentKind::UsbComposite)
         );
         assert_eq!(
             usb_parent_evidence(14, model, &usb, parents, ids),
-            (true, None)
+            (true, None, HidParentKind::UsbDirect)
+        );
+        assert_eq!(
+            usb_parent_evidence(16, model, &usb, parents, ids),
+            (true, None, HidParentKind::UsbComposite)
         );
         assert_eq!(
             usb_parent_evidence(22, model, &usb, parents, ids),
-            (false, None)
+            (false, None, HidParentKind::Unproven)
+        );
+        assert_eq!(
+            usb_parent_evidence(33, model, &usb, parents, ids),
+            (false, None, HidParentKind::UsbDeeper)
+        );
+        assert_eq!(
+            usb_parent_evidence(43, model, &usb, parents, ids),
+            (false, None, HidParentKind::Bluetooth)
+        );
+        assert_eq!(
+            usb_parent_evidence(61, model, &usb, parents, ids),
+            (false, None, HidParentKind::Acpi)
         );
     }
 
