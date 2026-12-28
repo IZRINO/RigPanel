@@ -5,6 +5,9 @@
 /.lingtu/
 /.scratch/
 /.vs/
-/.agents/
+/.agents/*
+!/.agents/skills/
+/.agents/skills/*
+!/.agents/skills/unslop/
 *.pdb
 *.dmp
