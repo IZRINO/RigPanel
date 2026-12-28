@@ -806,7 +806,6 @@ impl PluginManagement {
                                 .child(
                                     button(format!("plugin-source-refresh:{id}"), "刷新")
                                         .small()
-                                        .ghost()
                                         .accessibility_label(format!("刷新{}", source_kind(source)))
                                         .icon(IconName::RefreshCw)
                                         .disabled(disabled || !enabled || refreshing)
@@ -821,7 +820,6 @@ impl PluginManagement {
                                         .child(
                                             button(format!("plugin-source-edit:{id}"), "编辑")
                                                 .small()
-                                                .ghost()
                                                 .track_focus(&edit_focus)
                                                 .accessibility_label(format!(
                                                     "编辑{}",
@@ -1214,7 +1212,6 @@ impl PluginManagement {
                             .child(
                                 button("plugin-refresh-sources", "刷新目录")
                                     .small()
-                                    .ghost()
                                     .icon(IconName::RefreshCw)
                                     .disabled(
                                         self.busy.is_some()
@@ -1230,7 +1227,6 @@ impl PluginManagement {
                             .child(
                                 button("plugin-refresh-devices", "刷新设备")
                                     .small()
-                                    .ghost()
                                     .icon(IconName::RefreshCw)
                                     .on_click(cx.listener(|_, _, _, cx| {
                                         cx.emit(PluginManagementEvent::RefreshDevices);

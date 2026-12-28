@@ -6,7 +6,7 @@
 
 adaptive
 
-RigPanel 当前认证并交付的唯一目标平台为 **Windows 11 x64 原生桌面端**（普通用户权限运行，基于 Rust + GPUI Kit 1.0 + 原生 Win32 Direct2D / Direct3D 11，零 Chromium / Electron / WebView2 依赖），同时提供配套原生命令行工具 `rigpanel-cli`；`Platform` 采用 `adaptive` 表示产品以原生宿主界面与系统能力（Windows 明暗主题、DPI、任务栏、UI Automation、系统托盘）对齐宿主操作系统，而非 Web 应用或移动端壳层。
+RigPanel 当前认证并交付的目标平台为 **Windows 10（2004 / Build 19041+）与 Windows 11 x64 原生桌面端**（普通用户权限运行，基于 Rust + GPUI Kit 1.0 + 原生 Win32 Direct2D / Direct3D 11，零 Chromium / Electron / WebView2 依赖），同时提供配套原生命令行工具 `rigpanel-cli`；`Platform` 采用 `adaptive` 表示产品以原生宿主界面与系统能力（Windows 明暗主题、DPI、任务栏、UI Automation、系统托盘）对齐宿主操作系统，而非 Web 应用或移动端壳层。
 
 ## Users
 
@@ -16,7 +16,7 @@ RigPanel 当前认证并交付的唯一目标平台为 **Windows 11 x64 原生�
 
 ## Product Purpose
 
-RigPanel 是面向 Windows 11 桌面的**脱离音频通路（Off the audio path）的轻量级硬件控制面**。
+RigPanel 是面向 Windows 10 / 11 桌面的**脱离音频通路（Off the audio path）的轻量级硬件控制面**。
 
 - **为什么存在**：传统外设控制套件往往向 Windows 注入重型常驻服务、内核驱动或音频处理对象（APO），不仅占用高额内存，还会直接危及基础播放与麦克风采集。RigPanel 将控制面与音频面彻底隔离：游戏播放和语音采集永远直连 Windows 原生音频栈与硬件本身，RigPanel 仅在用户主动查看或修改配置时与已绑定的目标设备通信。
 - **成功标准**：
@@ -42,7 +42,7 @@ RigPanel 与厂商驱动套件或通用音频增强工具的本质差异，在�
   - 主页一眼巡检：扫描已连接外设、展示匹配插件提示或已装外设的真实工况摘要（按设备类别与供电形态动态呈现）；
   - 设备详情与调音工作台：进入单台已绑定设备，自动读回已授权配置，调整标量、10 段参数均衡器（PEQ）或插件专属设置，本地预览预设并显式提交至硬件；
   - 插件选装与离线调试：浏览 Ed25519 验签官方/自定义插件源或导入本地 `.rgp` 包，使用 CLI 与假 HID 夹具完成免实物开发验证。
-- **运行环境与边界**：仅认证 Windows 11 x64 普通用户环境；授权记录独立保存于 `%LOCALAPPDATA%\RigPanel\grants`，应用偏好保存在 `%LOCALAPPDATA%\RigPanel\app-settings.json`，本地自定义预设保存在 `%LOCALAPPDATA%\RigPanel\presets\<plugin_id>\custom.json`。
+- **运行环境与边界**：认证 Windows 10（2004 / Build 19041+）与 Windows 11 x64 普通用户环境；授权记录独立保存于 `%LOCALAPPDATA%\RigPanel\grants`，应用偏好保存在 `%LOCALAPPDATA%\RigPanel\app-settings.json`，本地自定义预设保存在 `%LOCALAPPDATA%\RigPanel\presets\<plugin_id>\custom.json`。
 
 ## Capabilities and Constraints
 
@@ -69,7 +69,7 @@ RigPanel 与厂商驱动套件或通用音频增强工具的本质差异，在�
 - `nicehck.pureaural` `0.2.0` 正式外部包的实物切换、同型号双机隔离、休眠唤醒隔离及可写插件专属设置仍待实机验收。
 - 华硕天选磁轴键盘、ATK 鼠标等新外设的协议证据尚未采集完备，Manifest v4 完整词表、HID 缓冲深度及板载宏硬件参数（回读语义、最大步数、延时粒度与分块写入预算）将在实测取证后锁定。
 - 远期可选 D3D11 3D 视口（`#47`）分辨率上限、Staging 缓冲深度与任务栏电量 10 分钟空闲 ETW 实测指标尚未冻结，以原型与 WPR/ETW 实测数据为准。
-- Windows 10 与 ARM64 不在当前认证范围。
+- ARM64 与低于 Windows 10 2004（Build 19041）的旧版系统不在当前认证范围。
 
 ## Brand Commitments
 

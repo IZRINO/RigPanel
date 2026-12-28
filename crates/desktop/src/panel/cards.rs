@@ -12,7 +12,7 @@ use super::{Panel, illustrations, readbacks::can_inspect_now};
 use crate::theme::{
     BODY, CAPTION, CARD_TITLE, LH_CAPTION, LH_CARD_TITLE, Palette, RADIUS_CHAMFER, RADIUS_PILL,
     RADIUS_SHARP,
-    controls::{Button, chamfer_backdrop, chamfer_focus_ring},
+    controls::{Button, chamfer_backdrop, chamfer_dashed_backdrop, chamfer_focus_ring},
     display_font, mono_font, ui_font,
 };
 
@@ -98,12 +98,31 @@ pub(super) fn card(
         && !busy
         && card_focus.is_focused(window)
         && window.last_input_was_keyboard();
-    let (card_fill, card_border): (Background, Hsla) = if hovered {
+    let (card_fill, card_border): (Background, Hsla) = if !row.connected {
+        let fill = if hovered {
+            p.hover.into()
+        } else {
+            p.canvas.into()
+        };
+        let border = if focused {
+            p.accent
+        } else if hovered {
+            p.border_strong
+        } else {
+            p.border_strong.opacity(0.75)
+        };
+        (fill, border)
+    } else if hovered {
         (p.hover.into(), p.border_strong)
     } else if focused {
         (p.panel_background(), p.accent)
     } else {
         (p.panel_background(), p.border)
+    };
+    let card_backdrop = if row.connected {
+        chamfer_backdrop(card_fill, card_border, RADIUS_CHAMFER, p)
+    } else {
+        chamfer_dashed_backdrop(card_fill, card_border, RADIUS_CHAMFER)
     };
     let card_body = div()
         .id("card-body")
@@ -111,11 +130,11 @@ pub(super) fn card(
         .size_full()
         .flex()
         .flex_col()
-        .gap_3()
+        .gap(px(10.))
         .p_4()
         .text_color(p.ink)
         .font(ui_font(cx))
-        .child(chamfer_backdrop(card_fill, card_border, RADIUS_CHAMFER))
+        .child(card_backdrop)
         .when(focused, |body| {
             body.child(chamfer_focus_ring(RADIUS_CHAMFER, p))
         })
@@ -146,7 +165,7 @@ pub(super) fn card(
                 }))
         })
         .child(header(row, p, cx))
-        .child(illustrations::stage(row, image, p))
+        .child(illustrations::stage(row, image, hovered || focused, p))
         .child(footer(row, summary(row, telemetry, battery), busy, p, cx));
 
     let has_card_menu = row.direct_permissions != PluginPermissions::default();
@@ -357,7 +376,7 @@ fn footer(
         .justify_center()
         .border_t_1()
         .border_color(p.border)
-        .pt_2();
+        .pt(px(6.));
     if !row.direct_available.inspect && !row.direct_available.settings.read {
         return bottom.child(caption(passive_external_footer_hint(row), p.muted));
     }
@@ -431,17 +450,10 @@ fn readouts(data: CardSummary, p: Palette, cx: &App) -> impl IntoElement + use<>
         .min_w_0()
         .overflow_hidden()
         .items_center()
-        .gap_x_1();
+        .gap_x_2();
     for (index, item) in primary.into_iter().enumerate() {
         if index != 0 {
-            metrics = metrics.child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(CAPTION)
-                    .line_height(LH_CAPTION)
-                    .text_color(p.muted)
-                    .child("·"),
-            );
+            metrics = metrics.child(div().w(px(1.)).h(px(12.)).flex_shrink_0().bg(p.border));
         }
         metrics = metrics.child(metric(item, p, cx));
     }
@@ -473,7 +485,7 @@ fn readouts(data: CardSummary, p: Palette, cx: &App) -> impl IntoElement + use<>
         .min_w_0()
         .flex()
         .flex_col()
-        .gap_1()
+        .gap(px(3.))
         .when(has_metrics, |content| content.child(metrics))
         .when(data.detail.is_some() || data.battery.is_some(), |content| {
             content.child(
@@ -505,9 +517,78 @@ fn readouts(data: CardSummary, p: Palette, cx: &App) -> impl IntoElement + use<>
         })
 }
 
+fn parse_percent_metric(metric: &Metric) -> Option<u8> {
+    if !metric.numeric {
+        return None;
+    }
+    let percent = metric.value.strip_suffix('%')?.parse::<u8>().ok()?;
+    (percent <= 100).then_some(percent)
+}
+
+fn micro_gauge_filled_segments(percent: u8) -> usize {
+    match percent {
+        0 => 0,
+        p => ((u16::from(p.min(100)) + 5) / 10).clamp(1, 10) as usize,
+    }
+}
+
+fn micro_gauge(percent: u8, active_color: Hsla, p: Palette) -> impl IntoElement + use<> {
+    let filled = micro_gauge_filled_segments(percent);
+    let empty_color = p
+        .border_strong
+        .opacity(if p.mode.is_dark() { 0.45 } else { 0.55 });
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            for idx in 0..10 {
+                let x = bounds.origin.x + px((idx * 6) as f32);
+                let color = if idx < filled {
+                    active_color
+                } else {
+                    empty_color
+                };
+                window.paint_quad(fill(
+                    Bounds::new(point(x, bounds.origin.y), size(px(4.), px(3.))),
+                    color,
+                ));
+            }
+        },
+    )
+    .w(px(58.))
+    .h(px(3.))
+    .flex_shrink_0()
+}
+
+fn inline_micro_gauge(percent: u8, active_color: Hsla, p: Palette) -> impl IntoElement + use<> {
+    let filled = micro_gauge_filled_segments(percent);
+    let empty_color = p
+        .border_strong
+        .opacity(if p.mode.is_dark() { 0.45 } else { 0.55 });
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            for idx in 0..10 {
+                let x = bounds.origin.x + px((idx * 3) as f32);
+                let color = if idx < filled {
+                    active_color
+                } else {
+                    empty_color
+                };
+                window.paint_quad(fill(
+                    Bounds::new(point(x, bounds.origin.y), size(px(2.), px(4.))),
+                    color,
+                ));
+            }
+        },
+    )
+    .w(px(29.))
+    .h(px(4.))
+    .flex_shrink_0()
+}
+
 fn metric(metric: Metric, p: Palette, cx: &App) -> impl IntoElement + use<> {
-    div()
-        .id(metric.label)
+    let percent = parse_percent_metric(&metric);
+    let line = div()
         .flex()
         .min_w_0()
         .items_center()
@@ -518,7 +599,23 @@ fn metric(metric: Metric, p: Palette, cx: &App) -> impl IntoElement + use<> {
                 .min_w_0()
                 .truncate()
                 .when(metric.numeric, |value| value.font(mono_font(cx))),
-        )
+        );
+    match percent {
+        Some(pct) => div()
+            .id(metric.label)
+            .flex()
+            .min_w_0()
+            .items_center()
+            .gap_1()
+            .child(line)
+            .child(inline_micro_gauge(pct, p.accent, p)),
+        None => div()
+            .id(metric.label)
+            .flex()
+            .min_w_0()
+            .items_center()
+            .child(line),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -575,21 +672,29 @@ fn battery_readout(battery: BatteryReadout, p: Palette, cx: &App) -> impl IntoEl
         .role(Role::Group)
         .aria_label(aria)
         .flex()
+        .flex_col()
+        .items_end()
         .flex_shrink_0()
-        .items_center()
-        .gap_1()
-        .child(Icon::new(visual.icon).size_4().text_color(icon_color))
-        .child(caption(format!("{}%", battery.percent), text_color).font(mono_font(cx)))
-        .when_some(visual.visible_label, |line, label| {
-            line.child(caption(
-                label,
-                if matches!(battery.tone, BatteryTone::Critical | BatteryTone::Low) {
-                    text_color
-                } else {
-                    p.muted
-                },
-            ))
-        })
+        .gap(px(2.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(Icon::new(visual.icon).size_4().text_color(icon_color))
+                .child(caption(format!("{}%", battery.percent), text_color).font(mono_font(cx)))
+                .when_some(visual.visible_label, |line, label| {
+                    line.child(caption(
+                        label,
+                        if matches!(battery.tone, BatteryTone::Critical | BatteryTone::Low) {
+                            text_color
+                        } else {
+                            p.muted
+                        },
+                    ))
+                }),
+        )
+        .child(micro_gauge(battery.percent, icon_color, p))
 }
 
 #[track_caller]
@@ -691,5 +796,68 @@ mod tests {
         assert_eq!(o5.len(), 2);
         assert_eq!(o5[0].value, "3");
         assert_eq!(o5[1].value, "4");
+    }
+
+    #[test]
+    fn percent_metric_parser_and_micro_gauge_segments_match_bounds() {
+        use super::{Metric, micro_gauge_filled_segments, parse_percent_metric};
+
+        assert_eq!(
+            parse_percent_metric(&Metric {
+                label: "音量",
+                value: "68%".into(),
+                numeric: true,
+            }),
+            Some(68)
+        );
+        assert_eq!(
+            parse_percent_metric(&Metric {
+                label: "音量",
+                value: "0%".into(),
+                numeric: true,
+            }),
+            Some(0)
+        );
+        assert_eq!(
+            parse_percent_metric(&Metric {
+                label: "音量",
+                value: "100%".into(),
+                numeric: true,
+            }),
+            Some(100)
+        );
+        assert_eq!(
+            parse_percent_metric(&Metric {
+                label: "音量",
+                value: "101%".into(),
+                numeric: true,
+            }),
+            None
+        );
+        assert_eq!(
+            parse_percent_metric(&Metric {
+                label: "DPI",
+                value: "1600".into(),
+                numeric: true,
+            }),
+            None
+        );
+        assert_eq!(
+            parse_percent_metric(&Metric {
+                label: "模式",
+                value: "50%".into(),
+                numeric: false,
+            }),
+            None
+        );
+
+        assert_eq!(micro_gauge_filled_segments(0), 0);
+        assert_eq!(micro_gauge_filled_segments(1), 1);
+        assert_eq!(micro_gauge_filled_segments(4), 1);
+        assert_eq!(micro_gauge_filled_segments(5), 1);
+        assert_eq!(micro_gauge_filled_segments(50), 5);
+        assert_eq!(micro_gauge_filled_segments(95), 10);
+        assert_eq!(micro_gauge_filled_segments(100), 10);
+        assert_eq!(micro_gauge_filled_segments(120), 10);
     }
 }

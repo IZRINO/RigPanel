@@ -632,17 +632,21 @@ fn tooltip(battery: Option<&Readout>) -> [u16; 128] {
 
 struct Icon(HICON);
 
-fn taskbar_mode() -> ThemeMode {
-    const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
-    let is_light = RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey_with_flags(PERSONALIZE, KEY_QUERY_VALUE)
-        .and_then(|key| key.get_value::<u32, _>("SystemUsesLightTheme"))
-        .is_ok_and(|value| value == 1);
-    if is_light {
+fn taskbar_mode_from_registry(system_uses_light_theme: Option<u32>) -> ThemeMode {
+    if system_uses_light_theme == Some(1) {
         ThemeMode::Light
     } else {
         ThemeMode::Dark
     }
+}
+
+fn taskbar_mode() -> ThemeMode {
+    const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    let value = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(PERSONALIZE, KEY_QUERY_VALUE)
+        .and_then(|key| key.get_value::<u32, _>("SystemUsesLightTheme"))
+        .ok();
+    taskbar_mode_from_registry(value)
 }
 
 fn is_theme_setting_change(lparam: LPARAM) -> bool {
@@ -944,5 +948,12 @@ mod tests {
                 tooltip: "测试无线鼠标 · 18% · 未充电".into(),
             }
         );
+    }
+
+    #[test]
+    fn taskbar_mode_falls_back_to_dark_when_registry_key_is_absent_or_zero() {
+        assert_eq!(taskbar_mode_from_registry(Some(1)), ThemeMode::Light);
+        assert_eq!(taskbar_mode_from_registry(Some(0)), ThemeMode::Dark);
+        assert_eq!(taskbar_mode_from_registry(None), ThemeMode::Dark);
     }
 }

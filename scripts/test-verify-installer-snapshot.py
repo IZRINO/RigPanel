@@ -429,6 +429,21 @@ class VerifyInstallerSnapshotTest(unittest.TestCase):
     def test_inplace_upgrade_preserves_grants_and_presets_and_iss_policy(self) -> None:
         MOD.verify_iss(ISS)
 
+        # Bad ISS narrowing back to Win11-only or lowering below 10.0.19041 must fail.
+        for bad_min_ver in ("10.0.22000", "10.0"):
+            bad_min_iss = self.work / f"bad-min-{bad_min_ver}.iss"
+            bad_min_iss.write_text(
+                ISS.read_text(encoding="utf-8-sig").replace(
+                    "MinVersion=10.0.19041",
+                    f"MinVersion={bad_min_ver}",
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            res_bad_min = self.run_cli("--iss-path", str(bad_min_iss))
+            self.assertNotEqual(res_bad_min.returncode, 0)
+            self.assertIn("minversion", res_bad_min.stderr.lower())
+
         # Bad ISS removing user data during [InstallDelete] must fail.
         bad_iss = self.work / "bad.iss"
         bad_iss.write_text(

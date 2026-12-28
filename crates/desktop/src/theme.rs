@@ -25,7 +25,7 @@ pub(crate) const CARD_TITLE: Pixels = px(15.);
 pub(crate) const CHANNEL_ID: Pixels = px(12.);
 pub(crate) const BODY: Pixels = px(14.);
 pub(crate) const CAPTION: Pixels = px(12.);
-pub(crate) const TELEMETRY_HERO: Pixels = px(26.);
+pub(crate) const TELEMETRY_HERO: Pixels = px(18.);
 
 // Typography line-height tokens (1.5x–1.57x body leading for CJK readability).
 pub(crate) const LH_PAGE_TITLE: Pixels = px(28.);
@@ -34,7 +34,7 @@ pub(crate) const LH_CARD_TITLE: Pixels = px(22.);
 pub(crate) const LH_CHANNEL_ID: Pixels = px(16.);
 pub(crate) const LH_BODY: Pixels = px(22.);
 pub(crate) const LH_CAPTION: Pixels = px(18.);
-pub(crate) const LH_TELEMETRY_HERO: Pixels = px(30.);
+pub(crate) const LH_TELEMETRY_HERO: Pixels = px(24.);
 pub(crate) const LH_TELEMETRY_READOUT: Pixels = px(18.);
 
 /// Unified battery severity priority across main cards and taskbar tray surfaces:
@@ -365,34 +365,41 @@ fn register_bundled_fonts(cx: &App) {
     let _ = cx.text_system().add_fonts(fonts);
 }
 
+pub(crate) const DISPLAY_FONT_CANDIDATES: &[&str] = &[
+    "Oxanium",
+    "Segoe UI Variable Display",
+    "Segoe UI Variable Text",
+    "Segoe UI",
+];
+
+// CJK-first resolution avoids mixing Latin variable weights with YaHei fallback breaks.
+pub(crate) const UI_FONT_CANDIDATES: &[&str] = &[
+    "Noto Sans SC",
+    "HarmonyOS Sans SC",
+    "HarmonyOS Sans",
+    "MiSans",
+    "Microsoft YaHei UI",
+    "Segoe UI Variable Text",
+    "Segoe UI",
+];
+
+pub(crate) const MONO_FONT_CANDIDATES: &[&str] = &["Martian Mono", "Cascadia Mono", "Consolas"];
+
+pub(crate) fn choose_font_family(installed: &[String], preferred: &[&'static str]) -> SharedString {
+    preferred
+        .iter()
+        .copied()
+        .find(|candidate| installed.iter().any(|name| name == candidate))
+        .unwrap_or(".SystemUIFont")
+        .into()
+}
+
 pub(crate) fn install(cx: &mut App) {
     register_bundled_fonts(cx);
     let installed = cx.text_system().all_font_names();
-    let choose = |preferred: &[&'static str]| -> SharedString {
-        preferred
-            .iter()
-            .copied()
-            .find(|candidate| installed.iter().any(|name| name == candidate))
-            .unwrap_or(".SystemUIFont")
-            .into()
-    };
-    let display = choose(&[
-        "Oxanium",
-        "Segoe UI Variable Display",
-        "Segoe UI Variable Text",
-        "Segoe UI",
-    ]);
-    // CJK-first resolution avoids mixing Latin variable weights with YaHei fallback breaks.
-    let ui = choose(&[
-        "Noto Sans SC",
-        "HarmonyOS Sans SC",
-        "HarmonyOS Sans",
-        "MiSans",
-        "Microsoft YaHei UI",
-        "Segoe UI Variable Text",
-        "Segoe UI",
-    ]);
-    let mono = choose(&["Martian Mono", "Cascadia Mono", "Consolas"]);
+    let display = choose_font_family(&installed, DISPLAY_FONT_CANDIDATES);
+    let ui = choose_font_family(&installed, UI_FONT_CANDIDATES);
+    let mono = choose_font_family(&installed, MONO_FONT_CANDIDATES);
     cx.set_global(DisplayFontFamily(display));
     Theme::update(cx, |theme| {
         theme.light_theme = Rc::new(config(ThemeMode::Light, ui.clone(), mono.clone()));

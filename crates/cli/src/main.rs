@@ -10,7 +10,7 @@ use std::{
     process::ExitCode,
 };
 
-const HELP: &str = "RigPanel · Windows 11 外设诊断\n\
+const HELP: &str = "RigPanel · Windows 10 / 11 外设诊断\n\
     scan                列出已导入插件与匹配状态\n\
     grant-direct <插件 ID> --sha256 <完整指纹> --allow <类别,类别>  交互确认外部插件社区直通授权\n\
     inspect|settings <插件 ID> --direct-hid --sha256 <完整指纹>  显式使用已授权社区直通\n\

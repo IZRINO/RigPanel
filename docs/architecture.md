@@ -25,7 +25,7 @@ RigPanel 提供控制面。**游戏播放和语音应用采集直接经 Windows 
 ### 严格阻塞（等待 `docs/research/` 脱敏真实鼠标/键盘协议证据）
 
 - **`P4`（`#46`）**：Manifest v4 / 五维设备身份 / `CanonicalInputId` / 多集合 `on_report` / `CoreAudio` / 可选 `BleGatt`（[ADR 0015](adr/0015-universal-peripheral-plugin-platform.md)）。
-- **`P5`（`#44`）**：原生 Win11 Layered Direct2D 预乘 BGRA 多设备任务栏电量浮窗（[ADR 0013](adr/0013-native-win11-taskbar-battery-widget.md)）。
+- **`P5`（`#44`）**：原生 Windows 10/11 Layered Direct2D 预乘 BGRA 多设备任务栏电量浮窗（[ADR 0013](adr/0013-native-win11-taskbar-battery-widget.md)）。
 - **`P6-B`（`#48`）**：Schema 驱动多品类全外设工作台 UI（主线基于 `preview.webp` + 2D 归一化热点，不依赖可选 `P6-A`）。
 - **`P6-C`（`#49`）**：全局 Profile、零轮询 `SetWinEventHook` 前景联动、统一 Macro IR 与三层执行后端（[ADR 0016](adr/0016-decoupled-macro-ir-and-execution-backends.md)）。
 
@@ -116,6 +116,6 @@ PureAural 桌面调节走单项设置的路径。未来的应用联动与 CLI �
 | --- | --- |
 | 显式 `PlatformContext` / `DataDir`、`plugin-package`（静态与资源预检）与 `plugin-luau`（运行时）物理拆分；三摘要内容寻址索引缓存与 O(1) `for_id`；OS 内核事件总线与零分配原子代次 `DirectHidSession`。[平台核心](../crates/platform/src/controls.rs) · [标准接口](../crates/plugin-api/src/settings.rs) | **待真机验证**：PureAural `0.5` 热插拔、休眠唤醒与双机物理隔离检查点（`#50` / `#43`）。 |
 | 独立微型 `rigpanel-worker.exe` 与 `WorkerSupervisor`（`RGP0`/`RGP2`/`RGP3` 按需持久池、单事务 Luau 重置、预派发 `WorkerFence` 稳态零刷盘、`CompareAndCommit`、`PhysicalDeviceKey` 串行化与拔出驱逐）；`criterion` 微基准与 `--fault-inject`。[宿主说明](../crates/plugin-host/README.md) | **待真机验证**：PureAural `0.5` 分协议延迟实测、强杀围栏与独立播放/采集连续性验收（`#50` / `#42`）。 |
-| 桌面无头状态机（`controls/state.rs`、`equalizer/state.rs`）、Manifest v3 透明 `preview.webp` 大卡片与有界 LRU、多设备电量快照、本机自定义 EQ 曲线（`custom.json`）、可选设置页 D3D11 PBR/IBL/AgX 3D 视口（`[device_model]` / `[[model_hotspots]]`、GLB `KHR_mesh_quantization`、回退 `preview.webp` 与离开即释放）、统一 `worker_fixture` `RGP3` 烟测、模块化 `scripts/smoke/`、安装器正式签名快照门禁（`#27`）与 `scripts/collect-hardware-evidence.py`。[桌面](../crates/desktop/src/panel/controls.rs) · [CLI](../crates/cli/src/main.rs) | **待 `docs/research/` 脱敏鼠键协议证据**：`P4`（`#46` Manifest v4 / 五维身份 / `CanonicalInputId` / 多集合 `on_report` / `CoreAudio` / 可选 `BleGatt`）、`P5`（`#44` Win11 Layered 任务栏电量浮窗）、`P6-B`（`#48` Schema 工作台）、`P6-C`（`#49` 全局 Profile / 前景联动 / Macro IR 与三层后端）。 |
+| 桌面无头状态机（`controls/state.rs`、`equalizer/state.rs`）、Manifest v3 透明 `preview.webp` 大卡片与有界 LRU、多设备电量快照、本机自定义 EQ 曲线（`custom.json`）、可选设置页 D3D11 PBR/IBL/AgX 3D 视口（`[device_model]` / `[[model_hotspots]]`、GLB `KHR_mesh_quantization`、回退 `preview.webp` 与离开即释放）、统一 `worker_fixture` `RGP3` 烟测、模块化 `scripts/smoke/`、安装器正式签名快照门禁（`#27`）与 `scripts/collect-hardware-evidence.py`。[桌面](../crates/desktop/src/panel/controls.rs) · [CLI](../crates/cli/src/main.rs) | **待 `docs/research/` 脱敏鼠键协议证据**：`P4`（`#46` Manifest v4 / 五维身份 / `CanonicalInputId` / 多集合 `on_report` / `CoreAudio` / 可选 `BleGatt`）、`P5`（`#44` Windows 10/11 Layered 任务栏电量浮窗）、`P6-B`（`#48` Schema 工作台）、`P6-C`（`#49` 全局 Profile / 前景联动 / Macro IR 与三层后端）。 |
 
 新增设备、写入能力和架构演进路线见[插件开发说明](plugin-development.md)与[架构 2.0 演进蓝图](architecture-v2-blueprint.md)。

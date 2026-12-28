@@ -1245,6 +1245,11 @@ def verify_iss(iss_path: Path) -> None:
         raise VerificationError("rigpanel.iss must require lowest privileges (per-user install)")
     if not re.search(r"(?im)^AppId\s*=", setup_lines):
         raise VerificationError("rigpanel.iss missing AppId for in-place upgrades")
+    min_ver_match = re.search(r"(?im)^MinVersion\s*=\s*([^\r\n]+?)\s*$", setup_lines)
+    if not min_ver_match or min_ver_match.group(1).strip() != "10.0.19041":
+        raise VerificationError(
+            "rigpanel.iss must set MinVersion=10.0.19041 (Windows 10 2004+ and Windows 11)"
+        )
 
     files_lines = sections.get("files", [])
     for required in (*REQUIRED_STAGE_BINARIES, REQUIRED_NOTICES_FILE):

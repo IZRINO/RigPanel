@@ -551,7 +551,6 @@ impl PluginManagement {
                         .child(
                             button(format!("plugin-local-update-link:{id}"), "查看更新")
                                 .small()
-                                .ghost()
                                 .disabled(disabled)
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.source_page.only_matches = false;
@@ -1234,7 +1233,6 @@ fn fingerprint_abbreviated(
         .child(
             button(copy_id.to_owned(), "复制")
                 .small()
-                .ghost()
                 .icon(IconName::Copy)
                 .accessibility_label("复制完整 SHA-256 指纹")
                 .tooltip("复制完整 64 位 SHA-256")
@@ -1266,7 +1264,6 @@ fn fingerprint_full(
                 .child(
                     button(copy_id.to_owned(), "复制")
                         .small()
-                        .ghost()
                         .icon(IconName::Copy)
                         .accessibility_label("复制完整 SHA-256 指纹")
                         .tooltip("复制完整 64 位 SHA-256")
@@ -1487,6 +1484,7 @@ fn surface(p: Palette) -> Div {
             p.panel_background(),
             p.border,
             RADIUS_CHAMFER,
+            p,
         ))
 }
 

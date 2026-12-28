@@ -5,10 +5,10 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyElement, App, AssetSource, Background, Context, Hsla, Image, ImageFormat,
+    AnyElement, App, AssetSource, Background, Bounds, Context, Hsla, Image, ImageFormat,
     InteractiveElement, IntoElement, ObjectFit, ParentElement, RenderImage, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, SvgRenderer, accesskit::Role, div, img,
-    linear_color_stop, linear_gradient, px, relative, svg,
+    StatefulInteractiveElement, Styled, StyledImage, SvgRenderer, accesskit::Role, canvas, div,
+    fill, hsla, img, linear_color_stop, linear_gradient, point, px, relative, size, svg,
 };
 use rigpanel_platform::{
     DeviceCategory, ModelRow, PluginDeviceImage, PluginImageFormat, load_plugin_device_images_with,
@@ -384,9 +384,104 @@ fn stage_backdrop(p: Palette) -> Background {
     )
 }
 
+fn optical_reticle(active: bool, connected: bool, p: Palette) -> AnyElement {
+    let is_dark = p.mode.is_dark();
+    let inner_shadow = if is_dark {
+        hsla(0., 0., 0., 0.45)
+    } else {
+        p.ink.opacity(0.08)
+    };
+    let dot_color = p.ink.opacity(if is_dark { 0.04 } else { 0.06 });
+    let bracket_color = if active && connected {
+        p.accent
+    } else {
+        p.control_border
+            .opacity(if connected { 0.55 } else { 0.35 })
+    };
+    let side_tick_color = p.control_border.opacity(0.42);
+    let center_tick_color = if active && connected {
+        p.accent.opacity(0.85)
+    } else {
+        p.control_border.opacity(0.65)
+    };
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let x0 = bounds.origin.x;
+            let y0 = bounds.origin.y;
+            let w = bounds.size.width;
+            let h = bounds.size.height;
+            if w <= px(16.) || h <= px(16.) {
+                return;
+            }
+            let right = x0 + w;
+            let bottom = y0 + h;
+
+            // Top 1px inner bay shadow edge.
+            window.paint_quad(fill(
+                Bounds::new(point(x0, y0), size(w, px(1.))),
+                inner_shadow,
+            ));
+
+            // 16px optical calibration dot matrix.
+            let mut y = y0 + px(16.);
+            while y <= bottom - px(14.) {
+                let mut x = x0 + px(16.);
+                while x <= right - px(12.) {
+                    window.paint_quad(fill(
+                        Bounds::new(point(x, y), size(px(1.), px(1.))),
+                        dot_color,
+                    ));
+                    x += px(16.);
+                }
+                y += px(16.);
+            }
+
+            // Four 6px L-brackets inset 6px from stage edges.
+            let inset = px(6.);
+            let arm = px(6.);
+            let t = px(1.);
+            let l = x0 + inset;
+            let r = right - inset;
+            let top = y0 + inset;
+            let bot = bottom - inset;
+            for rect in [
+                Bounds::new(point(l, top), size(arm, t)),
+                Bounds::new(point(l, top), size(t, arm)),
+                Bounds::new(point(r - arm, top), size(arm, t)),
+                Bounds::new(point(r - t, top), size(t, arm)),
+                Bounds::new(point(l, bot - t), size(arm, t)),
+                Bounds::new(point(l, bot - arm), size(t, arm)),
+                Bounds::new(point(r - arm, bot - t), size(arm, t)),
+                Bounds::new(point(r - t, bot - arm), size(t, arm)),
+            ] {
+                window.paint_quad(fill(rect, bracket_color));
+            }
+
+            // Sparse 3-point bottom datum ticks (quarter 3px + center 5px).
+            let tick_base = bottom - px(2.);
+            for (frac, tick_h, color) in [
+                (0.25_f32, px(3.), side_tick_color),
+                (0.50_f32, px(5.), center_tick_color),
+                (0.75_f32, px(3.), side_tick_color),
+            ] {
+                let tx = (x0 + w * frac).round();
+                window.paint_quad(fill(
+                    Bounds::new(point(tx, tick_base - tick_h), size(px(1.), tick_h)),
+                    color,
+                ));
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
+
 pub(super) fn stage(
     row: &ModelRow,
     image: Option<Arc<RenderImage>>,
+    active: bool,
     p: Palette,
 ) -> impl IntoElement + use<> {
     let category = row.category;
@@ -405,16 +500,21 @@ pub(super) fn stage(
     };
     div()
         .id("device-figure")
+        .relative()
+        .overflow_hidden()
         .role(Role::Image)
         .aria_label(format!("{} · {image_label}", row.name))
         .w_full()
         .h(px(124.))
         .flex_shrink_0()
         .rounded(RADIUS_SHARP)
+        .border_1()
+        .border_color(p.border.opacity(0.55))
         .bg(stage_backdrop(p))
         .flex()
         .items_center()
         .justify_center()
+        .child(optical_reticle(active, row.connected, p))
         .child(
             div()
                 .w_full()

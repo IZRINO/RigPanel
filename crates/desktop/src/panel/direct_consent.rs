@@ -15,7 +15,9 @@ use rigpanel_presentation as text;
 use crate::theme::controls::{
     Button, NoticeTone, disclosure_toggle, mixed_telemetry_text, section_heading,
 };
-use crate::theme::{BODY, CAPTION, LH_BODY, Palette, RADIUS_SHARP, mono_font, ui_font};
+use crate::theme::{
+    BODY, CAPTION, LH_BODY, LH_CAPTION, Palette, RADIUS_CONTROL, RADIUS_SHARP, mono_font, ui_font,
+};
 
 fn dialog_metrics(viewport: Size<Pixels>) -> (Pixels, Pixels) {
     let dialog_width = (viewport.width - px(32.)).max(px(280.)).min(px(624.));
@@ -165,15 +167,19 @@ pub(super) fn open(
                                 "direct-consent-model",
                                 format!("型号  {}", plugin.name),
                             ))
-                            .child(value_with_prefix_split(
-                                "direct-consent-plugin",
-                                plugin_id_text,
-                                plugin_prefix.len(),
-                                p.ink,
-                                cx,
-                            ))
                             .child(
-                                div().pt_1().child(
+                                value_with_prefix_split(
+                                    "direct-consent-plugin",
+                                    plugin_id_text,
+                                    plugin_prefix.len(),
+                                    p.ink,
+                                    cx,
+                                )
+                                .text_size(CAPTION)
+                                .line_height(LH_CAPTION),
+                            )
+                            .child(
+                                div().pt_1().flex().child(
                                     disclosure_toggle(
                                         "direct-consent-tech-details",
                                         "技术端点与完整指纹",
@@ -187,76 +193,105 @@ pub(super) fn open(
                                 ),
                             )
                             .when(expanded, |section| {
-                                section
-                                    .child(value_telemetry(
-                                        "direct-consent-target",
-                                        format!(
-                                            "VID:PID  {:04X}:{:04X} · 接口 MI_{:02X} · {}",
-                                            plugin.vendor_id,
-                                            plugin.product_id,
-                                            hid.interface,
-                                            text::connection_label(plugin.connection)
-                                        ),
-                                        p.ink,
-                                        cx,
-                                    ))
-                                    .child(value_telemetry(
-                                        "direct-consent-usage",
-                                        format!(
-                                            "Usage Page / Usage  0x{:04X} / 0x{:04X}",
-                                            hid.usage_page, hid.usage,
-                                        ),
-                                        p.ink,
-                                        cx,
-                                    ))
-                                    .child(value_telemetry(
-                                        "direct-consent-tech-capabilities",
-                                        format!(
-                                            "技术标识  {}",
-                                            tech_capability_ids(
-                                                preview.available,
-                                                &preview.settings,
-                                                &preview.custom_settings
+                                section.child(
+                                    div()
+                                        .mt_1()
+                                        .p_3()
+                                        .rounded(RADIUS_CONTROL)
+                                        .border_1()
+                                        .border_color(p.border)
+                                        .bg(p.well)
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .text_size(CAPTION)
+                                        .child(
+                                            value_telemetry(
+                                                "direct-consent-target",
+                                                format!(
+                                                    "VID:PID  {:04X}:{:04X} · 接口 MI_{:02X} · {}",
+                                                    plugin.vendor_id,
+                                                    plugin.product_id,
+                                                    hid.interface,
+                                                    text::connection_label(plugin.connection)
+                                                ),
+                                                p.ink,
+                                                cx,
                                             )
-                                            .join("、")
+                                            .line_height(LH_CAPTION),
+                                        )
+                                        .child(
+                                            value_telemetry(
+                                                "direct-consent-usage",
+                                                format!(
+                                                    "Usage Page / Usage  0x{:04X} / 0x{:04X}",
+                                                    hid.usage_page, hid.usage,
+                                                ),
+                                                p.ink,
+                                                cx,
+                                            )
+                                            .line_height(LH_CAPTION),
+                                        )
+                                        .child(
+                                            value_telemetry(
+                                                "direct-consent-tech-capabilities",
+                                                format!(
+                                                    "技术标识  {}",
+                                                    tech_capability_ids(
+                                                        preview.available,
+                                                        &preview.settings,
+                                                        &preview.custom_settings
+                                                    )
+                                                    .join("、")
+                                                ),
+                                                p.secondary,
+                                                cx,
+                                            )
+                                            .line_height(LH_CAPTION),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap_x_4()
+                                                .gap_y_1()
+                                                .child(
+                                                    value_telemetry(
+                                                        "direct-consent-input",
+                                                        format!(
+                                                            "输入 Report ID  0x{:02X} · {} 字节",
+                                                            hid.input_report_id, hid.input_bytes,
+                                                        ),
+                                                        p.ink,
+                                                        cx,
+                                                    )
+                                                    .line_height(LH_CAPTION),
+                                                )
+                                                .child(
+                                                    value_telemetry(
+                                                        "direct-consent-output",
+                                                        format!(
+                                                            "输出 Report ID  0x{:02X} · {} 字节",
+                                                            hid.output_report_id, hid.output_bytes,
+                                                        ),
+                                                        p.ink,
+                                                        cx,
+                                                    )
+                                                    .line_height(LH_CAPTION),
+                                                ),
+                                        )
+                                        .child(
+                                            value("direct-consent-sha-heading", "SHA-256")
+                                                .line_height(LH_CAPTION)
+                                                .text_color(p.muted),
+                                        )
+                                        .child(
+                                            value("direct-consent-sha256", wrap_ascii(hash))
+                                                .font(mono_font(cx))
+                                                .text_size(CAPTION)
+                                                .line_height(LH_CAPTION),
                                         ),
-                                        p.secondary,
-                                        cx,
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_wrap()
-                                            .gap_x_4()
-                                            .gap_y_1()
-                                            .child(value_telemetry(
-                                                "direct-consent-input",
-                                                format!(
-                                                    "输入 Report ID  0x{:02X} · {} 字节",
-                                                    hid.input_report_id, hid.input_bytes,
-                                                ),
-                                                p.ink,
-                                                cx,
-                                            ))
-                                            .child(value_telemetry(
-                                                "direct-consent-output",
-                                                format!(
-                                                    "输出 Report ID  0x{:02X} · {} 字节",
-                                                    hid.output_report_id, hid.output_bytes,
-                                                ),
-                                                p.ink,
-                                                cx,
-                                            )),
-                                    )
-                                    .child(
-                                        value("direct-consent-sha-heading", "SHA-256")
-                                            .text_color(p.muted),
-                                    )
-                                    .child(
-                                        value("direct-consent-sha256", wrap_ascii(hash))
-                                            .font(mono_font(cx))
-                                            .text_size(CAPTION),
-                                    )
+                                )
                             }),
                     )
                     .child(

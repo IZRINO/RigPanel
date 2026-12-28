@@ -155,7 +155,8 @@ function Start-SmokeSession([string]$SuiteName, [switch]$ZeroPlugins, [switch]$M
     $script:handle = Wait-VisibleSmokeWindow $script:process $stage
     $script:uiScale = if ($RenderDpi) { $RenderDpi / 96.0 } else { [RigPanelWindow]::Scale($script:handle) }
     $os = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
-    Write-Output "Windows $($os.DisplayVersion) $($os.CurrentBuild).$($os.UBR), native scale $([RigPanelWindow]::Scale($script:handle)), render scale $($script:uiScale), theme $Theme."
+    $osMajor = if ([int]$os.CurrentBuild -ge 22000) { 11 } else { 10 }
+    Write-Output "Windows $osMajor $($os.DisplayVersion) $($os.CurrentBuild).$($os.UBR), native scale $([RigPanelWindow]::Scale($script:handle)), render scale $($script:uiScale), theme $Theme."
     if ($RenderDpi -and !$ZeroPlugins) {
         $work = [RigPanelWindow]::WorkArea($script:handle)
         Write-Output "Work area: $($work.Width)x$($work.Height) px ($([Math]::Round($work.Width / $script:uiScale, 1))x$([Math]::Round($work.Height / $script:uiScale, 1)) DIP at render scale $($script:uiScale))."
@@ -282,7 +283,7 @@ function Invoke-SmokeAboutFlow {
     $version = [regex]::Match(
         [IO.File]::ReadAllText((Join-Path $root 'Cargo.toml')),
         '(?m)^version = "([^"]+)"').Groups[1].Value
-    [void](Scroll-ToSettingsNode "版本 $version · Windows 11 x64" $text)
+    [void](Scroll-ToSettingsNode "版本 $version · Windows 10 / 11 x64" $text)
     $link = Scroll-ToSettingsNode '项目仓库' ([System.Windows.Automation.ControlType]::Hyperlink)
     $linkAction = $link.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
     if (!$link.Current.IsKeyboardFocusable -or !$linkAction) {
@@ -361,7 +362,8 @@ function Invoke-SmokeControlsFlow {
     if (((Wait-SmokeId 'direct-consent-sha256').Current.Name -replace '\s', '') -cne 'a536c2f759e1bc84367a3d5b9dfe8434a8bc012c3b458a27cc8fd5d9f5e11976') {
         throw 'Home direct consent did not display the complete plugin SHA-256'
     }
-    if ((Wait-SmokeId 'direct-consent-settings').Current.Name -cne '固件版本 (device.firmware_version) · 状态检查') {
+    if ((Wait-SmokeId 'direct-consent-settings').Current.Name -cne '固件版本 · 状态检查' -or
+        (Wait-SmokeId 'direct-consent-tech-capabilities').Current.Name -cne '技术标识  device.firmware_version') {
         throw 'Home direct consent did not show fixed firmware inspection scope'
     }
     if (@(Find-SmokeId 'direct-consent-read').Count -ne 0 -or
@@ -395,7 +397,7 @@ function Invoke-SmokeControlsFlow {
     Wait-NodeGone '关闭设备列表提示'
     Write-Output 'External plugin direct consent displayed the fingerprint and inspect scope, and verified cancel/authorize/inspect.'
 
-    Click-Node '已连接测试音频盒 的更多操作'
+    Click-Element (Scroll-ToPluginNode '已连接测试音频盒 的更多操作')
     Click-Element (Wait-Node '检测状态' ([System.Windows.Automation.ControlType]::MenuItem) -Enabled)
     [void](Wait-Node '检测结果')
     [void](Wait-Node '麦克风')
@@ -463,7 +465,7 @@ function Invoke-SmokeControlsFlow {
     Click-Node '均衡器'
     Click-Node '新建本地曲线'
     [void](Wait-Node '本地曲线' $text)
-    $localSlider = Wait-Node '全局增益 (dB)滑块' $slider -Enabled
+    $localSlider = Wait-Node '全局增益（dB）滑块' $slider -Enabled
     $r = $localSlider.Current.BoundingRectangle
     [RigPanelWindow]::Click($handle, [int]($r.X + $r.Width * 0.66), [int]($r.Y + $r.Height/2))
     Start-Sleep -Milliseconds 150
@@ -725,6 +727,7 @@ function Invoke-SmokeSuite([string]$SuiteName) {
             }
             'controls' {
                 Start-SmokeSession $SuiteName
+                Resize-SmokeWindow 1250 800
                 Invoke-SmokeControlsFlow
                 [RigPanelWindow]::Scroll($script:handle, 15)
                 Resize-SmokeWindow 1250 800

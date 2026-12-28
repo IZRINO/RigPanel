@@ -264,6 +264,7 @@ impl SettingsPanel {
                 palette.panel_background(),
                 palette.border,
                 RADIUS_CHAMFER,
+                palette,
             ))
             .child(div().px_4().pt_4().pb_3().child(section_heading(
                 "custom-settings-heading",

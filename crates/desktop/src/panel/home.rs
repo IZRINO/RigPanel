@@ -386,6 +386,7 @@ fn guide_card_frame(id: &'static str, p: Palette) -> Stateful<Div> {
             p.panel_background(),
             paint.border,
             RADIUS_CHAMFER,
+            p,
         ))
 }
 
@@ -617,7 +618,6 @@ pub(super) fn render_zero_plugin_guide(
                     actions.child(
                         Button::new("home-view-rejected-plugins")
                             .accessibility_id("home-view-rejected-plugins")
-                            .ghost()
                             .label("查看拒载插件")
                             .disabled(busy)
                             .on_click(cx.listener(|view, _, window, cx| {
@@ -637,7 +637,6 @@ pub(super) fn render_zero_plugin_guide(
                     actions.child(
                         Button::new("home-retry-catalog")
                             .accessibility_id("home-retry-catalog")
-                            .ghost()
                             .icon(IconName::RefreshCw)
                             .label("重试读取目录")
                             .disabled(busy)

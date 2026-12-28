@@ -534,11 +534,37 @@ impl Panel {
                                     .gap_1()
                                     .child(section_heading("app-brand-name", "RigPanel", cx))
                                     .child({
+                                        const PREFIX: &str = "版本 ";
+                                        const VERSION: &str = env!("CARGO_PKG_VERSION");
+                                        const SUFFIX: &str = " · Windows 10 / 11 x64";
                                         const VERSION_TEXT: &str = concat!(
                                             "版本 ",
                                             env!("CARGO_PKG_VERSION"),
-                                            " · Windows 11 x64"
+                                            " · Windows 10 / 11 x64"
                                         );
+                                        let ui = self::theme::ui_font(cx);
+                                        let mono = self::theme::mono_font(cx);
+                                        let version_styled = StyledText::new(VERSION_TEXT)
+                                            .with_runs(vec![
+                                                TextRun {
+                                                    len: PREFIX.len(),
+                                                    font: ui.clone(),
+                                                    color: p.muted,
+                                                    ..Default::default()
+                                                },
+                                                TextRun {
+                                                    len: VERSION.len(),
+                                                    font: mono,
+                                                    color: p.muted,
+                                                    ..Default::default()
+                                                },
+                                                TextRun {
+                                                    len: SUFFIX.len(),
+                                                    font: ui,
+                                                    color: p.muted,
+                                                    ..Default::default()
+                                                },
+                                            ]);
                                         div()
                                             .id("app-version")
                                             .accessibility_id("app-version")
@@ -546,7 +572,7 @@ impl Panel {
                                             .aria_value(VERSION_TEXT)
                                             .text_size(CAPTION)
                                             .line_height(LH_CAPTION)
-                                            .child(mixed_telemetry_text(VERSION_TEXT, p.muted, cx))
+                                            .child(version_styled)
                                     }),
                             ),
                     )
@@ -583,7 +609,12 @@ impl Panel {
                         .line_height(LH_CAPTION),
                     )
                     .child(
-                        div().border_t_1().border_color(p.border).pt_3().child(
+                        div()
+                            .border_t_1()
+                            .border_color(p.border)
+                            .pt_3()
+                            .flex()
+                            .child(
                             disclosure_toggle(
                                 "third-party-licenses",
                                 "第三方许可",
@@ -654,6 +685,7 @@ fn section_surface(p: Palette) -> Div {
         p.panel_background(),
         p.border,
         RADIUS_CHAMFER,
+        p,
     ))
 }
 

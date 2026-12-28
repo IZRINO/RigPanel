@@ -38,6 +38,7 @@ impl Render for DebugOutput {
                 p.panel_background(),
                 p.border,
                 RADIUS_CHAMFER,
+                p,
             ))
             .child(
                 div().flex().px_2().py_1().child(
@@ -126,7 +127,6 @@ impl DebugOutput {
                             .child(
                                 button("plugin-debug-clear", "清空")
                                     .small()
-                                    .ghost()
                                     .disabled(self.record.is_none())
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         view.clear();
@@ -280,7 +280,6 @@ impl DebugOutput {
                     level.as_str(),
                 )
                 .small()
-                .ghost()
                 .accessibility_label(format!("日志筛选 {}", level.as_str()))
                 .selected(selected)
                 .toggled(selected)

@@ -4,8 +4,8 @@ param()
 
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
-    [Environment]::OSVersion.Version -lt [version]'10.0.22000') {
-    throw 'The installer upgrade smoke requires a disposable Windows 11-compatible GitHub-hosted runner.'
+    [Environment]::OSVersion.Version -lt [version]'10.0.19041') {
+    throw 'The installer upgrade smoke requires a disposable Windows 10 2004+ / Windows 11-compatible GitHub-hosted runner.'
 }
 if (-not $env:ISCC_PATH) { throw 'Set ISCC_PATH to Inno Setup 7.1.1.' }
 $originalLocalData = $env:LOCALAPPDATA

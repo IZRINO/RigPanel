@@ -591,6 +591,7 @@ impl SettingsPanel {
                 .child(illustrations::stage(
                     &self.state.row,
                     self.viewport.fallback_image.clone(),
+                    false,
                     palette,
                 ))
                 .child(
@@ -665,6 +666,7 @@ impl SettingsPanel {
                     palette.panel_background(),
                     palette.border,
                     RADIUS_CHAMFER,
+                    palette,
                 ))
                 .child(header)
                 .child(stage_el)

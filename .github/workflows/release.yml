@@ -144,7 +144,7 @@ jobs:
           # Only use a fresh hosted VM; Inno resolves shortcut folders through the Windows shell.
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'A disposable hosted runner is required.' }
           $os = [Environment]::OSVersion.Version
-          if ($os -lt [version]'10.0.22000') { throw "Windows $os is below the installer minimum." }
+          if ($os -lt [version]'10.0.19041') { throw "Windows $os is below the installer minimum." }
           $installer = (Get-Item -LiteralPath "target/installer/$env:INSTALLER_NAME").FullName
           $tempRoot = (Get-Item -LiteralPath $env:RUNNER_TEMP).FullName.TrimEnd('\')
           $smokeDir = Join-Path $tempRoot "rigpanel-smoke-$([guid]::NewGuid().ToString('N'))"

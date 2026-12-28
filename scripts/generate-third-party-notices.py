@@ -240,7 +240,7 @@ class Notices:
         lines = [
             "# Third-party notices",
             "",
-            f"RigPanel {version} for Windows 11 x64",
+            f"RigPanel {version} for Windows 10 / 11 x64",
             "",
             "The inventory covers the default-feature desktop and CLI release build on "
             f"`{TARGET}`. Cargo metadata supplies package and source identity. "

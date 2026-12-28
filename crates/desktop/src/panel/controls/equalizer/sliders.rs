@@ -306,7 +306,7 @@ impl BandSliders {
         div()
             .grid()
             .grid_cols(if one_row { 10 } else { 5 })
-            .gap_2()
+            .gap(px(6.))
             .children(draft.bands.iter().zip(unstable).enumerate().map(
                 |(index, (inputs, unsafe_band))| {
                     let unsafe_band = *unsafe_band;
@@ -336,9 +336,9 @@ impl BandSliders {
                         .accessibility_id(format!("eq-band-{index}"))
                         .small()
                         .outline()
-                        .h(px(68.))
+                        .h(px(72.))
                         .min_w_0()
-                        .px(px(4.))
+                        .px(px(2.))
                         .bg(if active { accent_subtle } else { well })
                         .border_color(if unsafe_band {
                             danger_ink

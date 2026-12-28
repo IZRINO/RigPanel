@@ -4,11 +4,12 @@
 use gpui_kit::{AssetSource, Bounds, Hsla, Rgba, SharedString, StyleRefinement, point, px, size};
 
 use super::{
-    BUNDLED_FONTS, BatteryTone, Palette, RADIUS_CHAMFER, RADIUS_CONTROL, RADIUS_SHARP, ThemeMode,
-    battery_tone, config,
+    BUNDLED_FONTS, BatteryTone, DISPLAY_FONT_CANDIDATES, MONO_FONT_CANDIDATES, Palette,
+    RADIUS_CHAMFER, RADIUS_CONTROL, RADIUS_SHARP, ThemeMode, UI_FONT_CANDIDATES, battery_tone,
+    choose_font_family, config,
     controls::{
         ButtonKind, CHAMFER_NORMAL_FACTOR, Field, NoticeTone, SwitchPaint, build_chamfer_path,
-        slider_thumb_paint, split_telemetry_runs,
+        build_chamfer_path_styled, slider_thumb_paint, split_telemetry_runs,
     },
     focus_outline,
 };
@@ -107,6 +108,49 @@ fn design_system_radii_and_config_tokens_match_v2_spec() {
 }
 
 #[test]
+fn font_fallbacks_resolve_cleanly_on_windows_10_without_variable_fonts() {
+    let win10_zh: Vec<String> = [
+        "Oxanium",
+        "Martian Mono",
+        "Microsoft YaHei UI",
+        "Segoe UI",
+        "Consolas",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(
+        choose_font_family(&win10_zh, DISPLAY_FONT_CANDIDATES),
+        "Oxanium"
+    );
+    assert_eq!(
+        choose_font_family(&win10_zh, UI_FONT_CANDIDATES),
+        "Microsoft YaHei UI"
+    );
+    assert_eq!(
+        choose_font_family(&win10_zh, MONO_FONT_CANDIDATES),
+        "Martian Mono"
+    );
+
+    let win10_en_no_bundled: Vec<String> = ["Segoe UI", "Consolas"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        choose_font_family(&win10_en_no_bundled, DISPLAY_FONT_CANDIDATES),
+        "Segoe UI"
+    );
+    assert_eq!(
+        choose_font_family(&win10_en_no_bundled, UI_FONT_CANDIDATES),
+        "Segoe UI"
+    );
+    assert_eq!(
+        choose_font_family(&win10_en_no_bundled, MONO_FONT_CANDIDATES),
+        "Consolas"
+    );
+}
+
+#[test]
 fn chamfer_geometry_uses_exact_45_degree_normal_factor_and_rejects_degenerate_bounds() {
     assert!((CHAMFER_NORMAL_FACTOR - (2.0 - std::f32::consts::SQRT_2)).abs() < 1e-6);
     assert!(
@@ -135,6 +179,26 @@ fn chamfer_geometry_uses_exact_45_degree_normal_factor_and_rejects_degenerate_bo
             Some(px(2.)),
         )
         .is_some()
+    );
+    assert!(
+        build_chamfer_path_styled(
+            Bounds::new(point(px(0.), px(0.)), size(px(80.), px(40.))),
+            px(6.),
+            px(0.5),
+            Some(px(1.)),
+            Some(&[px(5.), px(4.)]),
+        )
+        .is_some()
+    );
+    assert!(
+        build_chamfer_path_styled(
+            Bounds::new(point(px(0.), px(0.)), size(px(1.), px(1.))),
+            px(6.),
+            px(0.5),
+            Some(px(1.)),
+            Some(&[px(5.), px(4.)]),
+        )
+        .is_none()
     );
 }
 

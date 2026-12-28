@@ -1,10 +1,14 @@
 #[cfg(windows)]
 mod instance;
 #[cfg(windows)]
+mod os;
+#[cfg(windows)]
 mod tray;
 
 #[cfg(windows)]
 pub(crate) use instance::PrimaryInstance;
+#[cfg(windows)]
+pub(crate) use os::ensure_supported_windows;
 #[cfg(windows)]
 pub(crate) use tray::Lifecycle;
 #[cfg(all(windows, test))]

@@ -54,8 +54,9 @@ fn focus_scroll_offset(
     item: Range<Pixels>,
     scale_factor: f32,
 ) -> Pixels {
-    // The 2px ring and its 1px gap paint onto whole device pixels.
-    let clearance = (px(3.) * scale_factor).ceil() / scale_factor;
+    // The 2px ring and its 1px gap paint onto whole device pixels; keep 3px extra
+    // breathing room so focused controls never graze viewport clip boundaries.
+    let clearance = (px(6.) * scale_factor).ceil() / scale_factor;
     let top = item.start - clearance;
     let bottom = item.end + clearance;
     let delta = if top < viewport.start || bottom - top > viewport.end - viewport.start {
@@ -213,9 +214,9 @@ mod tests {
                 1.,
             )
         };
-        assert_eq!(scroll(0., 310., 342.), px(-65.));
-        assert_eq!(scroll(-160., 42., 74.), px(-119.));
-        assert_eq!(scroll(-160., 83., 277.), px(-160.));
+        assert_eq!(scroll(0., 310., 342.), px(-68.));
+        assert_eq!(scroll(-160., 42., 74.), px(-116.));
+        assert_eq!(scroll(-160., 86., 274.), px(-160.));
         assert_eq!(scroll(-880., 310., 342.), px(-900.));
     }
 

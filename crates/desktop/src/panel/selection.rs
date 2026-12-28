@@ -1,6 +1,7 @@
 //! Controlled navigation and single-choice controls for the desktop pages.
 
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{
     IntoElement,
@@ -13,7 +14,11 @@ use gpui_kit::{
     *,
 };
 
-use crate::theme::{BODY, Palette, RADIUS_CONTROL, focus_outline};
+use crate::theme::{
+    BODY, Palette, RADIUS_CONTROL,
+    controls::{MOTION_DETENT, ease_out_quint},
+    focus_outline,
+};
 
 mod policy;
 pub(super) use policy::Arrows;
@@ -280,16 +285,66 @@ impl RenderOnce for SegmentedRadio {
             .iter()
             .position(|h| h.is_focused(window))
             .unwrap_or(selected.selected());
+        let sel = selected.selected();
+        let mut widths = Vec::with_capacity(count);
+        let mut offsets = Vec::with_capacity(count);
+        let mut displays = Vec::with_capacity(count);
+        let mut total_width = px(0.);
+        for (_, label, _) in &self.items {
+            let display: SharedString = label.replace(['\n', '\r'], " ").into();
+            let line = window.text_system().shape_line(
+                display.clone(),
+                BODY,
+                &[window.text_style().to_run(display.len())],
+                None,
+            );
+            let width = (line.width.ceil() + px(24.)).max(px(44.));
+            offsets.push(total_width);
+            widths.push(width);
+            displays.push(display);
+            total_width += width;
+        }
+        let slide_state =
+            window.use_keyed_state(format!("segment-slide:{}", self.id), cx, |_, _| {
+                (sel, sel, 0u32, None::<Instant>)
+            });
+        let (prev_idx, mut from_idx, mut seq, mut anim_until) = *slide_state.read(cx);
+        let now = Instant::now();
+        if !disabled && prev_idx != sel {
+            from_idx = prev_idx.min(count.saturating_sub(1));
+            seq = seq.wrapping_add(1).max(1);
+            anim_until = Some(now + MOTION_DETENT + Duration::from_millis(16));
+            slide_state.update(cx, |state, _| *state = (sel, from_idx, seq, anim_until));
+        } else if prev_idx != sel {
+            slide_state.update(cx, |state, _| *state = (sel, sel, seq, None));
+        }
+        let animating = !disabled
+            && seq > 0
+            && anim_until.is_some_and(|until| now < until)
+            && from_idx < count
+            && sel < count;
         let mut skin = ToggleGroup::new("segment-skin")
             .segmented()
             .outline()
             .disabled(true)
             .flex_wrap();
         let mut targets = div().flex().flex_wrap().items_center();
-        for (index, (id, label, name)) in self.items.into_iter().enumerate() {
-            let checked = selected.selected() == index;
+        for (index, ((id, _, name), (width, display))) in self
+            .items
+            .into_iter()
+            .zip(widths.iter().copied().zip(displays))
+            .enumerate()
+        {
+            let checked = sel == index;
+            let static_selected = checked && !disabled && !animating;
+            let has_left_edge = index == 0;
+            let has_right_edge = index + 1 != sel || disabled || animating;
+            let adjacent_left_of_selected = index + 1 == sel && !disabled && !animating;
+            let adjacent_right_of_selected =
+                index > 0 && index - 1 == sel && !disabled && !animating;
             let change = self.change.clone();
             let radio = Radio::new(id.clone())
+                .relative()
                 .accessibility_id(id)
                 .accessibility_label(name)
                 .set_position(index + 1, count)
@@ -310,42 +365,40 @@ impl RenderOnce for SegmentedRadio {
                 .focus_visible(move |s| focus_outline(s, p))
                 .when(disabled, |s| s.cursor_not_allowed())
                 .when(!disabled && !checked, |s| {
-                    s.cursor_pointer()
-                        .hover(move |s| s.bg(p.hover).text_color(p.ink))
+                    s.cursor_pointer().hover(move |s| {
+                        let s = s.bg(p.hover).text_color(p.ink).border_t_1().border_b_1();
+                        let s = if has_left_edge { s.border_l_1() } else { s };
+                        let s = if has_right_edge { s.border_r_1() } else { s };
+                        s.border_color(p.control_border)
+                    })
                 })
                 .text_size(BODY)
                 .text_color(if disabled { p.muted } else { p.ink })
                 .occlude();
-            // Both layers share the same logical widths, including padding.
-            // UIA keeps the complete name even when a long label is clipped.
-            let display: SharedString = label.replace(['\n', '\r'], " ").into();
-            let line = window.text_system().shape_line(
-                display.clone(),
-                BODY,
-                &[window.text_style().to_run(display.len())],
-                None,
-            );
-            let width = (line.width.ceil() + px(24.)).max(px(44.));
-            let edge = if checked && !disabled {
+            let edge = if static_selected {
                 p.accent
             } else {
                 p.control_border
             };
             let face = if disabled {
                 p.canvas
-            } else if checked {
+            } else if static_selected {
                 p.accent_subtle
             } else {
                 p.well
             };
+            let tick_color = p.accent.opacity(0.65);
             skin = skin.child(
                 Toggle::new(("segment-face", index))
-                    .checked(checked)
+                    .relative()
+                    .checked(static_selected)
                     .w(width)
                     .max_w_full()
                     .h(px(32.))
                     .flex_shrink_0()
-                    .when(checked && !disabled, |s| s.border_1())
+                    .when(static_selected, |s| s.border_1())
+                    .when(adjacent_left_of_selected, |s| s.border_r_0())
+                    .when(adjacent_right_of_selected, |s| s.border_l_0())
                     .border_color(edge)
                     .bg(face),
             );
@@ -360,10 +413,103 @@ impl RenderOnce for SegmentedRadio {
                 .when(index + 1 == count, |s| s.rounded_r(RADIUS_CONTROL))
                 // GPUI paints an outset shadow across the face of a transparent
                 // node. Repaint the segment above the focus ring and its gap.
-                .focus_visible(move |s| focus_outline(s, p).bg(face).border_1().border_color(edge))
+                .focus_visible(move |s| {
+                    focus_outline(s, p)
+                        .bg(if checked && !disabled {
+                            p.accent_subtle
+                        } else {
+                            face
+                        })
+                        .border_1()
+                        .border_color(if checked && !disabled { p.accent } else { edge })
+                })
+                .when(static_selected, |s| {
+                    s.child(
+                        // Corner registration ticks sit 2–5px from edges, clear of
+                        // the horizontal midpoint sampled by shared-radio-focus.
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                if bounds.size.width < px(24.) || bounds.size.height < px(16.) {
+                                    return;
+                                }
+                                let l = bounds.origin.x + px(2.);
+                                let r = bounds.origin.x + bounds.size.width - px(2.);
+                                let t = bounds.origin.y + px(2.);
+                                let b = bounds.origin.y + bounds.size.height - px(2.);
+                                let arm = px(3.);
+                                let stroke = px(1.);
+                                for rect in [
+                                    Bounds::new(point(l, t), size(arm, stroke)),
+                                    Bounds::new(point(l, t), size(stroke, arm)),
+                                    Bounds::new(point(r - arm, t), size(arm, stroke)),
+                                    Bounds::new(point(r - stroke, t), size(stroke, arm)),
+                                    Bounds::new(point(l, b - stroke), size(arm, stroke)),
+                                    Bounds::new(point(l, b - arm), size(stroke, arm)),
+                                    Bounds::new(point(r - arm, b - stroke), size(arm, stroke)),
+                                    Bounds::new(point(r - stroke, b - arm), size(stroke, arm)),
+                                ] {
+                                    window.paint_quad(fill(rect, tick_color));
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                })
                 .child(div().truncate().child(display));
             targets = targets.child(super::reveal_on_focus(radio));
         }
+        let sliding_detent = animating.then(|| {
+            let from_x = f32::from(offsets[from_idx]);
+            let from_w = f32::from(widths[from_idx]);
+            let to_x = f32::from(offsets[sel]);
+            let to_w = f32::from(widths[sel]);
+            let subtle = p.accent_subtle;
+            let accent = p.accent;
+            let anim_id = ElementId::Name(format!("segment-detent-{}-{seq}", self.id).into());
+            div().absolute().inset_0().with_animation(
+                anim_id,
+                Animation::new(MOTION_DETENT).with_easing(ease_out_quint),
+                move |slot, delta| {
+                    let x = from_x + (to_x - from_x) * delta;
+                    let w = from_w + (to_w - from_w) * delta;
+                    slot.child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                // Only paint sliding detent when items sit on a single row.
+                                if bounds.size.width + px(1.) < total_width {
+                                    return;
+                                }
+                                let plate = Bounds::new(
+                                    point(bounds.origin.x + px(x), bounds.origin.y),
+                                    size(px(w), px(32.)),
+                                );
+                                window.paint_quad(
+                                    fill(plate, subtle)
+                                        .corner_radii(Corners::all(RADIUS_CONTROL))
+                                        .border_color(accent)
+                                        .border_widths(Edges::all(px(1.))),
+                                );
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(
+                                            plate.origin.x + px(4.),
+                                            plate.origin.y + plate.size.height - px(2.),
+                                        ),
+                                        size((plate.size.width - px(8.)).max(px(0.)), px(2.)),
+                                    ),
+                                    accent,
+                                ));
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                },
+            )
+        });
         let arrows = self.arrows;
         let change = self.change;
         // Kit 0.11's segmented group paints the joined ends and shared edges. Its
@@ -383,7 +529,8 @@ impl RenderOnce for SegmentedRadio {
                     .a11y_synthetic_children(|tree| tree.parent_node().set_hidden())
                     .absolute()
                     .inset_0()
-                    .child(skin),
+                    .child(skin)
+                    .children(sliding_detent),
             )
             .child(targets)
             .on_key_down(move |event, window, cx| {

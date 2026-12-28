@@ -5,11 +5,11 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use rigpanel_platform::EqCurve;
+use rigpanel_platform::{EqBand, EqCurve};
 
 use crate::theme::controls::{
-    Field as ControlField, NoticeTone, chamfer_backdrop, disclosure_toggle, mixed_telemetry_text,
-    section_heading,
+    Field as ControlField, NoticeTone, chamfer_recessed_backdrop, disclosure_toggle,
+    mixed_telemetry_text, section_heading,
 };
 use crate::theme::{
     BODY, CAPTION, LH_BODY, LH_CAPTION, LH_TELEMETRY_READOUT, Palette, RADIUS_CHAMFER,
@@ -39,6 +39,7 @@ pub(super) struct DragState {
 #[derive(Default)]
 pub(super) struct PlotInteraction {
     pub(super) hovered_band: Option<usize>,
+    pub(super) hover_coords: Option<(f32, f32)>,
     pub(super) dragging: Option<DragState>,
     pub(super) last_plot_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
@@ -96,6 +97,55 @@ pub(super) fn step_q_centi(current: u16, scroll_y_px: f32, fine: bool) -> u16 {
     (i32::from(current) + direction * step).clamp(20, 1200) as u16
 }
 
+pub(super) fn format_crosshair_hz(hz: u16) -> String {
+    if hz >= 1_000 {
+        format!("{:.1}k Hz", f32::from(hz) / 1_000.)
+    } else {
+        format!("{hz} Hz")
+    }
+}
+
+pub(super) fn format_crosshair_db(db: f64) -> String {
+    if db.abs() < 0.05 {
+        "0.0 dB".to_owned()
+    } else {
+        format!("{db:+.1} dB")
+    }
+}
+
+fn sample_isolated_band(band: &EqBand, rate: u32, center_db: f64) -> Vec<(f32, f64)> {
+    const INTERVALS: usize = 128;
+    if band.gain_cdb == 0 || rate == 0 {
+        return Vec::new();
+    }
+    let (b, a) = band.peaking_biquad(rate);
+    let limit = preview_max_frequency(rate);
+    let ratio = (limit / 20.).max(1.);
+    let mut freqs = Vec::with_capacity(INTERVALS + 2);
+    for i in 0..=INTERVALS {
+        freqs.push(20. * ratio.powf(i as f64 / INTERVALS as f64));
+    }
+    freqs.push(f64::from(band.frequency_hz).clamp(20., limit));
+    let mut points = Vec::with_capacity(freqs.len());
+    for freq in freqs {
+        let w = std::f64::consts::TAU * freq / f64::from(rate);
+        let (sin, cos) = w.sin_cos();
+        let sin2 = 2.0 * sin * cos;
+        let cos2 = cos * cos - sin * sin;
+        let re_b = b[0] + b[1] * cos + b[2] * cos2;
+        let im_b = b[1] * sin + b[2] * sin2;
+        let re_a = a[0] + a[1] * cos + a[2] * cos2;
+        let im_a = a[1] * sin + a[2] * sin2;
+        let num = re_b * re_b + im_b * im_b;
+        let den = (re_a * re_a + im_a * im_a).max(f64::MIN_POSITIVE);
+        let db = 10.0 * (num / den).max(f64::MIN_POSITIVE).log10();
+        points.push((log_position(freq), center_db + db));
+    }
+    points.sort_unstable_by(|left, right| left.0.total_cmp(&right.0));
+    points.dedup_by(|right, left| (right.0 - left.0).abs() < 1e-6);
+    points
+}
+
 pub(super) fn floating_readout_origin(
     node: Point<Pixels>,
     bounds: Bounds<Pixels>,
@@ -115,6 +165,69 @@ pub(super) fn floating_readout_origin(
         )
     };
     point(x, y)
+}
+
+pub(super) fn floating_readout_origin_avoiding_curve(
+    node: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    pill_w: Pixels,
+    pill_h: Pixels,
+    curve: &[Point<Pixels>],
+) -> Point<Pixels> {
+    if curve.is_empty() {
+        return floating_readout_origin(node, bounds, pill_w, pill_h);
+    }
+    let min_x = bounds.origin.x + px(4.);
+    let max_x = (bounds.origin.x + bounds.size.width - pill_w - px(4.)).max(min_x);
+    let min_y = bounds.origin.y + px(4.);
+    let max_y = (bounds.origin.y + bounds.size.height - pill_h - px(4.)).max(min_y);
+    let centered_x = (node.x - pill_w * 0.5).max(min_x).min(max_x);
+    let left_x = min_x;
+    let right_x = max_x;
+    let gap = px(12.);
+    let mut candidates = Vec::with_capacity(8);
+    let above_y = node.y - pill_h - gap;
+    if above_y >= min_y {
+        candidates.push(point(centered_x, above_y));
+    }
+    let below_y = node.y + gap;
+    if below_y <= max_y {
+        candidates.push(point(centered_x, below_y));
+    }
+    candidates.extend([
+        point(centered_x, max_y),
+        point(centered_x, min_y),
+        point(left_x, min_y),
+        point(left_x, max_y),
+        point(right_x, min_y),
+        point(right_x, max_y),
+    ]);
+    let pad = px(4.);
+    let mut best = candidates[0];
+    let mut best_score = usize::MAX;
+    for candidate in candidates {
+        let left = candidate.x - pad;
+        let right = candidate.x + pill_w + pad;
+        let top = candidate.y - pad;
+        let bottom = candidate.y + pill_h + pad;
+        let mut score = if node.x >= left && node.x <= right && node.y >= top && node.y <= bottom {
+            10_000
+        } else {
+            0
+        };
+        score += curve
+            .iter()
+            .filter(|pt| pt.x >= left && pt.x <= right && pt.y >= top && pt.y <= bottom)
+            .count();
+        if score < best_score {
+            best_score = score;
+            best = candidate;
+            if best_score == 0 {
+                break;
+            }
+        }
+    }
+    best
 }
 
 type PlotCacheKey = (Option<EqCurve>, Option<EqCurve>, u32, Option<(u64, u64)>);
@@ -251,7 +364,6 @@ impl Preview {
                     )
                     .child(
                         eq_button("reset-normalization")
-                            .ghost()
                             .label("恢复参考值")
                             .on_click(cx.listener(|view, _, window, cx| {
                                 if let Some(preview) = &view.equalizer.preview {
@@ -336,10 +448,11 @@ impl SettingsPanel {
         let anchor = anchor.filter(|(frequency, _)| *frequency <= preview_max_frequency(rate));
         let plot =
             CachedPlot::get_or_compute(&self.equalizer.plot_cache, draft, current, rate, anchor);
-        let (hovered_band, dragging_band, last_plot_bounds) = {
+        let (hovered_band, hover_coords, dragging_band, last_plot_bounds) = {
             let interaction = self.equalizer.plot_interaction.borrow();
             (
                 interaction.hovered_band,
+                interaction.hover_coords,
                 interaction.dragging.as_ref().map(|d| d.band),
                 Rc::clone(&interaction.last_plot_bounds),
             )
@@ -428,6 +541,7 @@ impl SettingsPanel {
                 readonly_reason,
                 unstable_note,
                 hovered_band,
+                hover_coords,
                 dragging_band,
                 last_plot_bounds,
                 cx,
@@ -499,6 +613,7 @@ struct Plot {
     span: f64,
     draft: Option<CurveSamples>,
     current: Option<CurveSamples>,
+    isolated_bands: [Vec<(f32, f64)>; 10],
 }
 
 impl Plot {
@@ -509,6 +624,12 @@ impl Plot {
         anchor: Option<(f64, f64)>,
     ) -> Self {
         let center = anchor.map_or(0., |(_, db)| db);
+        let isolated_bands = match draft {
+            Some(curve) => {
+                std::array::from_fn(|i| sample_isolated_band(&curve.bands[i], rate, center))
+            }
+            None => std::array::from_fn(|_| Vec::new()),
+        };
         let [draft, current] = [draft, current]
             .map(|curve| curve.map(|curve| CurveSamples::sample(curve, rate, anchor)));
         let peak = [&draft, &current]
@@ -522,6 +643,7 @@ impl Plot {
             span,
             draft,
             current,
+            isolated_bands,
         }
     }
 
@@ -598,6 +720,7 @@ fn graph(
     readonly_reason: Option<&'static str>,
     unstable_note: Option<&str>,
     hovered_band: Option<usize>,
+    hover_coords: Option<(f32, f32)>,
     dragging_band: Option<usize>,
     last_plot_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     cx: &mut Context<SettingsPanel>,
@@ -658,6 +781,10 @@ fn graph(
     let plot_rect_layout = Rc::clone(&plot_rect);
     let persisted_bounds_layout = Rc::clone(&last_plot_bounds);
     let paint_plot = Rc::clone(&plot);
+    let selected_idx = selected.map(|(index, _)| index);
+    let active_crosshair =
+        hover_coords.filter(|_| interactive && draft.is_some() && dragging_band.is_none());
+    let crosshair_color = neutral.opacity(0.38);
     let plot_canvas = canvas(
         {
             let click_nodes = Rc::clone(&click_nodes);
@@ -709,6 +836,50 @@ fn graph(
             reference.line_to(plot_position(bounds, 1., 0.5));
             if let Ok(path) = reference.build() {
                 window.paint_path(path, guide);
+            }
+            // Isolated biquad bell/shelf sub-envelope & vertical drop-line for the selected band.
+            if let Some(sel_idx) = selected_idx {
+                let sel_color = if unstable[sel_idx] { danger } else { accent };
+                let iso = &paint_plot.isolated_bands[sel_idx];
+                if let (Some(&(first_x, _)), Some(&(last_x, _))) = (iso.first(), iso.last()) {
+                    let mut iso_fill = PathBuilder::fill();
+                    iso_fill.move_to(plot_position(bounds, first_x, 0.5));
+                    for &(x, db) in iso {
+                        iso_fill.line_to(plot_position(
+                            bounds,
+                            x,
+                            paint_plot.vertical_fraction(db),
+                        ));
+                    }
+                    iso_fill.line_to(plot_position(bounds, last_x, 0.5));
+                    iso_fill.close();
+                    if let Ok(path) = iso_fill.build() {
+                        window.paint_path(path, sel_color.opacity(0.08));
+                    }
+                    let mut iso_stroke =
+                        PathBuilder::stroke(px(1.25)).dash_array(&[px(4.), px(3.)]);
+                    for (i, &(x, db)) in iso.iter().enumerate() {
+                        let pt = plot_position(bounds, x, paint_plot.vertical_fraction(db));
+                        if i == 0 {
+                            iso_stroke.move_to(pt);
+                        } else {
+                            iso_stroke.line_to(pt);
+                        }
+                    }
+                    if let Ok(path) = iso_stroke.build() {
+                        window.paint_path(path, sel_color.opacity(0.72));
+                    }
+                }
+                if let Some(nodes) = nodes
+                    && let Some(&node) = nodes.get(sel_idx)
+                {
+                    let mut drop_line = PathBuilder::stroke(px(1.)).dash_array(&[px(2.), px(3.)]);
+                    drop_line.move_to(node);
+                    drop_line.line_to(point(node.x, bounds.origin.y + bounds.size.height));
+                    if let Ok(path) = drop_line.build() {
+                        window.paint_path(path, sel_color.opacity(0.45));
+                    }
+                }
             }
             // Restrained translucent Signal Orange area fill under the editing curve down to 0 dB.
             if let Some(samples) = paint_plot.draft.as_ref()
@@ -786,6 +957,17 @@ fn graph(
                     }
                 }
             }
+            if let Some((cx_n, cy_n)) = active_crosshair {
+                let pt = plot_position(bounds, cx_n, cy_n);
+                window.paint_quad(fill(
+                    Bounds::new(point(bounds.origin.x, pt.y.round()), size(width, px(1.))),
+                    crosshair_color,
+                ));
+                window.paint_quad(fill(
+                    Bounds::new(point(pt.x.round(), bounds.origin.y), size(px(1.), height)),
+                    crosshair_color,
+                ));
+            }
         },
     );
     let max_hz = preview_max_frequency(rate);
@@ -826,7 +1008,9 @@ fn graph(
                     {
                         let target = &curve.bands[band];
                         view.equalizer.state.dragging_plot = true;
-                        view.equalizer.plot_interaction.borrow_mut().dragging = Some(DragState {
+                        let mut interaction = view.equalizer.plot_interaction.borrow_mut();
+                        interaction.hover_coords = None;
+                        interaction.dragging = Some(DragState {
                             band,
                             last_pos: event.position,
                             log_x: f64::from(log_position(f64::from(target.frequency_hz))),
@@ -835,6 +1019,7 @@ fn graph(
                             undo_snapshot: curve,
                             changed: false,
                         });
+                        drop(interaction);
                         view.equalizer.select_band(band, window, cx);
                         cx.stop_propagation();
                         cx.notify();
@@ -912,12 +1097,32 @@ fn graph(
                         );
                         cx.notify();
                     } else {
-                        let next = move_nodes
+                        let next_band = move_nodes
                             .get()
                             .and_then(|nodes| hit_band(&nodes, event.position));
+                        let rect = move_bounds.get();
+                        let next_coords = (rect.size.width > px(1.)
+                            && rect.size.height > px(1.)
+                            && event.position.x >= rect.origin.x
+                            && event.position.x <= rect.origin.x + rect.size.width
+                            && event.position.y >= rect.origin.y
+                            && event.position.y <= rect.origin.y + rect.size.height)
+                            .then(|| {
+                                let nx = ((event.position.x - rect.origin.x) / rect.size.width)
+                                    .clamp(0., 1.);
+                                let ny = ((event.position.y - rect.origin.y) / rect.size.height)
+                                    .clamp(0., 1.);
+                                // Quantize to ~1px steps to avoid redundant repaints on sub-pixel jitter.
+                                let w = f32::from(rect.size.width).max(1.);
+                                let h = f32::from(rect.size.height).max(1.);
+                                ((nx * w).round() / w, (ny * h).round() / h)
+                            });
                         let mut state = view.equalizer.plot_interaction.borrow_mut();
-                        if state.hovered_band != next {
-                            state.hovered_band = next;
+                        let band_changed = state.hovered_band != next_band;
+                        let coords_changed = state.hover_coords != next_coords;
+                        if band_changed || coords_changed {
+                            state.hovered_band = next_band;
+                            state.hover_coords = next_coords;
                             drop(state);
                             cx.notify();
                         }
@@ -939,8 +1144,9 @@ fn graph(
             .on_hover(cx.listener(|view, inside: &bool, _, cx| {
                 if !*inside {
                     let mut state = view.equalizer.plot_interaction.borrow_mut();
-                    if state.hovered_band.is_some() {
+                    if state.hovered_band.is_some() || state.hover_coords.is_some() {
                         state.hovered_band = None;
+                        state.hover_coords = None;
                         drop(state);
                         cx.notify();
                     }
@@ -981,6 +1187,57 @@ fn graph(
         .when(!can_interact && draft.is_some(), |d| d.cursor_not_allowed())
         .child(plot_canvas.h(PLOT_HEIGHT + PLOT_INSET * 2.).w_full())
         .when_some(
+            active_crosshair.zip(last_plot_bounds.get().filter(|b| b.size.width > px(0.))),
+            |container, ((cx_n, cy_n), bounds)| {
+                let w = bounds.size.width;
+                let h = bounds.size.height;
+                let hz_text = format_crosshair_hz(freq_from_log_pos(f64::from(cx_n), max_hz));
+                let db_text =
+                    format_crosshair_db(plot.center + plot.span * (1.0 - 2.0 * f64::from(cy_n)));
+                let chip_h = px(20.);
+                let hz_w = px((hz_text.len() as f32 * 8.2 + 12.).ceil()).min(w.max(px(64.)));
+                let db_w = px((db_text.len() as f32 * 8.2 + 12.).ceil()).min(w.max(px(64.)));
+                let hz_x = (w * cx_n - hz_w * 0.5)
+                    .max(px(0.))
+                    .min((w - hz_w).max(px(0.)));
+                let hz_y = h - chip_h - px(2.);
+                let mut db_y = (h * cy_n - chip_h * 0.5)
+                    .max(px(0.))
+                    .min((h - chip_h).max(px(0.)));
+                // Avoid collision with the bottom Hz chip near the lower-left corner.
+                if hz_x < db_w + px(6.) && db_y + chip_h + px(2.) > hz_y {
+                    db_y = (hz_y - chip_h - px(4.)).max(px(0.));
+                }
+                let chip = |id: &'static str, text: String, x: Pixels, y: Pixels, cw: Pixels| {
+                    div()
+                        .id(id)
+                        .absolute()
+                        .left(x + PLOT_INSET)
+                        .top(y + PLOT_INSET)
+                        .w(cw)
+                        .h(chip_h)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(RADIUS_SHARP)
+                        .border_1()
+                        .border_color(palette.border_strong)
+                        .bg(palette.surface)
+                        .font(mono_font(cx))
+                        .text_size(CAPTION)
+                        .font_weight(FontWeight::MEDIUM)
+                        .line_height(LH_TELEMETRY_READOUT)
+                        .text_color(palette.ink)
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .child(text)
+                };
+                container
+                    .child(chip("eq-crosshair-hz", hz_text, hz_x, hz_y, hz_w))
+                    .child(chip("eq-crosshair-db", db_text, px(2.), db_y, db_w))
+            },
+        )
+        .when_some(
             overlay_label
                 .zip(overlay_node)
                 .zip(last_plot_bounds.get().filter(|b| b.size.width > px(0.))),
@@ -992,7 +1249,21 @@ fn graph(
                 let pill_w = px((estimated_chars + 16.).ceil()).min(bounds.size.width.max(px(80.)));
                 let pill_h = px(24.);
                 let node_pt = plot_position(bounds, nx, ny);
-                let origin = floating_readout_origin(node_pt, bounds, pill_w, pill_h);
+                let curve_pts: Vec<Point<Pixels>> = plot
+                    .draft
+                    .as_ref()
+                    .or(plot.current.as_ref())
+                    .map(|samples| {
+                        samples
+                            .line
+                            .iter()
+                            .map(|&(x, db)| plot_position(bounds, x, plot.vertical_fraction(db)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let origin = floating_readout_origin_avoiding_curve(
+                    node_pt, bounds, pill_w, pill_h, &curve_pts,
+                );
                 container.child(
                     div()
                         .id("eq-plot-floating-readout")
@@ -1056,10 +1327,11 @@ fn graph(
         .flex_col()
         .gap(px(12.))
         .p(px(12.))
-        .child(chamfer_backdrop(
+        .child(chamfer_recessed_backdrop(
             palette.eq_canvas_background(),
             palette.border,
             RADIUS_CHAMFER,
+            palette,
         ))
         .child(
             div()
@@ -1382,5 +1654,74 @@ mod tests {
             Some((600., 60.)),
         );
         assert_eq!(CachedPlot::recompute_count(&slot), 7);
+    }
+
+    #[test]
+    fn isolated_band_sampling_and_crosshair_formatting_match_contract() {
+        use super::{format_crosshair_db, format_crosshair_hz, sample_isolated_band};
+        use rigpanel_platform::EqBand;
+
+        let flat = EqBand {
+            frequency_hz: 1_000,
+            gain_cdb: 0,
+            q_centi: 100,
+        };
+        assert!(sample_isolated_band(&flat, 48_000, 0.).is_empty());
+
+        let boost = EqBand {
+            frequency_hz: 1_000,
+            gain_cdb: 600,
+            q_centi: 141,
+        };
+        let samples = sample_isolated_band(&boost, 48_000, 0.);
+        assert!(samples.len() >= 120);
+        let peak = samples
+            .iter()
+            .fold(f64::NEG_INFINITY, |acc, &(_, db)| acc.max(db));
+        assert!(
+            (peak - 6.0).abs() < 0.25,
+            "expected ~+6 dB peak, got {peak}"
+        );
+
+        assert_eq!(format_crosshair_hz(20), "20 Hz");
+        assert_eq!(format_crosshair_hz(999), "999 Hz");
+        assert_eq!(format_crosshair_hz(1_000), "1.0k Hz");
+        assert_eq!(format_crosshair_hz(12_340), "12.3k Hz");
+        assert_eq!(format_crosshair_db(0.01), "0.0 dB");
+        assert_eq!(format_crosshair_db(-0.04), "0.0 dB");
+        assert_eq!(format_crosshair_db(3.25), "+3.2 dB");
+        assert_eq!(format_crosshair_db(-6.5), "-6.5 dB");
+    }
+
+    #[test]
+    fn floating_readout_flips_away_from_curve_peak_above_right_edge_node() {
+        use super::{Pixels, Point, floating_readout_origin_avoiding_curve};
+
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(500.), px(268.)));
+        let pill_w = px(230.);
+        let pill_h = px(24.);
+        // Band 10 near right edge at 0 dB (y = 134), with a +2.35 dB peak passing above it.
+        let node = point(px(475.), px(134.));
+        let curve: Vec<Point<Pixels>> = (250..=490)
+            .step_by(8)
+            .map(|x| {
+                let dx = (x as f32 - 360.) / 55.;
+                let y = 134. - 36. * (-dx * dx).exp();
+                point(px(x as f32), px(y))
+            })
+            .collect();
+        let origin = floating_readout_origin_avoiding_curve(node, bounds, pill_w, pill_h, &curve);
+        assert!(
+            origin.y > node.y,
+            "expected pill to flip below node away from peak above, got y={:?}",
+            origin.y
+        );
+        let pad = px(4.);
+        assert!(curve.iter().all(|pt| {
+            !(pt.x >= origin.x - pad
+                && pt.x <= origin.x + pill_w + pad
+                && pt.y >= origin.y - pad
+                && pt.y <= origin.y + pill_h + pad)
+        }));
     }
 }

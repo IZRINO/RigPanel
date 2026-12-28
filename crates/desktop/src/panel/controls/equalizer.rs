@@ -782,7 +782,6 @@ impl SettingsPanel {
                 |(id, name, sliders)| {
                     eq_button(id)
                         .accessibility_id(id)
-                        .ghost()
                         .label(name)
                         .selected(sliders == selected_band.is_some())
                         .toggled(sliders == selected_band.is_some())
@@ -816,7 +815,7 @@ impl SettingsPanel {
             .min_w_0()
             .gap_3()
             .border_color(border)
-            .when(wide, |d| d.w(px(400.)).flex_shrink_0().border_l_1().pl_4())
+            .when(wide, |d| d.w(px(456.)).flex_shrink_0().border_l_1().pl_4())
             .when(!wide, |d| d.w_full().border_t_1().pt_4())
             .child(
                 div()
@@ -866,7 +865,7 @@ impl SettingsPanel {
                     .child(sliders.overview(
                         draft,
                         &unstable,
-                        !wide && viewport_width >= px(960.),
+                        !wide && viewport_width >= px(1020.),
                         cx,
                     ))
                     .child(sliders.render(disabled, cx))
@@ -933,7 +932,6 @@ impl SettingsPanel {
                                             .accessibility_id("eq-undo")
                                             .accessibility_label("撤销均衡器修改")
                                             .tooltip("撤销 · Ctrl+Z")
-                                            .ghost()
                                             .icon(AssetIcon::Undo2)
                                             .px_2()
                                             .disabled(disabled || !editor.state.can_undo())
@@ -946,7 +944,6 @@ impl SettingsPanel {
                                             .accessibility_id("eq-redo")
                                             .accessibility_label("重做均衡器修改")
                                             .tooltip("重做 · Ctrl+Y")
-                                            .ghost()
                                             .icon(AssetIcon::Redo2)
                                             .px_2()
                                             .disabled(disabled || !editor.state.can_redo())
@@ -974,7 +971,6 @@ impl SettingsPanel {
                                     d.child(
                                         eq_button("finish-local-eq")
                                             .accessibility_id("finish-local-eq")
-                                            .ghost()
                                             .label("放弃本地编辑")
                                             .disabled(self.finishing_settings())
                                             .on_click(cx.listener(|view, _, window, cx| {
@@ -1078,7 +1074,6 @@ impl SettingsPanel {
                         d.child(
                             eq_button("open-advanced-eq")
                                 .accessibility_id("open-advanced-eq")
-                                .ghost()
                                 .icon(IconName::ChevronRight)
                                 .label("打开均衡器")
                                 .on_click(cx.listener(|view, _, _, cx| {
@@ -1232,12 +1227,11 @@ impl SettingsPanel {
             (None, palette.muted)
         };
         let tile = Button::new(("preset", index))
-            .small()
             .px(px(12.))
             .text_size(BODY)
             .outline()
-            .min_h(px(52.))
-            .py(px(6.))
+            .min_h(px(60.))
+            .py(px(8.))
             .flex_1()
             .min_w_0()
             .bg(if tinted {
@@ -1272,7 +1266,7 @@ impl SettingsPanel {
             })
             .child(
                 div()
-                    .size_full()
+                    .w_full()
                     .min_w_0()
                     .flex()
                     .flex_col()
@@ -1400,6 +1394,7 @@ impl SettingsPanel {
                 palette.panel_background(),
                 palette.border,
                 RADIUS_CHAMFER,
+                palette,
             ))
             .child(section_heading(
                 "eq-save-preset-heading",

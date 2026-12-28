@@ -19,9 +19,9 @@ use gpui_kit::{
         button::{Button as KitButton, ButtonCustomVariant, ButtonVariants},
         menu::DropdownMenu,
     },
-    div, fill, linear, percentage, point,
+    div, fill, hsla, linear, percentage, point,
     prelude::FluentBuilder,
-    px, size, transparent_black,
+    px, rgb, size, transparent_black,
 };
 use std::time::{Duration, Instant};
 
@@ -285,8 +285,14 @@ impl RenderOnce for Button {
                 paint.fill = fill;
             }
         }
-        let standard_height =
-            self.size.is_none() || matches!(self.size, Some(Size::Medium | Size::Large));
+        let has_explicit_height = self.inner.style().size.height.is_some();
+        let has_explicit_min_height = self.inner.style().min_size.height.is_some();
+        let default_min_h = match self.size {
+            Some(Size::XSmall) => px(22.),
+            Some(Size::Small) => px(28.),
+            Some(Size::Large) => px(36.),
+            None | Some(Size::Medium) | Some(Size::Size(_)) => px(32.),
+        };
         // Never pass `outline()` to Kit's custom variant: it tints the border
         // and background again. Use its unmodified custom edge and our 1px line.
         let button = self
@@ -299,7 +305,10 @@ impl RenderOnce for Button {
                     .active(paint.pressed),
             )
             .rounded(RADIUS_CONTROL)
-            .when(standard_height, |button| button.min_h(px(32.)))
+            .when(!has_explicit_height, |button| button.h_auto())
+            .when(!has_explicit_height && !has_explicit_min_height, |button| {
+                button.min_h(default_min_h)
+            })
             .border_1()
             .border_color(paint.border)
             .bg(paint.fill)
@@ -426,7 +435,9 @@ impl Disableable for Switch {
     }
 }
 
+pub(crate) const MOTION_DETENT: Duration = Duration::from_millis(120);
 pub(crate) const MOTION_FAST: Duration = Duration::from_millis(140);
+pub(crate) const MOTION_LOCKIN: Duration = Duration::from_millis(210);
 
 /// Smooth ease-out curve approximating `cubic-bezier(0.22, 1, 0.36, 1)`.
 pub(crate) fn ease_out_quint(t: f32) -> f32 {
@@ -1104,6 +1115,16 @@ pub(super) fn build_chamfer_path(
     inset: Pixels,
     stroke_width: Option<Pixels>,
 ) -> Option<gpui_kit::Path> {
+    build_chamfer_path_styled(bounds, chamfer, inset, stroke_width, None)
+}
+
+pub(super) fn build_chamfer_path_styled(
+    bounds: Bounds<Pixels>,
+    chamfer: Pixels,
+    inset: Pixels,
+    stroke_width: Option<Pixels>,
+    dash: Option<&[Pixels]>,
+) -> Option<gpui_kit::Path> {
     let left = bounds.origin.x + inset;
     let top = bounds.origin.y + inset;
     let right = bounds.origin.x + bounds.size.width - inset;
@@ -1117,7 +1138,13 @@ pub(super) fn build_chamfer_path(
         .min(max_c);
     let mut builder = match stroke_width {
         None => PathBuilder::fill(),
-        Some(width) => PathBuilder::stroke(width),
+        Some(width) => {
+            let stroke = PathBuilder::stroke(width);
+            match dash {
+                Some(pattern) => stroke.dash_array(pattern),
+                None => stroke,
+            }
+        }
     };
     builder.move_to(point(left + c, top));
     builder.line_to(point(right - c, top));
@@ -1131,21 +1158,120 @@ pub(super) fn build_chamfer_path(
     builder.build().ok()
 }
 
-/// Paint a `6px` 45° chamfered background surface + `1px` border as an absolute
-/// non-interactive layer beneath a container's children.
+/// Paint a `6px` 45° chamfered background surface + `1px` machined top/bottom bevel +
+/// `1px` outer border as an absolute non-interactive layer beneath a container's children.
 pub(crate) fn chamfer_backdrop(
-    fill: impl Into<Background>,
+    fill_bg: impl Into<Background>,
     border: Hsla,
     chamfer: Pixels,
+    p: Palette,
 ) -> AnyElement {
-    let fill = fill.into();
+    let fill_bg = fill_bg.into();
+    let is_dark = p.mode.is_dark();
+    let top_specular = if is_dark {
+        p.ink.opacity(0.08)
+    } else {
+        Hsla::from(rgb(0xffffff)).opacity(0.90)
+    };
+    let bottom_lip = if is_dark {
+        hsla(0., 0., 0., 0.42)
+    } else {
+        p.border_strong.opacity(0.32)
+    };
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
             if let Some(path) = build_chamfer_path(bounds, chamfer, px(0.), None) {
-                window.paint_path(path, fill);
+                window.paint_path(path, fill_bg);
+            }
+            if bounds.size.width > chamfer * 2. && bounds.size.height > px(4.) {
+                let c = chamfer.min(bounds.size.width.min(bounds.size.height) * 0.5);
+                let span_w = (bounds.size.width - c * 2.).max(px(0.));
+                let x = bounds.origin.x + c;
+                window.paint_quad(fill(
+                    Bounds::new(point(x, bounds.origin.y + px(1.)), size(span_w, px(1.))),
+                    top_specular,
+                ));
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(x, bounds.origin.y + bounds.size.height - px(2.)),
+                        size(span_w, px(1.)),
+                    ),
+                    bottom_lip,
+                ));
             }
             if let Some(path) = build_chamfer_path(bounds, chamfer, px(0.5), Some(px(1.))) {
+                window.paint_path(path, border);
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
+
+/// Paint a recessed `6px` 45° chamfered well surface with a `1px` top inner dark edge
+/// and `1px` border (used for sunken chart/scope surfaces).
+pub(crate) fn chamfer_recessed_backdrop(
+    fill_bg: impl Into<Background>,
+    border: Hsla,
+    chamfer: Pixels,
+    p: Palette,
+) -> AnyElement {
+    let fill_bg = fill_bg.into();
+    let inner_shadow = if p.mode.is_dark() {
+        hsla(0., 0., 0., 0.48)
+    } else {
+        p.ink.opacity(0.08)
+    };
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            if let Some(path) = build_chamfer_path(bounds, chamfer, px(0.), None) {
+                window.paint_path(path, fill_bg);
+            }
+            if bounds.size.width > chamfer * 2. && bounds.size.height > px(3.) {
+                let c = chamfer.min(bounds.size.width.min(bounds.size.height) * 0.5);
+                let span_w = (bounds.size.width - c * 2.).max(px(0.));
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(bounds.origin.x + c, bounds.origin.y + px(1.)),
+                        size(span_w, px(1.)),
+                    ),
+                    inner_shadow,
+                ));
+            }
+            if let Some(path) = build_chamfer_path(bounds, chamfer, px(0.5), Some(px(1.))) {
+                window.paint_path(path, border);
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
+
+/// Paint a recessed matte `6px` chamfered surface with a `1px` dashed border
+/// (used for offline device cards so they separate structurally from online armor cards).
+pub(crate) fn chamfer_dashed_backdrop(
+    fill_bg: impl Into<Background>,
+    border: Hsla,
+    chamfer: Pixels,
+) -> AnyElement {
+    let fill_bg = fill_bg.into();
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            if let Some(path) = build_chamfer_path(bounds, chamfer, px(0.), None) {
+                window.paint_path(path, fill_bg);
+            }
+            if let Some(path) = build_chamfer_path_styled(
+                bounds,
+                chamfer,
+                px(0.5),
+                Some(px(1.)),
+                Some(&[px(5.), px(4.)]),
+            ) {
                 window.paint_path(path, border);
             }
         },

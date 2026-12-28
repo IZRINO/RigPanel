@@ -1,9 +1,9 @@
-//! Client-drawn Windows 11 title bar aligned with the active `#05` / `#L3` palette.
+//! Client-drawn Windows 10 / 11 title bar aligned with the active `#05` / `#L3` palette.
 //!
 //! Uses `TitlebarOptions { appears_transparent: true, .. }` so `gpui_platform_windows`
-//! strips `WS_CAPTION` while preserving `WS_THICKFRAME` resize borders, rounded
-//! corners, drop shadows, Aero Snap, work-area maximize clipping, and Win11 Snap
-//! Layouts on `WindowControlArea::Max`.
+//! strips `WS_CAPTION` while preserving `WS_THICKFRAME` resize borders, drop shadows,
+//! Aero Snap, work-area maximize clipping, Windows 10 square window chrome, and
+//! Windows 11 rounded corners + Snap Layouts on `WindowControlArea::Max`.
 
 use std::rc::Rc;
 
@@ -142,7 +142,7 @@ fn control_button(
         .when(focused, |style| style.border_2().border_color(p.accent))
         .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
         // Mouse clicks flow directly through `gpui_platform_windows`'s HTMIN/HTMAX/HTCLOSE
-        // handler (preserving Win11 Snap Layouts and avoiding double-fire). Keyboard and
+        // handler (preserving Aero Snap on Win10, Snap Layouts on Win11, and avoiding double-fire). Keyboard and
         // UIA Invoke arrive as `ClickEvent::Keyboard`, routed here explicitly.
         .on_click(move |event, window, cx| {
             if matches!(event, ClickEvent::Keyboard(_)) {

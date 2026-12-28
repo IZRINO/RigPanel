@@ -255,6 +255,7 @@ impl SettingsPanel {
                 palette.panel_background(),
                 palette.border,
                 RADIUS_CHAMFER,
+                palette,
             ))
             .child(div().px_4().pt_4().pb_3().child(section_heading(
                 "scalar-settings-heading",
@@ -336,7 +337,7 @@ impl SettingsPanel {
                 div()
                     .flex()
                     .flex_wrap()
-                    .items_baseline()
+                    .items_center()
                     .when(slider_row, |area| area.min_h(LH_TELEMETRY_HERO))
                     .gap_x_3()
                     .gap_y_1()
@@ -347,7 +348,7 @@ impl SettingsPanel {
                             area.child(
                                 div()
                                     .flex()
-                                    .items_baseline()
+                                    .items_center()
                                     .gap_2()
                                     .child(
                                         Label::new("待确认")
@@ -370,7 +371,7 @@ impl SettingsPanel {
                     .child(
                         div()
                             .flex()
-                            .items_baseline()
+                            .items_center()
                             .gap_2()
                             .child(
                                 Label::new("设备值")
@@ -471,7 +472,19 @@ impl SettingsPanel {
                     _ => None,
                 }
                 .filter(|value| descriptor.value.validate(&value.to_value()).is_ok());
+                let confirmed_fraction = match slider.spec {
+                    ValueSpecView::Integer { min, max, unit, .. } => {
+                        let scale = if unit == Unit::HalfDecibel { 0.5 } else { 1.0 };
+                        let min_f = min as f32 * scale;
+                        let max_f = max as f32 * scale;
+                        (max_f > min_f).then_some((slider.confirmed - min_f) / (max_f - min_f))
+                    }
+                    _ => None,
+                };
                 let mut control = Slider::new(&slider.state, name, !can_edit).value_text(unit_text);
+                if let Some(confirmed) = confirmed_fraction {
+                    control = control.confirmed_fraction(confirmed, false);
+                }
                 if let Some(zero) = zero_fraction {
                     control = control.bipolar_zero(zero);
                 }
@@ -643,7 +656,7 @@ fn setting_label(
             .role(Role::Label)
             .aria_value(full_text)
             .flex()
-            .items_baseline()
+            .items_center()
             .gap_1()
             .text_size(size)
             .line_height(lh)

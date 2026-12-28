@@ -1171,7 +1171,7 @@ impl SettingsPanel {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_x_2()
+            .gap_x_1()
             .gap_y_1()
             .px_2()
             .py_1()
@@ -1209,6 +1209,7 @@ impl SettingsPanel {
                     .flex()
                     .items_center()
                     .gap_1()
+                    .ml_1()
                     .child(div().size(px(6.)).rounded_full().bg(color))
                     .child(
                         Label::new(status)

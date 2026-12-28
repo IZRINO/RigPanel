@@ -7,12 +7,12 @@
 
   <h1>RigPanel</h1>
 
-  <p>面向 Windows 11 的轻量级外设控制面板，基于 Rust 与 GPUI Kit 构建。<br />脱离音频通路、无厂商驱动、通过受限 Luau 插件扩展硬件支持。</p>
+  <p>面向 Windows 10 / 11 的轻量级外设控制面板，基于 Rust 与 GPUI Kit 构建。<br />脱离音频通路、无厂商驱动、通过受限 Luau 插件扩展硬件支持。</p>
 
   <p>
     <a href="https://github.com/IZRINO/RigPanel/releases"><img alt="Release" src="https://img.shields.io/github/v/release/IZRINO/RigPanel?include_prereleases&style=flat-square&color=2f7cf6" /></a>
     <a href="https://github.com/IZRINO/RigPanel/actions/workflows/windows.yml"><img alt="Windows CI" src="https://github.com/IZRINO/RigPanel/actions/workflows/windows.yml/badge.svg" /></a>
-    <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2011%20x64-181b20?style=flat-square" />
+    <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20x64-181b20?style=flat-square" />
     <img alt="Rust" src="https://img.shields.io/badge/rust-1.100.1-181b20?style=flat-square" />
     <a href="LICENSE"><img alt="License: MPL-2.0" src="https://img.shields.io/badge/license-MPL--2.0-22b573?style=flat-square" /></a>
   </p>
@@ -33,7 +33,7 @@
 </p>
 
 > [!NOTE]
-> 当前公开版本为 `v0.1.0` 预览版。`main` 已完成 `0.2.0` 随附插件与厂商在线预设退役并升级至 `gpui-kit 1.0.0`，现按 **架构 2.0 演进路线**（`P0` 基准与故障注入 → `P1` 工程底座与 Manifest v3 透明建模预览图 → `P2` 内容索引缓存、独立轻量按需 Worker 与内核事件总线 → `P3` 状态机抽离与音频页收口 → `P4` 证据驱动 Manifest v4 与多传输 → `P5` Win11 任务栏多设备电量 → `P6` 分阶段 D3D11 3D 视口、Schema 工作台与 Profile/宏，配合分阶段真机验证）推进，蓝图见 [架构 2.0 演进蓝图](docs/architecture-v2-blueprint.md)。
+> 当前公开版本为 `v0.1.0` 预览版。`main` 已完成 `0.2.0` 随附插件与厂商在线预设退役并升级至 `gpui-kit 1.0.0`，现按 **架构 2.0 演进路线**（`P0` 基准与故障注入 → `P1` 工程底座与 Manifest v3 透明建模预览图 → `P2` 内容索引缓存、独立轻量按需 Worker 与内核事件总线 → `P3` 状态机抽离与音频页收口 → `P4` 证据驱动 Manifest v4 与多传输 → `P5` Windows 10/11 任务栏多设备电量 → `P6` 分阶段 D3D11 3D 视口、Schema 工作台与 Profile/宏，配合分阶段真机验证）推进，蓝图见 [架构 2.0 演进蓝图](docs/architecture-v2-blueprint.md)。
 
 ## 为什么做 RigPanel
 
@@ -102,11 +102,11 @@ flowchart TB
 
 ### 1. 安装预编译版本
 
-从 [GitHub Releases](https://github.com/IZRINO/RigPanel/releases) 下载 Windows 11 x64 安装包（`*-setup.exe`），并使用同页提供的 `SHA256SUMS.txt` 核对文件完整性。
+从 [GitHub Releases](https://github.com/IZRINO/RigPanel/releases) 下载 Windows 10（2004 / Build 19041+）/ Windows 11 x64 安装包（`*-setup.exe`），并使用同页提供的 `SHA256SUMS.txt` 核对文件完整性。
 
 ### 2. 从源码构建与运行
 
-环境要求：Windows 11 x64、Rust MSVC 工具链（已验证 `1.100.1`）、Visual Studio「使用 C++ 的桌面开发」工作负载及 Windows SDK。无需管理员权限：
+环境要求：Windows 10（2004 / Build 19041+）/ Windows 11 x64、Rust MSVC 工具链（已验证 `1.100.1`）、Visual Studio「使用 C++ 的桌面开发」工作负载及 Windows SDK。无需管理员权限：
 
 ```powershell
 # 启动桌面客户端
