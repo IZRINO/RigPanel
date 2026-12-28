@@ -4,8 +4,8 @@
 use gpui_kit::{AssetSource, Bounds, Hsla, Rgba, SharedString, StyleRefinement, point, px, size};
 
 use super::{
-    BatteryTone, Palette, RADIUS_CHAMFER, RADIUS_CONTROL, RADIUS_SHARP, ThemeMode, battery_tone,
-    config,
+    BUNDLED_FONTS, BatteryTone, Palette, RADIUS_CHAMFER, RADIUS_CONTROL, RADIUS_SHARP, ThemeMode,
+    battery_tone, config,
     controls::{
         ButtonKind, CHAMFER_NORMAL_FACTOR, Field, NoticeTone, SwitchPaint, build_chamfer_path,
         slider_thumb_paint, split_telemetry_runs,
@@ -26,13 +26,13 @@ fn surfaces(p: Palette) -> [Hsla; 14] {
         p.rail,
         p.topbar,
         p.topbar_end,
-        p.topbar_start(),
         p.surface,
         p.surface_top,
         p.surface_bottom,
         p.hover,
         p.well,
         p.accent_subtle,
+        p.danger_bg,
     ]
 }
 
@@ -66,6 +66,27 @@ fn kit(color: Option<SharedString>) -> Hsla {
     Rgba::try_from(color.expect("RigPanel theme token").as_ref())
         .unwrap()
         .into()
+}
+
+#[test]
+fn bundled_ofl_fonts_fit_budget_and_have_valid_sfnt_headers() {
+    let mut total = 0usize;
+    assert_eq!(BUNDLED_FONTS.len(), 5);
+    for (name, bytes) in BUNDLED_FONTS {
+        assert!(
+            bytes.len() >= 12 && bytes.starts_with(&[0x00, 0x01, 0x00, 0x00]),
+            "bundled font {name} lacks valid TrueType SFNT header"
+        );
+        total += bytes.len();
+    }
+    assert!(
+        total <= 240 * 1024,
+        "bundled font subsets total {total} bytes, exceeding 240 KiB budget"
+    );
+    println!(
+        "Bundled OFL font subsets total: {total} bytes ({:.1} KiB)",
+        total as f32 / 1024.
+    );
 }
 
 #[test]
@@ -235,11 +256,18 @@ fn functional_text_and_semantic_status_ink_meet_the_small_text_threshold() {
     for mode in MODES {
         let p = Palette::for_mode(mode);
         for base in surfaces(p) {
-            for color in [p.ink, p.muted, p.online_ink, p.warning_ink, p.danger_ink] {
+            for color in [
+                p.ink,
+                p.secondary,
+                p.muted,
+                p.online_ink,
+                p.warning_ink,
+                p.danger_ink,
+            ] {
                 check(mode, "text, reason, or semantic ink", color, base, TEXT);
             }
             // Outer chassis `frame` carries no links or accent small text; all 13
-            // content surfaces (including rail, well, and topbar_start) must pass.
+            // content surfaces (including rail, well, and danger_bg) must pass.
             if base != p.frame {
                 check(mode, "accent link ink", p.link, base, TEXT);
                 check(mode, "accent_ink", p.accent_ink, base, TEXT);

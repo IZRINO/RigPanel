@@ -265,12 +265,12 @@ public static class RigPanelWindow {
             if (!GetWindowRect(w, out frame)) throw new InvalidOperationException("GetWindowRect failed");
             using (var bitmap = new Bitmap(file)) {
                 bool isDark = CanvasPixel(w, frame, bitmap).GetBrightness() < 0.5;
-                int er = isDark ? 212 : 214, eg = isDark ? 243 : 69, eb = isDark ? 59 : 21;
+                int er = isDark ? 249 : 214, eg = isDark ? 115 : 69, eb = isDark ? 58 : 21;
                 int count = 0;
                 for (var dy = 1; dy <= (int)Math.Ceiling(5 * scale); dy++) {
                     var c = bitmap.GetPixel((int)Math.Round(center) - frame.Left,
                         (int)Math.Round(top) - frame.Top - dy);
-                    // RigPanel 2.0 focus ring: dark #d4f33b / light #d64515.
+                    // RigPanel 2.0 focus ring: unified Aerospace Signal Orange (dark #f9733a / light #d64515).
                     if (Math.Abs(c.R - er) <= 3 && Math.Abs(c.G - eg) <= 3 && Math.Abs(c.B - eb) <= 3) count++;
                 }
                 return count;

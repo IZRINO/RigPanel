@@ -26,10 +26,7 @@ use crate::{
 };
 
 use super::selection::{Arrows, Choice, ChoiceGroup};
-use super::{
-    Notice, Panel, battery,
-    shell::{PageShell, back_button},
-};
+use super::{Notice, Panel, battery, shell::PageShell};
 
 const REPOSITORY: &str = "https://github.com/IZRINO/RigPanel";
 const SUMMARY: &str = include_str!("../../../../THIRD_PARTY_SUMMARY.tsv");
@@ -185,19 +182,7 @@ impl Panel {
                             .items_center()
                             .justify_between()
                             .gap_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .child(
-                                        back_button("back-from-app-settings", "返回我的设备")
-                                            .on_click(cx.listener(|view, _, window, cx| {
-                                                view.back_from_app_preferences(window, cx);
-                                            })),
-                                    )
-                                    .child(page_heading("app-settings-title", "应用设置", cx)),
-                            )
+                            .child(page_heading("app-settings-title", "应用设置", cx))
                             // Fixed save-status slot prevents vertical form jump on every toggle.
                             .child(
                                 div()
@@ -206,11 +191,11 @@ impl Panel {
                                     .flex()
                                     .items_center()
                                     .justify_end()
-                                    .gap_1p5()
+                                    .gap_2()
                                     .when(preferences.saving, |slot| {
                                         slot.child(busy_spinner(
                                             "app-settings-saving-spin",
-                                            px(13.),
+                                            px(16.),
                                             p.muted,
                                         ))
                                         .child(
@@ -309,11 +294,11 @@ impl Panel {
                                 .child(
                                     div()
                                         .max_w(px(580.))
-                                        .text_color(p.muted)
+                                        .text_color(p.secondary)
                                         .text_size(CAPTION)
                                         .line_height(LH_CAPTION)
                                         .whitespace_normal()
-                                        .child("选择深色、浅色或跟随 Windows 外观。"),
+                                        .child("选择深色、浅色或跟随 Windows 外观"),
                                 ),
                         )
                         .child(
@@ -476,11 +461,11 @@ impl Panel {
                                     .child(
                                         div()
                                             .max_w(px(580.))
-                                            .text_color(p.muted)
+                                            .text_color(p.secondary)
                                             .text_size(CAPTION)
                                             .line_height(LH_CAPTION)
                                             .whitespace_normal()
-                                            .child("选择点击窗口关闭按钮时的默认行为。"),
+                                            .child("选择点击窗口关闭按钮时的默认行为"),
                                     ),
                             )
                             .child(
@@ -491,14 +476,13 @@ impl Panel {
                                         [
                                             Choice::new(
                                                 "close-to-tray",
-                                                "隐藏到任务栏托盘",
+                                                "隐藏到托盘",
                                                 CloseAction::MinimizeToTray,
                                             ),
                                             Choice::new("close-exit", "退出程序", CloseAction::Exit),
                                         ],
                                         settings.close_action,
                                     )
-                                    .vertical()
                                     .disabled(preferences.saving)
                                     .radio(
                                         Arrows::Select,
@@ -765,7 +749,7 @@ fn setting_row(copy: SettingRowCopy, control: Switch, p: Palette, cx: &App) -> i
         explanation.clone().into_any_element()
     };
     div()
-        .min_h(px(62.))
+        .min_h(px(64.))
         .px_4()
         .py_3()
         .border_b_1()
@@ -795,7 +779,7 @@ fn setting_row(copy: SettingRowCopy, control: Switch, p: Palette, cx: &App) -> i
                         .aria_label(explanation.clone())
                         .aria_value(explanation)
                         .max_w(px(580.))
-                        .text_color(p.muted)
+                        .text_color(if disabled { p.muted } else { p.secondary })
                         .text_size(CAPTION)
                         .whitespace_normal()
                         .line_height(LH_CAPTION)

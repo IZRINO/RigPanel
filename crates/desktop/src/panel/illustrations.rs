@@ -411,8 +411,6 @@ pub(super) fn stage(
         .h(px(124.))
         .flex_shrink_0()
         .rounded(RADIUS_SHARP)
-        .border_1()
-        .border_color(p.border)
         .bg(stage_backdrop(p))
         .flex()
         .items_center()
@@ -424,7 +422,7 @@ pub(super) fn stage(
                 .flex()
                 .items_center()
                 .justify_center()
-                .opacity(if row.connected { 1. } else { 0.42 })
+                .opacity(if row.connected { 1. } else { 0.58 })
                 .child(figure),
         )
 }

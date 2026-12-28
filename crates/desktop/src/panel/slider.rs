@@ -103,7 +103,7 @@ impl RenderOnce for Slider {
         let track = SliderTrack::new(&self.state)
             .disabled(disabled)
             .w_full()
-            .h(px(26.))
+            .h(px(28.))
             .flex()
             .items_center()
             .child(

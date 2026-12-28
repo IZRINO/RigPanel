@@ -55,7 +55,6 @@ pub(super) struct ChoiceGroup<V> {
     items: Vec<Choice<V>>,
     selected: V,
     disabled: bool,
-    vertical: bool,
 }
 
 impl<V: PartialEq + 'static> ChoiceGroup<V> {
@@ -71,18 +70,11 @@ impl<V: PartialEq + 'static> ChoiceGroup<V> {
             items: items.into_iter().collect(),
             selected,
             disabled: false,
-            vertical: false,
         }
     }
 
     pub(super) fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
-        self
-    }
-
-    /// Plain radio rows for a vertical preference/form, with the same exclusive semantics.
-    pub(super) fn vertical(mut self) -> Self {
-        self.vertical = true;
         self
     }
 
@@ -150,6 +142,80 @@ impl<V: PartialEq + 'static> ChoiceGroup<V> {
             }))
     }
 
+    /// Secondary level-3 tabs rendered as an inset segmented well so they stay
+    /// visually subordinate to primary page tabs while keeping full TabList/Tab ARIA.
+    pub(super) fn inset_tabs(
+        self,
+        p: Palette,
+        change: impl Fn(&V, &mut Window, &mut App) + 'static,
+    ) -> impl IntoElement {
+        let change = Rc::new(change);
+        let total = self.items.len();
+        div().flex().child(
+            Tabs::new(self.id.clone())
+                .accessibility_id(self.id)
+                .aria_label(self.label)
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .p_1()
+                .rounded(RADIUS_CONTROL)
+                .border_1()
+                .border_color(p.border)
+                .bg(p.well)
+                .children(self.items.into_iter().enumerate().map(|(index, item)| {
+                    let selected = item.value == self.selected;
+                    let change = change.clone();
+                    super::reveal_on_focus(
+                        Tab::new(item.id.clone())
+                            .accessibility_id(item.id)
+                            .accessibility_label(item.name)
+                            .selected(selected)
+                            .set_position(index + 1, total)
+                            .disabled(self.disabled)
+                            .h(px(28.))
+                            .px_3()
+                            .max_w_full()
+                            .rounded(crate::theme::RADIUS_SHARP)
+                            .border_1()
+                            .border_color(if selected && !self.disabled {
+                                p.border_strong
+                            } else {
+                                transparent_black()
+                            })
+                            .bg(if selected && !self.disabled {
+                                p.surface
+                            } else {
+                                transparent_black()
+                            })
+                            .text_size(crate::theme::CAPTION)
+                            .font_weight(if selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if self.disabled || !selected {
+                                p.muted
+                            } else {
+                                p.ink
+                            })
+                            .when(self.disabled, |tab| tab.cursor_not_allowed())
+                            .when(!self.disabled && !selected, |tab| {
+                                tab.cursor_pointer().hover(move |s| s.text_color(p.ink))
+                            })
+                            .focus_visible(move |s| focus_outline(s, p))
+                            .child(div().truncate().child(item.label))
+                            .on_click(move |_, window, cx| {
+                                if !selected {
+                                    change(&item.value, window, cx);
+                                }
+                            }),
+                    )
+                })),
+        )
+    }
+
     pub(super) fn radio(
         self,
         arrows: Arrows,
@@ -172,7 +238,6 @@ impl<V: PartialEq + 'static> ChoiceGroup<V> {
             items,
             selected,
             disabled: self.disabled,
-            vertical: self.vertical,
             arrows,
             change: Rc::new(move |index, window, cx| change(&values[index], window, cx)),
         })
@@ -188,7 +253,6 @@ struct SegmentedRadio {
     items: Vec<(SharedString, SharedString, SharedString)>,
     selected: SingleSelection,
     disabled: bool,
-    vertical: bool,
     arrows: Arrows,
     change: Select,
 }
@@ -197,7 +261,6 @@ impl RenderOnce for SegmentedRadio {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = Palette::new(cx);
         let disabled = self.disabled;
-        let vertical = self.vertical;
         let selected = self.selected;
         let count = self.items.len();
         let handles: Rc<Vec<_>> = Rc::new(
@@ -222,10 +285,7 @@ impl RenderOnce for SegmentedRadio {
             .outline()
             .disabled(true)
             .flex_wrap();
-        let mut targets = div()
-            .flex()
-            .when(vertical, |d| d.flex_col().items_start().gap_1())
-            .when(!vertical, |d| d.flex_wrap().items_center());
+        let mut targets = div().flex().flex_wrap().items_center();
         for (index, (id, label, name)) in self.items.into_iter().enumerate() {
             let checked = selected.selected() == index;
             let change = self.change.clone();
@@ -256,86 +316,52 @@ impl RenderOnce for SegmentedRadio {
                 .text_size(BODY)
                 .text_color(if disabled { p.muted } else { p.ink })
                 .occlude();
-            let radio = if vertical {
-                radio
-                    .px_1()
-                    .gap_2()
-                    .rounded(RADIUS_CONTROL)
-                    .child(
-                        div()
-                            .size(px(16.))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(if checked && !disabled {
-                                p.accent
-                            } else {
-                                p.control_border
-                            })
-                            .when(disabled, |d| d.border_dashed())
-                            .bg(if disabled { p.canvas } else { p.well })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(checked, |d| {
-                                d.child(div().size(px(8.)).rounded_full().bg(if disabled {
-                                    p.muted
-                                } else {
-                                    p.accent
-                                }))
-                            }),
-                    )
-                    .child(div().truncate().child(label))
+            // Both layers share the same logical widths, including padding.
+            // UIA keeps the complete name even when a long label is clipped.
+            let display: SharedString = label.replace(['\n', '\r'], " ").into();
+            let line = window.text_system().shape_line(
+                display.clone(),
+                BODY,
+                &[window.text_style().to_run(display.len())],
+                None,
+            );
+            let width = (line.width.ceil() + px(24.)).max(px(44.));
+            let edge = if checked && !disabled {
+                p.accent
             } else {
-                // Both layers share the same logical widths, including padding.
-                // UIA keeps the complete name even when a long label is clipped.
-                let display: SharedString = label.replace(['\n', '\r'], " ").into();
-                let line = window.text_system().shape_line(
-                    display.clone(),
-                    BODY,
-                    &[window.text_style().to_run(display.len())],
-                    None,
-                );
-                let width = (line.width.ceil() + px(24.)).max(px(44.));
-                let edge = if checked && !disabled {
-                    p.accent
-                } else {
-                    p.control_border
-                };
-                let face = if disabled {
-                    p.canvas
-                } else if checked {
-                    p.accent_subtle
-                } else {
-                    p.well
-                };
-                skin = skin.child(
-                    Toggle::new(("segment-face", index))
-                        .checked(checked)
-                        .w(width)
-                        .max_w_full()
-                        .h(px(32.))
-                        .flex_shrink_0()
-                        .when(checked && !disabled, |s| s.border_1())
-                        .border_color(edge)
-                        .bg(face),
-                );
-                radio
-                    .w(width)
-                    .justify_center()
-                    .px_2()
-                    .when(disabled, |s| {
-                        s.border_1().border_dashed().border_color(p.control_border)
-                    })
-                    .when(index == 0, |s| s.rounded_l(RADIUS_CONTROL))
-                    .when(index + 1 == count, |s| s.rounded_r(RADIUS_CONTROL))
-                    // GPUI paints an outset shadow across the face of a transparent
-                    // node. Repaint the segment above the focus ring and its gap.
-                    .focus_visible(move |s| {
-                        focus_outline(s, p).bg(face).border_1().border_color(edge)
-                    })
-                    .child(div().truncate().child(display))
+                p.control_border
             };
+            let face = if disabled {
+                p.canvas
+            } else if checked {
+                p.accent_subtle
+            } else {
+                p.well
+            };
+            skin = skin.child(
+                Toggle::new(("segment-face", index))
+                    .checked(checked)
+                    .w(width)
+                    .max_w_full()
+                    .h(px(32.))
+                    .flex_shrink_0()
+                    .when(checked && !disabled, |s| s.border_1())
+                    .border_color(edge)
+                    .bg(face),
+            );
+            let radio = radio
+                .w(width)
+                .justify_center()
+                .px_2()
+                .when(disabled, |s| {
+                    s.border_1().border_dashed().border_color(p.control_border)
+                })
+                .when(index == 0, |s| s.rounded_l(RADIUS_CONTROL))
+                .when(index + 1 == count, |s| s.rounded_r(RADIUS_CONTROL))
+                // GPUI paints an outset shadow across the face of a transparent
+                // node. Repaint the segment above the focus ring and its gap.
+                .focus_visible(move |s| focus_outline(s, p).bg(face).border_1().border_color(edge))
+                .child(div().truncate().child(display));
             targets = targets.child(super::reveal_on_focus(radio));
         }
         let arrows = self.arrows;
@@ -346,25 +372,19 @@ impl RenderOnce for SegmentedRadio {
         RadioGroup::new(self.id.clone())
             .accessibility_id(self.id)
             .aria_label(self.label)
-            .axis(if vertical {
-                Axis::Vertical
-            } else {
-                Axis::Horizontal
-            })
+            .axis(Axis::Horizontal)
             .relative()
             .max_w_full()
             .min_w_0()
-            .when(!vertical, |g| {
-                g.child(
-                    div()
-                        .id("decoration")
-                        .role(Role::Group)
-                        .a11y_synthetic_children(|tree| tree.parent_node().set_hidden())
-                        .absolute()
-                        .inset_0()
-                        .child(skin),
-                )
-            })
+            .child(
+                div()
+                    .id("decoration")
+                    .role(Role::Group)
+                    .a11y_synthetic_children(|tree| tree.parent_node().set_hidden())
+                    .absolute()
+                    .inset_0()
+                    .child(skin),
+            )
             .child(targets)
             .on_key_down(move |event, window, cx| {
                 if disabled || event.keystroke.modifiers.modified() {

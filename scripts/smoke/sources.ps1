@@ -66,7 +66,7 @@ function Test-PluginSources {
     $hash = Copy-AndVerifyAbbreviatedSha256 "plugin-candidate-sha256:$snapshot" "plugin-candidate-copy:$snapshot"
     Save-Shot 'plugin-sources-snapshot'
     $snapshotDark = [RigPanelWindow]::ReadCanvasPixel($handle, (Join-Path $OutputDir 'plugin-sources-snapshot.png')).GetBrightness() -lt 0.5
-    $primaryRgb = if ($snapshotDark) { @(212, 243, 59) } else { @(197, 60, 14) }
+    $primaryRgb = if ($snapshotDark) { @(249, 115, 58) } else { @(197, 60, 14) }
     Assert-ButtonColor (Wait-SmokeId "plugin-candidate-preview:$snapshot" -Enabled) 'plugin-sources-snapshot' $primaryRgb 'primary candidate CTA'
     [RigPanelWindow]::Resize($handle, 540, 700)
     [void](Wait-SmokeId "plugin-candidate-preview:$snapshot" -Enabled)
@@ -271,8 +271,7 @@ function Test-PluginSources {
     if ((Get-FileHash -LiteralPath $package).Hash -cne $original) { throw 'Source changes touched installed bytes' }
     $ioAfter = if ([IO.File]::Exists($directIoFile)) { [IO.File]::ReadAllText($directIoFile) } else { '' }
     if ($ioAfter -cne $ioBefore) { throw 'Source workflows opened a synthetic device' }
-    Click-Element (Wait-SmokeId 'back-from-plugin-management' -Enabled)
-    Click-Element (Wait-SmokeId 'back-from-plugin-management' -Enabled)
+    Click-Element (Wait-SmokeId 'nav-devices' -Enabled)
     [void](Wait-Node '我的设备')
     Write-Output 'Plugin Sources verified local-only device matching, official mirror, cross-source conflict, incompatible entries, offline import, cancellation, update, rollback, catalog states and separate authorization.'
 }
@@ -339,8 +338,7 @@ function Test-PluginSourceRestart {
         throw 'Restart offered to replace identical snapshot bytes'
     }
     Click-Element (Wait-SmokeId 'plugin-import-cancel' -Enabled)
-    Click-Element (Wait-SmokeId 'back-from-plugin-management' -Enabled)
-    Click-Element (Wait-SmokeId 'back-from-plugin-management' -Enabled)
+    Click-Element (Wait-SmokeId 'nav-devices' -Enabled)
     [void](Wait-Node '我的设备')
     Write-Output 'Plugin Sources restart preserved disabled network settings, stale-cache recovery, package identity and separate local consent.'
 }

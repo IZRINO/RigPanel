@@ -1772,10 +1772,10 @@ impl Panel {
                                                         .aria_value(pending)
                                                         .flex()
                                                         .items_center()
-                                                        .gap_1p5()
+                                                        .gap_2()
                                                         .child(theme::controls::busy_spinner(
                                                             "home-busy-spin",
-                                                            px(13.),
+                                                            px(16.),
                                                             p.muted,
                                                         ))
                                                         .child(
@@ -1839,7 +1839,7 @@ impl Panel {
                                         Button::new("refresh")
                                             .icon(IconName::RefreshCw)
                                             .label("刷新")
-                                            .tooltip("刷新设备 (F5 / Ctrl+R)")
+                                            .tooltip("刷新设备 · F5 / Ctrl+R")
                                             .disabled(self.busy.is_some())
                                             .on_click(cx.listener(|view, _, _, cx| {
                                                 view.begin(Command::Refresh, cx)

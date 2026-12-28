@@ -114,10 +114,10 @@ function Set-SharedViewport([int]$Width, [int]$Height) {
 
 function Assert-SharedLeft($Node, $Client) {
     $width = $Client.Width / $uiScale
-    $rail = if ($width -lt 640) { 0 } else { 58 }
+    $rail = if ($width -lt 640) { 0 } else { 64 }
     $contentWidth = $width - $rail
     $gutter = if ($width -lt 640) { 16 } else { 24 }
-    $inset = $rail + $gutter + [Math]::Max(0, ($contentWidth - 1200) / 2)
+    $inset = $rail + $gutter + [Math]::Max(0, ($contentWidth - 1440) / 2)
     $actual = ($Node.Current.BoundingRectangle.Left - $Client.Left) / $uiScale
     if ([Math]::Abs($actual - $inset) -gt 1) {
         throw "At $width DIP '$($Node.Current.Name)' starts at $actual DIP (expected $inset)"

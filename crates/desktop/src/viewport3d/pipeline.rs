@@ -132,13 +132,13 @@ float4 ps_main(VsOut input, bool is_front : SV_IsFrontFace) : SV_Target {
     float mode = material_params.z;
 
     if (mode > 2.5) {
-        // Hotspot reticle billboard (translucent straight-over).
+        // Hotspot reticle billboard (crisp ring + center dot, minimal translucent fill).
         float2 p = input.uv * 2.0 - 1.0;
         float dist = length(p);
-        float center_dot = 1.0 - smoothstep(0.14, 0.28, dist);
-        float ring = 1.0 - smoothstep(0.05, 0.14, abs(dist - 0.66));
-        float glow = saturate(1.0 - smoothstep(0.25, 0.98, dist)) * 0.28;
-        float alpha = saturate(max(center_dot * 0.95, max(ring * 0.92, glow))) * base_color_factor.a;
+        float center_dot = 1.0 - smoothstep(0.16, 0.28, dist);
+        float ring = 1.0 - smoothstep(0.05, 0.13, abs(dist - 0.68));
+        float fill = saturate(1.0 - smoothstep(0.28, 0.72, dist)) * 0.10;
+        float alpha = saturate(max(center_dot * 0.96, max(ring * 0.92, fill))) * base_color_factor.a;
         if (alpha <= 0.002) {
             discard;
         }
@@ -215,8 +215,8 @@ float4 ps_main(VsOut input, bool is_front : SV_IsFrontFace) : SV_Target {
 
     float3 color = direct + ibl + emissive_and_highlight.rgb;
     if (emissive_and_highlight.w > 0.001) {
-        float rim_pulse = pow(max(1.0 - ndv, 0.0), 2.2) * emissive_and_highlight.w;
-        color += float3(0.22, 0.72, 1.00) * rim_pulse;
+        float rim = pow(max(1.0 - ndv, 0.0), 2.8) * emissive_and_highlight.w;
+        color += float3(0.85, 0.88, 0.92) * rim * 0.35;
     }
 
     return float4(max(color, 0.0), alpha);
@@ -343,6 +343,7 @@ pub enum SceneMode {
     LoadedModel {
         camera: CameraPose,
         highlighted_hotspot: Option<usize>,
+        accent_rgb: [f32; 3],
     },
 }
 
@@ -791,8 +792,9 @@ impl ViewportPipeline {
             SceneMode::LoadedModel {
                 camera,
                 highlighted_hotspot,
+                accent_rgb,
             } => {
-                self.draw_loaded_model(ctx, camera, highlighted_hotspot)?;
+                self.draw_loaded_model(ctx, camera, highlighted_hotspot, accent_rgb)?;
                 true
             }
         };
@@ -951,6 +953,7 @@ impl ViewportPipeline {
         ctx: &ID3D11DeviceContext,
         camera: CameraPose,
         highlighted_hotspot: Option<usize>,
+        accent_rgb: [f32; 3],
     ) -> Result<(), ViewportError> {
         let Some(scene) = &self.uploaded_scene else {
             return Ok(());
@@ -1073,9 +1076,12 @@ impl ViewportPipeline {
                 );
                 let mvp = vp * model;
                 let (color, emissive) = if active {
-                    ([0.18, 0.78, 1.0, 0.96], [0.32, 1.25, 1.80, 1.0])
+                    (
+                        [accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.96],
+                        [0.0, 0.0, 0.0, 0.0],
+                    )
                 } else {
-                    ([0.82, 0.90, 1.0, 0.50], [0.06, 0.10, 0.16, 0.0])
+                    ([0.85, 0.88, 0.92, 0.55], [0.0, 0.0, 0.0, 0.0])
                 };
                 upload_cb(
                     ctx,

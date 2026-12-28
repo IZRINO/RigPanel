@@ -140,10 +140,10 @@ impl DebugOutput {
                     div()
                         .flex()
                         .items_center()
-                        .gap_1p5()
+                        .gap_2()
                         .child(
                             Icon::new(IconName::CircleCheck)
-                                .size(px(14.))
+                                .size_4()
                                 .flex_shrink_0()
                                 .text_color(p.online_ink),
                         )
@@ -173,11 +173,11 @@ impl DebugOutput {
                         .border_color(paint.border)
                         .bg(paint.fill)
                         .px_3()
-                        .py_1p5()
+                        .py_2()
                         .child(
                             Icon::new(IconName::TriangleAlert)
                                 .mt(px(2.))
-                                .size(px(14.))
+                                .size_4()
                                 .flex_shrink_0()
                                 .text_color(paint.icon),
                         )
@@ -206,7 +206,7 @@ impl DebugOutput {
                             d.child(
                                 Icon::new(IconName::CircleAlert)
                                     .mt(px(2.))
-                                    .size(px(14.))
+                                    .size_4()
                                     .flex_shrink_0()
                                     .text_color(p.danger_ink),
                             )
@@ -231,19 +231,7 @@ impl DebugOutput {
                 )
             })
             .when(self.record.is_none(), |root| {
-                root.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            Icon::new(IconName::Info)
-                                .size(px(14.))
-                                .flex_shrink_0()
-                                .text_color(p.muted),
-                        )
-                        .child(label("plugin-debug-empty", "还没有调试记录").text_color(p.muted)),
-                )
+                root.child(label("plugin-debug-empty", "还没有调试记录").text_color(p.muted))
             })
             .when(
                 matches!(
@@ -260,8 +248,8 @@ impl DebugOutput {
                         div()
                             .flex()
                             .items_center()
-                            .gap_1p5()
-                            .child(busy_spinner("plugin-debug-pending-spin", px(14.), p.muted))
+                            .gap_2()
+                            .child(busy_spinner("plugin-debug-pending-spin", px(16.), p.muted))
                             .child(
                                 label("plugin-debug-pending", "正在执行插件操作…")
                                     .text_color(p.muted),

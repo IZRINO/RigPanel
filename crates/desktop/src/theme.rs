@@ -18,27 +18,24 @@ pub(crate) const RADIUS_CONTROL: Pixels = px(3.);
 pub(crate) const RADIUS_CHAMFER: Pixels = px(6.);
 pub(crate) const RADIUS_PILL: Pixels = px(999.);
 
-// Typography size tokens.
-pub(crate) const PAGE_TITLE: Pixels = px(20.);
-pub(crate) const SECTION_TITLE: Pixels = px(15.);
-pub(crate) const CARD_TITLE: Pixels = px(14.);
-#[allow(dead_code)]
-pub(crate) const CHANNEL_ID: Pixels = px(11.);
-pub(crate) const BODY: Pixels = px(13.);
+// Typography size tokens (expanded CJK-friendly scale; minimum functional size is 12px).
+pub(crate) const PAGE_TITLE: Pixels = px(22.);
+pub(crate) const SECTION_TITLE: Pixels = px(17.);
+pub(crate) const CARD_TITLE: Pixels = px(15.);
+pub(crate) const CHANNEL_ID: Pixels = px(12.);
+pub(crate) const BODY: Pixels = px(14.);
 pub(crate) const CAPTION: Pixels = px(12.);
-pub(crate) const TELEMETRY_HERO: Pixels = px(22.);
+pub(crate) const TELEMETRY_HERO: Pixels = px(26.);
 
-// Typography line-height tokens (DESIGN.md hierarchy).
-pub(crate) const LH_PAGE_TITLE: Pixels = px(25.);
-pub(crate) const LH_SECTION_TITLE: Pixels = px(20.);
-pub(crate) const LH_CARD_TITLE: Pixels = px(19.);
-#[allow(dead_code)]
-pub(crate) const LH_CHANNEL_ID: Pixels = px(13.);
-pub(crate) const LH_BODY: Pixels = px(20.);
+// Typography line-height tokens (1.5x–1.57x body leading for CJK readability).
+pub(crate) const LH_PAGE_TITLE: Pixels = px(28.);
+pub(crate) const LH_SECTION_TITLE: Pixels = px(24.);
+pub(crate) const LH_CARD_TITLE: Pixels = px(22.);
+pub(crate) const LH_CHANNEL_ID: Pixels = px(16.);
+pub(crate) const LH_BODY: Pixels = px(22.);
 pub(crate) const LH_CAPTION: Pixels = px(18.);
-pub(crate) const LH_TELEMETRY_HERO: Pixels = px(25.);
-#[allow(dead_code)]
-pub(crate) const LH_TELEMETRY_READOUT: Pixels = px(15.);
+pub(crate) const LH_TELEMETRY_HERO: Pixels = px(30.);
+pub(crate) const LH_TELEMETRY_READOUT: Pixels = px(18.);
 
 /// Unified battery severity priority across main cards and taskbar tray surfaces:
 /// Critical (0–10%) > Low (11–20%) > Charging (21–100%) > Normal (21–100%).
@@ -83,6 +80,7 @@ pub(crate) struct Palette {
     pub(crate) border_strong: Hsla,
     pub(crate) control_border: Hsla,
     pub(crate) ink: Hsla,
+    pub(crate) secondary: Hsla,
     pub(crate) muted: Hsla,
     pub(crate) accent: Hsla,
     pub(crate) accent_hover: Hsla,
@@ -104,6 +102,7 @@ pub(crate) struct Palette {
     pub(crate) warning_border: Hsla,
     pub(crate) warning_mark: Hsla,
     pub(crate) danger: Hsla,
+    pub(crate) danger_bg: Hsla,
     pub(crate) danger_ink: Hsla,
     pub(crate) danger_fill: Hsla,
     pub(crate) danger_fill_hover: Hsla,
@@ -118,50 +117,52 @@ impl Palette {
     pub(crate) fn for_mode(mode: ThemeMode) -> Self {
         let tone = |dark, light| rgb(if mode.is_dark() { dark } else { light }).into();
         let fixed = |hex| rgb(hex).into();
-        let well = tone(0x0e1418, 0xe1e7ec);
-        let accent_ink = tone(0xd4f33b, 0xb3350b);
-        let warning_mark = tone(0xf3e59a, 0xa6421c);
-        let offline = tone(0x7a8d9b, 0x647482);
+        let well = tone(0x0f1419, 0xe1e7ec);
+        let accent_ink = tone(0xff8e5c, 0xb3350b);
+        let warning_mark = tone(0xf0c95a, 0xa6421c);
+        let offline = tone(0x7c8f9d, 0x647482);
         Self {
             mode,
-            frame: tone(0x080b0d, 0xd5dce2),
-            canvas: tone(0x0d1114, 0xe7ebef),
-            canvas_top: tone(0x0d1114, 0xedf1f4),
-            canvas_bottom: tone(0x0d1114, 0xe5eaef),
-            rail: tone(0x0f1418, 0xdce2e8),
-            topbar: tone(0x11171b, 0xf4f7fa),
-            topbar_end: tone(0x0e1317, 0xe6ecf1),
-            surface: tone(0x141b20, 0xf8fafb),
-            surface_top: tone(0x172026, 0xffffff),
-            surface_bottom: tone(0x131a1f, 0xf3f6f9),
-            hover: tone(0x1b242b, 0xe6ecf0),
+            frame: tone(0x090c0f, 0xd5dce2),
+            canvas: tone(0x0e1216, 0xe7ebef),
+            canvas_top: tone(0x0e1216, 0xedf1f4),
+            canvas_bottom: tone(0x0e1216, 0xe5eaef),
+            rail: tone(0x10151a, 0xdce2e8),
+            topbar: tone(0x12171c, 0xf4f7fa),
+            topbar_end: tone(0x10151a, 0xedf1f5),
+            surface: tone(0x151b21, 0xf8fafb),
+            surface_top: tone(0x181f26, 0xffffff),
+            surface_bottom: tone(0x141a20, 0xf3f6f9),
+            hover: tone(0x1c242c, 0xe6ecf0),
             well,
-            stage: tone(0x0b1014, 0xe6ebef),
-            stage_glow: tone(0x162028, 0xdae2e8),
-            eq_canvas_top: tone(0x0b1014, 0xf8fafc),
+            stage: tone(0x0c1014, 0xe1e7ec),
+            stage_glow: tone(0x161e26, 0xedf1f5),
+            eq_canvas_top: tone(0x0e1318, 0xf8fafc),
             eq_canvas_bottom: tone(0x0b1014, 0xedf2f6),
-            border: tone(0x293640, 0xb5c0c9),
-            border_strong: tone(0x3a4c5a, 0x95a4b1),
-            control_border: tone(0x6a8090, 0x5d6e7c),
-            ink: tone(0xedf3f7, 0x141b21),
-            muted: tone(0x889ba9, 0x4e5e6c),
-            accent: tone(0xd4f33b, 0xd64515),
-            accent_hover: tone(0xe0fa5c, 0xc53c0e),
-            accent_subtle: tone(0x1e2614, 0xfcece6),
-            accent_fill: tone(0xd4f33b, 0xc53c0e),
-            accent_fill_hover: tone(0xe0fa5c, 0xae340b),
+            border: tone(0x26313b, 0xb5c0c9),
+            border_strong: tone(0x3a4a58, 0x95a4b1),
+            control_border: tone(0x6a7e8e, 0x5d6e7c),
+            ink: tone(0xeef3f7, 0x141b21),
+            secondary: tone(0xb8c5d0, 0x33414e),
+            muted: tone(0x8b9ca9, 0x4e5e6c),
+            accent: tone(0xf9733a, 0xd64515),
+            accent_hover: tone(0xff8852, 0xc53c0e),
+            accent_subtle: tone(0x261712, 0xfcece6),
+            accent_fill: tone(0xf9733a, 0xc53c0e),
+            accent_fill_hover: tone(0xff8852, 0xae340b),
             accent_ink,
             link: accent_ink,
-            on_accent: tone(0x0c1012, 0xffffff),
+            on_accent: tone(0x0b0e11, 0xffffff),
             on_danger: fixed(0xffffff),
             online: tone(0x38d39f, 0x13785a),
             online_ink: tone(0x38d39f, 0x0f6b50),
             warning: warning_mark,
-            warning_bg: tone(0x262211, 0xfcece6),
-            warning_ink: tone(0xf3e59a, 0x7a280e),
-            warning_border: tone(0x706423, 0xe2ac97),
+            warning_bg: tone(0x262011, 0xfcece6),
+            warning_ink: tone(0xf5e393, 0x7a280e),
+            warning_border: tone(0x705f24, 0xe2ac97),
             warning_mark,
             danger: tone(0xf43f5e, 0xb82633),
+            danger_bg: tone(0x241216, 0xfdecee),
             danger_ink: tone(0xff7a90, 0xb82633),
             danger_fill: tone(0xc81e3e, 0xb82633),
             danger_fill_hover: tone(0xb41937, 0x9e1f2a),
@@ -169,25 +170,17 @@ impl Palette {
         }
     }
 
-    /// sRGB-composited left-edge tint of the topbar sheen (`#262F1F` dark / `#F1E5E3` light).
-    pub(crate) fn topbar_start(self) -> Hsla {
-        let alpha = if self.mode.is_dark() { 0.11 } else { 0.10 };
-        self.topbar.blend(self.accent.opacity(alpha))
-    }
-
-    /// Directional sheen for the topbar. GPUI's `linear_gradient` accepts 2 stops
-    /// only, so this approximates DESIGN.md's 3-stop attenuation with the exact
-    /// left-edge composited color (`topbar_start`) fading to `topbar_end`.
+    /// Quiet neutral topbar sheen (zero cross-hue accent wash).
     pub(crate) fn topbar_background(self) -> Background {
         linear_gradient(
-            90.,
-            linear_color_stop(self.topbar_start(), 0.),
+            180.,
+            linear_color_stop(self.topbar, 0.),
             linear_color_stop(self.topbar_end, 1.),
         )
     }
 
     /// Subtle vertical canvas backdrop (`#EDF1F4 -> #E5EAEF` in light, solid
-    /// `#0D1114` in dark) shared across main page canvases.
+    /// `#0E1216` in dark) shared across main page canvases.
     pub(crate) fn canvas_background(self) -> Background {
         if self.canvas_top == self.canvas_bottom {
             self.canvas.into()
@@ -248,6 +241,18 @@ impl Palette {
         }
     }
 
+    pub(crate) fn accent_linear_rgb(self) -> [f32; 3] {
+        let rgb = self.accent.to_rgb();
+        let to_linear = |c: f32| {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        [to_linear(rgb.r), to_linear(rgb.g), to_linear(rgb.b)]
+    }
+
     pub(crate) fn chart_guide(self) -> Hsla {
         self.muted.opacity(0.78)
     }
@@ -280,17 +285,16 @@ impl Global for DisplayFontFamily {}
 
 fn ui_fallbacks() -> FontFallbacks {
     static FALLBACKS: LazyLock<FontFallbacks> = LazyLock::new(|| {
-        FontFallbacks::from_fonts(vec!["Microsoft YaHei UI".into(), "Segoe UI".into()])
+        FontFallbacks::from_fonts(vec![
+            "Microsoft YaHei UI".into(),
+            "Segoe UI Variable Text".into(),
+            "Segoe UI".into(),
+        ])
     });
     FALLBACKS.clone()
 }
 
-/// Display voice (`Oxanium` when installed/embedded, graceful Windows fallback).
-///
-/// NOTE: The repository currently ships zero font binaries (no bundled Oxanium
-/// or Martian Mono subsets, and intentionally zero 4–12 MB CJK fonts). In
-/// addition, `gpui-0.3.0`'s `TextStyle` exposes no `letter_spacing` field, so
-/// DESIGN.md's `+0.02em` display tracking cannot be applied natively yet.
+/// Display voice (`Oxanium` bundled OFL subset, CJK fallback to UI font).
 pub(crate) fn display_font(cx: &App) -> Font {
     let family = cx
         .try_global::<DisplayFontFamily>()
@@ -309,8 +313,7 @@ pub(crate) fn ui_font(cx: &App) -> Font {
     }
 }
 
-/// Telemetry mono voice (`Martian Mono` when installed/embedded, graceful
-/// fallback to `Cascadia Mono` / `Consolas`) with `tnum=1` and `calt=0`.
+/// Telemetry mono voice (`Martian Mono` bundled OFL subset) with `tnum=1` and `calt=0`.
 pub(crate) fn mono_font(cx: &App) -> Font {
     static FEATURES: LazyLock<FontFeatures> =
         LazyLock::new(|| FontFeatures(vec![("tnum".into(), 1), ("calt".into(), 0)].into()));
@@ -329,10 +332,38 @@ pub(crate) fn mono_font(cx: &App) -> Font {
     }
 }
 
-/// Future hook for registering audited OFL Latin/mono subsets (<= 240 KB total
-/// for `Oxanium` and `Martian Mono`) via `cx.text_system().add_fonts(...)`.
-/// Never bundle 4–12 MB CJK fonts or unverified third-party binaries.
-fn register_bundled_fonts(_cx: &App) {}
+pub(crate) const BUNDLED_FONTS: &[(&str, &[u8])] = &[
+    (
+        "Oxanium-SemiBold.ttf",
+        include_bytes!("../assets/fonts/Oxanium-SemiBold.ttf"),
+    ),
+    (
+        "Oxanium-Bold.ttf",
+        include_bytes!("../assets/fonts/Oxanium-Bold.ttf"),
+    ),
+    (
+        "MartianMono-Regular.ttf",
+        include_bytes!("../assets/fonts/MartianMono-Regular.ttf"),
+    ),
+    (
+        "MartianMono-Medium.ttf",
+        include_bytes!("../assets/fonts/MartianMono-Medium.ttf"),
+    ),
+    (
+        "MartianMono-SemiBold.ttf",
+        include_bytes!("../assets/fonts/MartianMono-SemiBold.ttf"),
+    ),
+];
+
+/// Register audited SIL OFL 1.1 `Oxanium` and `Martian Mono` Latin/numeric subsets
+/// (total <= 240 KiB; zero CJK font binaries bundled).
+fn register_bundled_fonts(cx: &App) {
+    let fonts = BUNDLED_FONTS
+        .iter()
+        .map(|(_, bytes)| std::borrow::Cow::Borrowed(*bytes))
+        .collect();
+    let _ = cx.text_system().add_fonts(fonts);
+}
 
 pub(crate) fn install(cx: &mut App) {
     register_bundled_fonts(cx);
@@ -351,7 +382,16 @@ pub(crate) fn install(cx: &mut App) {
         "Segoe UI Variable Text",
         "Segoe UI",
     ]);
-    let ui = choose(&["Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI"]);
+    // CJK-first resolution avoids mixing Latin variable weights with YaHei fallback breaks.
+    let ui = choose(&[
+        "Noto Sans SC",
+        "HarmonyOS Sans SC",
+        "HarmonyOS Sans",
+        "MiSans",
+        "Microsoft YaHei UI",
+        "Segoe UI Variable Text",
+        "Segoe UI",
+    ]);
     let mono = choose(&["Martian Mono", "Cascadia Mono", "Consolas"]);
     cx.set_global(DisplayFontFamily(display));
     Theme::update(cx, |theme| {

@@ -130,7 +130,7 @@ fn all_card_categories_show_only_their_own_verified_metrics_and_battery_requires
     for (category, metrics, detail) in [
         (
             DeviceCategory::DacAmp,
-            vec![("音量", "0%"), ("功放", "CLASS-H"), ("增益", "高")],
+            vec![("音量", "0%"), ("功放", "Class H"), ("增益", "高")],
             CardDetail::Metric(Metric::text("EQ", "人声")),
         ),
         (
@@ -611,7 +611,6 @@ fn battery_visual_preserves_critical_and_low_warnings_while_charging() {
         tone: BatteryTone::Critical,
     });
     assert_eq!(critical_charging.icon, AssetIcon::BatteryWarning);
-    assert!(critical_charging.show_charging_icon);
     assert_eq!(critical_charging.visible_label, Some("电量过低 · 充电中"));
 
     let low_charging = battery_visual(BatteryReadout {
@@ -620,7 +619,6 @@ fn battery_visual_preserves_critical_and_low_warnings_while_charging() {
         tone: BatteryTone::Low,
     });
     assert_eq!(low_charging.icon, AssetIcon::BatteryLow);
-    assert!(low_charging.show_charging_icon);
     assert_eq!(low_charging.visible_label, Some("低电量 · 充电中"));
 
     let normal_charging = battery_visual(BatteryReadout {
@@ -629,6 +627,5 @@ fn battery_visual_preserves_critical_and_low_warnings_while_charging() {
         tone: BatteryTone::Charging,
     });
     assert_eq!(normal_charging.icon, AssetIcon::BatteryCharging);
-    assert!(!normal_charging.show_charging_icon);
     assert_eq!(normal_charging.visible_label, Some("充电中"));
 }

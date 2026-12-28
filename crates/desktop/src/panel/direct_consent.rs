@@ -146,16 +146,12 @@ pub(super) fn open(
                                     .gap_1()
                                     .child(value(
                                         "direct-consent-risk",
-                                        "即使只允许读取，查询指令也会向设备发送数据，可能改变此设备的设置或板载状态。",
-                                    ))
-                                    .child(value(
-                                        "direct-consent-auto-read",
-                                        "插件负责解释设备命令和回应。允许读取后，进入设备设置页会自动读取设置。",
+                                        "即使只允许读取，查询指令仍可能改变设备当前状态；允许读取后进入设备设置页会自动读取。",
                                     ))
                                     .when(preview.available.background_battery, |notes| {
                                         notes.child(value(
                                             "direct-consent-background-battery-risk",
-                                            "允许后台读取电量并开启任务栏电量显示后，应用会在后台定时向该设备发送电量查询报告。",
+                                            "开启后台电量读取与任务栏显示后，应用会定时查询该设备电量。",
                                         ))
                                     }),
                             ),
@@ -207,10 +203,24 @@ pub(super) fn open(
                                     .child(value_telemetry(
                                         "direct-consent-usage",
                                         format!(
-                                            "UsagePage / Usage  0x{:04X} / 0x{:04X}",
+                                            "Usage Page / Usage  0x{:04X} / 0x{:04X}",
                                             hid.usage_page, hid.usage,
                                         ),
                                         p.ink,
+                                        cx,
+                                    ))
+                                    .child(value_telemetry(
+                                        "direct-consent-tech-capabilities",
+                                        format!(
+                                            "技术标识  {}",
+                                            tech_capability_ids(
+                                                preview.available,
+                                                &preview.settings,
+                                                &preview.custom_settings
+                                            )
+                                            .join("、")
+                                        ),
+                                        p.secondary,
                                         cx,
                                     ))
                                     .child(
@@ -386,36 +396,51 @@ pub(super) fn scope_items(
         .inspect
         .then(|| {
             format!(
-                "{} ({}) · 状态检查",
+                "{} · 状态检查",
                 text::capability(CapabilityId::DeviceFirmwareVersion),
-                CapabilityId::DeviceFirmwareVersion.as_str(),
             )
         })
         .into_iter()
         .chain(settings.iter().map(|setting| {
             format!(
-                "{} ({}) · {}",
+                "{} · {}",
                 text::capability(setting.capability),
-                setting.capability.as_str(),
                 access(setting.write),
             )
         }))
-        .chain(custom_settings.iter().map(|setting| {
-            format!(
-                "{} (setting.{}) · {}",
-                setting.label,
-                setting.key.id,
-                access(setting.write),
-            )
-        }))
+        .chain(
+            custom_settings
+                .iter()
+                .map(|setting| format!("{} · {}", setting.label, access(setting.write))),
+        )
         .chain(available.background_battery.then(|| {
             format!(
-                "{} ({}) · {battery_suffix}",
+                "{} · {battery_suffix}",
                 text::capability(CapabilityId::PowerBattery),
-                CapabilityId::PowerBattery.as_str(),
             )
         }))
         .collect()
+}
+
+fn tech_capability_ids(
+    available: PluginPermissions,
+    settings: &[DirectSetting],
+    custom_settings: &[DirectCustomSetting],
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    if available.inspect {
+        ids.push(CapabilityId::DeviceFirmwareVersion.as_str().to_owned());
+    }
+    for setting in settings {
+        ids.push(setting.capability.as_str().to_owned());
+    }
+    for setting in custom_settings {
+        ids.push(format!("setting.{}", setting.key.id));
+    }
+    if available.background_battery {
+        ids.push(CapabilityId::PowerBattery.as_str().to_owned());
+    }
+    ids
 }
 
 fn direct_scope_text(preview: &DirectGrantPreview) -> String {
@@ -568,10 +593,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
         );
-        assert_eq!(
-            direct_scope_text(&inspect_only),
-            "固件版本 (device.firmware_version) · 状态检查"
-        );
+        assert_eq!(direct_scope_text(&inspect_only), "固件版本 · 状态检查");
 
         let peq_onboard = DirectGrantPreview::fixture(
             info(),
@@ -591,10 +613,7 @@ mod tests {
             }],
             Vec::new(),
         );
-        assert_eq!(
-            direct_scope_text(&peq_onboard),
-            "均衡器 (audio.eq.peq) · 读取、板载保存"
-        );
+        assert_eq!(direct_scope_text(&peq_onboard), "均衡器 · 读取、板载保存");
 
         let mixed = DirectGrantPreview::fixture(
             info(),
@@ -623,7 +642,16 @@ mod tests {
         );
         assert_eq!(
             direct_scope_text(&mixed),
-            "固件版本 (device.firmware_version) · 状态检查\n均衡器 (audio.eq.peq) · 读取、板载保存\n灯光模式 (setting.led_mode) · 读取、调节\n设备电量 (power.battery) · 后台只读（需单独勾选）"
+            "固件版本 · 状态检查\n均衡器 · 读取、板载保存\n灯光模式 · 读取、调节\n设备电量 · 后台只读（需单独勾选）"
+        );
+        assert_eq!(
+            super::tech_capability_ids(mixed.available, &mixed.settings, &mixed.custom_settings),
+            vec![
+                "device.firmware_version",
+                "audio.eq.peq",
+                "setting.led_mode",
+                "power.battery",
+            ]
         );
     }
 

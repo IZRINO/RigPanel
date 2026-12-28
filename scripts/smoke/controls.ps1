@@ -362,7 +362,8 @@ function Test-CustomMixed([string]$PluginDirectory) {
     Click-Element (Wait-SmokeId 'nav-plugins' -Enabled)
     [void](Wait-SmokeId 'plugin-external')
     Click-Element (Scroll-ToPluginNode 'plugin-direct:smoke.custom-mixed' -AutomationId)
-    if (!(Wait-SmokeId 'direct-consent-settings').Current.Name.Contains('setting.offset')) {
+    Click-Element (Wait-SmokeId 'direct-consent-tech-details' -Enabled)
+    if (!(Wait-SmokeId 'direct-consent-tech-capabilities').Current.Name.Contains('setting.offset')) {
         throw 'The consent omitted a custom setting key'
     }
     Set-CustomConsentOption 'read' $true

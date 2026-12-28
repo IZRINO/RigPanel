@@ -306,7 +306,7 @@ impl BandSliders {
         div()
             .grid()
             .grid_cols(if one_row { 10 } else { 5 })
-            .gap(px(6.))
+            .gap_2()
             .children(draft.bands.iter().zip(unstable).enumerate().map(
                 |(index, (inputs, unsafe_band))| {
                     let unsafe_band = *unsafe_band;
@@ -363,7 +363,7 @@ impl BandSliders {
                                 .flex()
                                 .flex_col()
                                 .items_center()
-                                .gap_0p5()
+                                .gap_1()
                                 .font(mono_font(cx))
                                 .text_size(CAPTION)
                                 .line_height(LH_TELEMETRY_READOUT)

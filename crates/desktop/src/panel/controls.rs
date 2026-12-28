@@ -1225,7 +1225,12 @@ impl Render for SettingsPanel {
         let full_width = window.viewport_size().width;
         let shell = PageShell::for_viewport(full_width, rail::rail_width(full_width));
         let active = self.state.tab;
-        let viewport_section = self.render_device_viewport(window, cx);
+        let wide = full_width >= px(1120.);
+        let viewport_section = (active == Tab::Adjust)
+            .then(|| {
+                self.render_device_viewport(if wide { px(360.) } else { px(240.) }, window, cx)
+            })
+            .flatten();
         let mut body = div()
             .id("detail-body")
             .accessibility_id("detail-body")
@@ -1238,19 +1243,42 @@ impl Render for SettingsPanel {
             .flex_col()
             .gap_4()
             .py_4()
-            .w_full()
-            .children(viewport_section);
+            .w_full();
         body = match active {
-            Tab::Adjust => body
-                .when(self.has_standard_scalars(), |body| {
-                    body.child(self.render_scalars(cx))
-                })
-                .when(self.shows_quick_eq(), |body| {
-                    body.child(self.render_quick_eq(full_width, cx))
-                })
-                .when(!self.state.row.custom_settings.is_empty(), |body| {
-                    body.child(self.render_custom_settings(cx))
-                }),
+            Tab::Adjust => {
+                let controls_stack = div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .when(self.has_standard_scalars(), |col| {
+                        col.child(self.render_scalars(cx))
+                    })
+                    .when(self.shows_quick_eq(), |col| {
+                        col.child(self.render_quick_eq(full_width, cx))
+                    })
+                    .when(!self.state.row.custom_settings.is_empty(), |col| {
+                        col.child(self.render_custom_settings(cx))
+                    });
+                if let Some(viewport) = viewport_section {
+                    if wide {
+                        body.child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap_4()
+                                .w_full()
+                                .child(div().w(relative(0.46)).flex_shrink_0().child(viewport))
+                                .child(controls_stack),
+                        )
+                    } else {
+                        body.child(viewport).child(controls_stack)
+                    }
+                } else {
+                    body.child(controls_stack)
+                }
+            }
             Tab::Equalizer => body
                 .when(
                     self.state.row.package_presets_declared && !self.peq_write_available(),
@@ -1259,7 +1287,7 @@ impl Render for SettingsPanel {
                             NoticeBar::new(
                                 "eq-preview-only-notice",
                                 NoticeTone::Info,
-                                "此插件的均衡器预设当前仅供本机预览。",
+                                "此插件的均衡器预设当前仅供本机预览",
                             )
                             .alert(false),
                         )
@@ -1355,7 +1383,7 @@ impl Render for SettingsPanel {
                                         .icon(IconName::RefreshCw)
                                         .label("重新读取")
                                         .accessibility_label("重新读取设备设置")
-                                        .tooltip("重新读取设备设置 (F5 / Ctrl+R)")
+                                        .tooltip("重新读取设备设置 · F5 / Ctrl+R")
                                         .disabled(self.finishing_settings() || !self.can_read())
                                         .on_click(cx.listener(|view, _, window, cx| {
                                             view.read_settings(window, cx);
@@ -1447,10 +1475,10 @@ impl Render for SettingsPanel {
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap_1p5()
+                                                .gap_2()
                                                 .child(busy_spinner(
                                                     ("settings-pending-spin", index),
-                                                    px(13.),
+                                                    px(16.),
                                                     palette.muted,
                                                 ))
                                                 .child(

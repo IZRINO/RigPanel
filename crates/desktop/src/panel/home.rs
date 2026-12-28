@@ -393,7 +393,7 @@ pub(super) fn render_initial_scan(p: Palette, cx: &App) -> AnyElement {
     let paint = HomeBannerPaint::guide_card(p);
     guide_card_frame("home-scanning", p)
         .gap_2()
-        .child(busy_spinner("home-scanning-spin", px(20.), paint.icon))
+        .child(busy_spinner("home-scanning-spin", px(16.), paint.icon))
         .child(heading(
             "home-scanning-title",
             "正在查找设备与插件…",
@@ -423,7 +423,7 @@ pub(super) fn render_refresh_failed(
         .role(Role::Alert)
         .child(
             Icon::new(IconName::CircleAlert)
-                .size_5()
+                .size_4()
                 .text_color(p.danger_ink),
         )
         .child(
@@ -525,15 +525,7 @@ pub(super) fn render_zero_plugin_guide(
     };
 
     guide_card_frame("home-empty-guide", p)
-        .child(
-            Icon::new(AssetIcon::Plug)
-                .size_5()
-                .text_color(if guide.matching_count > 0 {
-                    p.accent_ink
-                } else {
-                    paint.icon
-                }),
-        )
+        .child(Icon::new(AssetIcon::Plug).size_4().text_color(paint.icon))
         .child(
             div()
                 .flex()
@@ -675,8 +667,8 @@ fn status_strip(
         .border_1()
         .border_color(paint.border)
         .bg(paint.fill)
-        .px(px(14.))
-        .py(px(10.))
+        .px_4()
+        .py_3()
         .flex()
         .flex_wrap()
         .items_center()
@@ -728,7 +720,7 @@ pub(super) fn render_match_banner(
         div()
             .flex()
             .flex_col()
-            .gap(px(2.))
+            .gap_1()
             .child(
                 text_node("home-match-banner-title", title, BODY, paint.title)
                     .font_weight(FontWeight::MEDIUM),

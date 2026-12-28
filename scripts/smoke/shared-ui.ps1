@@ -99,7 +99,7 @@ function Test-SharedTheme {
     $choices = $group.FindAll([System.Windows.Automation.TreeScope]::Descendants, $radio)
     if ($choices.Count -ne 3) { throw "The named theme group contains $($choices.Count) radio buttons" }
     # Enter via the ordinary tab chain, without focusing a radio through UIA.
-    Focus-SmokeNode (Wait-SmokeId 'back-from-app-settings' -Enabled)
+    Focus-SmokeNode (Wait-SmokeId 'nav-app-settings' -Enabled)
     [RigPanelWindow]::Key($handle, 0x09)
     Wait-FocusedId 'app-theme-system'
     Start-Sleep -Milliseconds 80
@@ -113,8 +113,8 @@ function Test-SharedTheme {
         $fill = [RigPanelWindow]::ColorAt($handle, $file, $x, ($y + 3))
         $ring = [RigPanelWindow]::FocusPixelsAbove($handle, $file, $x, $y, 1)
         $isDark = [RigPanelWindow]::ReadCanvasPixel($handle, $file).GetBrightness() -lt 0.5
-        $expectedBorder = if ($isDark) { 'd4f33b' } else { 'd64515' }
-        $subtle = if ($isDark) { '1e2614' } else { 'fcece6' }
+        $expectedBorder = if ($isDark) { 'f9733a' } else { 'd64515' }
+        $subtle = if ($isDark) { '261712' } else { 'fcece6' }
         if ($border -ne $expectedBorder -or $fill -ne $subtle -or $ring -ne 2) {
             throw "Focused, selected theme radio: edge $border, fill $fill, outer ring $ring px (expected $expectedBorder, $subtle, 2 px)"
         }

@@ -1,4 +1,4 @@
-//! Persistent `58px` left navigation rail (`设备` / `插件` / `设置`).
+//! Persistent `64px` left navigation rail (`设备` / `插件` / `设置`).
 //! Collapses to a compact horizontal top switcher bar below `640px` client width so
 //! `520×400` windows retain full content width.
 
@@ -11,11 +11,11 @@ use gpui_kit::{
 };
 
 use crate::theme::{
-    CAPTION, CHANNEL_ID, LH_CAPTION, Palette, RADIUS_SHARP, focus_outline, ui_font,
+    CAPTION, CHANNEL_ID, LH_CAPTION, LH_CHANNEL_ID, Palette, RADIUS_SHARP, focus_outline, ui_font,
 };
 
-pub(super) const RAIL_WIDTH: Pixels = px(58.);
-pub(super) const COMPACT_HEIGHT: Pixels = px(40.);
+pub(super) const RAIL_WIDTH: Pixels = px(64.);
+pub(super) const COMPACT_HEIGHT: Pixels = px(48.);
 const COMPACT_BREAKPOINT: Pixels = px(640.);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,11 +208,11 @@ pub(super) fn render(
 
             if compact {
                 button
-                    .h(px(28.))
-                    .px_2p5()
-                    .gap_1p5()
+                    .h(px(32.))
+                    .px_3()
+                    .gap_2()
                     .flex_shrink_0()
-                    .child(dest.icon().size(px(14.)).flex_shrink_0())
+                    .child(dest.icon().size(px(16.)).flex_shrink_0())
                     .child(
                         div()
                             .font(ui_font(cx))
@@ -229,16 +229,16 @@ pub(super) fn render(
                     .into_any_element()
             } else {
                 button
-                    .size(px(46.))
+                    .size(px(48.))
                     .flex_col()
-                    .gap(px(3.))
+                    .gap_1()
                     .flex_shrink_0()
                     .child(dest.icon().size(px(16.)).flex_shrink_0())
                     .child(
                         div()
                             .font(ui_font(cx))
                             .text_size(CHANNEL_ID)
-                            .line_height(px(14.))
+                            .line_height(LH_CHANNEL_ID)
                             .font_weight(if is_active {
                                 FontWeight::SEMIBOLD
                             } else {

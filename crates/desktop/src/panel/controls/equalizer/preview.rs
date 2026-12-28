@@ -219,7 +219,7 @@ impl Preview {
                             .items_center()
                             .gap_2()
                             .child(
-                                Label::new("参考频率 (Hz)")
+                                Label::new("参考频率（Hz）")
                                     .text_size(BODY)
                                     .line_height(LH_BODY),
                             )
@@ -237,7 +237,7 @@ impl Preview {
                             .items_center()
                             .gap_2()
                             .child(
-                                Label::new("参考频响 (dB)")
+                                Label::new("参考频响（dB）")
                                     .text_size(BODY)
                                     .line_height(LH_BODY),
                             )
@@ -285,11 +285,11 @@ impl Preview {
                         .border_color(warning_paint.border)
                         .bg(warning_paint.fill)
                         .px_3()
-                        .py_1p5()
+                        .py_2()
                         .text_color(warning_paint.detail)
                         .child(
                             Icon::new(IconName::TriangleAlert)
-                                .size(px(14.))
+                                .size_4()
                                 .flex_shrink_0()
                                 .text_color(warning_paint.icon),
                         )
@@ -525,10 +525,21 @@ impl Plot {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn axis_labels(&self) -> [f64; 3] {
         [
             self.center + self.span,
             self.center,
+            self.center - self.span,
+        ]
+    }
+
+    fn axis_ticks_5(&self) -> [f64; 5] {
+        [
+            self.center + self.span,
+            self.center + self.span * 0.5,
+            self.center,
+            self.center - self.span * 0.5,
             self.center - self.span,
         ]
     }
@@ -570,8 +581,8 @@ fn legend_entry(id: &'static str, label: &'static str, key: impl IntoElement) ->
         .child(Label::new(label).id(id).text_size(CAPTION))
 }
 
-const PLOT_HEIGHT: Pixels = px(200.);
-const PLOT_INSET: Pixels = px(10.);
+const PLOT_HEIGHT: Pixels = px(268.);
+const PLOT_INSET: Pixels = px(12.);
 const AXIS_WIDTH: Pixels = px(80.);
 
 #[allow(clippy::too_many_arguments)]
@@ -603,11 +614,11 @@ fn graph(
             .and_then(|curve| curve.bands.get(index))
             .map(|band| (index, band.frequency_hz))
     });
-    let axis_y = plot.axis_labels();
+    let axis_y = plot.axis_ticks_5();
     let anchor_x = anchor.map(|(frequency, _)| log_position(frequency));
     let palette = Palette::new(cx);
     let Palette {
-        border,
+        ink,
         muted: neutral,
         accent,
         danger,
@@ -615,6 +626,8 @@ fn graph(
         eq_canvas_bottom: marker_bg,
         ..
     } = palette;
+    let grid_line = ink.opacity(0.08);
+    let area_fill = accent.opacity(0.10);
     let guide = palette.chart_guide();
     let draft_nodes = plot
         .draft
@@ -676,7 +689,7 @@ fn graph(
                 };
                 window.paint_quad(fill(
                     Bounds::new(point(x, pos.y), size(px(1.), height)),
-                    border,
+                    grid_line,
                 ));
             }
             for fraction in [0., 0.25, 0.75, 1.] {
@@ -688,7 +701,7 @@ fn graph(
                 };
                 window.paint_quad(fill(
                     Bounds::new(point(pos.x, y), size(width, px(1.))),
-                    border,
+                    grid_line,
                 ));
             }
             let mut reference = PathBuilder::stroke(px(1.)).dash_array(&[px(5.), px(4.)]);
@@ -696,6 +709,22 @@ fn graph(
             reference.line_to(plot_position(bounds, 1., 0.5));
             if let Ok(path) = reference.build() {
                 window.paint_path(path, guide);
+            }
+            // Restrained translucent Signal Orange area fill under the editing curve down to 0 dB.
+            if let Some(samples) = paint_plot.draft.as_ref()
+                && let (Some(&(first_x, _)), Some(&(last_x, _))) =
+                    (samples.line.first(), samples.line.last())
+            {
+                let mut fill_path = PathBuilder::fill();
+                fill_path.move_to(plot_position(bounds, first_x, 0.5));
+                for &(x, db) in &samples.line {
+                    fill_path.line_to(plot_position(bounds, x, paint_plot.vertical_fraction(db)));
+                }
+                fill_path.line_to(plot_position(bounds, last_x, 0.5));
+                fill_path.close();
+                if let Ok(path) = fill_path.build() {
+                    window.paint_path(path, area_fill);
+                }
             }
             for (curve, color, stroke) in [
                 (paint_plot.current.as_ref(), neutral, px(1.5)),
@@ -956,8 +985,12 @@ fn graph(
                 .zip(overlay_node)
                 .zip(last_plot_bounds.get().filter(|b| b.size.width > px(0.))),
             |container, ((text, (nx, ny)), bounds)| {
-                let pill_w = px(236.);
-                let pill_h = px(22.);
+                // Approximate exact label width (+16px padding) so floating readout never clips past the right edge.
+                let estimated_chars = text.chars().fold(0.0_f32, |acc, ch| {
+                    acc + if ch.is_ascii() { 9.2 } else { 13.5 }
+                });
+                let pill_w = px((estimated_chars + 16.).ceil()).min(bounds.size.width.max(px(80.)));
+                let pill_h = px(24.);
                 let node_pt = plot_position(bounds, nx, ny);
                 let origin = floating_readout_origin(node_pt, bounds, pill_w, pill_h);
                 container.child(
@@ -966,7 +999,8 @@ fn graph(
                         .absolute()
                         .left(origin.x - bounds.origin.x + PLOT_INSET)
                         .top(origin.y - bounds.origin.y + PLOT_INSET)
-                        .px(px(6.))
+                        .w(pill_w)
+                        .px_2()
                         .h(pill_h)
                         .flex()
                         .items_center()
@@ -978,6 +1012,7 @@ fn graph(
                         .text_size(CAPTION)
                         .line_height(LH_TELEMETRY_READOUT)
                         .whitespace_nowrap()
+                        .overflow_hidden()
                         .child(mixed_telemetry_text(text, palette.ink, cx)),
                 )
             },
@@ -1023,7 +1058,7 @@ fn graph(
         .p(px(12.))
         .child(chamfer_backdrop(
             palette.eq_canvas_background(),
-            border,
+            palette.border,
             RADIUS_CHAMFER,
         ))
         .child(
@@ -1070,8 +1105,8 @@ fn graph(
                         div()
                             .id(("eq-response-tick", index))
                             .absolute()
-                            .right_0()
-                            .top(PLOT_INSET + PLOT_HEIGHT * (index as f32 * 0.5) - px(8.))
+                            .right_2()
+                            .top(PLOT_INSET + PLOT_HEIGHT * (index as f32 * 0.25) - px(8.))
                             .child(
                                 Label::new(text)
                                     .font(mono_font(cx))
@@ -1129,10 +1164,10 @@ fn graph(
                 div()
                     .flex()
                     .items_center()
-                    .gap_1p5()
+                    .gap_2()
                     .child(
                         Icon::new(IconName::Info)
-                            .size(px(14.))
+                            .size_4()
                             .flex_shrink_0()
                             .text_color(neutral),
                     )

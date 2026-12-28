@@ -559,9 +559,9 @@ impl PluginManagement {
                     .flex()
                     .items_center()
                     .justify_end()
-                    .gap_1p5()
+                    .gap_2()
                     .when_some(self.busy, |slot, pending| {
-                        slot.child(busy_spinner("plugin-tab-status-spin", px(13.), p.muted))
+                        slot.child(busy_spinner("plugin-tab-status-spin", px(16.), p.muted))
                             .child(
                                 label("plugin-status", pending)
                                     .text_color(p.muted)
@@ -604,7 +604,7 @@ impl PluginManagement {
                     .map(|(id, label, value)| Choice::new(id, label, value)),
                     section,
                 )
-                .tabs(
+                .inset_tabs(
                     p,
                     cx.listener(|view, &target, _, cx| {
                         view.source_page.section = target;
@@ -630,7 +630,7 @@ impl PluginManagement {
                                     .gap_2()
                                     .child(
                                         Icon::new(IconName::CircleAlert)
-                                            .mt(px(3.))
+                                            .mt(px(2.))
                                             .size_4()
                                             .flex_shrink_0()
                                             .text_color(p.danger_ink),
@@ -1420,70 +1420,100 @@ impl PluginManagement {
                 p,
                 cx,
             ))
+            .when(
+                recommended || candidate.update || candidate.conflict,
+                |col| {
+                    col.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .when(recommended, |row| {
+                                row.child(
+                                    div()
+                                        .id(format!("plugin-candidate-match:{id}"))
+                                        .accessibility_id(format!("plugin-candidate-match:{id}"))
+                                        .role(Role::Label)
+                                        .aria_value("匹配已连接设备")
+                                        .rounded(RADIUS_SHARP)
+                                        .border_1()
+                                        .border_color(p.accent)
+                                        .bg(p.accent_subtle)
+                                        .px_2()
+                                        .py_1()
+                                        .text_color(p.accent_ink)
+                                        .text_size(CAPTION)
+                                        .child("匹配已连接设备"),
+                                )
+                            })
+                            .when(candidate.update, |row| {
+                                row.child(status_pill(
+                                    format!("plugin-candidate-update:{id}"),
+                                    "有更新",
+                                    p.state_ink(p.accent),
+                                    p,
+                                ))
+                            })
+                            .when(candidate.conflict, |row| {
+                                row.child(status_pill(
+                                    format!("plugin-candidate-conflict:{id}"),
+                                    "同版指纹冲突",
+                                    p.state_ink(p.warning),
+                                    p,
+                                ))
+                            }),
+                    )
+                },
+            )
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap_2()
-                    .when(recommended, |row| {
-                        row.child(
-                            div()
-                                .id(format!("plugin-candidate-match:{id}"))
-                                .accessibility_id(format!("plugin-candidate-match:{id}"))
-                                .role(Role::Label)
-                                .aria_value("匹配已连接设备")
-                                .rounded(RADIUS_SHARP)
-                                .border_1()
-                                .border_color(p.accent)
-                                .bg(p.accent_subtle)
-                                .px(px(6.))
-                                .py(px(2.))
-                                .text_color(p.accent_ink)
-                                .text_size(CAPTION)
-                                .child("匹配已连接设备"),
+                    .gap_x_2()
+                    .gap_y_1()
+                    .text_size(CAPTION)
+                    .line_height(LH_CAPTION)
+                    .child(
+                        label(
+                            format!("plugin-candidate-compat:{id}"),
+                            badges.compatibility.text,
                         )
-                    })
-                    .when(candidate.update, |row| {
-                        row.child(status_pill(
-                            format!("plugin-candidate-update:{id}"),
-                            "有更新",
-                            p.state_ink(p.accent),
-                            p,
-                        ))
-                    })
-                    .when(candidate.conflict, |row| {
-                        row.child(status_pill(
-                            format!("plugin-candidate-conflict:{id}"),
-                            "同版指纹冲突",
-                            p.state_ink(p.warning),
-                            p,
-                        ))
-                    })
-                    .child(status_pill(
-                        format!("plugin-candidate-compat:{id}"),
-                        badges.compatibility.text,
-                        badges.compatibility.tone.ink(p),
-                        p,
-                    ))
-                    .child(status_pill(
-                        format!("plugin-candidate-signature:{id}"),
-                        badges.signature.text,
-                        badges.signature.tone.ink(p),
-                        p,
-                    ))
-                    .child(status_pill(
-                        format!("plugin-candidate-hardware:{id}"),
-                        badges.hardware.text,
-                        badges.hardware.tone.ink(p),
-                        p,
-                    ))
-                    .child(status_pill(
-                        format!("plugin-candidate-permission:{id}"),
-                        badges.permission.text,
-                        badges.permission.tone.ink(p),
-                        p,
-                    )),
+                        .text_size(CAPTION)
+                        .line_height(LH_CAPTION)
+                        .text_color(badges.compatibility.tone.ink(p)),
+                    )
+                    .child(div().text_color(p.muted).child("·"))
+                    .child(
+                        label(
+                            format!("plugin-candidate-signature:{id}"),
+                            badges.signature.text,
+                        )
+                        .text_size(CAPTION)
+                        .line_height(LH_CAPTION)
+                        .text_color(badges.signature.tone.ink(p)),
+                    )
+                    .child(div().text_color(p.muted).child("·"))
+                    .child(
+                        label(
+                            format!("plugin-candidate-hardware:{id}"),
+                            badges.hardware.text,
+                        )
+                        .text_size(CAPTION)
+                        .line_height(LH_CAPTION)
+                        .text_color(badges.hardware.tone.ink(p)),
+                    )
+                    .child(div().text_color(p.muted).child("·"))
+                    .child(
+                        label(
+                            format!("plugin-candidate-permission:{id}"),
+                            badges.permission.text,
+                        )
+                        .text_size(CAPTION)
+                        .line_height(LH_CAPTION)
+                        .text_color(badges.permission.tone.ink(p)),
+                    ),
             )
             .when_some(candidate.problem, |row, problem| {
                 let detail = match problem {
@@ -1647,7 +1677,7 @@ impl PluginManagement {
                     .border_color(p.border)
                     .bg(p.well)
                     .px_3()
-                    .py_1p5()
+                    .py_2()
                     .child(
                         div()
                             .flex()
@@ -1655,7 +1685,7 @@ impl PluginManagement {
                             .gap_2()
                             .child(busy_spinner(
                                 "plugin-source-download-spin",
-                                px(14.),
+                                px(16.),
                                 p.muted,
                             ))
                             .child(

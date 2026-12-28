@@ -816,7 +816,7 @@ impl SettingsPanel {
             .min_w_0()
             .gap_3()
             .border_color(border)
-            .when(wide, |d| d.w(px(420.)).flex_shrink_0().border_l_1().pl_4())
+            .when(wide, |d| d.w(px(400.)).flex_shrink_0().border_l_1().pl_4())
             .when(!wide, |d| d.w_full().border_t_1().pt_4())
             .child(
                 div()
@@ -932,7 +932,7 @@ impl SettingsPanel {
                                         eq_button("eq-undo")
                                             .accessibility_id("eq-undo")
                                             .accessibility_label("撤销均衡器修改")
-                                            .tooltip("撤销 (Ctrl+Z)")
+                                            .tooltip("撤销 · Ctrl+Z")
                                             .ghost()
                                             .icon(AssetIcon::Undo2)
                                             .px_2()
@@ -945,7 +945,7 @@ impl SettingsPanel {
                                         eq_button("eq-redo")
                                             .accessibility_id("eq-redo")
                                             .accessibility_label("重做均衡器修改")
-                                            .tooltip("重做 (Ctrl+Y)")
+                                            .tooltip("重做 · Ctrl+Y")
                                             .ghost()
                                             .icon(AssetIcon::Redo2)
                                             .px_2()
@@ -1144,7 +1144,7 @@ impl SettingsPanel {
                 let toggle_label = if expanded {
                     "收起预设".to_owned()
                 } else {
-                    format!("展开全部预设 ({total})")
+                    format!("展开全部预设（{total}）")
                 };
                 d.child(
                     div().flex().child(
@@ -1174,15 +1174,9 @@ impl SettingsPanel {
                     div()
                         .flex()
                         .items_center()
-                        .gap_1p5()
-                        .child(if busy {
-                            busy_spinner("eq-presets-loading-spin", px(14.), muted)
-                        } else {
-                            Icon::new(IconName::Info)
-                                .size(px(14.))
-                                .flex_shrink_0()
-                                .text_color(muted)
-                                .into_any_element()
+                        .gap_2()
+                        .when(busy, |row| {
+                            row.child(busy_spinner("eq-presets-loading-spin", px(16.), muted))
                         })
                         .child(
                             Label::new(label)
@@ -1283,7 +1277,7 @@ impl SettingsPanel {
                     .flex()
                     .flex_col()
                     .justify_center()
-                    .gap_0p5()
+                    .gap_1()
                     .child(
                         div()
                             .flex()
@@ -1467,7 +1461,7 @@ impl SettingsPanel {
                     .justify_end()
                     .child(
                         eq_button("cancel-save-preset")
-                            .ghost()
+                            .outline()
                             .label("取消")
                             .disabled(disabled)
                             .on_click(cx.listener(|view, _, _, cx| {
@@ -1529,11 +1523,7 @@ impl SettingsPanel {
 }
 
 fn eq_button(id: impl Into<ElementId>) -> Button {
-    Button::new(id)
-        .small()
-        .h(px(32.))
-        .px(px(12.))
-        .text_size(BODY)
+    Button::new(id).h(px(32.)).px_3().text_size(BODY)
 }
 
 fn eq_warning(id: &'static str, message: String) -> impl IntoElement {

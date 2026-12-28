@@ -149,6 +149,16 @@
       "url": "https://raw.githubusercontent.com/jrsoftware/issrc/2527da77ff7983514f535d19391a748c5d898336/Components/UniPs/LICENSE.md",
       "label": "inno-7.1.1 Components/UniPs/LICENSE.md",
       "sha256": "17ee694df8e71f10e43cf49514745b84101615665b78875a73aa864364dd969f"
+    },
+    "evidence/oxanium-OFL.txt": {
+      "url": "https://raw.githubusercontent.com/google/fonts/3856cb257e76ac5c50b4069d20dbe53969676bf5/ofl/oxanium/OFL.txt",
+      "label": "Oxanium SIL Open Font License 1.1",
+      "sha256": "fe17c0f2581d71b4e1ea7e636e7f4877c29223e11bb1dd1a871e8c3f2a86336b"
+    },
+    "evidence/martian-mono-OFL.txt": {
+      "url": "https://raw.githubusercontent.com/evilmartians/mono/8babba8a76cabf54543dca3a994d7af85e425f98/OFL.txt",
+      "label": "Martian Mono SIL Open Font License 1.1",
+      "sha256": "ddafd2c3f37ef1d83ef284ca63e159befd3820850c5e9eded14ca52eee92c256"
     }
   },
   "packages": {
@@ -405,6 +415,28 @@
       "note": "The installer uses LZMA2. The Inno Setup 7.1.1 copy of the LZMA SDK documentation records Igor Pavlov’s public-domain dedication and related attributions.",
       "originals": [
         "evidence/inno-7.1.1-Components-Lzma2-lzma-sdk.txt"
+      ]
+    },
+    {
+      "name": "Oxanium",
+      "version": "1.000",
+      "license": "OFL-1.1",
+      "use": "Bundled display font subset (SemiBold, Bold) for headings and device names",
+      "summary": true,
+      "note": "Instantiated and subsetted from google/fonts ofl/oxanium/Oxanium[wght].ttf (commit 3856cb257e76ac5c50b4069d20dbe53969676bf5) for Latin/numeric UI coverage with kerning and layout tables preserved.",
+      "originals": [
+        "evidence/oxanium-OFL.txt"
+      ]
+    },
+    {
+      "name": "Martian Mono",
+      "version": "1.1.0",
+      "license": "OFL-1.1",
+      "use": "Bundled telemetry monospace font subset (Regular, Medium, SemiBold) for readouts and hex digests",
+      "summary": true,
+      "note": "Subsetted from evilmartians/mono static TTFs (commit 8babba8a76cabf54543dca3a994d7af85e425f98) for Latin/numeric/telemetry UI coverage with tnum and calt tables preserved.",
+      "originals": [
+        "evidence/martian-mono-OFL.txt"
       ]
     },
     {

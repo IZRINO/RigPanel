@@ -79,9 +79,9 @@ pub fn plugin_permissions(
 
 pub fn offline_plugin_error(error: Error) -> &'static str {
     match error {
-        Error::InvalidDescriptor => "脚本未提供有效的插件回调，请检查脚本和清单",
-        Error::ConstraintViolation => "夹具值或回调结果不符合声明的范围",
-        Error::InvalidResponse => "结果和夹具的预期不一致",
+        Error::InvalidDescriptor => "脚本未提供有效的插件脚本入口，请检查脚本和清单",
+        Error::ConstraintViolation => "测试配置或脚本返回结果不符合声明的范围",
+        Error::InvalidResponse => "结果和测试配置的预期不一致",
         Error::TimedOut => "离线检查超时，请检查脚本是否能正常结束",
         Error::CleanupPending => "离线检查未正常结束，请重启 RigPanel 后再试",
         Error::WorkerFailed | Error::WorkerIo | Error::WorkerExited => {
@@ -102,16 +102,16 @@ pub fn setting(value: &Setting) -> String {
         }
         .into(),
         Setting::AmplifierMode(mode) => match mode {
-            AmplifierMode::ClassH => "CLASS-H",
-            AmplifierMode::ClassAb => "CLASS-AB",
+            AmplifierMode::ClassH => "Class H",
+            AmplifierMode::ClassAb => "Class AB",
         }
         .into(),
         Setting::DigitalFilter(filter) => match filter {
-            DigitalFilter::FastLl => "FAST-LL",
-            DigitalFilter::FastPc => "FAST-PC",
-            DigitalFilter::SlowLl => "SLOW-LL",
-            DigitalFilter::SlowPc => "SLOW-PC",
-            DigitalFilter::NonOversampling => "NON-OS",
+            DigitalFilter::FastLl => "Fast LL",
+            DigitalFilter::FastPc => "Fast PC",
+            DigitalFilter::SlowLl => "Slow LL",
+            DigitalFilter::SlowPc => "Slow PC",
+            DigitalFilter::NonOversampling => "NOS",
         }
         .into(),
         Setting::MicGain(db) => half_decibel(i64::from(*db) * 2),

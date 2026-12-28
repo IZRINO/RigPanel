@@ -65,22 +65,20 @@ impl Render for PluginManagement {
                                     .flex()
                                     .items_center()
                                     .gap_3()
-                                    .child(
-                                        back_button(
-                                            "back-from-plugin-management",
-                                            if listing {
-                                                "返回我的设备"
-                                            } else {
-                                                "返回插件列表"
-                                            },
+                                    .when(!listing, |bar| {
+                                        bar.child(
+                                            back_button(
+                                                "back-from-plugin-management",
+                                                "返回插件列表",
+                                            )
+                                            .disabled(disabled)
+                                            .on_click(
+                                                cx.listener(|view, _, window, cx| {
+                                                    view.back(window, cx)
+                                                }),
+                                            ),
                                         )
-                                        .disabled(disabled)
-                                        .on_click(
-                                            cx.listener(|view, _, window, cx| {
-                                                view.back(window, cx)
-                                            }),
-                                        ),
-                                    )
+                                    })
                                     .child(
                                         heading(
                                             "plugin-management-title",
@@ -154,11 +152,11 @@ impl Render for PluginManagement {
                                         .min_h(px(24.))
                                         .flex()
                                         .items_center()
-                                        .gap_1p5()
+                                        .gap_2()
                                         .when_some(self.busy, |slot, pending| {
                                             slot.child(busy_spinner(
                                                 "plugin-status-spin",
-                                                px(13.),
+                                                px(16.),
                                                 p.muted,
                                             ))
                                             .child(
@@ -344,6 +342,8 @@ impl PluginManagement {
             external = external.child(
                 div()
                     .h(px(76.))
+                    .mx(px(1.))
+                    .my(px(1.))
                     .px_4()
                     .flex()
                     .items_center()
@@ -393,7 +393,7 @@ impl PluginManagement {
                             .small()
                             .icon(IconName::RefreshCw)
                             .disabled(disabled)
-                            .tooltip("重新读取插件目录 (F5)")
+                            .tooltip("重新读取插件目录 · F5")
                             .on_click(cx.listener(|view, _, window, cx| view.reload(window, cx))),
                     ),
             )
@@ -465,21 +465,29 @@ impl PluginManagement {
                         .flex_shrink_0(),
                     ),
             )
-            .child(metadata(info, p, cx))
             .child(
-                label(
-                    format!("plugin-installed-source:{id}"),
-                    format!("分发来源：{distribution}"),
-                )
-                .text_size(CAPTION)
-                .line_height(LH_CAPTION)
-                .text_color(p.muted),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x_4()
+                    .gap_y_1()
+                    .child(metadata(info, p, cx))
+                    .child(
+                        label(
+                            format!("plugin-installed-source:{id}"),
+                            format!("分发来源：{distribution}"),
+                        )
+                        .text_size(CAPTION)
+                        .line_height(LH_CAPTION)
+                        .text_color(p.muted),
+                    ),
             )
             .child(
                 label(format!("plugin-direct-scope:{id}"), direct.scope_line)
                     .text_size(CAPTION)
                     .line_height(LH_CAPTION)
-                    .text_color(p.muted),
+                    .text_color(p.secondary),
             )
             .when_some(direct.items_line, |row, items| {
                 row.child(
@@ -504,10 +512,10 @@ impl PluginManagement {
                         .role(Role::Alert)
                         .flex()
                         .items_center()
-                        .gap_1p5()
+                        .gap_2()
                         .child(
                             Icon::new(IconName::CircleAlert)
-                                .size(px(14.))
+                                .size_4()
                                 .flex_shrink_0()
                                 .text_color(p.danger_ink),
                         )
@@ -673,11 +681,11 @@ impl PluginManagement {
                     .role(Role::Alert)
                     .flex()
                     .items_start()
-                    .gap_1p5()
+                    .gap_2()
                     .child(
                         Icon::new(IconName::CircleAlert)
-                            .mt(px(3.))
-                            .size(px(14.))
+                            .mt(px(2.))
+                            .size_4()
                             .flex_shrink_0()
                             .text_color(p.danger_ink),
                     )
@@ -939,14 +947,14 @@ impl PluginManagement {
                             .flex_col()
                             .gap_1()
                             .child(
-                                Label::new("USB 厂商 ID (VID)")
+                                Label::new("USB 厂商 ID（VID）")
                                     .text_size(BODY)
                                     .line_height(LH_BODY),
                             )
                             .child(
                                 Field::text(&form.vid)
                                     .accessibility_id("plugin-template-vid")
-                                    .aria_label("USB 厂商 ID (VID)")
+                                    .aria_label("USB 厂商 ID（VID）")
                                     .mono()
                                     .disabled(disabled),
                             ),
@@ -959,14 +967,14 @@ impl PluginManagement {
                             .flex_col()
                             .gap_1()
                             .child(
-                                Label::new("USB 产品 ID (PID)")
+                                Label::new("USB 产品 ID（PID）")
                                     .text_size(BODY)
                                     .line_height(LH_BODY),
                             )
                             .child(
                                 Field::text(&form.pid)
                                     .accessibility_id("plugin-template-pid")
-                                    .aria_label("USB 产品 ID (PID)")
+                                    .aria_label("USB 产品 ID（PID）")
                                     .mono()
                                     .disabled(disabled),
                             ),
@@ -1316,8 +1324,8 @@ impl Feedback {
             .rounded(RADIUS_SHARP)
             .border_1()
             .border_color(paint.border)
-            .px(px(14.))
-            .py(px(10.))
+            .px_4()
+            .py_3()
             .child(
                 Icon::new(if self.error {
                     IconName::CircleAlert
@@ -1335,7 +1343,7 @@ impl Feedback {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
+                    .gap_1()
                     .child(
                         heading("plugin-result-title", self.title, BODY, cx)
                             .font(theme::ui_font(cx))
@@ -1353,7 +1361,7 @@ impl Feedback {
                                 .role(Role::Label)
                                 .aria_label(detail.clone())
                                 .aria_value(detail.clone())
-                                .max_h(px(110.))
+                                .max_h(px(120.))
                                 .max_w(px(680.))
                                 .overflow_y_scroll()
                                 .whitespace_normal()
@@ -1449,8 +1457,8 @@ fn warning(id: &'static str, detail: impl Into<SharedString>, p: Palette) -> imp
         .border_1()
         .border_color(paint.border)
         .bg(paint.fill)
-        .px(px(14.))
-        .py(px(10.))
+        .px_4()
+        .py_3()
         .child(
             Icon::new(IconName::TriangleAlert)
                 .mt(px(2.))
@@ -1663,7 +1671,7 @@ mod tests {
         assert_eq!(
             pending_summary.items_line.as_deref(),
             Some(
-                "适用范围：固件版本 (device.firmware_version) · 状态检查；均衡器 (audio.eq.peq) · 读取、板载保存；灯光模式 (setting.led_mode) · 读取、调节；设备电量 (power.battery) · 后台只读"
+                "适用范围：固件版本 · 状态检查；均衡器 · 读取、板载保存；灯光模式 · 读取、调节；设备电量 · 后台只读"
             )
         );
         assert_eq!(pending_summary.direct_button_label, "允许操控设备");

@@ -281,6 +281,7 @@ impl SettingsPanel {
                             .flex_col()
                             .child(
                                 div()
+                                    .mx(px(1.))
                                     .bg(palette.well)
                                     .border_t_1()
                                     .border_color(palette.border)
@@ -555,7 +556,7 @@ impl SettingsPanel {
                         .aria_description(active_hint.clone())
                         .mono()
                         .small()
-                        .w(px(154.))
+                        .w(px(160.))
                         .when(valid.is_none(), |input| {
                             input.border_color(palette.danger_ink)
                         })
@@ -576,7 +577,7 @@ impl SettingsPanel {
                             tree.parent_node().set_disabled();
                             tree.parent_node().set_read_only();
                         })
-                        .w(px(154.))
+                        .w(px(160.))
                         .h(px(28.))
                         .px_2()
                         .flex()
@@ -641,14 +642,14 @@ impl SettingsPanel {
                                 })
                                 .flex()
                                 .items_center()
-                                .gap_1p5()
+                                .gap_2()
                                 .max_w(px(640.))
                                 .text_size(CAPTION)
                                 .line_height(LH_CAPTION)
                                 .when(invalid_active, |d| {
                                     d.child(
                                         Icon::new(IconName::CircleAlert)
-                                            .size(px(14.))
+                                            .size_4()
                                             .flex_shrink_0()
                                             .text_color(palette.danger_ink),
                                     )

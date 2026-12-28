@@ -205,7 +205,7 @@ function Test-ZeroPluginsHome([string]$SourcesDir, [string]$PluginsDir, [string]
     if ((Wait-SmokeId 'plugin-local-device-filter').GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Current.ToggleState.ToString() -cne 'On') {
         throw 'Compact match banner button did not open Sources with matching filter enabled'
     }
-    [void](Wait-SmokeId 'back-from-plugin-management' -Enabled)
+    [void](Wait-SmokeId 'plugin-local-tab' -Enabled)
     [RigPanelWindow]::Key($handle, 0x1b)
     [void](Wait-SmokeId 'plugin-external')
     [RigPanelWindow]::Key($handle, 0x1b)
@@ -321,9 +321,9 @@ function Test-ZeroPluginsHome([string]$SourcesDir, [string]$PluginsDir, [string]
             $toggle.Count -eq 1 -and $toggle[0].Current.Name -ceq '启用官方源'
         } 'Official source was not disabled before checking home empty-catalog copy'
         Add-SmokeSource 'https://empty.example/index.json'
-        Click-Element (Wait-SmokeId 'back-from-plugin-management' -Enabled)
+        Click-Element (Wait-SmokeId 'plugin-local-tab' -Enabled)
         [void](Wait-SmokeId 'plugin-external')
-        Click-Element (Wait-SmokeId 'back-from-plugin-management' -Enabled)
+        Click-Element (Wait-SmokeId 'nav-devices' -Enabled)
         Wait-Condition {
             $status = @(Find-SmokeId 'home-catalog-status')
             $status.Count -eq 1 -and $status[0].Current.Name.Contains('暂无可用候选插件') -and

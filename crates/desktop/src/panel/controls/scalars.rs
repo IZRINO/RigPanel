@@ -285,20 +285,14 @@ impl SettingsPanel {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(if self.device_busy() {
-                        busy_spinner("scalar-waiting-spin", px(16.), palette.muted)
-                    } else {
-                        Icon::new(IconName::Info)
-                            .size_4()
-                            .flex_shrink_0()
-                            .text_color(palette.muted)
-                            .into_any_element()
+                    .when(self.device_busy(), |row| {
+                        row.child(busy_spinner("scalar-waiting-spin", px(16.), palette.muted))
                     })
                     .child(
                         Label::new(status)
                             .text_size(BODY)
                             .line_height(LH_BODY)
-                            .text_color(palette.muted)
+                            .text_color(palette.secondary)
                             .whitespace_normal(),
                     ),
             )
@@ -354,7 +348,7 @@ impl SettingsPanel {
                                 div()
                                     .flex()
                                     .items_baseline()
-                                    .gap_1p5()
+                                    .gap_2()
                                     .child(
                                         Label::new("待确认")
                                             .id(format!("device-draft-label:{id_str}"))
@@ -377,7 +371,7 @@ impl SettingsPanel {
                         div()
                             .flex()
                             .items_baseline()
-                            .gap_1p5()
+                            .gap_2()
                             .child(
                                 Label::new("设备值")
                                     .id(format!("device-value-label:{id_str}"))
@@ -402,10 +396,10 @@ impl SettingsPanel {
             Some(Err(err)) => div()
                 .flex()
                 .items_center()
-                .gap_1p5()
+                .gap_2()
                 .child(
                     Icon::new(IconName::CircleAlert)
-                        .size(px(14.))
+                        .size_4()
                         .flex_shrink_0()
                         .text_color(palette.danger_ink),
                 )
@@ -658,11 +652,7 @@ fn setting_label(
             .child(div().font(mono_font(cx)).font_weight(weight).child(number))
             .into_any_element();
     }
-    let use_mono = is_hero_numeric(setting)
-        || matches!(
-            setting,
-            Setting::AmplifierMode(_) | Setting::DigitalFilter(_)
-        );
+    let use_mono = is_hero_numeric(setting);
     Label::new(setting_value(setting))
         .id(id)
         .text_size(size)
@@ -718,13 +708,13 @@ fn setting_value(setting: &Setting) -> String {
         Setting::OutputGain(OutputGain::Low) => "低",
         Setting::OutputGain(OutputGain::Medium) => "中",
         Setting::OutputGain(OutputGain::High) => "高",
-        Setting::AmplifierMode(AmplifierMode::ClassH) => "CLASS-H",
-        Setting::AmplifierMode(AmplifierMode::ClassAb) => "CLASS-AB",
-        Setting::DigitalFilter(DigitalFilter::FastLl) => "FAST-LL",
-        Setting::DigitalFilter(DigitalFilter::FastPc) => "FAST-PC",
-        Setting::DigitalFilter(DigitalFilter::SlowLl) => "SLOW-LL",
-        Setting::DigitalFilter(DigitalFilter::SlowPc) => "SLOW-PC",
-        Setting::DigitalFilter(DigitalFilter::NonOversampling) => "NON-OS",
+        Setting::AmplifierMode(AmplifierMode::ClassH) => "Class H",
+        Setting::AmplifierMode(AmplifierMode::ClassAb) => "Class AB",
+        Setting::DigitalFilter(DigitalFilter::FastLl) => "Fast LL",
+        Setting::DigitalFilter(DigitalFilter::FastPc) => "Fast PC",
+        Setting::DigitalFilter(DigitalFilter::SlowLl) => "Slow LL",
+        Setting::DigitalFilter(DigitalFilter::SlowPc) => "Slow PC",
+        Setting::DigitalFilter(DigitalFilter::NonOversampling) => "NOS",
         Setting::Peq(_) => "均衡器",
     }
     .into()

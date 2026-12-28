@@ -7,7 +7,7 @@ use super::{
 };
 use gpui_kit::{
     A11ySubtreeBuilder, Animation, AnimationExt as _, AnyElement, App, Background, Bounds,
-    ClickEvent, Div, Element, ElementId, FocusHandle, FontWeight, GlobalElementId, Hsla,
+    ClickEvent, Corners, Div, Element, ElementId, FocusHandle, FontWeight, GlobalElementId, Hsla,
     InspectorElementId, InteractiveElement, Interactivity, IntoElement, LayoutId, ParentElement,
     PathBuilder, Pixels, RenderOnce, Role, SharedString, Stateful, StatefulInteractiveElement,
     StyleRefinement, Styled, StyledText, TextRun, Transformation, Window, accesskit,
@@ -19,11 +19,11 @@ use gpui_kit::{
         button::{Button as KitButton, ButtonCustomVariant, ButtonVariants},
         menu::DropdownMenu,
     },
-    div, linear, percentage, point,
+    div, fill, linear, percentage, point,
     prelude::FluentBuilder,
-    px, transparent_black,
+    px, size, transparent_black,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod field;
 pub(crate) use field::Field;
@@ -363,6 +363,7 @@ impl SwitchPaint {
 
 #[derive(IntoElement)]
 pub(crate) struct Switch {
+    id: ElementId,
     inner: BaseSwitch,
     checked: bool,
     disabled: bool,
@@ -370,7 +371,9 @@ pub(crate) struct Switch {
 
 impl Switch {
     pub(crate) fn new(id: impl Into<ElementId>) -> Self {
+        let id = id.into();
         Self {
+            id: id.clone(),
             inner: BaseSwitch::new(id),
             checked: false,
             disabled: false,
@@ -423,15 +426,75 @@ impl Disableable for Switch {
     }
 }
 
+pub(crate) const MOTION_FAST: Duration = Duration::from_millis(140);
+
+/// Smooth ease-out curve approximating `cubic-bezier(0.22, 1, 0.36, 1)`.
+pub(crate) fn ease_out_quint(t: f32) -> f32 {
+    let inv = 1. - t.clamp(0., 1.);
+    1. - inv * inv * inv * inv * inv
+}
+
 impl RenderOnce for Switch {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = Palette::new(cx);
         let paint = SwitchPaint::new(p, self.checked, self.disabled);
         let checked = self.checked;
+        // Track previous checked state + transition counter so thumb slides smoothly
+        // via pure GPU quad offset (0 layout shift) and skips animation on first paint.
+        let state_key = ElementId::Name(format!("switch-slide-{:?}", self.id).into());
+        let anim_state =
+            window.use_keyed_state(state_key, cx, |_, _| (checked, 0u32, None::<Instant>));
+        let (prev_checked, mut seq, mut anim_until) = *anim_state.read(cx);
+        let now = Instant::now();
+        if prev_checked != checked {
+            seq = seq.wrapping_add(1).max(1);
+            anim_until = Some(now + MOTION_FAST + Duration::from_millis(16));
+            anim_state.update(cx, |state, _| *state = (checked, seq, anim_until));
+        }
+        let animating = seq > 0 && anim_until.is_some_and(|until| now < until);
+        let target_x = if checked { 16. } else { 0. };
+        let start_x = if checked { 0. } else { 16. };
+        let thumb_color = paint.thumb;
+        let thumb_id = ElementId::Name(format!("switch-thumb-{:?}-{seq}", self.id).into());
+        let paint_thumb = move |x: f32| {
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(
+                                point(bounds.origin.x + px(x), bounds.origin.y),
+                                size(px(14.), px(14.)),
+                            ),
+                            thumb_color,
+                        )
+                        .corner_radii(Corners::all(px(7.))),
+                    );
+                },
+            )
+            .w(px(30.))
+            .h(px(14.))
+        };
+        let thumb = div().w(px(30.)).h(px(14.)).flex_shrink_0().map(|slot| {
+            if animating {
+                slot.with_animation(
+                    thumb_id,
+                    Animation::new(MOTION_FAST).with_easing(ease_out_quint),
+                    move |slot, delta| {
+                        let x = start_x + (target_x - start_x) * delta;
+                        slot.child(paint_thumb(x))
+                    },
+                )
+                .into_any_element()
+            } else {
+                slot.child(paint_thumb(target_x)).into_any_element()
+            }
+        });
         crate::panel::reveal_on_focus(
             self.inner
                 .flex()
                 .items_center()
+                .justify_start()
                 .w(px(36.))
                 .h(px(20.))
                 .px(px(2.))
@@ -439,7 +502,6 @@ impl RenderOnce for Switch {
                 .border_1()
                 .border_color(paint.border)
                 .bg(paint.track)
-                .when(checked, |track| track.justify_end())
                 .when(self.disabled, |track| {
                     track.border_dashed().cursor_not_allowed()
                 })
@@ -449,13 +511,13 @@ impl RenderOnce for Switch {
                     })
                 })
                 .focus_visible(|style| focus_outline(style, p))
-                .child(div().size(px(14.)).rounded(RADIUS_PILL).bg(paint.thumb)),
+                .child(thumb),
         )
     }
 }
 
 /// Dual-layer slider thumb paint so the thumb never disappears against dark
-/// Tactical Sulfur (`#EDF3F7` vs `#D4F33B` is 1.12:1) or recessed wells.
+/// Aerospace Signal Orange (`#F9733A`) or recessed wells.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SliderThumbPaint {
     pub(crate) fill: Hsla,
@@ -515,7 +577,7 @@ pub(crate) fn section_heading(
         .font(display_font(cx))
         .text_size(SECTION_TITLE)
         .line_height(LH_SECTION_TITLE)
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::BOLD)
         .child(text)
 }
 
@@ -662,12 +724,12 @@ impl NoticeTone {
     pub(crate) fn paint(self, p: Palette) -> NoticePaint {
         match self {
             Self::Info => NoticePaint {
-                fill: p.accent_subtle,
-                border: p.accent,
+                fill: p.well,
+                border: p.control_border,
                 icon: p.accent_ink,
                 title: p.ink,
-                detail: p.ink,
-                is_tinted: true,
+                detail: p.secondary,
+                is_tinted: false,
                 decorative_border: false,
             },
             Self::Warning => NoticePaint {
@@ -680,12 +742,12 @@ impl NoticeTone {
                 decorative_border: true,
             },
             Self::Danger => NoticePaint {
-                fill: p.well,
-                border: p.danger_ink,
+                fill: p.danger_bg,
+                border: p.danger,
                 icon: p.danger_ink,
-                title: p.ink,
-                detail: p.muted,
-                is_tinted: false,
+                title: p.danger_ink,
+                detail: p.ink,
+                is_tinted: true,
                 decorative_border: false,
             },
             Self::Online => NoticePaint {
@@ -693,7 +755,7 @@ impl NoticeTone {
                 border: p.online,
                 icon: p.online_ink,
                 title: p.ink,
-                detail: p.muted,
+                detail: p.secondary,
                 is_tinted: false,
                 decorative_border: false,
             },
@@ -779,8 +841,8 @@ impl RenderOnce for NoticeBar {
             .border_1()
             .border_color(paint.border)
             .bg(paint.fill)
-            .px(px(14.))
-            .py(px(10.))
+            .px_4()
+            .py_3()
             .child(
                 Icon::new(self.tone.icon())
                     .mt(px(2.))
@@ -794,7 +856,7 @@ impl RenderOnce for NoticeBar {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
+                    .gap_1()
                     .child(
                         div()
                             .id(title_id.clone())
@@ -1132,10 +1194,10 @@ pub(crate) fn topbar_success_badge(
         .aria_value(title.clone())
         .flex()
         .items_center()
-        .gap_1()
+        .gap_2()
         .child(
             Icon::new(IconName::CircleCheck)
-                .size(px(14.))
+                .size_4()
                 .flex_shrink_0()
                 .text_color(p.online_ink),
         )

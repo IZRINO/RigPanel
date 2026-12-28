@@ -303,9 +303,9 @@ function Assert-DirectConsentPreview([string]$ExpectedHash) {
         'direct-consent-usage' = '0xFF01 / 0x0001'
         'direct-consent-input' = '0x01 · 64 字节'
         'direct-consent-output' = '0x01 · 64 字节'
-        'direct-consent-settings' = 'audio.eq.peq'
-        'direct-consent-risk' = '查询指令也会向设备发送数据'
-        'direct-consent-auto-read' = '自动读取'
+        'direct-consent-settings' = '均衡器 · 读取、板载保存'
+        'direct-consent-tech-capabilities' = 'audio.eq.peq'
+        'direct-consent-risk' = '查询指令仍可能改变设备当前状态'
     }
     foreach ($id in $fields.Keys) {
         $name = (Wait-SmokeId $id).Current.Name
@@ -366,7 +366,7 @@ function Test-DirectConsentCancellation {
         throw "Unexpected direct scope summary: $($scope.Current.Name)"
     }
     $items = Scroll-ToPluginNode 'plugin-direct-items:smoke.webp' -AutomationId
-    if ($items.Current.Name -cne '适用范围：均衡器 (audio.eq.peq) · 读取、板载保存') {
+    if ($items.Current.Name -cne '适用范围：均衡器 · 读取、板载保存') {
         throw "Unexpected direct scope items: $($items.Current.Name)"
     }
     $hash = Copy-AndVerifyAbbreviatedSha256 'plugin-sha256:smoke.webp' 'plugin-copy-sha256:smoke.webp'

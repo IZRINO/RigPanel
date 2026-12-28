@@ -214,7 +214,7 @@ function Set-SmokeAppSettingsForRestart {
     Assert-SavedSettings $true $true $false 'exit'
     Click-Element (Wait-Node '任务栏显示设备电量' $button -Enabled)
     Assert-SavedSettings $true $true $true 'exit'
-    Invoke-NodeKey (Wait-Node '隐藏到任务栏托盘' $radio -Enabled) 0x20
+    Invoke-NodeKey (Wait-Node '隐藏到托盘' $radio -Enabled) 0x20
     Assert-SavedSettings $true $true $true 'minimize_to_tray'
     Click-Element (Wait-Node '开机自启动' $button -Enabled)
     Assert-SavedSettings $false $true $true 'minimize_to_tray'
@@ -239,7 +239,7 @@ function Invoke-SmokeAppSettingsFlow {
         $startupCanvas = [RigPanelWindow]::ReadCanvasPixel($handle, (Join-Path $OutputDir 'app-settings-defaults.png'))
     }
     Test-SharedTheme
-    Click-Element (Wait-SmokeId 'back-from-app-settings' -Enabled)
+    Click-Element (Wait-SmokeId 'nav-devices' -Enabled)
     [void](Wait-Node '我的设备')
     Click-Element (Wait-SmokeId 'nav-app-settings' -Enabled)
     Set-SmokeAppSettingsForRestart
@@ -492,8 +492,8 @@ function Invoke-SmokeControlsFlow {
     [void](Wait-Node '42%' $text)
     Click-Node '输出增益：中'
     [void](Wait-Node '中' $text)
-    Click-Node '功放模式：CLASS-AB'
-    [void](Wait-Node 'CLASS-AB' $text)
+    Click-Node '功放模式：Class AB'
+    [void](Wait-Node 'Class AB' $text)
     $r = (Wait-Node '设备音量' $slider -Enabled).Current.BoundingRectangle
     # Slider adds px_3 (12 logical px) horizontal padding around the track.
     $pad = 12 * $uiScale
@@ -506,7 +506,7 @@ function Invoke-SmokeControlsFlow {
     [void](Wait-Node '无法确认是否已写入')
     [void](Wait-Node '设备值尚不可用')
     Wait-NodeGone '· 固件'
-    if (@(Find-Node '功放模式：CLASS-H' $radio | Where-Object { $_.Current.IsEnabled }).Count -ne 0) {
+    if (@(Find-Node '功放模式：Class H' $radio | Where-Object { $_.Current.IsEnabled }).Count -ne 0) {
         throw 'A second device write remained available after an unconfirmed write'
     }
     Save-Shot 'settings-unconfirmed'
@@ -548,7 +548,7 @@ function Invoke-SmokeControlsFlow {
     [RigPanelWindow]::Key($handle, 0x1b)
     [void](Wait-Node '我的设备')
     [void](Wait-Node '73%')
-    [void](Wait-Node 'CLASS-AB')
+    [void](Wait-Node 'Class AB')
     [void](Wait-Node '烟测音乐二')
     Save-Shot 'home-return'
 
@@ -709,7 +709,7 @@ function Invoke-SmokeSuite([string]$SuiteName) {
                 Test-SharedHome
                 Click-Element (Wait-SmokeId 'nav-app-settings' -Enabled)
                 Test-SharedTheme
-                Click-Element (Wait-SmokeId 'back-from-app-settings')
+                Click-Element (Wait-SmokeId 'nav-devices' -Enabled)
                 Click-Node '打开 测试耳放 的设置'
                 [void](Wait-SmokeId 'device-tabs')
                 if (@(Find-SmokeId 'direct-consent-cancel').Count -gt 0) {

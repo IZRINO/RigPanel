@@ -56,10 +56,10 @@ impl Field {
 
     pub(super) fn name(self) -> &'static str {
         match self {
-            Self::Frequency => "频率 (Hz)",
-            Self::Gain => "增益 (dB)",
+            Self::Frequency => "频率（Hz）",
+            Self::Gain => "增益（dB）",
             Self::Q => "Q 值",
-            Self::Preamp => "全局增益 (dB)",
+            Self::Preamp => "全局增益（dB）",
         }
     }
 

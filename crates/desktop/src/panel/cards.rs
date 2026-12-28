@@ -159,11 +159,11 @@ pub(super) fn card(
         .child(super::reveal_on_focus(card_body))
         .when(has_card_menu, |tile| {
             // The overlay is a sibling of the click target, not its descendant.
-            // Align the 28px menu button center (14px) with the 1px-bordered, 16px-padded 21px status row (27.5px).
+            // Align the 28px menu button cleanly on the 4px grid inside the 16px-padded card header.
             tile.child(
                 div()
                     .absolute()
-                    .top(px(13.))
+                    .top_3()
                     .right_4()
                     .block_mouse_except_scroll()
                     .child(actions(row, busy, cx)),
@@ -174,12 +174,12 @@ pub(super) fn card(
 fn header(row: &ModelRow, p: Palette, cx: &App) -> impl IntoElement + use<> {
     let has_card_menu = row.direct_permissions != PluginPermissions::default();
     div()
-        .min_h(px(43.))
+        .min_h(px(44.))
         .flex_shrink_0()
         .flex()
         .items_start()
         .gap_2()
-        .when(has_card_menu, |header| header.pr(px(34.)))
+        .when(has_card_menu, |header| header.pr(px(36.)))
         .child(
             div()
                 .flex()
@@ -201,11 +201,11 @@ fn header(row: &ModelRow, p: Palette, cx: &App) -> impl IntoElement + use<> {
         )
         .child(
             div()
-                .h(px(21.))
+                .h(px(20.))
                 .flex()
                 .flex_shrink_0()
                 .items_center()
-                .gap(px(5.))
+                .gap_1()
                 .child(
                     div()
                         .size(px(6.))
@@ -376,7 +376,7 @@ fn footer(
                 .child(
                     Button::new("enable")
                         .accessibility_id(format!("enable-device-{id}"))
-                        .primary()
+                        .outline()
                         .label(action)
                         .disabled(disabled)
                         .h(px(32.))
@@ -436,7 +436,6 @@ fn readouts(data: CardSummary, p: Palette, cx: &App) -> impl IntoElement + use<>
         if index != 0 {
             metrics = metrics.child(
                 div()
-                    .px(px(1.))
                     .flex_shrink_0()
                     .text_size(CAPTION)
                     .line_height(LH_CAPTION)
@@ -527,7 +526,6 @@ struct BatteryVisual {
     state: &'static str,
     visible_label: Option<&'static str>,
     icon: AssetIcon,
-    show_charging_icon: bool,
 }
 
 fn battery_visual(battery: BatteryReadout) -> BatteryVisual {
@@ -540,7 +538,6 @@ fn battery_visual(battery: BatteryReadout) -> BatteryVisual {
                 "电量过低"
             }),
             icon: AssetIcon::BatteryWarning,
-            show_charging_icon: battery.charging,
         },
         BatteryTone::Low => BatteryVisual {
             state: "低电量",
@@ -550,19 +547,16 @@ fn battery_visual(battery: BatteryReadout) -> BatteryVisual {
                 "低电量"
             }),
             icon: AssetIcon::BatteryLow,
-            show_charging_icon: battery.charging,
         },
         BatteryTone::Charging => BatteryVisual {
             state: "充电中",
             visible_label: Some("充电中"),
             icon: AssetIcon::BatteryCharging,
-            show_charging_icon: false,
         },
         BatteryTone::Normal => BatteryVisual {
             state: "电量正常",
             visible_label: None,
             icon: AssetIcon::Battery,
-            show_charging_icon: false,
         },
     }
 }
@@ -584,14 +578,7 @@ fn battery_readout(battery: BatteryReadout, p: Palette, cx: &App) -> impl IntoEl
         .flex_shrink_0()
         .items_center()
         .gap_1()
-        .child(Icon::new(visual.icon).size(px(15.)).text_color(icon_color))
-        .when(visual.show_charging_icon, |line| {
-            line.child(
-                Icon::new(AssetIcon::BatteryCharging)
-                    .size(px(14.))
-                    .text_color(p.online_ink),
-            )
-        })
+        .child(Icon::new(visual.icon).size_4().text_color(icon_color))
         .child(caption(format!("{}%", battery.percent), text_color).font(mono_font(cx)))
         .when_some(visual.visible_label, |line, label| {
             line.child(caption(

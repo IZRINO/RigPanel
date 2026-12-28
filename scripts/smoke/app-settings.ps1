@@ -22,7 +22,7 @@ function Assert-SettingsControls([bool]$Startup, [bool]$Minimized, [bool]$Batter
         }
     }
     foreach ($choice in @(
-        @{ Name = '隐藏到任务栏托盘'; Selected = !$ExitOnClose }
+        @{ Name = '隐藏到托盘'; Selected = !$ExitOnClose }
         @{ Name = '退出程序'; Selected = $ExitOnClose }
     )) {
         $node = Wait-Node $choice.Name ([System.Windows.Automation.ControlType]::RadioButton) -Enabled
@@ -139,7 +139,7 @@ function Test-SystemAppearanceFollow([string]$StartupTheme) {
     $followDarkFile = Join-Path $OutputDir 'app-theme-system-follow-dark.png'
     if (![RigPanelWindow]::HasColorInRect(
             $handle, $followDarkFile, [int]$rectDark.X, [int]$rectDark.Y - $bandHeight,
-            [int]$rectDark.Width, $bandHeight, 212, 243, 59, 4)) {
+            [int]$rectDark.Width, $bandHeight, 249, 115, 58, 4)) {
         throw 'Focus outline was lost on follow-system dark'
     }
     if ($uiScale -eq 1) {
@@ -227,7 +227,7 @@ function Test-AppSettingsDisabledSwitchAndBreakpoints {
 
         foreach ($viewport in @(@(520, 400), @(960, 700), @(1280, 700))) {
             $client = Set-SharedViewport $viewport[0] $viewport[1]
-            Assert-SharedLeft (Wait-SmokeId 'back-from-app-settings') $client
+            Assert-SharedLeft (Wait-SmokeId 'app-settings-title') $client
             Assert-SharedLeft (Wait-Node '外观') $client
             if ($viewport[0] -eq 520) {
                 $darkBounds = (Wait-SmokeId 'app-theme-dark').Current.BoundingRectangle
@@ -263,12 +263,12 @@ function Test-AppSettingsDisabledSwitchAndBreakpoints {
         $shotFile = Join-Path $OutputDir 'app-settings-switch-states.png'
         $isDark = [RigPanelWindow]::ReadCanvasPixel($handle, $shotFile).GetBrightness() -lt 0.5
         $checks = @(
-            @{ Node = $batterySwitch; Label = 'OFF track'; Color = $(if ($isDark) { @(106, 128, 144) } else { @(93, 110, 124) }) }
-            @{ Node = $batterySwitch; Label = 'OFF thumb'; Color = $(if ($isDark) { @(12, 16, 18) } else { @(255, 255, 255) }) }
-            @{ Node = $startupSwitch; Label = 'ON track'; Color = $(if ($isDark) { @(212, 243, 59) } else { @(197, 60, 14) }) }
-            @{ Node = $startupSwitch; Label = 'ON thumb'; Color = $(if ($isDark) { @(12, 16, 18) } else { @(255, 255, 255) }) }
-            @{ Node = $minimizedSwitch; Label = 'Disabled track'; Color = $(if ($isDark) { @(13, 17, 20) } else { @(231, 235, 239) }) }
-            @{ Node = $minimizedSwitch; Label = 'Disabled thumb'; Color = $(if ($isDark) { @(136, 155, 169) } else { @(78, 94, 108) }) }
+            @{ Node = $batterySwitch; Label = 'OFF track'; Color = $(if ($isDark) { @(106, 126, 142) } else { @(93, 110, 124) }) }
+            @{ Node = $batterySwitch; Label = 'OFF thumb'; Color = $(if ($isDark) { @(11, 14, 17) } else { @(255, 255, 255) }) }
+            @{ Node = $startupSwitch; Label = 'ON track'; Color = $(if ($isDark) { @(249, 115, 58) } else { @(197, 60, 14) }) }
+            @{ Node = $startupSwitch; Label = 'ON thumb'; Color = $(if ($isDark) { @(11, 14, 17) } else { @(255, 255, 255) }) }
+            @{ Node = $minimizedSwitch; Label = 'Disabled track'; Color = $(if ($isDark) { @(14, 18, 22) } else { @(231, 235, 239) }) }
+            @{ Node = $minimizedSwitch; Label = 'Disabled thumb'; Color = $(if ($isDark) { @(139, 156, 169) } else { @(78, 94, 108) }) }
         )
         foreach ($check in $checks) {
             $r = $check.Node.Current.BoundingRectangle
@@ -420,7 +420,7 @@ return {
         Save-Shot 'app-settings-battery-needs-auth'
 
         # 3. Grant ONLY read -> still NeedsAuthorization, normal tray icon.
-        Click-Element (Wait-SmokeId 'back-from-app-settings' -Enabled)
+        Click-Element (Wait-SmokeId 'nav-devices' -Enabled)
         [void](Wait-Node '我的设备')
         Click-Element (Wait-SmokeId 'nav-plugins' -Enabled)
         [void](Wait-SmokeId 'plugin-external')
@@ -441,11 +441,11 @@ return {
         Wait-TrayState $trayStateFile $false 'RigPanel'
 
         # 4. Grant background_battery with no confirmed reading -> AwaitingReading, normal tray icon.
-        [IO.File]::WriteAllText($fixtureFile, "connected=1`nepoch=1`nreading=none", $utf8)
-        Click-Element (Wait-SmokeId 'back-from-app-settings' -Enabled)
+        Click-Element (Wait-SmokeId 'nav-devices' -Enabled)
         [void](Wait-Node '我的设备')
         Click-Element (Wait-SmokeId 'nav-plugins' -Enabled)
         [void](Wait-SmokeId 'plugin-external')
+        [IO.File]::WriteAllText($fixtureFile, "connected=1`nepoch=1`nreading=none", $utf8)
         Click-Element (Scroll-ToPluginNode 'plugin-direct:smoke.battery' -AutomationId)
         [void](Wait-SmokeId 'direct-consent-title')
         Set-ConsentCheckbox 'direct-consent-background-battery' $true
@@ -480,7 +480,7 @@ return {
         Wait-BatteryHelp '托盘显示 合成无线鼠标 · 64% · 未充电'
         Wait-TrayState $trayStateFile $true '合成无线鼠标 · 64% · 未充电'
         [IO.File]::AppendAllText($pluginPath, "`n-- fingerprint mutated`n", $utf8)
-        Click-Element (Wait-SmokeId 'back-from-app-settings' -Enabled)
+        Click-Element (Wait-SmokeId 'nav-devices' -Enabled)
         [void](Wait-Node '我的设备')
         Click-Node '刷新'
         Wait-TrayState $trayStateFile $false 'RigPanel'
@@ -489,11 +489,11 @@ return {
         Wait-BatteryHelp '缺少授权'
 
         # 9. Re-grant under new sha256, then revoke ONLY background_battery (advances grant_generation).
-        [IO.File]::WriteAllText($fixtureFile, "connected=1`nepoch=2`nreading=55,charging", $utf8)
-        Click-Element (Wait-SmokeId 'back-from-app-settings' -Enabled)
+        Click-Element (Wait-SmokeId 'nav-devices' -Enabled)
         [void](Wait-Node '我的设备')
         Click-Element (Wait-SmokeId 'nav-plugins' -Enabled)
         [void](Wait-SmokeId 'plugin-external')
+        [IO.File]::WriteAllText($fixtureFile, "connected=1`nepoch=2`nreading=55,charging", $utf8)
         Click-Element (Scroll-ToPluginNode 'plugin-direct:smoke.battery' -AutomationId)
         [void](Wait-SmokeId 'direct-consent-title')
         Set-ConsentCheckbox 'direct-consent-read' $true
@@ -518,7 +518,7 @@ return {
         Wait-BatteryHelp '缺少授权'
 
         # 10. Re-grant background_battery, then disable global taskbar battery switch -> normal tray icon.
-        Click-Element (Wait-SmokeId 'back-from-app-settings' -Enabled)
+        Click-Element (Wait-SmokeId 'nav-devices' -Enabled)
         [void](Wait-Node '我的设备')
         Click-Element (Wait-SmokeId 'nav-plugins' -Enabled)
         [void](Wait-SmokeId 'plugin-external')

@@ -15,10 +15,10 @@ impl PageShell {
     /// Measure a page band against the full client width (`viewport_width`) while
     /// reserving `rail_width` for the persistent left channel rail. Breakpoint
     /// gutters (`<640px -> 16px`, `>=640px -> 24px`) follow `viewport_width` so
-    /// the 58px rail never shifts responsive breakpoints.
+    /// the 64px rail never shifts responsive breakpoints.
     pub(super) fn for_viewport(viewport_width: Pixels, rail_width: Pixels) -> Self {
         let available = (viewport_width - rail_width).max(px(0.));
-        let width = available.min(px(1200.));
+        let width = available.min(px(1440.));
         Self {
             left: (available - width) / 2.,
             width,
@@ -193,7 +193,7 @@ pub(super) fn back_button(id: &'static str, destination: &'static str) -> Button
         .icon(IconName::ArrowLeft)
         .label("返回")
         .accessibility_label(destination)
-        .tooltip(format!("{destination} (Esc)"))
+        .tooltip(format!("{destination} · Esc"))
 }
 
 #[cfg(test)]
@@ -247,26 +247,27 @@ mod tests {
             (1040., 24., 1016.),
             (1120., 24., 1096.),
             (1200., 24., 1176.),
-            (1440., 144., 1296.),
+            (1440., 24., 1416.),
+            (1600., 104., 1496.),
         ] {
             let shell = PageShell::for_width(px(client));
             assert_eq!(shell.left + shell.padding, px(expected_left));
             assert_eq!(shell.left + shell.width - shell.padding, px(expected_right));
         }
 
-        // With the 58px rail active at >=640px, padding still switches at 640px client width.
+        // With the 64px rail active at >=640px, padding still switches at 640px client width.
         let narrow = PageShell::for_viewport(px(639.), px(0.));
         assert_eq!(narrow.padding, px(16.));
         assert_eq!(narrow.width, px(639.));
 
-        let at_640 = PageShell::for_viewport(px(640.), px(58.));
+        let at_640 = PageShell::for_viewport(px(640.), px(64.));
         assert_eq!(at_640.padding, px(24.));
-        assert_eq!(at_640.width, px(582.));
+        assert_eq!(at_640.width, px(576.));
         assert_eq!(at_640.left, px(0.));
 
-        let wide = PageShell::for_viewport(px(1440.), px(58.));
+        let wide = PageShell::for_viewport(px(1600.), px(64.));
         assert_eq!(wide.padding, px(24.));
-        assert_eq!(wide.width, px(1200.));
-        assert_eq!(wide.left, px(91.));
+        assert_eq!(wide.width, px(1440.));
+        assert_eq!(wide.left, px(48.));
     }
 }

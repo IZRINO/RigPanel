@@ -19,9 +19,7 @@ use rigpanel_platform::DeviceModelSpec;
 
 use crate::panel::illustrations;
 use crate::theme::controls::{Button, chamfer_backdrop, section_heading};
-use crate::theme::{
-    CAPTION, LH_CAPTION, Palette, RADIUS_CHAMFER, RADIUS_SHARP, focus_outline, mono_font,
-};
+use crate::theme::{CAPTION, LH_CAPTION, Palette, RADIUS_CHAMFER, RADIUS_SHARP, focus_outline};
 use crate::viewport3d::{
     AdapterPreference, CameraPreset, DEFAULT_STAGE_HEIGHT, DEFAULT_STAGE_WIDTH, LoadedScene,
     OrbitCamera, SceneMode, TickMode, ViewportBridge, load_glb_bytes, pick_hotspot,
@@ -34,7 +32,6 @@ const DAMP_INTERVAL: Duration = Duration::from_millis(16);
 const DRAG_ORBIT_RAD_PER_PX: f32 = 0.008;
 const KEY_ORBIT_STEP_RAD: f32 = 0.14;
 const DRAG_CLICK_THRESHOLD_PX: f32 = 4.0;
-const VIEWPORT_HEIGHT_PX: f32 = 280.0;
 
 enum ViewportStatus {
     Hidden,
@@ -143,6 +140,7 @@ impl DeviceViewport {
         }
         let pose = self.camera.pose();
         let highlighted = self.selected_hotspot;
+        let accent_rgb = Palette::new(cx).accent_linear_rgb();
         let Some(bridge) = self.ensure_bridge() else {
             self.enter_fallback("无法初始化 3D 视口，已回退为设备预览图。", cx);
             return false;
@@ -157,6 +155,7 @@ impl DeviceViewport {
             SceneMode::LoadedModel {
                 camera: pose,
                 highlighted_hotspot: highlighted,
+                accent_rgb,
             },
             effective_mode,
             |old| cx.drop_image(old, None),
@@ -342,6 +341,7 @@ impl SettingsPanel {
 
     pub(super) fn render_device_viewport(
         &mut self,
+        stage_height: Pixels,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -385,11 +385,13 @@ impl SettingsPanel {
                     row.child(
                         div()
                             .id("viewport-selected-hotspot")
+                            .role(Role::Label)
+                            .aria_label(hotspot.label.clone())
+                            .aria_description(format!("关联功能 {}", hotspot.target))
                             .flex()
                             .items_center()
-                            .gap_1p5()
                             .px_2()
-                            .py_0p5()
+                            .py_1()
                             .rounded(RADIUS_SHARP)
                             .bg(palette.accent_subtle)
                             .border_1()
@@ -399,17 +401,54 @@ impl SettingsPanel {
                                     .text_size(CAPTION)
                                     .line_height(LH_CAPTION)
                                     .text_color(palette.ink),
-                            )
-                            .child(
-                                Label::new(hotspot.target.clone())
-                                    .font(mono_font(cx))
-                                    .text_size(CAPTION)
-                                    .line_height(LH_CAPTION)
-                                    .text_color(palette.accent_ink),
                             ),
                     )
                 },
             );
+
+        let presets_overlay = {
+            let presets = self.viewport.presets.clone();
+            div()
+                .id("viewport-preset-overlay")
+                .absolute()
+                .right_3()
+                .bottom_3()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .p_1()
+                .rounded(crate::theme::RADIUS_CONTROL)
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.surface.opacity(0.90))
+                .children(presets.into_iter().enumerate().map(|(idx, preset)| {
+                    let id = format!("viewport-preset-item-{idx}");
+                    let preset_for_click = preset.clone();
+                    Button::new(id.clone())
+                        .accessibility_id(id)
+                        .small()
+                        .ghost()
+                        .label(preset.label)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            cx.stop_propagation();
+                            view.viewport.camera.apply_preset(&preset_for_click);
+                            view.ensure_viewport_animation(window, cx);
+                        }))
+                }))
+                .child(
+                    Button::new("viewport-preset-reset")
+                        .accessibility_id("viewport-preset-reset")
+                        .small()
+                        .ghost()
+                        .label("重置")
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            cx.stop_propagation();
+                            view.viewport.camera.reset();
+                            view.ensure_viewport_animation(window, cx);
+                        })),
+                )
+        };
 
         let stage_el: AnyElement = match (&self.viewport.status, active_frame) {
             (ViewportStatus::Active, Some(frame)) => {
@@ -431,10 +470,8 @@ impl SettingsPanel {
                     .tab_index(0)
                     .relative()
                     .w_full()
-                    .h(px(VIEWPORT_HEIGHT_PX))
+                    .h(stage_height)
                     .rounded(RADIUS_SHARP)
-                    .border_1()
-                    .border_color(palette.border)
                     .bg(stage_bg)
                     .overflow_hidden()
                     .cursor_grab()
@@ -451,6 +488,7 @@ impl SettingsPanel {
                         .size_full(),
                     )
                     .child(img(frame).w_full().h_full().object_fit(ObjectFit::Contain))
+                    .child(presets_overlay)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|view, event: &MouseDownEvent, window, cx| {
@@ -566,88 +604,54 @@ impl SettingsPanel {
             _ => return None,
         };
 
-        let controls_row = matches!(self.viewport.status, ViewportStatus::Active).then(|| {
-            let presets = self.viewport.presets.clone();
-            let hotspots: Vec<(usize, String, String)> = self
-                .viewport
-                .scene
-                .as_ref()
-                .map(|scene| {
-                    scene
-                        .hotspots
-                        .iter()
-                        .enumerate()
-                        .map(|(i, h)| (i, h.label.clone(), h.target.clone()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let selected = self.viewport.selected_hotspot;
-
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
+        let controls_row = matches!(self.viewport.status, ViewportStatus::Active)
+            .then(|| {
+                let hotspots: Vec<(usize, String, String)> = self
+                    .viewport
+                    .scene
+                    .as_ref()
+                    .map(|scene| {
+                        scene
+                            .hotspots
+                            .iter()
+                            .enumerate()
+                            .map(|(i, h)| (i, h.label.clone(), h.target.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if hotspots.is_empty() {
+                    return None;
+                }
+                let selected = self.viewport.selected_hotspot;
+                Some(
                     div()
+                        .id("viewport-hotspot-list")
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap_1p5()
-                        .children(presets.into_iter().enumerate().map(|(idx, preset)| {
-                            let id = format!("viewport-preset-item-{idx}");
-                            let preset_for_click = preset.clone();
+                        .gap_2()
+                        .child(
+                            Label::new("交互热点")
+                                .text_size(CAPTION)
+                                .line_height(LH_CAPTION)
+                                .text_color(palette.muted),
+                        )
+                        .children(hotspots.into_iter().map(|(idx, label, target)| {
+                            let id = format!("viewport-hotspot-{idx}");
                             Button::new(id.clone())
                                 .accessibility_id(id)
+                                .aria_description(format!("定位至 {target}"))
                                 .small()
-                                .outline()
-                                .label(preset.label)
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.viewport.camera.apply_preset(&preset_for_click);
-                                    view.ensure_viewport_animation(window, cx);
+                                .selected(selected == Some(idx))
+                                .label(label)
+                                .disabled(false)
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.activate_hotspot(idx, cx);
                                 }))
-                        }))
-                        .child(
-                            Button::new("viewport-preset-reset")
-                                .accessibility_id("viewport-preset-reset")
-                                .small()
-                                .ghost()
-                                .label("重置")
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.viewport.camera.reset();
-                                    view.ensure_viewport_animation(window, cx);
-                                })),
-                        ),
+                        })),
                 )
-                .when(!hotspots.is_empty(), |col| {
-                    col.child(
-                        div()
-                            .id("viewport-hotspot-list")
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                Label::new("交互热点")
-                                    .text_size(CAPTION)
-                                    .line_height(LH_CAPTION)
-                                    .text_color(palette.muted),
-                            )
-                            .children(hotspots.into_iter().map(|(idx, label, target)| {
-                                let id = format!("viewport-hotspot-{idx}");
-                                Button::new(id.clone())
-                                    .accessibility_id(id)
-                                    .aria_description(format!("定位至 {target}"))
-                                    .small()
-                                    .selected(selected == Some(idx))
-                                    .label(label)
-                                    .disabled(false)
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.activate_hotspot(idx, cx);
-                                    }))
-                            })),
-                    )
-                })
-        });
+            })
+            .flatten();
 
         Some(
             div()

@@ -574,6 +574,7 @@ fn warp_renders_loaded_glb_with_texture_and_hotspot_highlight() {
             SceneMode::LoadedModel {
                 camera: cam.pose(),
                 highlighted_hotspot: None,
+                accent_rgb: [0.95, 0.17, 0.04],
             },
             TickMode::Synchronous,
             |_| {},
@@ -607,6 +608,7 @@ fn warp_renders_loaded_glb_with_texture_and_hotspot_highlight() {
             SceneMode::LoadedModel {
                 camera: cam.pose(),
                 highlighted_hotspot: Some(0),
+                accent_rgb: [0.95, 0.17, 0.04],
             },
             TickMode::Synchronous,
             |_| {},
