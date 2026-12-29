@@ -19,7 +19,7 @@ local ADDR_POLLING_RATE = 0
 local ADDR_ACTIVE_DPI = 4
 local ADDR_LOD = 10
 local ADDR_DPI_STAGE_BASE = 12
-local ADDR_DPI_STAGE_STRIDE = 8
+local ADDR_DPI_STAGE_STRIDE = 4
 local ADDR_DEBOUNCE = 169
 local ADDR_MOTION_SYNC = 171
 local ADDR_SENSOR_ANGLE = 189
@@ -298,7 +298,8 @@ local function append_delay(out: { { kind: number, code: number, delay_ms: numbe
     if last ~= nil then
         last.delay_ms += ms
     else
-        out[#out + 1] = { kind = 0x00, code = 0, delay_ms = ms }
+        -- ATK _e entries attach delay to a preceding action; kind 0x00 is not a pure delay.
+        rigpanel.err("constraint_violation")
     end
 end
 
@@ -412,10 +413,6 @@ local function read_macro_slot(hid: HidHandle, base: number): RigPanelOnboardMac
             local input = MASK_TO_MOUSE_INPUT[code]
             if input == nil then rigpanel.err("invalid_response") end
             events[#events + 1] = { op = "mouse_up", input = input }
-        elseif kind == 0x00 then
-            if code ~= 0 or delay_ms == 0 then
-                rigpanel.err("invalid_response")
-            end
         else
             rigpanel.err("invalid_response")
         end
@@ -621,6 +618,9 @@ local function encode(
             local mask = MOUSE_INPUT_TO_MASK[input_name]
             return { make_frame(CMD_SET_EEPROM, addr, with_record_crc({ 1, mask, 0 })) }
         elseif binding.kind == "input" then
+            if binding.input == input_name then
+                rigpanel.err("constraint_violation")
+            end
             local mask = MOUSE_INPUT_TO_MASK[binding.input]
             if mask == nil then
                 rigpanel.err("constraint_violation")

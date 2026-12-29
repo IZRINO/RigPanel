@@ -33,13 +33,14 @@ output_report_id = 0x08
 [input_surface]
 views = [
     { id = "top", image = "assets/preview-top.png" },
+    { id = "side", image = "assets/preview-side.png" },
 ]
 triggers = [
     { input = "mouse_left", label = "左键", remappable = true, source = "standard_hid", view = "top", hotspot_polygon = [[0.20, 0.08], [0.47, 0.08], [0.47, 0.36], [0.20, 0.36]] },
     { input = "mouse_right", label = "右键", remappable = true, source = "standard_hid", view = "top", hotspot_polygon = [[0.53, 0.08], [0.80, 0.08], [0.80, 0.36], [0.53, 0.36]] },
     { input = "mouse_middle", label = "中键", remappable = true, source = "standard_hid", view = "top", hotspot_polygon = [[0.47, 0.14], [0.53, 0.14], [0.53, 0.30], [0.47, 0.30]] },
-    { input = "mouse_back", label = "后退", remappable = true, source = "standard_hid", view = "top", hotspot_polygon = [[0.14, 0.44], [0.24, 0.44], [0.24, 0.56], [0.14, 0.56]] },
-    { input = "mouse_forward", label = "前进", remappable = true, source = "standard_hid", view = "top", hotspot_polygon = [[0.14, 0.30], [0.24, 0.30], [0.24, 0.42], [0.14, 0.42]] },
+    { input = "mouse_back", label = "后退", remappable = true, source = "standard_hid", view = "side", hotspot_polygon = [[0.30, 0.34], [0.48, 0.34], [0.48, 0.48], [0.30, 0.48]] },
+    { input = "mouse_forward", label = "前进", remappable = true, source = "standard_hid", view = "side", hotspot_polygon = [[0.52, 0.34], [0.70, 0.34], [0.70, 0.48], [0.52, 0.48]] },
 ]
 
 [onboard_macro]

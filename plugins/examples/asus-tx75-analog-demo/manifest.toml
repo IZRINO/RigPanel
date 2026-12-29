@@ -1,0 +1,133 @@
+schema_version = 4
+version = "0.1.0"
+grant_version = 1
+plugin_id = "example.asus-tx75-analog-demo"
+device = "ASUS TX75 Analog Gaming Keyboard"
+short_name = "ASUS TX75 Analog Demo"
+category = "keyboard"
+power_source = "battery"
+
+# Unverified PID 0x0B05:0x1D69 (7529) is intentionally excluded per
+# docs/research/asus-tx75-analog.md.
+[[matches]]
+vid = 0x0B05
+pid = 0x1D6A
+connection = "wireless_24g"
+role = "receiver"
+sub_device_probe = false
+control_report_id = 2
+
+[[matches]]
+vid = 0x0B05
+pid = 0x1D68
+connection = "usb"
+role = "direct"
+control_report_id = 0
+
+# Manifest v4 derives the primary control HidCollectionSpec from role = "control"
+# and forbids specifying both [hid] and [[hid_collections]].
+[[hid_collections]]
+alias = "control"
+role = "control"
+interface = 2
+usage_page = 0xFF00
+usage = 0x0001
+input_bytes = 64
+output_bytes = 65
+input_report_id = 2
+output_report_id = 2
+
+[[hid_collections]]
+alias = "event"
+role = "event_push"
+interface = 3
+usage_page = 0xFFC0
+usage = 0x0001
+input_bytes = 21
+output_bytes = 0
+input_report_id = 4
+
+[input_surface]
+views = [
+    { id = "top", image = "assets/preview-top.png" },
+    { id = "side", image = "assets/preview-side.png" },
+]
+triggers = [
+    { input = "KeyW", label = "W", remappable = true, source = "standard_hid", view = "top", hotspot_polygon = [[0.22, 0.24], [0.32, 0.24], [0.32, 0.42], [0.22, 0.42]] },
+    { input = "KeyA", label = "A", remappable = true, source = "standard_hid", view = "top", hotspot_polygon = [[0.14, 0.46], [0.24, 0.46], [0.24, 0.64], [0.14, 0.64]] },
+    { input = "KeyS", label = "S", remappable = true, source = "standard_hid", view = "top", hotspot_polygon = [[0.26, 0.46], [0.36, 0.46], [0.36, 0.64], [0.26, 0.64]] },
+    { input = "KeyD", label = "D", remappable = true, source = "standard_hid", view = "top", hotspot_polygon = [[0.38, 0.46], [0.48, 0.46], [0.48, 0.64], [0.38, 0.64]] },
+    { input = "Space", label = "Space", remappable = true, source = "standard_hid", view = "top", hotspot_polygon = [[0.28, 0.68], [0.72, 0.68], [0.72, 0.84], [0.28, 0.84]] },
+    { input = "encoder_press:0", label = "Knob Press", remappable = true, source = "vendor_report", view = "side", hotspot_polygon = [[0.72, 0.34], [0.88, 0.34], [0.88, 0.56], [0.72, 0.56]] },
+]
+
+# No [onboard_macro]: Gear Link 1.00.20 WebHID exposes no onboard macro protocol.
+
+[[capabilities]]
+id = "device.firmware_version"
+type = "firmware_version"
+access = "read"
+readback = "exact"
+
+[[capabilities]]
+id = "power.battery"
+type = "battery_status"
+access = "read"
+readback = "exact"
+
+[[capabilities]]
+id = "keyboard.actuation"
+type = "integer"
+unit = "micrometer"
+min = 100
+max = 3400
+step = 10
+access = ["read", "onboard"]
+readback = "exact"
+
+[[capabilities]]
+id = "keyboard.dead_zone"
+type = "integer"
+unit = "micrometer"
+min = 0
+max = 1000
+step = 10
+access = ["read", "onboard"]
+readback = "exact"
+
+[[capabilities]]
+id = "keyboard.rapid_trigger"
+type = "rapid_trigger"
+selector = "trigger"
+access = ["read", "onboard"]
+readback = "exact"
+
+[[capabilities]]
+id = "keyboard.socd"
+type = "bool"
+access = ["read", "onboard"]
+readback = "exact"
+
+[[capabilities]]
+id = "keyboard.polling_rate"
+type = "choice"
+values = ["1000", "8000"]
+access = ["read", "onboard"]
+readback = "exact"
+
+[[capabilities]]
+id = "device.active_profile"
+type = "integer"
+unit = "count"
+min = 1
+max = 6
+step = 1
+access = ["read", "onboard"]
+readback = "exact"
+
+[[capabilities]]
+id = "keyboard.remap"
+type = "trigger_binding"
+selector = "trigger"
+access = ["read", "onboard"]
+readback = "exact"

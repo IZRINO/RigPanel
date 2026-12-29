@@ -215,6 +215,184 @@
     },
     {
       "target": {
+        "standard": "mouse.dpi.stage"
+      },
+      "selector": {
+        "kind": "stage",
+        "index": 4
+      },
+      "before": {
+        "record": {
+          "x": {
+            "integer": 1600
+          },
+          "y": {
+            "integer": 1600
+          }
+        }
+      },
+      "write": {
+        "record": {
+          "x": {
+            "integer": 3200
+          },
+          "y": {
+            "integer": 3200
+          }
+        }
+      },
+      "reject": [
+        {
+          "record": {
+            "x": {
+              "integer": 10025
+            },
+            "y": {
+              "integer": 1000
+            }
+          }
+        }
+      ],
+      "exchanges": [
+        {
+          "query": {
+            "request": "080300000000000000000000000000004a",
+            "replies": [
+              "0803000000040100000000000000000045"
+            ]
+          }
+        },
+        {
+          "query": {
+            "request": "081000000000000000000000000000003d",
+            "replies": [
+              "0810000000020107000000000000000033"
+            ]
+          }
+        },
+        {
+          "query": {
+            "request": "080800001c010400000000000000000024",
+            "replies": [
+              "080800001c049f9f0017000000000000d0"
+            ]
+          }
+        },
+        {
+          "query": {
+            "request": "081200000000000000000000000000003b",
+            "replies": [
+              "0812000000020300000000000000000036"
+            ]
+          }
+        },
+        {
+          "send": {
+            "request": "080700001c043f3f4493000000000000d1",
+            "after_ms": 0
+          }
+        },
+        {
+          "query": {
+            "request": "080800001c010400000000000000000024",
+            "replies": [
+              "080800001c043f3f4493000000000000d0"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "target": {
+        "standard": "mouse.dpi.stage"
+      },
+      "selector": {
+        "kind": "stage",
+        "index": 7
+      },
+      "before": {
+        "record": {
+          "x": {
+            "integer": 6400
+          },
+          "y": {
+            "integer": 6400
+          }
+        }
+      },
+      "write": {
+        "record": {
+          "x": {
+            "integer": 12050
+          },
+          "y": {
+            "integer": 24000
+          }
+        }
+      },
+      "reject": [
+        {
+          "record": {
+            "x": {
+              "integer": 42100
+            },
+            "y": {
+              "integer": 800
+            }
+          }
+        }
+      ],
+      "exchanges": [
+        {
+          "query": {
+            "request": "080300000000000000000000000000004a",
+            "replies": [
+              "0803000000040100000000000000000045"
+            ]
+          }
+        },
+        {
+          "query": {
+            "request": "081000000000000000000000000000003d",
+            "replies": [
+              "0810000000020107000000000000000033"
+            ]
+          }
+        },
+        {
+          "query": {
+            "request": "0808000028010400000000000000000018",
+            "replies": [
+              "0808000028047f7f88cf000000000000c4"
+            ]
+          }
+        },
+        {
+          "query": {
+            "request": "081200000000000000000000000000003b",
+            "replies": [
+              "0812000000020300000000000000000036"
+            ]
+          }
+        },
+        {
+          "send": {
+            "request": "080700002804281762b4000000000000c5",
+            "after_ms": 0
+          }
+        },
+        {
+          "query": {
+            "request": "0808000028010400000000000000000018",
+            "replies": [
+              "080800002804281762b4000000000000c4"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "target": {
         "standard": "mouse.polling_rate"
       },
       "before": {
@@ -558,6 +736,12 @@
             "kind": "macro_slot",
             "slot": 12
           }
+        },
+        {
+          "trigger_binding": {
+            "kind": "input",
+            "input": "mouse_back"
+          }
         }
       ],
       "exchanges": [
@@ -668,6 +852,23 @@
               {
                 "op": "key_down",
                 "input": "KeyA"
+              }
+            ]
+          }
+        },
+        {
+          "onboard_macro": {
+            "ir_version": 1,
+            "trigger_mode": "once_on_press",
+            "events": [
+              {
+                "op": "delay",
+                "ms": 10
+              },
+              {
+                "op": "key_tap",
+                "input": "KeyA",
+                "hold_ms": 10
               }
             ]
           }

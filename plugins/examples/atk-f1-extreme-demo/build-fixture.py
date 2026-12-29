@@ -27,7 +27,7 @@ ADDR_POLLING_RATE = 0
 ADDR_ACTIVE_DPI = 4
 ADDR_LOD = 10
 ADDR_DPI_STAGE_BASE = 12
-ADDR_DPI_STAGE_STRIDE = 8
+ADDR_DPI_STAGE_STRIDE = 4
 ADDR_DEBOUNCE = 169
 ADDR_MOTION_SYNC = 171
 ADDR_SENSOR_ANGLE = 189
@@ -189,38 +189,82 @@ def macro_write_exchanges(slot, steps):
     return frames
 
 
-def make_synthetic_png(width=64, height=64):
-    """Create a tiny deterministic top-view mouse silhouette PNG with stdlib."""
+def _encode_png_rgba(width, height, pixel_fn):
     rows = []
     for y in range(height):
         row = bytearray([0])
         ny = (y + 0.5) / height
         for x in range(width):
             nx = (x + 0.5) / width
-            dx = (nx - 0.5) / 0.30
-            dy = (ny - 0.5) / 0.42
-            inside = dx * dx + dy * dy <= 1.0
-            if inside:
-                row.extend((42, 48, 56))
-            else:
-                row.extend((18, 20, 24))
+            row.extend(pixel_fn(nx, ny))
         rows.append(bytes(row))
     raw = zlib.compress(b"".join(rows), 9)
 
     def chunk(tag, body):
         return struct.pack(">I", len(body)) + tag + body + struct.pack(">I", zlib.crc32(tag + body) & 0xFFFFFFFF)
 
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", raw) + chunk(b"IEND", b"")
 
 
-def build():
-    png_path = SOURCE / "assets" / "preview-top.png"
-    png_path.parent.mkdir(parents=True, exist_ok=True)
-    png_bytes = make_synthetic_png()
-    png_path.write_bytes(png_bytes)
+def make_top_png(width=64, height=64):
+    """Create a deterministic top-view mouse silhouette RGBA PNG with stdlib."""
+    def pixel(nx, ny):
+        dx = (nx - 0.5) / 0.30
+        dy = (ny - 0.5) / 0.42
+        if dx * dx + dy * dy <= 1.0:
+            if 0.08 <= ny <= 0.36 and (0.20 <= nx <= 0.47 or 0.53 <= nx <= 0.80):
+                return (62, 72, 86, 255)
+            if 0.14 <= ny <= 0.30 and 0.47 <= nx <= 0.53:
+                return (96, 112, 132, 255)
+            return (42, 48, 56, 255)
+        return (18, 20, 24, 255)
 
-    files = ["manifest.toml", "plugin.luau", "assets/preview-top.png"]
+    return _encode_png_rgba(width, height, pixel)
+
+
+def make_side_png(width=64, height=64):
+    """Create a deterministic side-view mouse silhouette RGBA PNG with stdlib."""
+    def pixel(nx, ny):
+        dx = (nx - 0.5) / 0.42
+        dy = (ny - 0.62) / 0.24
+        if ny <= 0.66 and dx * dx + dy * dy <= 1.0:
+            if 0.34 <= ny <= 0.48 and (0.30 <= nx <= 0.48 or 0.52 <= nx <= 0.70):
+                return (88, 106, 128, 255)
+            return (42, 48, 56, 255)
+        return (18, 20, 24, 255)
+
+    return _encode_png_rgba(width, height, pixel)
+
+
+def dpi_stage_case(stage_index, before_xy, write_xy, reject_xy):
+    addr = ADDR_DPI_STAGE_BASE + stage_index * ADDR_DPI_STAGE_STRIDE
+    assert 12 <= addr <= 40 and addr + 4 <= 44
+    return {
+        "target": {"standard": "mouse.dpi.stage"},
+        "selector": {"kind": "stage", "index": stage_index},
+        "before": {"record": {"x": {"integer": before_xy[0]}, "y": {"integer": before_xy[1]}}},
+        "write": {"record": {"x": {"integer": write_xy[0]}, "y": {"integer": write_xy[1]}}},
+        "reject": [{"record": {"x": {"integer": reject_xy[0]}, "y": {"integer": reject_xy[1]}}}],
+        "exchanges": [
+            *q_online_and_target(),
+            q_get_eeprom(addr, 4, dpi_record(*before_xy)),
+            *q_write_support(),
+            send(CMD_SET_EEPROM, addr, dpi_record(*write_xy)),
+            q_get_eeprom(addr, 4, dpi_record(*write_xy)),
+        ],
+    }
+
+
+def build():
+    assets_dir = SOURCE / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    top_png_bytes = make_top_png()
+    side_png_bytes = make_side_png()
+    (assets_dir / "preview-top.png").write_bytes(top_png_bytes)
+    (assets_dir / "preview-side.png").write_bytes(side_png_bytes)
+
+    files = sorted(["manifest.toml", "plugin.luau", "assets/preview-top.png", "assets/preview-side.png"])
     with ZipFile(OUT / f"{NAME}.rgp", "w") as package:
         for relative in files:
             item = ZipInfo(relative, date_time=(1980, 1, 1, 0, 0, 0))
@@ -260,10 +304,14 @@ def build():
         "trigger_mode": "once_on_press",
         "events": [{"op": "key_down", "input": "KeyA"}],
     }
-
-    dpi_stage0_before = {"x": {"integer": 400}, "y": {"integer": 400}}
-    dpi_stage0_write = {"x": {"integer": 800}, "y": {"integer": 1600}}
-    dpi_stage0_bad = {"x": {"integer": 805}, "y": {"integer": 800}}
+    macro_leading_delay_reject = {
+        "ir_version": 1,
+        "trigger_mode": "once_on_press",
+        "events": [
+            {"op": "delay", "ms": 10},
+            {"op": "key_tap", "input": "KeyA", "hold_ms": 10},
+        ],
+    }
 
     cases = [
         {
@@ -297,20 +345,9 @@ def build():
                 q_get_eeprom(ADDR_ACTIVE_DPI, 2, with_record_crc(bytes([2]))),
             ],
         },
-        {
-            "target": {"standard": "mouse.dpi.stage"},
-            "selector": {"kind": "stage", "index": 0},
-            "before": {"record": dpi_stage0_before},
-            "write": {"record": dpi_stage0_write},
-            "reject": [{"record": dpi_stage0_bad}],
-            "exchanges": [
-                *q_online_and_target(),
-                q_get_eeprom(ADDR_DPI_STAGE_BASE, 4, dpi_record(400, 400)),
-                *q_write_support(),
-                send(CMD_SET_EEPROM, ADDR_DPI_STAGE_BASE, dpi_record(800, 1600)),
-                q_get_eeprom(ADDR_DPI_STAGE_BASE, 4, dpi_record(800, 1600)),
-            ],
-        },
+        dpi_stage_case(0, (400, 400), (800, 1600), (805, 800)),
+        dpi_stage_case(4, (1600, 1600), (3200, 3200), (10025, 1000)),
+        dpi_stage_case(7, (6400, 6400), (12050, 24000), (42100, 800)),
         {
             "target": {"standard": "mouse.polling_rate"},
             "before": {"choice": "1000"},
@@ -381,7 +418,10 @@ def build():
             "selector": {"kind": "trigger", "input": "mouse_back"},
             "before": {"trigger_binding": {"kind": "passthrough"}},
             "write": {"trigger_binding": {"kind": "macro_slot", "slot": 1}},
-            "reject": [{"trigger_binding": {"kind": "macro_slot", "slot": 12}}],
+            "reject": [
+                {"trigger_binding": {"kind": "macro_slot", "slot": 12}},
+                {"trigger_binding": {"kind": "input", "input": "mouse_back"}},
+            ],
             "exchanges": [
                 *q_online_and_target(),
                 q_get_eeprom(KEY_ADDRS["mouse_back"], 4, with_record_crc(bytes([1, MOUSE_MASK["mouse_back"], 0]))),
@@ -395,7 +435,10 @@ def build():
             "selector": {"kind": "macro_slot", "slot": 0},
             "before": {"onboard_macro": macro_before},
             "write": {"onboard_macro": macro_write},
-            "reject": [{"onboard_macro": macro_reject}],
+            "reject": [
+                {"onboard_macro": macro_reject},
+                {"onboard_macro": macro_leading_delay_reject},
+            ],
             "exchanges": [
                 *q_online_and_target(),
                 *macro_read_exchanges(0, macro_before_steps),
@@ -407,7 +450,10 @@ def build():
     ]
     fixture = json.dumps({"version": 2, "cases": cases}, indent=2, ensure_ascii=False) + "\n"
     (OUT / f"{NAME}.fixture.json").write_text(fixture, encoding="utf-8", newline="\n")
-    print(f"{NAME}.rgp: {len(files)} entries, {len(cases)} cases, png={len(png_bytes)}B")
+    print(
+        f"{NAME}.rgp: {len(files)} entries, {len(cases)} cases, "
+        f"top_png={len(top_png_bytes)}B, side_png={len(side_png_bytes)}B"
+    )
 
 
 if __name__ == "__main__":
