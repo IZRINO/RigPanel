@@ -57,12 +57,13 @@ enum Observation { Known(Value), Unknown(Reason), Unavailable(Reason) }
 | `audio.drc` | 按证据描述启用、离散档位或可调参数；有阈值时注明单位及量程。 | 不凭空添加压缩比、阈值、档名。参数回读不能替代对目标应用的输入/输出测量。 |
 | `audio.mic.sidetone`、`audio.mic.agc`、`audio.mic.test` | 侧音只到本盒；AGC 描述启用或经验证的调节项；测试是主动开始/停止的命令，不是 Profile 属性。 | 测试须单独同意、限时、可停止，只返回电平等摘要，不保存原始音频；回听另行明确选择。不得绕过实体静音或误开其他麦克风。 |
 | `mouse.dpi.stage`、`mouse.dpi.active` | 按档设置 X/Y DPI（整数），活动档单列。 | 档数、档索引、各轴范围和步进、是否只能联动两轴。不能把分别设置的 X/Y 静默合并。 |
-| `mouse.polling_rate`、`mouse.lod`、`mouse.debounce`、`mouse.remap` | 回报率 Hz；静默高度（LOD）为已测距离或有出处的枚举；防抖为时长 ms 或枚举；改键为逻辑键到标准动作的映射。 | 列出允许的速率、单位、枚举、可映射键及动作；没有距离换算依据就不显示毫米。 |
+| `mouse.polling_rate`、`mouse.lod`、`mouse.debounce`、`mouse.remap` | 回报率 Hz（v4 整数 `hertz` `125..=8000` 或带可选 `hz` 后缀的数值枚举，最多 32 项）；静默高度（LOD）为有出处的 `choice`；防抖为时长 ms（v4 整数 `millisecond` `0..=50` 或带可选 `ms` 后缀的数值枚举）；改键为 `trigger_binding`（`selector = "trigger"`）。 | 列出允许的速率、单位、枚举、可映射键及动作；没有距离换算依据就不显示毫米。 |
+| `mouse.motion_sync`、`mouse.angle_snap`、`mouse.ripple_control`、`mouse.sensor_angle`、`mouse.sensor_mode`、`mouse.bhop_delay` | v4 传感器与运动控制：`motion_sync` / `angle_snap` / `ripple_control` 为 `bool`；`sensor_angle` 为 `integer`（`unit = "degree"`，`-30..=30`）；`sensor_mode` 为 `choice`（1–32 项非空唯一字符串）；`bhop_delay` 为 `integer`（`unit = "millisecond"`，`0..=1000`）或十进制毫秒 `choice`（可带 `ms` 后缀，`0..=1000`，数值唯一、1–32 项）。 | 仅按型号级实测证据逐项声明；角度、模式与防误跳延时不得跨型号或跨传感器假设通用。 |
 | `keyboard.remap`、`keyboard.layer` | `(层, 键) → 标准动作`，层的选择/内容按声明区分。 | 层数、键集合、保留键、作用域以及一键或整层提交。 |
-| `keyboard.actuation`、`keyboard.rapid_trigger`、`keyboard.socd`、`keyboard.polling_rate` | 磁轴触发行程用整数 µm；Rapid Trigger（RT）含启用和按下/抬起行程；SOCD 为相反方向键的处理规则；回报率 Hz。 | 每键或整组、有效行程与精度、RT 是否分方向、SOCD 允许的配对/模式；各项独立声明。 |
+| `keyboard.actuation`、`keyboard.rapid_trigger`、`keyboard.dead_zone`、`keyboard.socd`、`keyboard.polling_rate` | 磁轴触发行程为 `integer`（`unit = "micrometer"`，`100..=4000`）；Rapid Trigger（RT）为 `rapid_trigger` 记录（`enabled` / `continuous` 布尔值，以及 `press_um` / `release_um` 整数 `micrometer` `10..=4000`）；死区 `keyboard.dead_zone` 为 `integer`（`unit = "micrometer"`，`0..=2000`）；SOCD 为 `bool` 或 `choice`；回报率为 `integer`（`unit = "hertz"`，`125..=8000`）或可带 `hz` 后缀的数值 `choice`。 | 每键或整组、有效行程与精度、RT 是否分方向、死区上下界顺序、SOCD 允许的配对/模式；各项独立声明。 |
 | `macro.onboard` | 用下述 Macro IR 表达板载宏，按归属槽编译。 | 支持的事件、触发模式、事件数、时长、槽容量，是否可覆盖后读回并恢复。主软件托管执行是另一种权限和运行方式。 |
 | `lighting.effect`、`lighting.brightness` | 基础原语如关闭、常亮、呼吸；颜色、周期只在该原语支持时出现；亮度为整数千分比。 | 分区/单灯/整机、原语枚举、亮度范围及步进。灯效是可选声明。 |
-| `power.battery`、`power.sleep_timeout`；`device.slots`、`device.active_slot`、`device.firmware_version` | 电量为只读百分比及充电态，休眠以秒或明确枚举表示。板载槽信息、固件版本只读，切换活动槽是另一项操作。 | 不把未知电量显示为零。切槽若隐含修改多项且不能完整验证、恢复，就不开放写入。固件信息不授予升级权限。 |
+| `power.battery`、`power.sleep_timeout`；`device.slots`、`device.active_profile`、`device.firmware_version` | 电量为只读百分比及充电态；休眠为 `integer`（`unit = "second"`，`0..=7200`）或可带 `s`/`m` 后缀且折算至 `0..=7200` 秒的 `choice`；`device.active_profile` 为 `integer`（`unit = "count"`，`1..=16`）或可带 `profile_` 前缀的十进制档号 `choice`（`1..=16`，数值唯一、1–32 项）；板载槽信息、固件版本只读。 | 不把未知电量显示为零。切槽（`device.active_profile`）若隐含修改多项且不能完整验证、恢复，就不开放写入。固件信息不授予升级权限。 |
 
 ### 约束怎样变成控件
 
@@ -173,7 +174,7 @@ GPUI 对布尔值画开关，对 `choice` 的稳定枚举 ID 画选项，对定�
 
 ### 包内资源
 
-v2 和 v3 的 `.rgp` 清单可在顶层声明 `device_image = "assets/device.webp"`、`eq_presets = "presets/curves.json"` 或其中任意一个。路径按包内条目的原名精确匹配，允许子目录，分别接受 PNG 或 WebP、JSON 的普通条目。v1 和 v2 的原始包可继续加载并保留原有指纹及授权。
+v2–v4 的 `.rgp` 清单可在顶层声明 `device_image = "assets/device.webp"`、`eq_presets = "presets/curves.json"` 或其中任意一个；v4 另可通过 `[input_surface].views` 声明多视角静态 PNG/WebP 预览图（最多 8 个视角，路径位于 `assets/` 下，复用与 `device_image` 相同的静态图解码与尺寸/像素上限预检）。路径按包内条目的原名精确匹配，允许子目录，分别接受 PNG 或 WebP、JSON 的普通条目。v1 和 v2 的原始包可继续加载并保留原有指纹及授权。
 
 设备图使用静态 PNG 或 WebP，建议保留透明背景。每边最多 2048 像素，面积最多 2,097,152 像素。读取或解码无效时，设备卡片显示该类设备的线稿。
 
@@ -188,7 +189,7 @@ v2 和 v3 的 `.rgp` 清单可在顶层声明 `device_image = "assets/device.web
 
 #### 透明设备预览图（`assets/preview.webp`）与导出脚本
 
-Manifest v3（及 v2）可通过顶层 `device_image = "assets/preview.webp"` 声明随包静态透明预览图。主页卡片舞台在浅色与深色主题下共用抗融合纵深底色，优先显示 `preview.webp` 并保留四周 ≥10% 安全留白；缺失或解码失败时自动回退到设备分类线稿。桌面端按 LRU 有界缓存解码像素（最多 `16` 张且总计不超过 `16 MiB`），缩入托盘时调用 `release_all` 释放，恢复可见后按需重新加载。
+Manifest v2–v4 可通过顶层 `device_image = "assets/preview.webp"` 声明随包静态透明预览图。主页卡片舞台在浅色与深色主题下共用抗融合纵深底色，优先显示 `preview.webp` 并保留四周 ≥10% 安全留白；缺失或解码失败时自动回退到设备分类线稿。桌面端按 LRU 有界缓存解码像素（最多 `16` 张且总计不超过 `16 MiB`），缩入托盘时调用 `release_all` 释放，恢复可见后按需重新加载。
 
 推荐规范：
 
@@ -227,7 +228,7 @@ python plugins/nicehck-pureaural/candidate/build-package.py `
 
 ### 模块契约与在线范围
 
-脚本返回一张模块表。`read(hid, key)` 返回键对应的值，可附比较标记。标准能力沿用原有键字符串，插件专属键写作 `setting.<id>`。`encode(key, value, context)` 只做编码，返回 1–32 项待提交报告。v1 和 v2 均须导出 `encode`，v3 只在清单有可写项时要求导出。提交列表每项支持 `buffer` 或 `{ report = buffer, after_ms = 20 }`，省略间隔时取零。每项间隔为 0–50 ms 的整数，同一计划累计至多 500 ms。宿主冻结字节并兑现间隔，包括发出后续查询前的等待。缺省 `write` 由宿主按序发送，脚本提供 `write` 时按同一顺序完整发送宿主交给回调的预检缓冲区。
+脚本返回一张模块表。`read(hid, key, selector?)` 返回键对应的值，可附比较标记；标准能力沿用原有键字符串，插件专属键写作 `setting.<id>`，非索引项及 v1–v3 传入的 `selector` 为 `nil`。`encode(key, value, context?, selector?)` 只做编码：默认预算（v1–v3 与全部非 `macro.onboard` 的 v4 能力）返回 1–32 项待提交报告，单计划累计等待上限 500 ms；仅当 v4 清单为 `macro.onboard` 声明 `onboard` 写权限时启用分级预算（返回 1–64 项待提交报告，单计划累计等待上限 1200 ms）。v1 和 v2 均须导出 `encode`，v3–v4 只在清单有可写项时要求导出。提交列表每项支持 `buffer` 或 `{ report = buffer, after_ms = 20 }`，省略间隔时取零；每项间隔均为 0–50 ms 的整数。宿主冻结字节并兑现间隔，包括发出后续查询前的等待。缺省 `write` 由宿主按序发送，脚本提供 `write(hid, key, value, frames, selector?)` 时按同一顺序完整发送宿主交给回调的预检缓冲区。
 
 固件检查可提供 `inspect(hid)`，省略时通过 `read` 读取 `device.firmware_version`。导出可选的 `check_write_support(hid)` 前须声明读取该固件能力。直通兼容性回调须在同一句柄上查询设备并返回支持的版本，遇到不兼容版本可调用 `rigpanel.err("unsupported_firmware")`。此回调使用当前设置的读取授权。固定检查权限由用户独立选择。
 
@@ -247,15 +248,28 @@ python plugins/nicehck-pureaural/candidate/build-package.py `
 
 读数在声明量程内可以离格。写入目标须从 `min` 按 `step` 递增，并且每次写入前都要能用同一协议及当前读回上下文复编码原值。离格原值或协议无法复编码的原值仍可查看，不能据此提交写入。成功要求精确读回目标刻度。只有标准 `audio.mic.gain` 接受 `half_decibel`。采用该单位的插件源条目须声明最低宿主版本至少为 `0.2.0`。[半分贝验证](testing.md#标准麦克风增益半分贝)
 
-### 清单 v3 插件专属设置
+### 插件专属设置（v3–v4）与多 Report ID 集合
 
-`[[settings]]` 仅用于 v3，每包最多 8 项、4 个分组。`[[capabilities]]` 上限仍为 9。两类声明均可省略，至少需要一项。`id` 为 1–32 字节 ASCII，首字母小写，之后可用小写字母、数字、`_` 和 `-`。ID 在插件内唯一。`label`、`group` 和档位标签均为 1–128 UTF-8 字节的单行文字，禁止首尾空白、控制字符和 Unicode 双向控制符。分组按首次出现顺序排列，组内保持声明顺序。
+`[[settings]]` 用于 v3–v4，v3 冻结上限与 v4 扩展上限如下（两类声明 `[[capabilities]]` 与 `[[settings]]` 均可省略，至少需要一项）：
+
+- **v3 冻结上限**：`[[settings]]` 最多 8 项、4 个分组，单选 `values` 1–8 项；`[[capabilities]]` 最多 9 项（单选最多 5 项）；专属整数 `unit` 仅限 `count`（默认）、`permille`、`percent`、`decibel`。
+- **v4 扩展上限**：`[[settings]]` 最多 64 项、16 个分组，单选 `values` 1–32 项；`[[capabilities]]` 最多 64 项（单选最多 32 项）；专属整数 `unit` 额外允许 `hertz`、`millisecond`、`second`、`degree`、`dpi`、`micrometer`（仍拒绝 `half_decibel`）。
+
+`id` 为 1–32 字节 ASCII，首字母小写，之后可用小写字母、数字、`_` 和 `-`，在插件内唯一。`label`、`group` 和档位标签均为 1–128 UTF-8 字节的单行文字，禁止首尾空白、控制字符和 Unicode 双向控制符。分组按首次出现顺序排列，组内保持声明顺序。
 
 | `type` | 声明和值 |
 | --- | --- |
 | `bool` | 布尔值。省略数值约束和档位。 |
-| `integer` | 必填 `i32` `min`、`max`、正 `step`。合法值从 `min` 起，以 `step` 递增且不大于 `max`。`unit` 默认 `count`，可用 `permille`、`percent` 或 `decibel`。 |
-| `choice` | `values = [{ id = "near", label = "近场" }, …]`，1–8 项。每项的 `id` 按设置 ID 的规则校验，在本项设置内唯一。编解码与比较使用 ID。 |
+| `integer` | 必填 `i32` `min`、`max`、正 `step`。合法值从 `min` 起，以 `step` 递增且不大于 `max`。`unit` 默认 `count`；v3 可用 `permille`、`percent`、`decibel`，v4 另可用 `hertz`、`millisecond`、`second`、`degree`、`dpi`、`micrometer`。 |
+| `choice` | `values = [{ id = "near", label = "近场" }, …]`（v3 为 1–8 项，v4 为 1–32 项）。每项的 `id` 按设置 ID 的规则校验，在本项设置内唯一。编解码与比较使用 ID。 |
+
+v4 另支持在 `[[hid_collections]]`（最多 4 个集合，至少包含一个双向 `role = "control"` 且禁止 OS 独占键鼠 TLC `0x0001:0x0002|0x0006`）中按方向声明多 Report ID 数组：`input_report_ids`、`output_report_ids`、`feature_report_ids`（向后兼容单数 `input_report_id` / `output_report_id` / `feature_report_id`）。约束如下：
+
+- 每个方向最多 32 个 ID，禁止重复 ID；
+- 禁止将未编号 `0x00` 与带编号 ID 混用；
+- 同一方向禁止同时填写单数 `*_report_id` 与复数 `*_report_ids`；
+- 若某方向 `*_bytes == 0`，则该方向禁止声明非零单数 ID 或非空复数 `*_report_ids`；
+- 清单去重键同时纳入 `feature_bytes` 与规范化排序后的各方向有效 ID 集合以消除多集合歧义。多 ID / `hid.open(alias)` 的 Win32 运行时路由归属 `P4-B`（见 [ADR 0017](adr/0017-manifest-v4-p4a-control-plane-and-macro-readback.md)）。
 
 `access` 为 `read`、`adjust` 或 `onboard`，后两者包含读取。各项须声明 `readback = "exact"`。宿主按插件 ID 与局部设置 ID 隔离专属键。桌面设备页在有读取授权时自动读值，标准能力和 PEQ 沿用原分区。首版专属设置通过显式 `DirectHid` 授权访问。仅声明专属设置的包可单独获得读取授权，首次进入设备设置页直接读取这些项。
 
@@ -296,7 +310,7 @@ cargo run --locked -p rigpanel-cli -- plugin watch plugins/examples/pureaural-de
 夹具是最多 512 KiB 的 JSON，顶层含 `version` 和 `cases`。每个声明项准备一个用例。`before` 是带 `Value` 类型标签的预期初值，如 `{"bool": false}`、`{"integer": 20}` 或 `{"choice": "low"}`。为可写项提供一个不同于初值的 `write`，以及写后查询与回复。`reject` 可以列出越界、错类型或无法安全编码的值，v2 可写用例须至少提供一个，专属项须有一个违反清单约束的值。十六进制串包含报告 ID，声明 ID 的输入回复应是完整报告。一次查询可提供多个候选输入。额外、漏掉或不匹配的交换都会失败。
 
 - v1 用 `capability` 指定标准能力 ID，`exchanges` 按顺序列出 `{"query":{"request":"…","replies":["…"]}}` 和 `{"send":{"request":"…"}}`。[示例源码](../plugins/examples/pureaural-demo.rgp.luau) · [示例夹具](../plugins/examples/pureaural-demo.fixture.json)
-- v2 的 `target` 二选一，如 `{"standard":"audio.eq.peq"}` 或 `{"custom":"peq_preset_index"}`。专属目标填局部 ID，同一个用例只对应同一包内一个声明项。假 HID 使用同一套直通约束。`send` 可添加 `after_ms` 来核对预检间隔，省略表示零。`{"clean_input_timeout":{"request":"…"}}` 模拟完整出帧后已干净回收的输入等待超时，普通 `query` 的空 `replies` 仍表示终止操作的超时。假时钟核对下一输出的发送时刻。
+- v2 的 `target` 二选一，如 `{"standard":"audio.eq.peq"}` 或 `{"custom":"peq_preset_index"}`；专属目标填局部 ID，同一个用例只对应同一包内一个声明项。Manifest v4 索引能力须附带可选 `selector` 字段（与 `PatchSelector` JSON 同构，按 `kind` 标注），如 `{"kind":"stage","index":0}`、`{"kind":"trigger","input":"mouse_back"}`、`{"kind":"macro_slot","slot":0}`（`trigger` / `macro_slot` 可带可选 `profile`，`trigger` 另可带可选 `layer`）。假 HID 使用同一套直通约束。`send` 可添加 `after_ms` 来核对预检间隔，省略表示零。`{"clean_input_timeout":{"request":"…"}}` 模拟完整出帧后已干净回收的输入等待超时，普通 `query` 的空 `replies` 仍表示终止操作的超时。假时钟核对下一输出的发送时刻。`plugins/examples/` 提供两套 Manifest v4 离线示例：`atk-f1-extreme-demo`（[包](../plugins/examples/atk-f1-extreme-demo.rgp) · [夹具](../plugins/examples/atk-f1-extreme-demo.fixture.json)）与 `asus-tx75-analog-demo`（[包](../plugins/examples/asus-tx75-analog-demo.rgp) · [夹具](../plugins/examples/asus-tx75-analog-demo.fixture.json)）。
 
 固件用例验证 `read` 后，还会在独立的假会话中调用 `inspect`。两次都须读到 `before` 指定的版本，并完全消耗各自的预期交换。`inspect` 默认复用 `exchanges`。如果它使用不同的查询，可为该固件用例单独提供 `inspect_exchanges`，格式相同。
 
