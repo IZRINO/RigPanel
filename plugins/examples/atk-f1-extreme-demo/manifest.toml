@@ -12,6 +12,7 @@ vid = 0x373B
 pid = 0x11D8
 connection = "wireless_24g"
 role = "receiver"
+sub_device_probe = true
 
 [[matches]]
 vid = 0x373B

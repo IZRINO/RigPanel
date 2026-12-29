@@ -475,19 +475,12 @@ fn tech_capability_ids(
 fn direct_target_text(plugin: &rigpanel_platform::plugin_management::PluginInfo) -> String {
     let hid = plugin.hid;
     if plugin.all_matches.len() > 1 {
-        let targets = plugin
-            .all_matches
-            .iter()
-            .map(|item| {
-                format!(
-                    "{:04X}:{:04X} · {}",
-                    item.vid,
-                    item.pid,
-                    text::connection_label(item.connection)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" / ");
+        let targets = text::external_match_targets(
+            &plugin.all_matches,
+            plugin.vendor_id,
+            plugin.product_id,
+            plugin.connection,
+        );
         format!("VID:PID  {targets} · 接口 MI_{:02X}", hid.interface)
     } else {
         format!(

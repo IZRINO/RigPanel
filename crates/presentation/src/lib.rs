@@ -1,8 +1,9 @@
 //! Shared display text for the two clients. This module performs no I/O.
 use rigpanel_platform::{
     AmplifierMode, CapabilityError as Error, CapabilityId, Connection, CustomValue, DigitalFilter,
-    EndpointCounts, ExternalSetting, FirmwareVersion, Inspection, ModelRow, Observation,
-    OutputGain, PresetSource, Reason, Setting, Unit, ValueSpecView,
+    EndpointCounts, ExternalMatch, ExternalSetting, FirmwareVersion, Inspection, ModelRow,
+    MouseProfile, Observation, OutputGain, PatchSelector, PresetSource, Reason, Setting, Unit,
+    ValueSpecView,
 };
 
 mod offline_trace;
@@ -24,6 +25,51 @@ pub fn connection_label(connection: Connection) -> &'static str {
         Connection::Usb => "USB",
         Connection::Wireless24g => "2.4G 无线",
         Connection::Ble => "蓝牙",
+    }
+}
+
+pub fn external_match_targets(
+    matches: &[ExternalMatch],
+    fallback_vid: u16,
+    fallback_pid: u16,
+    fallback_connection: Connection,
+) -> String {
+    if matches.is_empty() {
+        format!(
+            "{fallback_vid:04X}:{fallback_pid:04X} · {}",
+            connection_label(fallback_connection)
+        )
+    } else {
+        matches
+            .iter()
+            .map(|item| {
+                format!(
+                    "{:04X}:{:04X} · {}",
+                    item.vid,
+                    item.pid,
+                    connection_label(item.connection)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" / ")
+    }
+}
+
+pub fn mouse_profile(profile: &MouseProfile) -> String {
+    match profile {
+        MouseProfile::Number(number) => format!("配置 {number}"),
+        MouseProfile::Label(label) => label.clone(),
+    }
+}
+
+pub fn selector_label(selector: &PatchSelector) -> String {
+    match selector {
+        PatchSelector::Stage { index } => format!("档 {}", index + 1),
+        PatchSelector::Profile { index } => format!("配置 {}", index + 1),
+        PatchSelector::Band { index } => format!("频段 {}", index + 1),
+        PatchSelector::Layer { index } => format!("层 {}", index + 1),
+        PatchSelector::MacroSlot { slot, .. } => format!("槽位 {}", slot + 1),
+        PatchSelector::Trigger { input, .. } => input_label(input),
     }
 }
 
@@ -607,5 +653,31 @@ mod tests {
         assert_eq!(format_input("LeftCtrl"), "左 Ctrl");
         assert_eq!(format_input("KeyA"), "A");
         assert_eq!(format_input("encoder_cw:2"), "编码器 2 顺时针");
+    }
+
+    #[test]
+    fn shared_mouse_profile_selector_and_match_targets_format_cleanly() {
+        assert_eq!(mouse_profile(&MouseProfile::Number(2)), "配置 2");
+        assert_eq!(mouse_profile(&MouseProfile::Label("FPS".into())), "FPS");
+        assert_eq!(selector_label(&PatchSelector::Stage { index: 1 }), "档 2");
+        assert_eq!(
+            selector_label(&PatchSelector::MacroSlot {
+                slot: 0,
+                profile: Some(0),
+            }),
+            "槽位 1"
+        );
+        let matches = [
+            ExternalMatch::new(0x373B, 0x11D8, Connection::Wireless24g),
+            ExternalMatch::new(0x373B, 0x11E3, Connection::Usb),
+        ];
+        assert_eq!(
+            external_match_targets(&matches, 0x373B, 0x11E3, Connection::Usb),
+            "373B:11D8 · 2.4G 无线 / 373B:11E3 · USB"
+        );
+        assert_eq!(
+            external_match_targets(&[], 0xF102, 0xAA77, Connection::UsbTypeC),
+            "F102:AA77 · USB-C"
+        );
     }
 }

@@ -786,3 +786,41 @@ fn v4_zip_preflights_input_surface_view_images() {
         Err(ResourcePreflightError::ImageDecode)
     );
 }
+
+#[test]
+fn v3_readonly_capability_rejects_normalized_readback() {
+    let manifest = r#"
+schema_version = 3
+version = "0.1.0"
+grant_version = 1
+plugin_id = "fixture.v3-normalized"
+device = "Synthetic V3"
+short_name = "Synthetic"
+category = "dac_amp"
+power_source = "bus"
+
+[match]
+vid = 0xF102
+pid = 0xAA03
+connection = "usb_type_c"
+
+[hid]
+interface = 0
+usage_page = 0xFF01
+usage = 1
+input_bytes = 64
+output_bytes = 64
+input_report_id = 1
+output_report_id = 1
+
+[[capabilities]]
+id = "device.firmware_version"
+type = "firmware_version"
+access = "read"
+readback = "normalized"
+"#;
+    assert_eq!(
+        parse(PackageFormat::SingleFile, &single_file(manifest)).unwrap_err(),
+        LoadError::InvalidManifest
+    );
+}

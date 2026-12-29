@@ -127,11 +127,17 @@ pub struct Controls {
     pub eq_sample_rate_hz: Option<u32>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MouseProfile {
+    Number(i64),
+    Label(String),
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MouseSummary {
     pub dpi: Option<(u32, u32)>,
     pub report_rate_hz: Option<u32>,
-    pub profile: Option<String>,
+    pub profile: Option<MouseProfile>,
 }
 
 impl Controls {
@@ -170,10 +176,10 @@ impl Controls {
                         .and_then(|hz| u32::try_from(hz).ok());
                 }
                 (CapabilityId::DeviceActiveProfile, Value::Integer(profile)) => {
-                    mouse.profile = Some(format!("配置 {profile}"));
+                    mouse.profile = Some(MouseProfile::Number(*profile));
                 }
                 (CapabilityId::DeviceActiveProfile, Value::Choice(profile)) => {
-                    mouse.profile = Some(profile.clone());
+                    mouse.profile = Some(MouseProfile::Label(profile.clone()));
                 }
                 _ => {}
             }

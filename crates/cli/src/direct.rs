@@ -58,37 +58,17 @@ fn describe(
     let hid = plugin.hid;
     writeln!(output, "社区直通授权")?;
     writeln!(output, "插件 {} · {}", plugin.plugin_id, plugin.name)?;
-    if plugin.all_matches.len() > 1 {
-        let targets = plugin
-            .all_matches
-            .iter()
-            .map(|item| {
-                format!(
-                    "{:04X}:{:04X} ({})",
-                    item.vid,
-                    item.pid,
-                    rigpanel_presentation::connection_label(item.connection)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" / ");
-        writeln!(
-            output,
-            "VID:PID {targets} · MI_{:02X} · UsagePage {:04X} · Usage {:04X}",
-            hid.interface, hid.usage_page, hid.usage
-        )?;
-    } else {
-        writeln!(
-            output,
-            "VID:PID {:04X}:{:04X} ({}) · MI_{:02X} · UsagePage {:04X} · Usage {:04X}",
-            plugin.vendor_id,
-            plugin.product_id,
-            rigpanel_presentation::connection_label(plugin.connection),
-            hid.interface,
-            hid.usage_page,
-            hid.usage
-        )?;
-    }
+    let targets = rigpanel_presentation::external_match_targets(
+        &plugin.all_matches,
+        plugin.vendor_id,
+        plugin.product_id,
+        plugin.connection,
+    );
+    writeln!(
+        output,
+        "VID:PID {targets} · MI_{:02X} · UsagePage {:04X} · Usage {:04X}",
+        hid.interface, hid.usage_page, hid.usage
+    )?;
     writeln!(
         output,
         "输入 Report ID 0x{:02X} · {} 字节；输出 Report ID 0x{:02X} · {} 字节",
@@ -229,6 +209,6 @@ mod tests {
         let mut buf = Vec::new();
         describe(&mut buf, &preview, permissions("read").unwrap()).unwrap();
         let text = String::from_utf8(buf).unwrap();
-        assert!(text.contains("373B:11D8 (2.4G 无线) / 373B:11E3 (USB)"));
+        assert!(text.contains("373B:11D8 · 2.4G 无线 / 373B:11E3 · USB"));
     }
 }

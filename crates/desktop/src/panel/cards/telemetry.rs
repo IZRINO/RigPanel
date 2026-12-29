@@ -201,25 +201,30 @@ impl CardTelemetry {
         }
     }
 
-    pub(in crate::panel) fn record_mouse(&mut self, evidence: ReadEvidence, mouse: MouseTelemetry) {
+    fn update_read_settings(
+        &mut self,
+        evidence: ReadEvidence,
+        label: &'static str,
+        update: impl FnOnce(&mut SettingsTelemetry),
+    ) {
         match evidence.scope() {
             Scope::Read => {
                 if let Some((existing, settings)) = self.direct_settings.as_mut()
                     && *existing == evidence
                 {
-                    settings.mouse = mouse;
+                    update(settings);
                 } else {
-                    self.direct_settings = Some((
-                        evidence,
-                        SettingsTelemetry {
-                            mouse,
-                            ..SettingsTelemetry::default()
-                        },
-                    ));
+                    let mut settings = SettingsTelemetry::default();
+                    update(&mut settings);
+                    self.direct_settings = Some((evidence, settings));
                 }
             }
-            Scope::Inspect => unreachable!("mouse telemetry needs read evidence"),
+            Scope::Inspect => unreachable!("{label} telemetry needs read evidence"),
         }
+    }
+
+    pub(in crate::panel) fn record_mouse(&mut self, evidence: ReadEvidence, mouse: MouseTelemetry) {
+        self.update_read_settings(evidence, "mouse", |settings| settings.mouse = mouse);
     }
 
     #[cfg(test)]
@@ -228,24 +233,9 @@ impl CardTelemetry {
         evidence: ReadEvidence,
         keyboard: KeyboardTelemetry,
     ) {
-        match evidence.scope() {
-            Scope::Read => {
-                if let Some((existing, settings)) = self.direct_settings.as_mut()
-                    && *existing == evidence
-                {
-                    settings.keyboard = keyboard;
-                } else {
-                    self.direct_settings = Some((
-                        evidence,
-                        SettingsTelemetry {
-                            keyboard,
-                            ..SettingsTelemetry::default()
-                        },
-                    ));
-                }
-            }
-            Scope::Inspect => unreachable!("keyboard telemetry needs read evidence"),
-        }
+        self.update_read_settings(evidence, "keyboard", |settings| {
+            settings.keyboard = keyboard;
+        });
     }
 
     #[cfg(test)]
@@ -348,7 +338,7 @@ impl MouseTelemetry {
         Self {
             dpi: summary.dpi,
             report_rate_hz: summary.report_rate_hz,
-            profile: summary.profile,
+            profile: summary.profile.as_ref().map(text::mouse_profile),
         }
     }
 }

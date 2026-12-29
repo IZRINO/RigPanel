@@ -34,7 +34,10 @@ status: accepted
    - 插件源索引与包清单复用统一的 `validate_external_matches`，阻止 `schema_version < 4` 携带任何 v4 匹配字段。
    - 桌面与 CLI 在线发现及直通授权预览统一识别当前唯一在线的 USB 匹配项，授权界面完整列出全部 `VID:PID` 与连接方式。
    - 主会话读取在 `mouse.dpi.active` 确认有效档位且清单声明可读 `mouse.dpi.stage` 时，仅按需补读该唯一活动档；鼠标与键盘首页卡片遥测一律绑定四维 `ReadEvidence`，双轴 `x != y` 如实呈现，且缺失/未命中活动档时绝不伪造首档。
-5. **与实机验收门禁解耦**：
+5. **类型声明兼容性修订与示例改键边界**：
+   - 本决策修订 [ADR 0015](0015-universal-peripheral-plugin-platform.md) 与 [ADR 0016](0016-decoupled-macro-ir-and-execution-backends.md) 中关于 `0.2.0` 冻结期的说明：允许在 `docs/rigpanel.d.luau` 中以向后兼容的方式补充尾部可选 `selector?: RigPanelPatchSelector` 参数及 v4 类型别名，不破坏既有 v1–v3 脚本签名。
+   - 离线示例 `atk-f1-extreme-demo` 的 `mouse.remap` 在读取宏槽绑定（`class == 6`）时强制核验 `val2 == 254`（`hold_repeat`），若设备槽位使用当前尚未建模的 `253`/`255`/`N` 重复模式，返回 `invalid_response` 而非在后续写入时静默覆盖。
+6. **与实机验收门禁解耦**：
    - `P4-A` 与离线 `atk-f1-extreme-demo` 夹具仅覆盖软件契约、状态机与协议编解码回归。真实硬件的在线读回、写后时序、休眠唤醒与掉电 Flash 持久化仍由 `#50` 实机门禁独立验收；`CoreAudio`、`ble-gatt` 与 `RGP3` 异步 `on_report` 分别留待 `P4-B/C/D`。
 
 ## 关联记录

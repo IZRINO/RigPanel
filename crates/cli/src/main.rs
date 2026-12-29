@@ -183,17 +183,6 @@ fn show_settings(controls: rigpanel_platform::Controls) -> Result<(), String> {
     Ok(())
 }
 
-fn selector_label(selector: &PatchSelector) -> String {
-    match selector {
-        PatchSelector::Stage { index } => format!("档 {}", index + 1),
-        PatchSelector::Profile { index } => format!("配置 {}", index + 1),
-        PatchSelector::Band { index } => format!("频段 {}", index + 1),
-        PatchSelector::Layer { index } => format!("层 {}", index + 1),
-        PatchSelector::MacroSlot { slot, .. } => format!("槽位 {}", slot + 1),
-        PatchSelector::Trigger { input, .. } => text::input_label(input),
-    }
-}
-
 fn write_indexed_settings(
     readings: &[(
         CapabilityId,
@@ -205,7 +194,7 @@ fn write_indexed_settings(
     let mut incomplete = false;
     for (id, selector, reading) in readings {
         let label = text::capability(*id);
-        let scope = selector_label(selector);
+        let scope = text::selector_label(selector);
         let value = match reading {
             Ok(value) => text::setting(value),
             Err(error) => {

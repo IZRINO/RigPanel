@@ -23,10 +23,10 @@ pub use controls::PureAuralCandidateFixture;
 #[cfg(all(windows, feature = "test-fixtures"))]
 pub use controls::set_test_worker_executable;
 pub use controls::{
-    ApplyResult, ControlPermissions, Controls, MouseSummary, SessionBinding, apply_custom_setting,
-    apply_custom_setting_with, apply_indexed_setting_with, apply_setting, apply_setting_with,
-    check_eq_band_encoding, controls_direct, controls_direct_with, controls_for_settings,
-    controls_for_settings_with, inspect_direct, inspect_direct_for_model,
+    ApplyResult, ControlPermissions, Controls, MouseProfile, MouseSummary, SessionBinding,
+    apply_custom_setting, apply_custom_setting_with, apply_indexed_setting_with, apply_setting,
+    apply_setting_with, check_eq_band_encoding, controls_direct, controls_direct_with,
+    controls_for_settings, controls_for_settings_with, inspect_direct, inspect_direct_for_model,
     inspect_direct_for_model_with, inspect_direct_with_context, read_device_battery,
     read_device_battery_with, read_indexed_settings_with,
 };

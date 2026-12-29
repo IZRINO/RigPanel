@@ -92,11 +92,11 @@ GPUI 对布尔值画开关，对 `choice` 的稳定枚举 ID 画选项，对定�
 
 ```json
 {
-  "ir_version": 1, "trigger": "once_on_press",
+  "ir_version": 1, "trigger_mode": "once_on_press",
   "events": [
-    {"op": "key_down", "key": "KeyA"},
+    {"op": "key_down", "input": "KeyA"},
     {"op": "delay", "ms": 20},
-    {"op": "key_up", "key": "KeyA"}
+    {"op": "key_up", "input": "KeyA"}
   ]
 }
 ```
@@ -166,7 +166,7 @@ GPUI 对布尔值画开关，对 `choice` 的稳定枚举 ID 画选项，对定�
 - `.rgp.luau` 从 `--[[rigpanel` 和换行开始，到独立的 `]]` 行结束清单，剩余 UTF-8 内容是 Luau 源码。`capabilities = [{ … }, …]` 可让编辑器把清单识别为一段长注释。清单解析器也支持 TOML 的 `[[capabilities]]` 写法。
 - `.rgp` 是单卷 ZIP。根目录须有 `manifest.toml` 与 `plugin.luau`，资源位于 `assets/`、`presets/`。原始包和解压后总计各限 4 MiB，清单限 64 KiB。压缩包限制在 128 个条目以内，禁止目录穿越、绝对路径、重名、链接和未定义的条目。加载器直接将条目读入内存。
 - 两种形态用同一 TOML 清单。`schema_version` 支持 `1`、`2`、`3` 和 `4`，`grant_version` 为正整数。v2–v4 要求填写分发标签 `version`，例如 `"1.0.0"`。v4 在保持 100% 兼容 v1–v3 的基础上扩展多模 `[[matches]]`、命名 `[[hid_collections]]`（禁止 OS 独占键鼠 TLC `0x0001:0x0002|0x0006`）、`[input_surface]`、`[onboard_macro]`、强类型 `selector`、64 项标准能力/专属设置与仅限 `macro.onboard` 的 `readback = "normalized"` 分级写入预算（64 帧 / 1200 ms），详见 [ADR 0015](adr/0015-universal-peripheral-plugin-platform.md)、[ADR 0016](adr/0016-decoupled-macro-ir-and-execution-backends.md) 与 [ADR 0017](adr/0017-manifest-v4-p4a-control-plane-and-macro-readback.md)。`plugin_id` 最长 80 字节，只允许小写 ASCII 字母、数字、点、下划线、连字符，并排除首尾点和 Windows 保留文件名。`[match]` 定义 `vid`、`pid` 和 `connection`，`[hid]` 定义接口号、usage page、usage、输入输出报告长度及报告 ID。清单可提供 `eq_sample_rate_hz`。
-- 每个能力使用既有 ID，声明 `type`、`access` 和 `readback`。支持 `bool`、`integer`、`choice`、`firmware_version`、`peq`、`battery_status`。整数需给出 `unit`、`min`、`max`、`step`，单选需给出 `values`。`access` 可写 `read`、`adjust`、`onboard`，后两项同时声明读取能力，也可用 `["read", "adjust"]` 或 `["read", "onboard"]` 表示。写能力要求 `readback = "exact"`。清单受核心定义的值域、单位和权限类别约束。
+- 每个能力使用既有 ID，声明 `type`、`access` 和 `readback`。基础类型支持 `bool`、`integer`、`choice`、`firmware_version`、`peq`、`battery_status`；v4 另支持 `dpi_stage`、`rapid_trigger`、`trigger_binding`、`onboard_macro`。整数需给出 `unit`、`min`、`max`、`step`，单选需给出 `values`。`access` 可写 `read`、`adjust`、`onboard`，后两项同时声明读取能力，也可用 `["read", "adjust"]` 或 `["read", "onboard"]` 表示。仅 v4 `macro.onboard` 可声明 `readback = "normalized"`，其余能力（含 v1–v3 全部能力）不得使用 `"normalized"`；其余写能力一律要求 `readback = "exact"`。清单受核心定义的值域、单位和权限类别约束。
 - `power.battery` 使用 `type = "battery_status"`、`access = "read"`、`readback = "exact"`，并要求清单的 `power_source = "battery"`。`read` 返回 `{ percent: number, charging: boolean }`，百分比为 0–100 的整数。当前实机读取要求匹配的宿主策略与独立解码，读数结构可用离线夹具验证。
 
 指纹使用 SHA-256。宿主以定界字段纳入换行规范化的清单、主脚本、按路径排序的附加内容、格式和原始包字节，输出 64 个小写十六进制字符。授权绑定插件 ID、`grant_version`、指纹、信任路径和操作类别。任何文件字节变化都要求重新授权，包括更改 ZIP 元数据。宿主派发前核对授权，worker 按 ID 从固定目录重新加载并核对指纹及授权。
@@ -233,7 +233,7 @@ python plugins/nicehck-pureaural/candidate/build-package.py `
 
 `hid.query(request, match_fn)` 按清单中的报告 ID 和长度收发，`match_fn` 只检查候选输入报文。发送缓冲区的第一个字节是报告 ID，短输出报告由 Windows 传输层补零。`hid.send` 仅在已预检的提交中可用。`rigpanel.hid` 提供当前回调的同一传输入口。`rigpanel.err` 使用固定错误码，`rigpanel.dsp.peaking_biquad_q2_30` 使用核心的五系数量化算法。Luau VM 使用 16 MiB 内存上限，运行在 Windows Job Object 监督的短命进程内。脚本可用的标准库为 `bit32`、`buffer`、`math`、`string`、`table`、`utf8`，文件、网络、环境变量、进程和外部 `require` 均不可用。[Luau 类型声明](rigpanel.d.luau)
 
-直通 worker 从包复核开始共用 3400 ms。每次交换最多等待 650 ms，受剩余期限约束。每个 worker 最多发送 64 次查询和 32 次设置报告，最多处理 512 帧输入。每次查询最多清理 32 帧旧报告，并检查最多 32 帧候选。`hid.try_query(request, match_fn)` 只在已完整提交输出、仅输入等待超时、取消已回收且目标和总期限仍有效时返回 `nil`。同一设置和阶段只允许紧接着补询一次完全相同的请求，每 worker 最多补询三次。进入设置计划后，两种查询都禁止发送与任何冻结设置报告相同的内容，含补零等价形式。
+直通 worker 从包复核开始共用 3400 ms。每次交换最多等待 650 ms，受剩余期限约束。默认预算（v1–v3 与全部非 `macro.onboard` 能力）每个 worker 最多发送 64 次查询和 32 次设置报告，最多处理 512 帧输入，单计划累计等待上限 500 ms；仅当 v4 清单为 `macro.onboard` 声明 `onboard` 写权限时启用分级预算（单计划最多 64 次设置报告、累计等待上限 1200 ms，会话池单调放宽至 128 次查询、192 次输出与 1024 帧输入）。每次查询最多清理 32 帧旧报告，并检查最多 32 帧候选。`hid.try_query(request, match_fn)` 只在已完整提交输出、仅输入等待超时、取消已回收且目标和总期限仍有效时返回 `nil`。同一设置和阶段只允许紧接着补询一次完全相同的请求，每 worker 最多补询三次。进入设置计划后，两种查询都禁止发送与任何冻结设置报告相同的内容，含补零等价形式。
 
 直通 `read` 回调传入的 `hid.read_phase` 在批读时为 `"batch"`，在写后确认时为 `"readback"`，写前快照及其他调用不提供此字段。此只读标记允许适配器仅在有证据的阶段补询，不增加 I/O 权限或额度。
 

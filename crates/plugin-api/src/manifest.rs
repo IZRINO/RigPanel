@@ -927,7 +927,8 @@ impl ExternalCapability {
                 }
             }
         } else {
-            self.access.len() == 1 || self.readback == ReadbackRule::Exact
+            (self.access.len() == 1 && self.readback != ReadbackRule::Normalized)
+                || (self.access.len() > 1 && self.readback == ReadbackRule::Exact)
         };
         if !canonical || !valid_readback {
             return Err(CapabilityError::InvalidDescriptor);

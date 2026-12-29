@@ -513,6 +513,7 @@ local function read(hid: HidHandle, key: RigPanelSettingKey, selector: RigPanelP
         check_record_crc(reply, 6, 3)
         local class = buffer.readu8(reply, 6)
         local val1 = buffer.readu8(reply, 7)
+        local val2 = buffer.readu8(reply, 8)
         if class == 0 then
             return { kind = "disabled" }, nil
         elseif class == 1 then
@@ -524,7 +525,9 @@ local function read(hid: HidHandle, key: RigPanelSettingKey, selector: RigPanelP
                 return { kind = "passthrough" }, nil
             end
             return { kind = "input", input = target }, nil
-        elseif class == 6 and val1 <= 11 then
+        -- Demo maps macro slots exclusively to hold_repeat (val2 = 254);
+        -- reject unmodeled 253/255/N repeat modes rather than silently clobbering them.
+        elseif class == 6 and val1 <= 11 and val2 == 254 then
             return { kind = "macro_slot", slot = val1 }, nil
         end
         rigpanel.err("invalid_response")

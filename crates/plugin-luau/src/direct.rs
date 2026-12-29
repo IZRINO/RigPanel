@@ -82,6 +82,7 @@ pub struct ScopedDirectHidTransport<B = DirectHidSession> {
 struct WritePlan {
     reports: Vec<PlannedReport>,
     wait: Duration,
+    max_frames: usize,
 }
 
 pub trait ScopedBackend {
@@ -270,24 +271,25 @@ impl<B: ScopedBackend> ScopedDirectHidTransport<B> {
         if self.timed_out.is_some() {
             return Err(CapabilityError::TimedOut);
         }
-        let plan = self.plan.as_ref().ok_or(CapabilityError::UnsafeWrite)?;
-        let planned = plan
-            .reports
-            .get(self.sends)
-            .ok_or(CapabilityError::UnsafeWrite)?;
-        if planned.bytes != report.bytes || planned.after_ms != report.after_ms {
-            return Err(CapabilityError::UnsafeWrite);
-        }
+        let (max_frames, plan_wait) = {
+            let plan = self.plan.as_ref().ok_or(CapabilityError::UnsafeWrite)?;
+            let planned = plan
+                .reports
+                .get(self.sends)
+                .ok_or(CapabilityError::UnsafeWrite)?;
+            if planned.bytes != report.bytes || planned.after_ms != report.after_ms {
+                return Err(CapabilityError::UnsafeWrite);
+            }
+            (plan.max_frames, plan.wait)
+        };
         if self.sends == 0 {
             self.verify_direct_target()?;
-            self.reserve_wait(plan.wait)?;
+            self.reserve_wait(plan_wait)?;
         }
         // Every setting report still needs at least one input and one
         // query for confirmation. Never write when readback is impossible.
         self.check_query_budget()?;
-        if self.sends >= self.budget.max_write_frames
-            || self.queries + self.sends >= self.budget.max_outputs
-        {
+        if self.sends >= max_frames || self.queries + self.sends >= self.budget.max_outputs {
             return Err(CapabilityError::UnsafeWrite);
         }
         let deadline = self.before_output()?;
@@ -484,6 +486,7 @@ impl<B: ScopedBackend> HidTransport for ScopedDirectHidTransport<B> {
         self.plan = Some(WritePlan {
             reports: reports.to_vec(),
             wait,
+            max_frames: self.budget.max_write_frames,
         });
         Ok(())
     }
@@ -672,5 +675,59 @@ impl ScopedBackend for MockHidTransport {
             .map_err(hid_error)?;
         self.record_output(submitted, true);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frozen_macro_plan_keeps_frame_limit_after_standard_budget_reset() {
+        let report = HidCollectionSpec {
+            interface: 1,
+            usage_page: 0xff02,
+            usage: 2,
+            input_bytes: 17,
+            output_bytes: 17,
+            input_report_id: 0x08,
+            output_report_id: 0x08,
+        };
+        let planned: Vec<PlannedReport> = (0_u8..39)
+            .map(|index| {
+                let mut bytes = vec![0_u8; 17];
+                bytes[0] = 0x08;
+                bytes[1] = index;
+                PlannedReport { bytes, after_ms: 0 }
+            })
+            .collect();
+        let exchanges: Vec<MockExchange> = planned
+            .iter()
+            .map(|item| MockExchange::Send {
+                request: item.bytes.clone(),
+            })
+            .collect();
+
+        let mock = MockHidTransport::new([1; 8], exchanges);
+        let mut transport =
+            ScopedDirectHidTransport::offline(mock, report, Instant::now() + DEVICE_BUDGET);
+        assert_eq!(
+            transport.freeze_write_plan(&planned),
+            Err(CapabilityError::UnsafeWrite)
+        );
+        transport.configure_budget(WriteBudget::V4_ONBOARD_MACRO);
+        transport.freeze_write_plan(&planned).unwrap();
+        transport.configure_budget(WriteBudget::STANDARD);
+        transport
+            .begin_hid_phase(
+                &SettingKey::Standard(CapabilityId::MacroOnboard),
+                HidPhase::Write,
+            )
+            .unwrap();
+        for item in &planned {
+            transport.send_planned(item).unwrap();
+        }
+        transport.complete_hid_phase().unwrap();
+        assert!(transport.into_inner().is_complete());
     }
 }
