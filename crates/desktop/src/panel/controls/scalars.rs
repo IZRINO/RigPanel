@@ -9,7 +9,7 @@ use gpui_kit::{
 };
 use rigpanel_platform::{
     AmplifierMode, CapabilityId, Controls, DigitalFilter, OutputGain, OwnedCapabilityDescriptor,
-    Setting, Unit, Value, ValueSpecView,
+    Setting, Unit, ValueSpecView,
 };
 use rigpanel_presentation as text;
 
@@ -183,11 +183,10 @@ fn scalar_slider_state(
     else {
         return None;
     };
-    spec.validate_descriptor().ok()?;
     let scale = if unit == Unit::HalfDecibel { 0.5 } else { 1.0 };
     // The slider clamps to its upper end when dragging or pressing End.
     // Preserve the full reading range when the control is read-only.
-    let slider_max = if writable {
+    let slider_max = if unit == Unit::HalfDecibel && writable {
         spec.last_writable_integer()?
     } else {
         max
@@ -199,31 +198,6 @@ fn scalar_slider_state(
             .step(step as f32 * scale)
             .default_value(confirmed),
     )
-}
-
-fn snap_canonical_integer(spec: &ValueSpecView<'_>, value: f32) -> Option<i64> {
-    if !value.is_finite() {
-        return None;
-    }
-    let ValueSpecView::Integer {
-        unit,
-        min,
-        max,
-        step,
-    } = *spec
-    else {
-        return None;
-    };
-    if unit == Unit::HalfDecibel || step <= 0 || min > max {
-        return None;
-    }
-    let max_steps = (max - min) / step;
-    let steps = if max_steps == 0 {
-        0
-    } else {
-        (((f64::from(value) - min as f64) / step as f64).round() as i64).clamp(0, max_steps)
-    };
-    Some(min + steps * step)
 }
 
 fn released_slider_setting(
@@ -247,9 +221,6 @@ fn released_slider_setting(
             return None;
         }
         Setting::MicGainHalfDb(i8::try_from(ticks as i64).ok()?)
-    } else if id.is_v4_only() {
-        let snapped = snap_canonical_integer(spec, *value)?;
-        Setting::from_value(id, &Value::Integer(snapped)).ok()?
     } else {
         slider_setting(id, *value)?
     };
@@ -475,12 +446,9 @@ impl SettingsPanel {
                     .child(readout),
             );
 
-        let mut has_control = false;
         if let Some(Ok(confirmed)) = current {
             let input = div().flex().flex_wrap().gap_2().items_center().w_full();
-            let options = scalar_choices(descriptor);
             if let Some(slider) = self.scalars.slider(id) {
-                has_control = true;
                 let shown_setting = draft_setting.as_ref().unwrap_or(confirmed);
                 let unit_text = setting_value(shown_setting);
                 let zero_fraction = match slider.spec {
@@ -501,9 +469,6 @@ impl SettingsPanel {
                         _ => Some(Setting::MicGain(0)),
                     },
                     CapabilityId::AudioChannelBalance => Some(Setting::ChannelBalance(0)),
-                    other if other.is_v4_only() && zero_fraction.is_some() => {
-                        Setting::from_value(other, &Value::Integer(0)).ok()
-                    }
                     _ => None,
                 }
                 .filter(|value| descriptor.value.validate(&value.to_value()).is_ok());
@@ -540,19 +505,26 @@ impl SettingsPanel {
                     });
                 }
                 row = row.child(input.min_w(px(164.)).child(control));
-            } else if !options.is_empty() {
-                has_control = true;
+            } else if !choices(id).is_empty() {
                 let group = format!("scalar-choice:{}", id.as_str());
                 row = row.child(
                     input.children(
                         ChoiceGroup::new(
                             group.clone(),
                             name,
-                            options.into_iter().enumerate().map(|(n, option)| {
-                                let value = setting_value(&option);
-                                let accessible = format!("{name}：{value}");
-                                Choice::new(format!("{group}:{n}"), value, option).named(accessible)
-                            }),
+                            choices(id)
+                                .iter()
+                                .filter(|option| {
+                                    descriptor.value.validate(&option.to_value()).is_ok()
+                                })
+                                .cloned()
+                                .enumerate()
+                                .map(|(n, option)| {
+                                    let value = setting_value(&option);
+                                    let accessible = format!("{name}：{value}");
+                                    Choice::new(format!("{group}:{n}"), value, option)
+                                        .named(accessible)
+                                }),
                             confirmed.clone(),
                         )
                         .disabled(!can_edit)
@@ -566,18 +538,10 @@ impl SettingsPanel {
                 );
             }
         }
-        let unsupported_control = current.is_some_and(Result::is_ok) && !has_control;
-        let write_grant = self.write_grant(id);
-        let permissions = self.permissions_for(id);
-        let readonly_reason = if unsupported_control {
-            Some("（暂不支持直接编辑）")
-        } else if !permissions.adjust && write_grant == Some(rigpanel_platform::GrantClass::Adjust)
+        let readonly_reason = if !self.permissions_for(id).adjust
+            && self.write_grant(id) == Some(rigpanel_platform::GrantClass::Adjust)
         {
             Some("（未授权调节）")
-        } else if !permissions.onboard
-            && write_grant == Some(rigpanel_platform::GrantClass::Onboard)
-        {
-            Some("（未授权板载保存）")
         } else if current.is_some_and(|r| {
             r.as_ref()
                 .is_ok_and(|value| descriptor.value.validate(&value.to_value()).is_err())
@@ -589,9 +553,7 @@ impl SettingsPanel {
             None
         };
         row.when(
-            (unsupported_control || !can_edit)
-                && !self.device_busy()
-                && current.is_some_and(Result::is_ok),
+            !can_edit && !self.device_busy() && current.is_some_and(Result::is_ok),
             |row| {
                 row.child(
                     div()
@@ -627,7 +589,7 @@ pub(super) fn scalar_name(id: CapabilityId) -> &'static str {
         CapabilityId::AudioDigitalFilter => "数字滤波器",
         CapabilityId::AudioMicGain => "麦克风增益",
         CapabilityId::AudioChannelBalance => "左右平衡",
-        other => text::capability(other),
+        _ => "设备设置",
     }
 }
 
@@ -651,21 +613,13 @@ fn preview_slider_setting(
         let ticks = (value * 2.0).round() as i64;
         return i8::try_from(ticks).ok().map(Setting::MicGainHalfDb);
     }
-    if id.is_v4_only() {
-        let snapped = snap_canonical_integer(spec, value)?;
-        return Setting::from_value(id, &Value::Integer(snapped)).ok();
-    }
     slider_setting(id, value)
 }
 
 fn is_hero_numeric(setting: &Setting) -> bool {
-    match setting {
+    match *setting {
         Setting::DeviceVolume(_) | Setting::MicGain(_) | Setting::MicGainHalfDb(_) => true,
-        Setting::ChannelBalance(value) => *value != 0,
-        Setting::Canonical {
-            value: Value::Integer(_),
-            ..
-        } => true,
+        Setting::ChannelBalance(value) => value != 0,
         _ => false,
     }
 }
@@ -728,37 +682,7 @@ fn numeric_value(setting: &Setting) -> Option<f32> {
         Setting::DeviceVolume(value) => Some(f32::from(value)),
         Setting::MicGain(value) | Setting::ChannelBalance(value) => Some(f32::from(value)),
         Setting::MicGainHalfDb(ticks) => Some(f32::from(ticks) / 2.0),
-        Setting::Canonical {
-            value: Value::Integer(number),
-            ..
-        } => Some(number as f32),
         _ => None,
-    }
-}
-
-fn scalar_choices(descriptor: &OwnedCapabilityDescriptor) -> Vec<Setting> {
-    let id = descriptor.id;
-    let legacy = choices(id);
-    if !legacy.is_empty() {
-        return legacy
-            .iter()
-            .filter(|option| descriptor.value.validate(&option.to_value()).is_ok())
-            .cloned()
-            .collect();
-    }
-    if !id.is_v4_only() {
-        return Vec::new();
-    }
-    match descriptor.value.view() {
-        ValueSpecView::Bool => [false, true]
-            .into_iter()
-            .filter_map(|flag| Setting::from_value(id, &Value::Bool(flag)).ok())
-            .collect(),
-        ValueSpecView::Choice(values) => values
-            .items()
-            .filter_map(|item| Setting::from_value(id, &Value::Choice(item.to_owned())).ok())
-            .collect(),
-        _ => Vec::new(),
     }
 }
 
@@ -970,111 +894,5 @@ mod tests {
         }
         assert_eq!(slider_setting(AudioPeq, 25.0), None);
         assert_eq!(slider_setting(AudioDeviceVolume, f32::NAN), None);
-    }
-
-    #[test]
-    fn canonical_mouse_scalars_generate_sliders_booleans_and_choices() {
-        use rigpanel_platform::{
-            AtomicUnit, GrantClass, Operation, OwnedCapabilityDescriptor, OwnedValueSpec,
-            ReadbackRule, TargetRole, Value, ValueSpec,
-        };
-
-        let make_desc = |id: CapabilityId, value: OwnedValueSpec| OwnedCapabilityDescriptor {
-            id,
-            scope: TargetRole::PhysicalDevice,
-            value,
-            access: &[
-                (Operation::Read, GrantClass::Inspect),
-                (Operation::Write, GrantClass::Onboard),
-            ],
-            atomic_unit: AtomicUnit::PhysicalDevice,
-            readback: ReadbackRule::Exact,
-            evidence: None,
-        };
-
-        // Integer slider (sensor angle -30..=30, step 1)
-        let angle_spec = ValueSpecView::Integer {
-            unit: Unit::Degree,
-            min: -30,
-            max: 30,
-            step: 1,
-        };
-        let slider = scalar_slider_state(angle_spec, 0.0, true).unwrap();
-        assert_eq!(slider.min_value(), -30.0);
-        assert_eq!(slider.max_value(), 30.0);
-        assert_eq!(
-            released_slider_setting(
-                CapabilityId::MouseSensorAngle,
-                &angle_spec,
-                &SliderEvent::Release(SliderValue::Single(-3.4)),
-            ),
-            Some(Setting::Canonical {
-                capability: CapabilityId::MouseSensorAngle,
-                value: Value::Integer(-3),
-            })
-        );
-        assert_eq!(
-            super::numeric_value(&Setting::Canonical {
-                capability: CapabilityId::MouseSensorAngle,
-                value: Value::Integer(-3),
-            }),
-            Some(-3.0)
-        );
-
-        // Step-aligned canonical integer (keyboard.actuation step 100)
-        let act_spec = ValueSpecView::Integer {
-            unit: Unit::Micrometer,
-            min: 100,
-            max: 4000,
-            step: 100,
-        };
-        assert_eq!(
-            released_slider_setting(
-                CapabilityId::KeyboardActuation,
-                &act_spec,
-                &SliderEvent::Release(SliderValue::Single(255.0)),
-            ),
-            Some(Setting::Canonical {
-                capability: CapabilityId::KeyboardActuation,
-                value: Value::Integer(300),
-            })
-        );
-        assert_eq!(
-            released_slider_setting(
-                CapabilityId::KeyboardActuation,
-                &act_spec,
-                &SliderEvent::Release(SliderValue::Single(249.0)),
-            ),
-            Some(Setting::Canonical {
-                capability: CapabilityId::KeyboardActuation,
-                value: Value::Integer(200),
-            })
-        );
-
-        // Bool choice options
-        let sync_desc = make_desc(
-            CapabilityId::MouseMotionSync,
-            OwnedValueSpec::Static(ValueSpec::Bool),
-        );
-        let sync_opts = super::scalar_choices(&sync_desc);
-        assert_eq!(sync_opts.len(), 2);
-        assert_eq!(super::setting_value(&sync_opts[0]), "关闭");
-        assert_eq!(super::setting_value(&sync_opts[1]), "开启");
-
-        // Enum choice options
-        let rate_desc = make_desc(
-            CapabilityId::MousePollingRate,
-            OwnedValueSpec::Choice(vec!["125".into(), "1000".into(), "8000".into()]),
-        );
-        let rate_opts = super::scalar_choices(&rate_desc);
-        assert_eq!(rate_opts.len(), 3);
-        assert_eq!(super::setting_value(&rate_opts[2]), "8000");
-
-        // Unsupported complex descriptor yields no choice options
-        let macro_desc = make_desc(
-            CapabilityId::MacroOnboard,
-            OwnedValueSpec::Static(ValueSpec::OnboardMacro),
-        );
-        assert!(super::scalar_choices(&macro_desc).is_empty());
     }
 }

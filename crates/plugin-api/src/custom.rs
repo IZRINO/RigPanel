@@ -100,8 +100,22 @@ impl SettingKey {
             } => {
                 let suffix = match selector {
                     PatchSelector::Profile { index } => format!("profile:{index}"),
-                    PatchSelector::Trigger { input, .. } => format!("trigger:{}", input.as_str()),
-                    PatchSelector::MacroSlot { slot, .. } => format!("macro_slot:{slot}"),
+                    PatchSelector::Trigger {
+                        input,
+                        profile,
+                        layer,
+                    } => match (profile, layer) {
+                        (None, None) => format!("trigger:{}", input.as_str()),
+                        (Some(profile), None) => format!("trigger:{}@p{profile}", input.as_str()),
+                        (None, Some(layer)) => format!("trigger:{}@l{layer}", input.as_str()),
+                        (Some(profile), Some(layer)) => {
+                            format!("trigger:{}@p{profile}/l{layer}", input.as_str())
+                        }
+                    },
+                    PatchSelector::MacroSlot { slot, profile } => match profile {
+                        None => format!("macro_slot:{slot}"),
+                        Some(profile) => format!("macro_slot:{slot}@p{profile}"),
+                    },
                     PatchSelector::Band { index } => format!("band:{index}"),
                     PatchSelector::Stage { index } => format!("stage:{index}"),
                     PatchSelector::Layer { index } => format!("layer:{index}"),
@@ -338,6 +352,13 @@ impl ExternalSetting {
         match &self.value {
             CustomValueSpec::Choice(values) => values,
             _ => &[],
+        }
+    }
+
+    pub fn integer_unit(&self) -> Option<Unit> {
+        match self.value {
+            CustomValueSpec::Integer { unit, .. } => Some(unit),
+            _ => None,
         }
     }
 

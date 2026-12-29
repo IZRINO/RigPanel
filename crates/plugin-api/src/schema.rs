@@ -62,6 +62,15 @@ pub enum Unit {
     Micrometer,
 }
 
+impl Unit {
+    pub const fn is_v3_custom_unit(self) -> bool {
+        matches!(
+            self,
+            Self::Count | Self::Permille | Self::Percent | Self::Decibel
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CapabilityError {
@@ -128,6 +137,21 @@ pub enum Value {
     OnboardMacro(OnboardMacroIr),
     Record(#[serde(deserialize_with = "unique_fields")] BTreeMap<String, Value>),
     List(Vec<Value>),
+}
+
+impl Value {
+    pub fn as_dpi_stage(&self) -> Option<(i64, i64)> {
+        if ValueSpec::Record(DPI_STAGE_FIELDS).validate(self).is_err() {
+            return None;
+        }
+        let Self::Record(fields) = self else {
+            return None;
+        };
+        match (fields.get("x"), fields.get("y")) {
+            (Some(Self::Integer(x)), Some(Self::Integer(y))) => Some((*x, *y)),
+            _ => None,
+        }
+    }
 }
 
 pub const FIRMWARE_VERSION: ValueSpec = ValueSpec::FirmwareVersion;

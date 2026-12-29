@@ -1,10 +1,10 @@
 use rigpanel_plugin_api::{
-    AttachmentProof, CanonicalInputId, CapabilityError, GrantIdentity, InputSurfaceSpec,
-    InputSurfaceView, InputTriggerSpec, LogicalDeviceId, MACRO_IR_VERSION, MacroAction,
-    MacroControlValue, MacroDeviceControlAction, MacroHidAction, MacroOpKind, MacroProgram,
-    MacroRule, MacroTriggerMode, OnboardMacroIr, OnboardMacroSpec, PatchSelector,
-    PhysicalDeviceKey, ReadbackRule, SelectorKind, TriggerBindingValue, TriggerSource,
-    WorkerPoolKey, parse_physical_choice,
+    AttachmentProof, CanonicalInputId, CapabilityError, CapabilityId, ExtendedInputKind,
+    GrantIdentity, HidCollectionRole, InputSurfaceSpec, InputSurfaceView, InputTriggerSpec,
+    LogicalDeviceId, MACRO_IR_VERSION, MacroAction, MacroControlValue, MacroDeviceControlAction,
+    MacroHidAction, MacroOpKind, MacroProgram, MacroRule, MacroTriggerMode, NamedHidCollection,
+    OnboardMacroIr, OnboardMacroSpec, PatchSelector, PhysicalDeviceKey, ReadbackRule, SelectorKind,
+    SettingKey, TriggerBindingValue, TriggerSource, Value, WorkerPoolKey, parse_physical_choice,
 };
 
 fn atk_onboard_spec() -> OnboardMacroSpec {
@@ -627,4 +627,204 @@ fn onboard_macro_rejects_expanded_step_overflow_and_wheel_as_mouse_button() {
         };
         assert_eq!(action.validate(), Ok(()), "expected {button} allowed");
     }
+}
+
+fn delayed_tap_events(taps: usize) -> Vec<MacroHidAction> {
+    let mut events = Vec::with_capacity(taps * 2 - 1);
+    for i in 0..taps {
+        events.push(MacroHidAction::KeyTap {
+            input: "KeyA".parse().unwrap(),
+            hold_ms: Some(10),
+        });
+        if i + 1 < taps {
+            events.push(MacroHidAction::Delay { ms: 10 });
+        }
+    }
+    events
+}
+
+#[test]
+fn onboard_macro_accepts_delayed_tap_readback_up_to_hardware_step_limit() {
+    let spec = OnboardMacroSpec {
+        supported_ops: vec![
+            MacroOpKind::KeyDown,
+            MacroOpKind::KeyUp,
+            MacroOpKind::KeyTap,
+            MacroOpKind::Delay,
+        ],
+        supported_triggers: vec![MacroTriggerMode::OnceOnPress],
+        max_slots: 12,
+        max_events_per_slot: 70,
+        delay_granularity_ms: 1,
+        max_delay_ms: 65_535,
+        readback: ReadbackRule::Normalized,
+    };
+
+    // 24 KeyTap(hold_ms=10) + 23 Delay(10) -> 47 input -> 48 hardware steps -> 95 IR events.
+    let mid_ir = OnboardMacroIr {
+        ir_version: MACRO_IR_VERSION,
+        trigger_mode: MacroTriggerMode::OnceOnPress,
+        repeat_interval_ms: None,
+        repeat_count: None,
+        events: delayed_tap_events(24),
+    };
+    assert_eq!(mid_ir.events.len(), 47);
+    assert_eq!(mid_ir.validate_against(&spec), Ok(()));
+    let mid_norm = mid_ir.normalize();
+    assert_eq!(mid_norm.events.len(), 95);
+    assert_eq!(mid_norm.validate_against(&spec), Ok(()));
+
+    // Full 35 KeyTap(hold_ms=10) + 34 Delay(10) -> 69 input -> 70 hardware steps -> 139 IR events.
+    let full_ir = OnboardMacroIr {
+        events: delayed_tap_events(35),
+        ..mid_ir.clone()
+    };
+    assert_eq!(full_ir.events.len(), 69);
+    assert_eq!(full_ir.validate_against(&spec), Ok(()));
+    let full_norm = full_ir.normalize();
+    assert_eq!(full_norm.events.len(), 139);
+    assert_eq!(full_norm.validate_against(&spec), Ok(()));
+
+    // 36 KeyTap -> 72 expanded steps > 70 must stay rejected.
+    let over_taps = OnboardMacroIr {
+        events: (0..36)
+            .map(|_| MacroHidAction::KeyTap {
+                input: "KeyA".parse().unwrap(),
+                hold_ms: None,
+            })
+            .collect(),
+        ..mid_ir.clone()
+    };
+    assert_eq!(
+        over_taps.validate_against(&spec),
+        Err(CapabilityError::ConstraintViolation)
+    );
+
+    // Leading delay (1 step) + 35 KeyDown/KeyUp pairs (70 steps) -> 71 expanded steps > 70.
+    let mut seventy_one_steps = vec![MacroHidAction::Delay { ms: 10 }];
+    for _ in 0..35 {
+        seventy_one_steps.push(MacroHidAction::KeyDown {
+            input: "KeyA".parse().unwrap(),
+        });
+        seventy_one_steps.push(MacroHidAction::KeyUp {
+            input: "KeyA".parse().unwrap(),
+        });
+    }
+    let over_pairs = OnboardMacroIr {
+        events: seventy_one_steps,
+        ..mid_ir
+    };
+    assert_eq!(
+        over_pairs.validate_against(&spec),
+        Err(CapabilityError::ConstraintViolation)
+    );
+}
+
+#[test]
+fn named_hid_collection_multi_id_helpers_and_validation() {
+    let multi = NamedHidCollection {
+        alias: "aux".into(),
+        role: HidCollectionRole::Auxiliary,
+        interface: 1,
+        usage_page: 0xFF02,
+        usage: 0x0002,
+        input_bytes: 17,
+        output_bytes: 17,
+        feature_bytes: 32,
+        input_report_id: 0x07,
+        output_report_id: 0x06,
+        feature_report_id: 0,
+        input_report_ids: vec![0x07, 0x06],
+        output_report_ids: vec![0x06],
+        feature_report_ids: vec![],
+    };
+    assert_eq!(multi.validate(), Ok(()));
+    assert_eq!(multi.effective_input_report_ids(), vec![0x06, 0x07]);
+    assert_eq!(multi.effective_output_report_ids(), vec![0x06]);
+    assert_eq!(multi.effective_feature_report_ids(), vec![0]);
+    assert!(multi.to_hid_collection_spec().is_none());
+
+    let mut diff_feature = multi.clone();
+    diff_feature.feature_bytes = 64;
+    assert_ne!(multi.descriptor_key(), diff_feature.descriptor_key());
+
+    let mut reordered = multi.clone();
+    reordered.input_report_ids = vec![0x06, 0x07];
+    assert_eq!(multi.descriptor_key(), reordered.descriptor_key());
+
+    let mut single_in_out = multi.clone();
+    single_in_out.input_report_ids = vec![0x06];
+    assert!(single_in_out.to_hid_collection_spec().is_some());
+
+    let mut dup = multi.clone();
+    dup.input_report_ids = vec![0x06, 0x06];
+    assert_eq!(dup.validate(), Err(CapabilityError::InvalidDescriptor));
+
+    let mut mixed_zero = multi.clone();
+    mixed_zero.input_report_ids = vec![0x00, 0x06];
+    assert_eq!(
+        mixed_zero.validate(),
+        Err(CapabilityError::InvalidDescriptor)
+    );
+
+    let mut zero_bytes_with_id = multi;
+    zero_bytes_with_id.feature_bytes = 0;
+    zero_bytes_with_id.feature_report_id = 1;
+    assert_eq!(
+        zero_bytes_with_id.validate(),
+        Err(CapabilityError::InvalidDescriptor)
+    );
+}
+
+#[test]
+fn extended_input_kind_display_name_and_dpi_stage_helper() {
+    assert_eq!(
+        CanonicalInputId::parse("mouse_aux:1")
+            .unwrap()
+            .extended_kind(),
+        Some(ExtendedInputKind::MouseAux(1))
+    );
+    assert_eq!(
+        CanonicalInputId::parse("encoder_press:3")
+            .unwrap()
+            .extended_kind(),
+        Some(ExtendedInputKind::EncoderPress(3))
+    );
+    assert_eq!(
+        CanonicalInputId::parse("mouse_left")
+            .unwrap()
+            .extended_kind(),
+        None
+    );
+
+    assert_eq!(
+        SettingKey::Indexed {
+            capability: CapabilityId::MouseRemap,
+            selector: PatchSelector::Trigger {
+                input: "mouse_left".parse().unwrap(),
+                profile: Some(0),
+                layer: Some(1),
+            },
+        }
+        .display_name(),
+        "mouse.remap[trigger:mouse_left@p0/l1]"
+    );
+    assert_eq!(
+        SettingKey::Indexed {
+            capability: CapabilityId::MacroOnboard,
+            selector: PatchSelector::MacroSlot {
+                slot: 2,
+                profile: Some(1),
+            },
+        }
+        .display_name(),
+        "macro.onboard[macro_slot:2@p1]"
+    );
+
+    let mut map = std::collections::BTreeMap::new();
+    map.insert("x".into(), Value::Integer(800));
+    map.insert("y".into(), Value::Integer(1600));
+    assert_eq!(Value::Record(map.clone()).as_dpi_stage(), Some((800, 1600)));
+    map.insert("z".into(), Value::Integer(1));
+    assert_eq!(Value::Record(map).as_dpi_stage(), None);
 }

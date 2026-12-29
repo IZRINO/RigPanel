@@ -15,6 +15,7 @@ pub const MAX_MACRO_ACTIONS_PER_RULE: usize = 256;
 pub const MAX_MACRO_MODIFIERS: usize = 8;
 pub const MAX_ONBOARD_MACRO_SLOTS: u16 = 64;
 pub const MAX_ONBOARD_MACRO_EVENTS: u16 = 512;
+pub const MAX_ONBOARD_MACRO_IR_EVENTS: usize = MAX_ONBOARD_MACRO_EVENTS as usize * 2;
 
 const MAX_MACRO_NAME_CHARS: usize = 64;
 const MAX_MACRO_DESC_CHARS: usize = 240;
@@ -487,7 +488,7 @@ impl OnboardMacroIr {
     pub fn validate_standalone(&self) -> Result<(), CapabilityError> {
         if self.ir_version != MACRO_IR_VERSION
             || self.events.is_empty()
-            || self.events.len() > usize::from(MAX_ONBOARD_MACRO_EVENTS)
+            || self.events.len() > MAX_ONBOARD_MACRO_IR_EVENTS
         {
             return Err(CapabilityError::ConstraintViolation);
         }
@@ -509,7 +510,7 @@ impl OnboardMacroIr {
         spec.validate()?;
         self.validate_standalone()?;
         let max_steps = usize::from(spec.max_events_per_slot);
-        if !spec.supported_triggers.contains(&self.trigger_mode) || self.events.len() > max_steps {
+        if !spec.supported_triggers.contains(&self.trigger_mode) {
             return Err(CapabilityError::ConstraintViolation);
         }
         let max_delay = u64::from(spec.max_delay_ms);
@@ -562,7 +563,7 @@ impl OnboardMacroIr {
                 return Err(CapabilityError::ConstraintViolation);
             }
         }
-        if expanded_steps == 0 {
+        if expanded_steps == 0 || self.normalize().events.len() > max_steps.saturating_mul(2) {
             return Err(CapabilityError::ConstraintViolation);
         }
         Ok(())

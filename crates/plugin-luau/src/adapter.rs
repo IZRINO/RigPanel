@@ -123,13 +123,6 @@ impl<T: HidTransport> LuauControl<T> {
         self.manifest.readback_rule(key)
     }
 
-    pub fn readback_rule(&self, capability: CapabilityId) -> Option<ReadbackRule> {
-        self.manifest
-            .descriptor(capability)
-            .ok()
-            .map(|descriptor| descriptor.readback)
-    }
-
     fn budget_for_key(&self, key: &SettingKey) -> crate::direct::WriteBudget {
         if self.manifest.schema_version >= 4
             && key.capability() == Some(CapabilityId::MacroOnboard)

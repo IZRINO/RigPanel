@@ -50,13 +50,14 @@ use rigpanel_devices::{DiscoveryError, HidTopologyRequest, UsbId, UsbPresence};
 pub use rigpanel_plugin_api::{
     AmplifierMode, AtomicUnit, AttachmentProof, BatteryReading, CanonicalInputId,
     CapabilityDescriptor, CapabilityError, CapabilityId, Connection, CustomSettingKey, CustomValue,
-    DeviceCategory, DeviceModelSpec, DigitalFilter, EndpointCounts, EqBand, EqCurve, ExternalMatch,
-    ExternalSetting, FirmwareVersion, GrantClass, GrantIdentity, HidCollectionSpec,
-    InputSurfaceSpec, Inspection, LogicalDeviceId, ModelCameraPreset, ModelHotspot, Observation,
-    ObservedState, OnboardMacroIr, OnboardMacroSpec, Operation, OutputGain,
-    OwnedCapabilityDescriptor, OwnedValueSpec, PatchSelector, PhysicalDeviceKey, PowerSource,
-    ReadbackRule, Reason, Setting, SettingKey, SettingValue, TargetRole, TriggerBindingValue, Unit,
-    Value, ValueSpec, ValueSpecView, WorkerPoolKey, parse_physical_choice,
+    DeviceCategory, DeviceModelSpec, DigitalFilter, EndpointCounts, EqBand, EqCurve,
+    ExtendedInputKind, ExternalMatch, ExternalSetting, FirmwareVersion, GrantClass, GrantIdentity,
+    HidCollectionSpec, InputSurfaceSpec, Inspection, LogicalDeviceId, ModelCameraPreset,
+    ModelHotspot, Observation, ObservedState, OnboardMacroIr, OnboardMacroSpec, Operation,
+    OutputGain, OwnedCapabilityDescriptor, OwnedValueSpec, PatchSelector, PhysicalDeviceKey,
+    PowerSource, ReadbackRule, Reason, Setting, SettingKey, SettingValue, TargetRole,
+    TriggerBindingValue, Unit, Value, ValueSpec, ValueSpecView, WorkerPoolKey,
+    parse_physical_choice,
 };
 pub use rigpanel_plugin_host::worker_fence_flush_count;
 use rigpanel_plugin_host::{self as host, HostError};

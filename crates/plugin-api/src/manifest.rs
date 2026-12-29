@@ -20,6 +20,8 @@ pub const MAX_CAPABILITIES_V4: usize = 64;
 pub const MAX_MATCHES_V4: usize = 16;
 pub const MAX_HID_COLLECTIONS_V4: usize = 4;
 const MAX_CAPABILITY_CHOICE_VALUES_V3: usize = 5;
+const MAX_CAPABILITY_CHOICE_VALUES_V4: usize = 32;
+const MAX_COLLECTION_REPORT_IDS: usize = 32;
 const MAX_HID_REPORT_BYTES: u16 = 4096;
 
 /// IDs may be embedded in a grant filename. Exclude reserved Windows stems
@@ -113,33 +115,173 @@ pub enum HidCollectionRole {
 /// Named top-level HID collection descriptor for Manifest v4 multi-collection
 /// disambiguation and read-only vendor event-push channels.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "NamedHidCollectionFields")]
 pub struct NamedHidCollection {
     pub alias: String,
     pub role: HidCollectionRole,
     pub interface: u8,
     pub usage_page: u16,
     pub usage: u16,
-    #[serde(default)]
     pub input_bytes: u16,
-    #[serde(default)]
     pub output_bytes: u16,
-    #[serde(default)]
     pub feature_bytes: u16,
-    #[serde(default)]
     pub input_report_id: u8,
-    #[serde(default)]
     pub output_report_id: u8,
-    #[serde(default)]
     pub feature_report_id: u8,
+    pub input_report_ids: Vec<u8>,
+    pub output_report_ids: Vec<u8>,
+    pub feature_report_ids: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamedHidCollectionFields {
+    alias: String,
+    role: HidCollectionRole,
+    interface: u8,
+    usage_page: u16,
+    usage: u16,
+    #[serde(default)]
+    input_bytes: u16,
+    #[serde(default)]
+    output_bytes: u16,
+    #[serde(default)]
+    feature_bytes: u16,
+    #[serde(default)]
+    input_report_id: Option<u8>,
+    #[serde(default)]
+    output_report_id: Option<u8>,
+    #[serde(default)]
+    feature_report_id: Option<u8>,
+    #[serde(default)]
+    input_report_ids: Vec<u8>,
+    #[serde(default)]
+    output_report_ids: Vec<u8>,
+    #[serde(default)]
+    feature_report_ids: Vec<u8>,
+}
+
+fn resolve_report_ids(
+    bytes: u16,
+    singular: Option<u8>,
+    plural: Vec<u8>,
+) -> Result<(u8, Vec<u8>), CapabilityError> {
+    if singular.is_some() && !plural.is_empty() {
+        return Err(CapabilityError::InvalidDescriptor);
+    }
+    if bytes == 0 && (singular.is_some_and(|id| id != 0) || !plural.is_empty()) {
+        return Err(CapabilityError::InvalidDescriptor);
+    }
+    if plural.is_empty() {
+        Ok((singular.unwrap_or(0), Vec::new()))
+    } else {
+        Ok((plural[0], plural))
+    }
+}
+
+fn validate_report_ids(bytes: u16, singular: u8, plural: &[u8]) -> Result<(), CapabilityError> {
+    if plural.len() > MAX_COLLECTION_REPORT_IDS {
+        return Err(CapabilityError::InvalidDescriptor);
+    }
+    if bytes == 0 && (singular != 0 || !plural.is_empty()) {
+        return Err(CapabilityError::InvalidDescriptor);
+    }
+    if plural.len() > 1 && plural.contains(&0) {
+        return Err(CapabilityError::InvalidDescriptor);
+    }
+    for (index, id) in plural.iter().enumerate() {
+        if plural[..index].contains(id) {
+            return Err(CapabilityError::InvalidDescriptor);
+        }
+    }
+    Ok(())
+}
+
+fn effective_report_ids(bytes: u16, singular: u8, plural: &[u8]) -> Vec<u8> {
+    if bytes == 0 {
+        return Vec::new();
+    }
+    if plural.is_empty() {
+        vec![singular]
+    } else {
+        let mut ids = plural.to_vec();
+        ids.sort_unstable();
+        ids
+    }
+}
+
+impl TryFrom<NamedHidCollectionFields> for NamedHidCollection {
+    type Error = CapabilityError;
+
+    fn try_from(fields: NamedHidCollectionFields) -> Result<Self, Self::Error> {
+        let (input_report_id, input_report_ids) = resolve_report_ids(
+            fields.input_bytes,
+            fields.input_report_id,
+            fields.input_report_ids,
+        )?;
+        let (output_report_id, output_report_ids) = resolve_report_ids(
+            fields.output_bytes,
+            fields.output_report_id,
+            fields.output_report_ids,
+        )?;
+        let (feature_report_id, feature_report_ids) = resolve_report_ids(
+            fields.feature_bytes,
+            fields.feature_report_id,
+            fields.feature_report_ids,
+        )?;
+        let collection = Self {
+            alias: fields.alias,
+            role: fields.role,
+            interface: fields.interface,
+            usage_page: fields.usage_page,
+            usage: fields.usage,
+            input_bytes: fields.input_bytes,
+            output_bytes: fields.output_bytes,
+            feature_bytes: fields.feature_bytes,
+            input_report_id,
+            output_report_id,
+            feature_report_id,
+            input_report_ids,
+            output_report_ids,
+            feature_report_ids,
+        };
+        collection.validate()?;
+        Ok(collection)
+    }
 }
 
 const fn is_os_exclusive_hid_tlc(usage_page: u16, usage: u16) -> bool {
     usage_page == 0x0001 && matches!(usage, 0x0002 | 0x0006)
 }
 
+pub type HidCollectionDescriptorKey = (u8, u16, u16, u16, u16, u16, Vec<u8>, Vec<u8>, Vec<u8>);
+
 impl NamedHidCollection {
-    pub fn descriptor_key(&self) -> (u8, u16, u16, u16, u16, u16, u8, u8, u8) {
+    pub fn effective_input_report_ids(&self) -> Vec<u8> {
+        effective_report_ids(
+            self.input_bytes,
+            self.input_report_id,
+            &self.input_report_ids,
+        )
+    }
+
+    pub fn effective_output_report_ids(&self) -> Vec<u8> {
+        effective_report_ids(
+            self.output_bytes,
+            self.output_report_id,
+            &self.output_report_ids,
+        )
+    }
+
+    pub fn effective_feature_report_ids(&self) -> Vec<u8> {
+        effective_report_ids(
+            self.feature_bytes,
+            self.feature_report_id,
+            &self.feature_report_ids,
+        )
+    }
+
+    pub fn descriptor_key(&self) -> HidCollectionDescriptorKey {
         (
             self.interface,
             self.usage_page,
@@ -147,9 +289,9 @@ impl NamedHidCollection {
             self.input_bytes,
             self.output_bytes,
             self.feature_bytes,
-            self.input_report_id,
-            self.output_report_id,
-            self.feature_report_id,
+            self.effective_input_report_ids(),
+            self.effective_output_report_ids(),
+            self.effective_feature_report_ids(),
         )
     }
 
@@ -164,6 +306,21 @@ impl NamedHidCollection {
         {
             return Err(CapabilityError::InvalidDescriptor);
         }
+        validate_report_ids(
+            self.input_bytes,
+            self.input_report_id,
+            &self.input_report_ids,
+        )?;
+        validate_report_ids(
+            self.output_bytes,
+            self.output_report_id,
+            &self.output_report_ids,
+        )?;
+        validate_report_ids(
+            self.feature_bytes,
+            self.feature_report_id,
+            &self.feature_report_ids,
+        )?;
         let valid_lengths = match self.role {
             HidCollectionRole::Control => self.input_bytes >= 1 && self.output_bytes >= 1,
             HidCollectionRole::EventPush => self.input_bytes >= 1 && self.output_bytes == 0,
@@ -178,15 +335,19 @@ impl NamedHidCollection {
     }
 
     pub fn to_hid_collection_spec(&self) -> Option<HidCollectionSpec> {
-        (self.input_bytes >= 1 && self.output_bytes >= 1).then_some(HidCollectionSpec {
-            interface: self.interface,
-            usage_page: self.usage_page,
-            usage: self.usage,
-            input_bytes: self.input_bytes,
-            output_bytes: self.output_bytes,
-            input_report_id: self.input_report_id,
-            output_report_id: self.output_report_id,
-        })
+        (self.input_bytes >= 1
+            && self.output_bytes >= 1
+            && self.input_report_ids.len() <= 1
+            && self.output_report_ids.len() <= 1)
+            .then_some(HidCollectionSpec {
+                interface: self.interface,
+                usage_page: self.usage_page,
+                usage: self.usage,
+                input_bytes: self.input_bytes,
+                output_bytes: self.output_bytes,
+                input_report_id: self.input_report_id,
+                output_report_id: self.output_report_id,
+            })
     }
 
     pub fn to_hid_collection(&self) -> Option<HidCollection> {
@@ -503,6 +664,10 @@ impl ExternalManifest {
             setting.validate()?;
             if setting.options().len() > max_custom_choices
                 || setting.readback() != ReadbackRule::Exact
+                || !is_v4
+                    && setting
+                        .integer_unit()
+                        .is_some_and(|u| !u.is_v3_custom_unit())
             {
                 return Err(CapabilityError::InvalidDescriptor);
             }
@@ -769,7 +934,7 @@ impl TryFrom<CapabilityFields> for ExternalCapability {
                 })
             }
             (Choice, None, None, None, None, Some(values))
-                if values.len() <= MAX_CUSTOM_CHOICE_VALUES_V4 =>
+                if values.len() <= MAX_CAPABILITY_CHOICE_VALUES_V4 =>
             {
                 OwnedValueSpec::Choice(values)
             }
@@ -852,7 +1017,7 @@ impl ExternalCapability {
             return Err(CapabilityError::InvalidDescriptor);
         }
         let max_choices = if is_v4 {
-            MAX_CUSTOM_CHOICE_VALUES_V4
+            MAX_CAPABILITY_CHOICE_VALUES_V4
         } else {
             MAX_CAPABILITY_CHOICE_VALUES_V3
         };

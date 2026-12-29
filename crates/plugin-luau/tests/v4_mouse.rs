@@ -559,3 +559,191 @@ fn v4_mouse_selectors_39_frame_macro_normalized_readback_and_fault_inject() {
         report.findings
     );
 }
+
+#[test]
+fn v4_mouse_35_key_tap_delayed_macro_roundtrip() {
+    const LONG_MACRO_PLUGIN: &str = r#"--[[rigpanel
+schema_version = 4
+version = "0.1.0"
+grant_version = 1
+plugin_id = "test.v4-long-macro"
+device = "Synthetic Long Macro Mouse"
+short_name = "LongMacro"
+category = "mouse"
+power_source = "wired_only"
+
+[[matches]]
+vid = 0x373B
+pid = 0x11E3
+connection = "usb"
+
+[[hid_collections]]
+alias = "control"
+role = "control"
+interface = 1
+usage_page = 0xFF02
+usage = 0x0002
+input_bytes = 17
+output_bytes = 17
+input_report_id = 0x08
+output_report_id = 0x08
+
+[onboard_macro]
+supported_ops = ["key_down", "key_up", "key_tap", "delay"]
+supported_triggers = ["once_on_press"]
+max_slots = 4
+max_events_per_slot = 70
+delay_granularity_ms = 1
+max_delay_ms = 65535
+readback = "normalized"
+
+[[capabilities]]
+id = "macro.onboard"
+type = "onboard_macro"
+selector = "macro_slot"
+access = ["read", "onboard"]
+readback = "normalized"
+]]
+
+local function frame17(cmd, arg1)
+    local b = buffer.create(17)
+    buffer.writeu8(b, 0, 0x08)
+    buffer.writeu8(b, 1, cmd)
+    if arg1 then buffer.writeu8(b, 2, arg1) end
+    return b
+end
+
+local function match_cmd(cmd)
+    return function(buf)
+        return buffer.len(buf) == 17 and buffer.readu8(buf, 0) == 0x08 and buffer.readu8(buf, 1) == cmd
+    end
+end
+
+return {
+    read = function(hid, key, selector)
+        if key ~= "macro.onboard" or selector == nil or selector.kind ~= "macro_slot" then
+            rigpanel.err("constraint_violation")
+        end
+        local r = hid.query(frame17(0x24, selector.slot), match_cmd(0x24))
+        local taps = buffer.readu8(r, 2)
+        local events = {}
+        local idx = 1
+        for i = 1, taps do
+            events[idx] = { op = "key_down", input = "KeyA" }
+            idx = idx + 1
+            events[idx] = { op = "delay", ms = 10 }
+            idx = idx + 1
+            events[idx] = { op = "key_up", input = "KeyA" }
+            idx = idx + 1
+            if i < taps then
+                events[idx] = { op = "delay", ms = 10 }
+                idx = idx + 1
+            end
+        end
+        return {
+            ir_version = 1,
+            trigger_mode = "once_on_press",
+            events = events,
+        }, nil
+    end,
+    encode = function(key, value, _ctx, selector)
+        if key ~= "macro.onboard" or selector == nil or selector.kind ~= "macro_slot" then
+            rigpanel.err("constraint_violation")
+        end
+        return { frame17(0x34, #value.events) }
+    end,
+}
+"#;
+
+    let pkg = loader::parse(PackageFormat::SingleFile, LONG_MACRO_PLUGIN.as_bytes()).unwrap();
+    let macro_spec = pkg.manifest().onboard_macro.as_ref().unwrap();
+    let slot_sel = PatchSelector::MacroSlot {
+        slot: 0,
+        profile: None,
+    };
+    let macro_key =
+        SettingKey::standard_with_selector(CapabilityId::MacroOnboard, Some(slot_sel.clone()));
+
+    let before_ir = OnboardMacroIr {
+        ir_version: MACRO_IR_VERSION,
+        trigger_mode: MacroTriggerMode::OnceOnPress,
+        repeat_interval_ms: None,
+        repeat_count: None,
+        events: vec![
+            MacroHidAction::KeyDown {
+                input: "KeyA".parse().unwrap(),
+            },
+            MacroHidAction::Delay { ms: 10 },
+            MacroHidAction::KeyUp {
+                input: "KeyA".parse().unwrap(),
+            },
+        ],
+    };
+    let mut desired_events = Vec::with_capacity(69);
+    for i in 0..35 {
+        desired_events.push(MacroHidAction::KeyTap {
+            input: "KeyA".parse().unwrap(),
+            hold_ms: Some(10),
+        });
+        if i < 34 {
+            desired_events.push(MacroHidAction::Delay { ms: 10 });
+        }
+    }
+    let desired_ir = OnboardMacroIr {
+        events: desired_events,
+        ..before_ir.clone()
+    };
+    assert_eq!(desired_ir.events.len(), 69);
+    assert_eq!(desired_ir.validate_against(macro_spec), Ok(()));
+
+    let before = SettingValue::Indexed {
+        selector: slot_sel.clone(),
+        setting: Setting::from_value(CapabilityId::MacroOnboard, &Value::OnboardMacro(before_ir))
+            .unwrap(),
+    };
+    let desired = SettingValue::Indexed {
+        selector: slot_sel,
+        setting: Setting::from_value(
+            CapabilityId::MacroOnboard,
+            &Value::OnboardMacro(desired_ir.clone()),
+        )
+        .unwrap(),
+    };
+
+    let exchanges = vec![
+        MockExchange::Query {
+            request: frame17(0x24, 0, 0, 0),
+            replies: vec![frame17(0x24, 1, 0, 0)],
+        },
+        MockExchange::Send {
+            request: frame17(0x34, 69, 0, 0),
+        },
+        MockExchange::Query {
+            request: frame17(0x24, 0, 0, 0),
+            replies: vec![frame17(0x24, 35, 0, 0)],
+        },
+    ];
+    let mut ctrl = LuauControl::new_direct_simulated(
+        &pkg,
+        MockHidTransport::new([1; 8], exchanges),
+        Instant::now() + DEVICE_BUDGET,
+    )
+    .unwrap();
+    assert_eq!(ctrl.read_setting(&macro_key).unwrap(), before);
+    ctrl.prepare_direct_setting_write(&before, &desired)
+        .unwrap();
+    ctrl.write_setting_with_preflight(&desired, &|| Ok(()))
+        .unwrap();
+    let observed = ctrl.read_setting_after_write(&macro_key).unwrap();
+    let Value::OnboardMacro(observed_ir) = observed.to_value() else {
+        panic!("expected onboard macro readback");
+    };
+    assert_eq!(observed_ir.events.len(), 139);
+    assert_eq!(observed_ir, desired_ir.normalize());
+    assert!(readback_matches(
+        ReadbackRule::Normalized,
+        &desired,
+        &observed
+    ));
+    assert!(ctrl.into_transport().into_inner().is_complete());
+}

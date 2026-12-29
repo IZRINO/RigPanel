@@ -1,9 +1,9 @@
 //! Shared display text for the two clients. This module performs no I/O.
 use rigpanel_platform::{
     AmplifierMode, CapabilityError as Error, CapabilityId, Connection, CustomValue, DigitalFilter,
-    EndpointCounts, ExternalMatch, ExternalSetting, FirmwareVersion, Inspection, ModelRow,
-    MouseProfile, Observation, OutputGain, PatchSelector, PresetSource, Reason, Setting, Unit,
-    ValueSpecView,
+    EndpointCounts, ExtendedInputKind, ExternalMatch, ExternalSetting, FirmwareVersion, Inspection,
+    ModelRow, MouseProfile, Observation, OutputGain, PatchSelector, PresetSource, Reason, Setting,
+    Unit, ValueSpecView,
 };
 
 mod offline_trace;
@@ -64,12 +64,35 @@ pub fn mouse_profile(profile: &MouseProfile) -> String {
 
 pub fn selector_label(selector: &PatchSelector) -> String {
     match selector {
-        PatchSelector::Stage { index } => format!("档 {}", index + 1),
-        PatchSelector::Profile { index } => format!("配置 {}", index + 1),
-        PatchSelector::Band { index } => format!("频段 {}", index + 1),
-        PatchSelector::Layer { index } => format!("层 {}", index + 1),
-        PatchSelector::MacroSlot { slot, .. } => format!("槽位 {}", slot + 1),
-        PatchSelector::Trigger { input, .. } => input_label(input),
+        PatchSelector::Stage { index } => format!("档 {}", usize::from(*index) + 1),
+        PatchSelector::Profile { index } => format!("配置 {}", usize::from(*index) + 1),
+        PatchSelector::Band { index } => format!("频段 {}", usize::from(*index) + 1),
+        PatchSelector::Layer { index } => format!("层 {}", usize::from(*index) + 1),
+        PatchSelector::MacroSlot { slot, profile } => match profile {
+            Some(profile) => format!(
+                "配置 {} · 槽位 {}",
+                usize::from(*profile) + 1,
+                usize::from(*slot) + 1
+            ),
+            None => format!("槽位 {}", usize::from(*slot) + 1),
+        },
+        PatchSelector::Trigger {
+            input,
+            profile,
+            layer,
+        } => {
+            let label = input_label(input);
+            match (profile, layer) {
+                (Some(profile), Some(layer)) => format!(
+                    "配置 {} · 层 {} · {label}",
+                    usize::from(*profile) + 1,
+                    usize::from(*layer) + 1
+                ),
+                (Some(profile), None) => format!("配置 {} · {label}", usize::from(*profile) + 1),
+                (None, Some(layer)) => format!("层 {} · {label}", usize::from(*layer) + 1),
+                (None, None) => label,
+            }
+        }
     }
 }
 
@@ -216,24 +239,20 @@ pub fn setting(value: &Setting) -> String {
                 rigpanel_platform::TriggerBindingValue::Passthrough => "默认".into(),
                 rigpanel_platform::TriggerBindingValue::Input { input } => input_label(input),
                 rigpanel_platform::TriggerBindingValue::MacroSlot { slot } => {
-                    format!("板载宏槽位 {slot}")
+                    format!("板载宏槽位 {}", usize::from(*slot) + 1)
                 }
                 rigpanel_platform::TriggerBindingValue::LayerMomentary { layer } => {
-                    format!("瞬时层 {layer}")
+                    format!("瞬时层 {}", usize::from(*layer) + 1)
                 }
                 rigpanel_platform::TriggerBindingValue::LayerToggle { layer } => {
-                    format!("切换层 {layer}")
+                    format!("切换层 {}", usize::from(*layer) + 1)
                 }
             },
             rigpanel_platform::Value::OnboardMacro(ir) => {
                 format!("{} 步动作", ir.events.len())
             }
-            rigpanel_platform::Value::Record(fields) => {
-                if let (
-                    Some(rigpanel_platform::Value::Integer(x)),
-                    Some(rigpanel_platform::Value::Integer(y)),
-                ) = (fields.get("x"), fields.get("y"))
-                {
+            rigpanel_platform::Value::Record(_) => {
+                if let Some((x, y)) = value.as_dpi_stage() {
                     if x == y {
                         format!("{x} DPI")
                     } else {
@@ -325,20 +344,14 @@ pub fn input_label(input: &rigpanel_platform::CanonicalInputId) -> String {
             if let Some(rest) = id.strip_prefix("Numpad") {
                 return format!("小键盘 {rest}");
             }
-            if let Some(rest) = id.strip_prefix("mouse_aux:") {
-                return format!("辅助键 {rest}");
-            }
-            if let Some(rest) = id.strip_prefix("device_aux:") {
-                return format!("设备键 {rest}");
-            }
-            if let Some(rest) = id.strip_prefix("encoder_cw:") {
-                return format!("编码器 {rest} 顺时针");
-            }
-            if let Some(rest) = id.strip_prefix("encoder_ccw:") {
-                return format!("编码器 {rest} 逆时针");
-            }
-            if let Some(rest) = id.strip_prefix("encoder_press:") {
-                return format!("编码器 {rest} 按下");
+            if let Some(extended) = input.extended_kind() {
+                return match extended {
+                    ExtendedInputKind::MouseAux(index) => format!("辅助键 {index}"),
+                    ExtendedInputKind::DeviceAux(index) => format!("设备键 {index}"),
+                    ExtendedInputKind::EncoderCw(index) => format!("编码器 {index} 顺时针"),
+                    ExtendedInputKind::EncoderCcw(index) => format!("编码器 {index} 逆时针"),
+                    ExtendedInputKind::EncoderPress(index) => format!("编码器 {index} 按下"),
+                };
             }
             return id.into();
         }
@@ -663,9 +676,101 @@ mod tests {
         assert_eq!(
             selector_label(&PatchSelector::MacroSlot {
                 slot: 0,
-                profile: Some(0),
+                profile: None,
             }),
             "槽位 1"
+        );
+        assert_eq!(
+            selector_label(&PatchSelector::MacroSlot {
+                slot: 0,
+                profile: Some(0),
+            }),
+            "配置 1 · 槽位 1"
+        );
+        assert_eq!(
+            selector_label(&PatchSelector::Trigger {
+                input: rigpanel_platform::CanonicalInputId::parse("mouse_back").unwrap(),
+                profile: None,
+                layer: None,
+            }),
+            "后退"
+        );
+        assert_eq!(
+            selector_label(&PatchSelector::Trigger {
+                input: rigpanel_platform::CanonicalInputId::parse("mouse_back").unwrap(),
+                profile: Some(1),
+                layer: None,
+            }),
+            "配置 2 · 后退"
+        );
+        assert_eq!(
+            selector_label(&PatchSelector::Trigger {
+                input: rigpanel_platform::CanonicalInputId::parse("mouse_back").unwrap(),
+                profile: None,
+                layer: Some(2),
+            }),
+            "层 3 · 后退"
+        );
+        assert_eq!(
+            selector_label(&PatchSelector::Trigger {
+                input: rigpanel_platform::CanonicalInputId::parse("mouse_back").unwrap(),
+                profile: Some(0),
+                layer: Some(1),
+            }),
+            "配置 1 · 层 2 · 后退"
+        );
+        assert_eq!(
+            setting(&Setting::Canonical {
+                capability: CapabilityId::MouseRemap,
+                value: rigpanel_platform::Value::TriggerBinding(
+                    rigpanel_platform::TriggerBindingValue::MacroSlot { slot: 0 },
+                ),
+            }),
+            "板载宏槽位 1"
+        );
+        assert_eq!(
+            setting(&Setting::Canonical {
+                capability: CapabilityId::KeyboardRemap,
+                value: rigpanel_platform::Value::TriggerBinding(
+                    rigpanel_platform::TriggerBindingValue::LayerMomentary { layer: 1 },
+                ),
+            }),
+            "瞬时层 2"
+        );
+        assert_eq!(
+            setting(&Setting::Canonical {
+                capability: CapabilityId::KeyboardRemap,
+                value: rigpanel_platform::Value::TriggerBinding(
+                    rigpanel_platform::TriggerBindingValue::LayerToggle { layer: 2 },
+                ),
+            }),
+            "切换层 3"
+        );
+        let mut dpi = std::collections::BTreeMap::new();
+        dpi.insert("x".into(), rigpanel_platform::Value::Integer(800));
+        dpi.insert("y".into(), rigpanel_platform::Value::Integer(800));
+        assert_eq!(
+            setting(&Setting::Canonical {
+                capability: CapabilityId::MouseDpiStage,
+                value: rigpanel_platform::Value::Record(dpi.clone()),
+            }),
+            "800 DPI"
+        );
+        dpi.insert("y".into(), rigpanel_platform::Value::Integer(1600));
+        assert_eq!(
+            setting(&Setting::Canonical {
+                capability: CapabilityId::MouseDpiStage,
+                value: rigpanel_platform::Value::Record(dpi.clone()),
+            }),
+            "800 / 1600 DPI"
+        );
+        dpi.insert("extra".into(), rigpanel_platform::Value::Integer(1));
+        assert_eq!(
+            setting(&Setting::Canonical {
+                capability: CapabilityId::MouseDpiStage,
+                value: rigpanel_platform::Value::Record(dpi),
+            }),
+            "结构化设置"
         );
         let matches = [
             ExternalMatch::new(0x373B, 0x11D8, Connection::Wireless24g),

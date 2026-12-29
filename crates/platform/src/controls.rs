@@ -198,19 +198,11 @@ impl Controls {
                     if *index != wanted {
                         return None;
                     }
-                    let Ok(Setting::Canonical {
-                        value: Value::Record(fields),
-                        ..
-                    }) = reading
-                    else {
+                    let Ok(Setting::Canonical { value, .. }) = reading else {
                         return None;
                     };
-                    let (Some(Value::Integer(x)), Some(Value::Integer(y))) =
-                        (fields.get("x"), fields.get("y"))
-                    else {
-                        return None;
-                    };
-                    Some((u32::try_from(*x).ok()?, u32::try_from(*y).ok()?))
+                    let (x, y) = value.as_dpi_stage()?;
+                    Some((u32::try_from(x).ok()?, u32::try_from(y).ok()?))
                 });
         }
         mouse

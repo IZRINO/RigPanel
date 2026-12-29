@@ -156,13 +156,36 @@ const STANDARD_MEDIA_INPUTS: &[&str] = &[
     "VolumeMute",
 ];
 
-const EXTENDED_INPUT_PREFIXES: &[&str] = &[
-    "mouse_aux:",
-    "device_aux:",
-    "encoder_cw:",
-    "encoder_ccw:",
-    "encoder_press:",
-];
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExtendedInputKind {
+    MouseAux(u8),
+    DeviceAux(u8),
+    EncoderCw(u8),
+    EncoderCcw(u8),
+    EncoderPress(u8),
+}
+
+fn parse_extended_u8(text: &str) -> Option<u8> {
+    is_canonical_u8_decimal(text)
+        .then(|| text.parse::<u8>().ok())
+        .flatten()
+}
+
+fn parse_extended_input(id: &str) -> Option<ExtendedInputKind> {
+    if let Some(rest) = id.strip_prefix("mouse_aux:") {
+        parse_extended_u8(rest).map(ExtendedInputKind::MouseAux)
+    } else if let Some(rest) = id.strip_prefix("device_aux:") {
+        parse_extended_u8(rest).map(ExtendedInputKind::DeviceAux)
+    } else if let Some(rest) = id.strip_prefix("encoder_cw:") {
+        parse_extended_u8(rest).map(ExtendedInputKind::EncoderCw)
+    } else if let Some(rest) = id.strip_prefix("encoder_ccw:") {
+        parse_extended_u8(rest).map(ExtendedInputKind::EncoderCcw)
+    } else if let Some(rest) = id.strip_prefix("encoder_press:") {
+        parse_extended_u8(rest).map(ExtendedInputKind::EncoderPress)
+    } else {
+        None
+    }
+}
 
 /// Validate a static PNG/WebP resource path under `assets/` using POSIX
 /// relative components with no traversal or Windows-reserved names.
@@ -200,9 +223,11 @@ impl CanonicalInputId {
         {
             return true;
         }
-        EXTENDED_INPUT_PREFIXES
-            .iter()
-            .any(|prefix| id.strip_prefix(prefix).is_some_and(is_canonical_u8_decimal))
+        parse_extended_input(id).is_some()
+    }
+
+    pub fn extended_kind(&self) -> Option<ExtendedInputKind> {
+        parse_extended_input(&self.0)
     }
 
     pub fn as_str(&self) -> &str {

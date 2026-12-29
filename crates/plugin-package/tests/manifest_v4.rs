@@ -824,3 +824,319 @@ readback = "normalized"
         LoadError::InvalidManifest
     );
 }
+
+#[test]
+fn v3_custom_setting_rejects_v4_units() {
+    for unit in [
+        "hertz",
+        "millisecond",
+        "second",
+        "degree",
+        "dpi",
+        "micrometer",
+    ] {
+        for (schema_version, expect_ok) in [(3, false), (4, true)] {
+            let manifest = format!(
+                r#"
+schema_version = {schema_version}
+version = "0.1.0"
+grant_version = 1
+plugin_id = "test.unit-{unit}-v{schema_version}"
+device = "Synthetic Unit Device"
+short_name = "UnitDev"
+category = "mouse"
+power_source = "wired_only"
+
+[match]
+vid = 0x1234
+pid = 0x5678
+connection = "usb"
+
+[hid]
+interface = 0
+usage_page = 0xFF00
+usage = 1
+input_bytes = 64
+output_bytes = 64
+input_report_id = 1
+output_report_id = 1
+
+[[settings]]
+id = "custom_value"
+label = "Custom"
+group = "General"
+type = "integer"
+unit = "{unit}"
+min = 1
+max = 100
+step = 1
+access = "adjust"
+readback = "exact"
+"#
+            );
+            let result = parse(PackageFormat::SingleFile, &single_file(&manifest));
+            if expect_ok {
+                assert!(
+                    result.is_ok(),
+                    "v4 should accept custom setting unit {unit}: {result:?}"
+                );
+            } else {
+                assert_eq!(
+                    result.unwrap_err(),
+                    LoadError::InvalidManifest,
+                    "v3 must reject custom setting unit {unit}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn v4_named_hid_collection_multi_report_ids_disambiguation_and_rejections() {
+    let base = |collections: &str| {
+        format!(
+            r#"
+schema_version = 4
+version = "0.1.0"
+grant_version = 1
+plugin_id = "test.multi-id"
+device = "Synthetic Multi ID"
+short_name = "MultiID"
+category = "mouse"
+power_source = "wired_only"
+
+[match]
+vid = 0x373B
+pid = 0x11E3
+connection = "usb"
+
+{collections}
+
+[[capabilities]]
+id = "device.firmware_version"
+type = "firmware_version"
+access = "read"
+readback = "exact"
+"#
+        )
+    };
+
+    let control = r#"
+[[hid_collections]]
+alias = "control"
+role = "control"
+interface = 1
+usage_page = 0xFF02
+usage = 0x0002
+input_bytes = 17
+output_bytes = 17
+input_report_id = 0x08
+output_report_id = 0x08
+"#;
+
+    // Multi-ID [0x06, 0x07] on auxiliary collection accepted.
+    let valid_multi = base(&format!(
+        r#"{control}
+[[hid_collections]]
+alias = "aux"
+role = "auxiliary"
+interface = 1
+usage_page = 0xFF02
+usage = 0x0002
+input_bytes = 64
+output_bytes = 64
+input_report_ids = [0x06, 0x07]
+output_report_ids = [0x06, 0x07]
+feature_bytes = 32
+feature_report_ids = [0x09, 0x0A]
+"#
+    ));
+    let pkg = parse(PackageFormat::SingleFile, &single_file(&valid_multi)).unwrap();
+    let aux = pkg.manifest().hid_collection("aux").unwrap();
+    assert_eq!(aux.input_report_id, 0x06);
+    assert_eq!(aux.input_report_ids, vec![0x06, 0x07]);
+    assert_eq!(aux.effective_input_report_ids(), vec![0x06, 0x07]);
+    assert_eq!(aux.effective_feature_report_ids(), vec![0x09, 0x0A]);
+    assert!(aux.to_hid_collection_spec().is_none());
+
+    // feature_bytes disambiguates otherwise identical auxiliary collections.
+    let feature_disambig = base(&format!(
+        r#"{control}
+[[hid_collections]]
+alias = "feat_a"
+role = "auxiliary"
+interface = 2
+usage_page = 0xFF03
+usage = 0x0001
+feature_bytes = 32
+feature_report_id = 0x05
+
+[[hid_collections]]
+alias = "feat_b"
+role = "auxiliary"
+interface = 2
+usage_page = 0xFF03
+usage = 0x0001
+feature_bytes = 64
+feature_report_id = 0x05
+"#
+    ));
+    assert!(parse(PackageFormat::SingleFile, &single_file(&feature_disambig)).is_ok());
+
+    let too_many_ids = (1..=33)
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let invalid_cases = [
+        // Primary control collection with multiple input IDs cannot map to HidCollectionSpec.
+        (
+            "control multi-id",
+            base(
+                r#"
+[[hid_collections]]
+alias = "control"
+role = "control"
+interface = 1
+usage_page = 0xFF02
+usage = 0x0002
+input_bytes = 17
+output_bytes = 17
+input_report_ids = [0x06, 0x07]
+output_report_id = 0x08
+"#,
+            ),
+        ),
+        // Duplicate IDs within array.
+        (
+            "duplicate in array",
+            base(&format!(
+                r#"{control}
+[[hid_collections]]
+alias = "aux"
+role = "auxiliary"
+interface = 1
+usage_page = 0xFF03
+usage = 0x0001
+input_bytes = 16
+input_report_ids = [0x06, 0x06]
+"#
+            )),
+        ),
+        // Duplicate sets across collections regardless of order.
+        (
+            "duplicate reordered sets",
+            base(&format!(
+                r#"{control}
+[[hid_collections]]
+alias = "aux_a"
+role = "auxiliary"
+interface = 1
+usage_page = 0xFF03
+usage = 0x0001
+input_bytes = 16
+input_report_ids = [0x06, 0x07]
+
+[[hid_collections]]
+alias = "aux_b"
+role = "auxiliary"
+interface = 1
+usage_page = 0xFF03
+usage = 0x0001
+input_bytes = 16
+input_report_ids = [0x07, 0x06]
+"#
+            )),
+        ),
+        // Singular + plural conflict in the same direction (including singular = 0).
+        (
+            "singular and plural conflict",
+            base(&format!(
+                r#"{control}
+[[hid_collections]]
+alias = "aux"
+role = "auxiliary"
+interface = 1
+usage_page = 0xFF03
+usage = 0x0001
+input_bytes = 16
+input_report_id = 0
+input_report_ids = [0x06, 0x07]
+"#
+            )),
+        ),
+        // Cannot mix unnumbered 0x00 with numbered IDs.
+        (
+            "mix zero with numbered",
+            base(&format!(
+                r#"{control}
+[[hid_collections]]
+alias = "aux"
+role = "auxiliary"
+interface = 1
+usage_page = 0xFF03
+usage = 0x0001
+input_bytes = 16
+input_report_ids = [0x00, 0x06]
+"#
+            )),
+        ),
+        // Zero bytes with non-zero singular ID.
+        (
+            "zero feature_bytes with nonzero id",
+            base(&format!(
+                r#"{control}
+[[hid_collections]]
+alias = "aux"
+role = "auxiliary"
+interface = 1
+usage_page = 0xFF03
+usage = 0x0001
+input_bytes = 16
+feature_bytes = 0
+feature_report_id = 0x01
+"#
+            )),
+        ),
+        // Zero bytes with non-empty plural array.
+        (
+            "zero feature_bytes with plural array",
+            base(&format!(
+                r#"{control}
+[[hid_collections]]
+alias = "aux"
+role = "auxiliary"
+interface = 1
+usage_page = 0xFF03
+usage = 0x0001
+input_bytes = 16
+feature_bytes = 0
+feature_report_ids = [0x00]
+"#
+            )),
+        ),
+        // Exceeds MAX_COLLECTION_REPORT_IDS (32).
+        (
+            "too many report ids",
+            base(&format!(
+                r#"{control}
+[[hid_collections]]
+alias = "aux"
+role = "auxiliary"
+interface = 1
+usage_page = 0xFF03
+usage = 0x0001
+input_bytes = 16
+input_report_ids = [{too_many_ids}]
+"#
+            )),
+        ),
+    ];
+
+    for (label, manifest) in invalid_cases {
+        assert_eq!(
+            parse(PackageFormat::SingleFile, &single_file(&manifest)).unwrap_err(),
+            LoadError::InvalidManifest,
+            "expected rejection for {label}"
+        );
+    }
+}

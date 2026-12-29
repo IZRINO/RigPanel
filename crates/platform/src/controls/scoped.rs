@@ -169,12 +169,11 @@ pub fn controls_for_settings_with(
     })
 }
 
-fn read_foreground_direct_with_registry(
+fn resolve_foreground_direct_target<'a>(
     root: &Path,
-    registry: &Registry,
+    registry: &'a Registry,
     row: &ModelRow,
-    call: impl Fn(&Package, UsbId, &str) -> Result<String, CapabilityError>,
-) -> Result<Controls, CapabilityError> {
+) -> Result<(&'a Package, UsbId, DiscoveryEvidence), CapabilityError> {
     if row.connected_count > 1 {
         return Err(CapabilityError::TargetAmbiguous);
     }
@@ -198,7 +197,16 @@ fn read_foreground_direct_with_registry(
     if package.manifest().find_usb_match(target_usb).is_none() {
         return Err(CapabilityError::TargetInvalid);
     }
-    let _lock = lock(root, package, target_usb, false)?;
+    Ok((package, target_usb, epoch.0.clone()))
+}
+
+fn lock_authorized_direct_read(
+    root: &Path,
+    package: &Package,
+    target_usb: UsbId,
+    row: &ModelRow,
+) -> Result<(std::fs::File, Option<std::fs::File>), CapabilityError> {
+    let guard = lock(root, package, target_usb, false)?;
     external::recheck(root, package)?;
     let (generation, grants) = direct_details(root, package)?;
     if !grants.settings.read
@@ -206,14 +214,20 @@ fn read_foreground_direct_with_registry(
     {
         return Err(CapabilityError::PermissionDenied);
     }
-    read_direct_with(
-        root,
-        package,
-        target_usb,
-        Some(epoch.0.clone()),
-        None,
-        |body| call(package, target_usb, body),
-    )
+    Ok(guard)
+}
+
+fn read_foreground_direct_with_registry(
+    root: &Path,
+    registry: &Registry,
+    row: &ModelRow,
+    call: impl Fn(&Package, UsbId, &str) -> Result<String, CapabilityError>,
+) -> Result<Controls, CapabilityError> {
+    let (package, target_usb, epoch) = resolve_foreground_direct_target(root, registry, row)?;
+    let _lock = lock_authorized_direct_read(root, package, target_usb, row)?;
+    read_direct_with(root, package, target_usb, Some(epoch), None, |body| {
+        call(package, target_usb, body)
+    })
 }
 
 pub fn controls_direct(id: &str, sha256: &str) -> Result<Controls, CapabilityError> {
@@ -330,31 +344,9 @@ pub fn read_indexed_settings_with(
     if row.content_sha256.is_none() || !row.direct_permissions.settings.read {
         return Err(CapabilityError::PermissionDenied);
     }
-    if row.connected_count > 1 {
-        return Err(CapabilityError::TargetAmbiguous);
-    }
-    let epoch = row
-        .connection_epoch
-        .as_ref()
-        .filter(|epoch| row.connected_count == 1 && epoch.0.valid_for(1))
-        .ok_or(CapabilityError::TargetInvalid)?;
     let root = ctx.data_dir().grants();
     let registry = ctx.plugin_cache().for_id_verified(&row.plugin_id);
-    let package = direct_package(
-        &root,
-        &registry,
-        &row.plugin_id,
-        row.content_sha256
-            .as_deref()
-            .ok_or(CapabilityError::PermissionDenied)?,
-    )?;
-    let target_usb = UsbId {
-        vid: row.vendor_id,
-        pid: row.product_id,
-    };
-    if package.manifest().find_usb_match(target_usb).is_none() {
-        return Err(CapabilityError::TargetInvalid);
-    }
+    let (package, target_usb, epoch) = resolve_foreground_direct_target(&root, &registry, row)?;
     let mut wire_keys = Vec::with_capacity(keys.len());
     for (capability, selector) in keys {
         package
@@ -365,21 +357,14 @@ pub fn read_indexed_settings_with(
             selector,
         });
     }
-    let _lock = lock(&root, package, target_usb, false)?;
-    external::recheck(&root, package)?;
-    let (generation, grants) = direct_details(&root, package)?;
-    if !grants.settings.read
-        || row.direct_authorization != Some(DirectAuthorizationEpoch(generation))
-    {
-        return Err(CapabilityError::PermissionDenied);
-    }
+    let _lock = lock_authorized_direct_read(&root, package, target_usb, row)?;
     read_direct_batch_with(
         &root,
         package,
         target_usb,
         wire_keys,
         Command::ReadAll {
-            epoch: Some(epoch.0.clone()),
+            epoch: Some(epoch),
             target: None,
         },
         |body| {
