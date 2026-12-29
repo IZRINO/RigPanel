@@ -30,7 +30,13 @@ pub(crate) fn discover(plugins_dir: &Path) -> Result<String, String> {
         .map(|scan| {
             scan.packages
                 .into_iter()
-                .map(|package| package.manifest().matches.usb())
+                .flat_map(|package| {
+                    package
+                        .manifest()
+                        .all_matches()
+                        .map(|item| item.usb())
+                        .collect::<Vec<_>>()
+                })
                 .collect::<Vec<UsbId>>()
         })
         .unwrap_or_default();

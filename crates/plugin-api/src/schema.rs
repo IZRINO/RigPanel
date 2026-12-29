@@ -1,6 +1,50 @@
-use crate::{CustomChoice, EqCurve};
+use crate::{CustomChoice, EqCurve, OnboardMacroIr, TriggerBindingValue};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+pub const DPI_STAGE_FIELDS: &[(&str, ValueSpec)] = &[
+    (
+        "x",
+        ValueSpec::Integer {
+            unit: Unit::Dpi,
+            min: 1,
+            max: 100_000,
+            step: 1,
+        },
+    ),
+    (
+        "y",
+        ValueSpec::Integer {
+            unit: Unit::Dpi,
+            min: 1,
+            max: 100_000,
+            step: 1,
+        },
+    ),
+];
+
+pub const RAPID_TRIGGER_FIELDS: &[(&str, ValueSpec)] = &[
+    ("enabled", ValueSpec::Bool),
+    ("continuous", ValueSpec::Bool),
+    (
+        "press_um",
+        ValueSpec::Integer {
+            unit: Unit::Micrometer,
+            min: 10,
+            max: 4_000,
+            step: 1,
+        },
+    ),
+    (
+        "release_um",
+        ValueSpec::Integer {
+            unit: Unit::Micrometer,
+            min: 10,
+            max: 4_000,
+            step: 1,
+        },
+    ),
+];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -10,6 +54,12 @@ pub enum Unit {
     Percent,
     Decibel,
     HalfDecibel,
+    Hertz,
+    Millisecond,
+    Second,
+    Degree,
+    Dpi,
+    Micrometer,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -74,6 +124,8 @@ pub enum Value {
     Choice(String),
     FirmwareVersion(String),
     Peq(EqCurve),
+    TriggerBinding(TriggerBindingValue),
+    OnboardMacro(OnboardMacroIr),
     Record(#[serde(deserialize_with = "unique_fields")] BTreeMap<String, Value>),
     List(Vec<Value>),
 }
@@ -144,6 +196,8 @@ pub enum ValueSpec {
     Choice(&'static [&'static str]),
     FirmwareVersion,
     Peq,
+    TriggerBinding,
+    OnboardMacro,
     Record(&'static [(&'static str, ValueSpec)]),
     List {
         item: &'static ValueSpec,
@@ -169,6 +223,8 @@ impl ValueSpec {
             Self::Choice(items) => ValueSpecView::Choice(ChoiceValues::Bundled(items)),
             Self::FirmwareVersion => ValueSpecView::FirmwareVersion,
             Self::Peq => ValueSpecView::Peq,
+            Self::TriggerBinding => ValueSpecView::TriggerBinding,
+            Self::OnboardMacro => ValueSpecView::OnboardMacro,
             Self::Record(fields) => ValueSpecView::Record(fields),
             Self::List { item, max_items } => ValueSpecView::List { item, max_items },
         }
@@ -222,6 +278,8 @@ pub enum ValueSpecView<'a> {
     Choice(ChoiceValues<'a>),
     FirmwareVersion,
     Peq,
+    TriggerBinding,
+    OnboardMacro,
     Record(&'static [(&'static str, ValueSpec)]),
     List {
         item: &'static ValueSpec,
@@ -273,6 +331,8 @@ impl From<ValueSpecView<'_>> for OwnedValueSpec {
             }
             ValueSpecView::FirmwareVersion => ValueSpec::FirmwareVersion,
             ValueSpecView::Peq => ValueSpec::Peq,
+            ValueSpecView::TriggerBinding => ValueSpec::TriggerBinding,
+            ValueSpecView::OnboardMacro => ValueSpec::OnboardMacro,
             ValueSpecView::Record(fields) => ValueSpec::Record(fields),
             ValueSpecView::List { item, max_items } => ValueSpec::List { item, max_items },
         };
@@ -283,7 +343,11 @@ impl From<ValueSpecView<'_>> for OwnedValueSpec {
 impl ValueSpecView<'_> {
     pub fn validate_descriptor(&self) -> Result<(), CapabilityError> {
         let valid = match self {
-            Self::Bool | Self::FirmwareVersion | Self::Peq => true,
+            Self::Bool
+            | Self::FirmwareVersion
+            | Self::Peq
+            | Self::TriggerBinding
+            | Self::OnboardMacro => true,
             Self::Integer { min, max, step, .. } => min <= max && *step > 0,
             Self::Choice(values) => {
                 let items = values.items();
@@ -364,6 +428,10 @@ impl ValueSpecView<'_> {
                 FirmwareVersion::is_valid(text)
             }
             (Self::Peq, Value::Peq(curve)) => curve.validate().is_ok(),
+            (Self::TriggerBinding, Value::TriggerBinding(binding)) => binding.validate().is_ok(),
+            (Self::OnboardMacro, Value::OnboardMacro(macro_ir)) => {
+                macro_ir.ir_version == crate::MACRO_IR_VERSION && !macro_ir.events.is_empty()
+            }
             (Self::List { item, max_items }, Value::List(values)) => {
                 values.len() <= usize::from(*max_items)
                     && values

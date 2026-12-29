@@ -30,7 +30,7 @@ pub fn valid_model_asset_path(path: &str) -> bool {
         && stem.split('/').all(valid_path_component)
 }
 
-fn valid_path_component(component: &str) -> bool {
+pub(crate) fn valid_path_component(component: &str) -> bool {
     let first = component
         .split('.')
         .next()
@@ -65,7 +65,7 @@ pub fn valid_model_element_id(id: &str) -> bool {
         })
 }
 
-fn valid_single_line_text(text: &str, max_chars: usize) -> bool {
+pub(crate) fn valid_single_line_text(text: &str, max_chars: usize) -> bool {
     !text.is_empty()
         && text.chars().count() <= max_chars
         && text == text.trim()

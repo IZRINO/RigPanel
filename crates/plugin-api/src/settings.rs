@@ -323,6 +323,16 @@ impl CapabilityId {
             (Self::AudioMicGain, Unit::Decibel) => Some((-12, 12)),
             (Self::AudioMicGain, Unit::HalfDecibel) => Some((-24, 24)),
             (Self::AudioChannelBalance, Unit::Percent) => Some((-50, 50)),
+            (Self::MousePollingRate, Unit::Hertz) => Some((125, 8000)),
+            (Self::MouseDpiActive, Unit::Count) => Some((1, 8)),
+            (Self::MouseDebounce, Unit::Millisecond) => Some((0, 50)),
+            (Self::MouseSensorAngle, Unit::Degree) => Some((-30, 30)),
+            (Self::MouseBhopDelay, Unit::Millisecond) => Some((0, 1000)),
+            (Self::PowerSleepTimeout, Unit::Second) => Some((0, 7200)),
+            (Self::DeviceActiveProfile, Unit::Count) => Some((1, 16)),
+            (Self::KeyboardActuation, Unit::Micrometer) => Some((100, 4000)),
+            (Self::KeyboardDeadZone, Unit::Micrometer) => Some((0, 2000)),
+            (Self::KeyboardPollingRate, Unit::Hertz) => Some((125, 8000)),
             _ => None,
         }
     }

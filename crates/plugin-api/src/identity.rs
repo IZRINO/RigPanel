@@ -1,7 +1,55 @@
-//! Explicit identity keys separating worker pooling, physical-device
-//! serialization, and authorization identity.
+//! Explicit five-key identity model separating logical device identity,
+//! physical-device serialization, session binding, worker pooling, and
+//! authorization identity.
 
-use crate::UsbId;
+use crate::model::valid_single_line_text;
+use crate::{CapabilityError, UsbId, valid_plugin_id};
+
+const MAX_DISCRIMINATOR_BYTES: usize = 64;
+
+/// Logical peripheral identity shared across wired USB, 2.4G receiver, and BLE
+/// modes of the same physical product (plus optional sub-device discriminator
+/// such as a receiver `(cid, mid)` pair).
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct LogicalDeviceId {
+    pub plugin_id: String,
+    pub discriminator: Option<String>,
+}
+
+impl LogicalDeviceId {
+    pub fn new(plugin_id: impl Into<String>) -> Self {
+        Self {
+            plugin_id: plugin_id.into(),
+            discriminator: None,
+        }
+    }
+
+    pub fn with_discriminator(
+        plugin_id: impl Into<String>,
+        discriminator: impl Into<String>,
+    ) -> Self {
+        Self {
+            plugin_id: plugin_id.into(),
+            discriminator: Some(discriminator.into()),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), CapabilityError> {
+        if !valid_plugin_id(&self.plugin_id) {
+            return Err(CapabilityError::InvalidDescriptor);
+        }
+        if let Some(discriminator) = self.discriminator.as_deref()
+            && (!valid_single_line_text(discriminator, MAX_DISCRIMINATOR_BYTES)
+                || discriminator.len() > MAX_DISCRIMINATOR_BYTES
+                || discriminator
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || matches!(ch, '/' | '\\' | ':')))
+        {
+            return Err(CapabilityError::InvalidDescriptor);
+        }
+        Ok(())
+    }
+}
 
 /// Physical USB model identity used to serialize writes and hardware access
 /// across all plugins matching the same physical device.
@@ -28,6 +76,38 @@ impl PhysicalDeviceKey {
             vid: self.vid,
             pid: self.pid,
         }
+    }
+}
+
+/// Ephemeral attachment proof binding an open control session to one physical
+/// connection generation and optional receiver sub-device identity.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct SessionBinding {
+    raw: [u64; 8],
+    sub_device: Option<String>,
+}
+
+impl SessionBinding {
+    pub const fn from_raw(raw: [u64; 8]) -> Self {
+        Self {
+            raw,
+            sub_device: None,
+        }
+    }
+
+    pub fn with_sub_device(raw: [u64; 8], sub_device: impl Into<String>) -> Self {
+        Self {
+            raw,
+            sub_device: Some(sub_device.into()),
+        }
+    }
+
+    pub const fn as_raw(&self) -> [u64; 8] {
+        self.raw
+    }
+
+    pub fn sub_device(&self) -> Option<&str> {
+        self.sub_device.as_deref()
     }
 }
 

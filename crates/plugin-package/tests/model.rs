@@ -509,7 +509,7 @@ fn manifest_rejects_device_model_on_v1_v2_v4_unknown_fields_and_undeclared_targe
     }
 
     assert_eq!(
-        check_manifest(&BASE_V3.replace("schema_version = 3", "schema_version = 4")).unwrap_err(),
+        check_manifest(&BASE_V3.replace("schema_version = 3", "schema_version = 5")).unwrap_err(),
         LoadError::InvalidManifest
     );
 

@@ -107,11 +107,7 @@ fn manifest_fragment(
             _ => Err("报告 ID 未证实"),
         }
     }
-    let model = ExternalMatch {
-        vid: model.vid,
-        pid: model.pid,
-        connection: Connection::Usb,
-    };
+    let model = ExternalMatch::new(model.vid, model.pid, Connection::Usb);
     let hid = HidCollectionSpec {
         interface,
         usage_page: descriptor.usage_page,

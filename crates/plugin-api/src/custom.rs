@@ -10,6 +10,10 @@ use std::borrow::Cow;
 pub const MAX_CUSTOM_SETTING_ID_BYTES: usize = 32;
 pub const MAX_CUSTOM_SETTINGS: usize = 8;
 pub const MAX_CUSTOM_SETTING_GROUPS: usize = 4;
+pub const MAX_CUSTOM_SETTINGS_V4: usize = 64;
+pub const MAX_CUSTOM_SETTING_GROUPS_V4: usize = 16;
+pub const MAX_CUSTOM_CHOICE_VALUES_V3: usize = 8;
+pub const MAX_CUSTOM_CHOICE_VALUES_V4: usize = 32;
 
 pub fn valid_custom_setting_id(id: &str) -> bool {
     if id.len() > MAX_CUSTOM_SETTING_ID_BYTES {
@@ -145,6 +149,7 @@ pub struct ExternalSetting {
     pub group: String,
     value: CustomValueSpec,
     write_grant: Option<GrantClass>,
+    readback: ReadbackRule,
 }
 
 #[derive(Clone, Debug)]
@@ -215,12 +220,14 @@ impl TryFrom<SettingFields> for ExternalSetting {
                     step,
                 }
             }
-            (CustomKind::Choice, None, None, None, None, Some(values)) if values.len() <= 8 => {
+            (CustomKind::Choice, None, None, None, None, Some(values))
+                if values.len() <= MAX_CUSTOM_CHOICE_VALUES_V4 =>
+            {
                 CustomValueSpec::Choice(values)
             }
             _ => return Err(CapabilityError::InvalidDescriptor),
         };
-        if fields.readback != ReadbackRule::Exact {
+        if fields.readback == ReadbackRule::Unavailable {
             return Err(CapabilityError::InvalidDescriptor);
         }
         let setting = Self {
@@ -233,6 +240,7 @@ impl TryFrom<SettingFields> for ExternalSetting {
                 CustomAccess::Adjust => Some(GrantClass::Adjust),
                 CustomAccess::Onboard => Some(GrantClass::Onboard),
             },
+            readback: fields.readback,
         };
         setting.validate()?;
         Ok(setting)
@@ -271,6 +279,10 @@ impl ExternalSetting {
 
     pub fn write_grant(&self) -> Option<GrantClass> {
         self.write_grant
+    }
+
+    pub fn readback(&self) -> ReadbackRule {
+        self.readback
     }
 
     pub(crate) fn validate(&self) -> Result<(), CapabilityError> {

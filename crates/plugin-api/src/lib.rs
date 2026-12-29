@@ -4,6 +4,8 @@ mod custom;
 pub mod diagnostics;
 pub mod fault_report;
 mod identity;
+mod input;
+mod macro_ir;
 mod manifest;
 pub mod mock;
 mod model;
@@ -11,7 +13,11 @@ mod observation;
 mod schema;
 mod settings;
 pub use custom::*;
-pub use identity::{GrantIdentity, PhysicalDeviceKey, WorkerPoolKey};
+pub use identity::{
+    GrantIdentity, LogicalDeviceId, PhysicalDeviceKey, SessionBinding, WorkerPoolKey,
+};
+pub use input::*;
+pub use macro_ir::*;
 pub use manifest::*;
 pub use model::*;
 pub use observation::*;
@@ -52,6 +58,51 @@ pub enum CapabilityId {
     AudioOutputVolume,
     #[serde(rename = "audio.mic.test")]
     AudioMicTest,
+    // Manifest v4 peripheral capabilities (evidence-driven).
+    #[serde(rename = "mouse.dpi.stage")]
+    MouseDpiStage,
+    #[serde(rename = "mouse.dpi.active")]
+    MouseDpiActive,
+    #[serde(rename = "mouse.polling_rate")]
+    MousePollingRate,
+    #[serde(rename = "mouse.lod")]
+    MouseLod,
+    #[serde(rename = "mouse.debounce")]
+    MouseDebounce,
+    #[serde(rename = "mouse.remap")]
+    MouseRemap,
+    #[serde(rename = "mouse.motion_sync")]
+    MouseMotionSync,
+    #[serde(rename = "mouse.angle_snap")]
+    MouseAngleSnap,
+    #[serde(rename = "mouse.ripple_control")]
+    MouseRippleControl,
+    #[serde(rename = "mouse.sensor_angle")]
+    MouseSensorAngle,
+    #[serde(rename = "mouse.sensor_mode")]
+    MouseSensorMode,
+    #[serde(rename = "mouse.bhop_delay")]
+    MouseBhopDelay,
+    #[serde(rename = "keyboard.actuation")]
+    KeyboardActuation,
+    #[serde(rename = "keyboard.rapid_trigger")]
+    KeyboardRapidTrigger,
+    #[serde(rename = "keyboard.dead_zone")]
+    KeyboardDeadZone,
+    #[serde(rename = "keyboard.socd")]
+    KeyboardSocd,
+    #[serde(rename = "keyboard.polling_rate")]
+    KeyboardPollingRate,
+    #[serde(rename = "keyboard.remap")]
+    KeyboardRemap,
+    #[serde(rename = "power.sleep_timeout")]
+    PowerSleepTimeout,
+    #[serde(rename = "device.active_profile")]
+    DeviceActiveProfile,
+    #[serde(rename = "lighting.effect")]
+    LightingEffect,
+    #[serde(rename = "macro.onboard")]
+    MacroOnboard,
 }
 
 impl CapabilityId {
@@ -70,7 +121,57 @@ impl CapabilityId {
             Self::AudioPeq => "audio.eq.peq",
             Self::AudioOutputVolume => "audio.output.volume",
             Self::AudioMicTest => "audio.mic.test",
+            Self::MouseDpiStage => "mouse.dpi.stage",
+            Self::MouseDpiActive => "mouse.dpi.active",
+            Self::MousePollingRate => "mouse.polling_rate",
+            Self::MouseLod => "mouse.lod",
+            Self::MouseDebounce => "mouse.debounce",
+            Self::MouseRemap => "mouse.remap",
+            Self::MouseMotionSync => "mouse.motion_sync",
+            Self::MouseAngleSnap => "mouse.angle_snap",
+            Self::MouseRippleControl => "mouse.ripple_control",
+            Self::MouseSensorAngle => "mouse.sensor_angle",
+            Self::MouseSensorMode => "mouse.sensor_mode",
+            Self::MouseBhopDelay => "mouse.bhop_delay",
+            Self::KeyboardActuation => "keyboard.actuation",
+            Self::KeyboardRapidTrigger => "keyboard.rapid_trigger",
+            Self::KeyboardDeadZone => "keyboard.dead_zone",
+            Self::KeyboardSocd => "keyboard.socd",
+            Self::KeyboardPollingRate => "keyboard.polling_rate",
+            Self::KeyboardRemap => "keyboard.remap",
+            Self::PowerSleepTimeout => "power.sleep_timeout",
+            Self::DeviceActiveProfile => "device.active_profile",
+            Self::LightingEffect => "lighting.effect",
+            Self::MacroOnboard => "macro.onboard",
         }
+    }
+
+    pub const fn is_v4_only(self) -> bool {
+        matches!(
+            self,
+            Self::MouseDpiStage
+                | Self::MouseDpiActive
+                | Self::MousePollingRate
+                | Self::MouseLod
+                | Self::MouseDebounce
+                | Self::MouseRemap
+                | Self::MouseMotionSync
+                | Self::MouseAngleSnap
+                | Self::MouseRippleControl
+                | Self::MouseSensorAngle
+                | Self::MouseSensorMode
+                | Self::MouseBhopDelay
+                | Self::KeyboardActuation
+                | Self::KeyboardRapidTrigger
+                | Self::KeyboardDeadZone
+                | Self::KeyboardSocd
+                | Self::KeyboardPollingRate
+                | Self::KeyboardRemap
+                | Self::PowerSleepTimeout
+                | Self::DeviceActiveProfile
+                | Self::LightingEffect
+                | Self::MacroOnboard
+        )
     }
 }
 
@@ -113,11 +214,13 @@ pub enum AtomicUnit {
     Endpoint,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReadbackRule {
     Exact,
     Unavailable,
+    Normalized,
+    SlotDigest,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +233,15 @@ pub enum Connection {
     #[serde(rename = "usb_type_c")]
     UsbTypeC,
     Usb,
+    #[serde(rename = "wireless_24g")]
+    Wireless24g,
+    Ble,
+}
+
+impl Connection {
+    pub const fn is_v4_only(self) -> bool {
+        matches!(self, Self::Wireless24g | Self::Ble)
+    }
 }
 
 /// Physical form factor; never a declaration of control support.

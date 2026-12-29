@@ -1,0 +1,599 @@
+use rigpanel_plugin_api::{
+    CapabilityError, CapabilityId, Connection, ExternalMatch, HidCollectionRole, MACRO_IR_VERSION,
+    MacroHidAction, MacroTriggerMode, OnboardMacroIr, PatchSelector, ReadbackRule,
+    TriggerBindingValue, Value,
+};
+#[cfg(feature = "image-preflight")]
+use rigpanel_plugin_package::loader::ResourcePreflightError;
+use rigpanel_plugin_package::loader::{LoadError, PackageFormat, PackageIndex, parse};
+use std::collections::BTreeMap;
+use std::io::{Cursor, Write};
+#[cfg(feature = "image-preflight")]
+use std::time::{Duration, Instant};
+use zip::{ZipWriter, write::SimpleFileOptions};
+
+const PNG: &str = concat!(
+    "89504e470d0a1a0a0000000d4948445200000002000000030806000000b9eade81",
+    "0000001549444154789c63940eb9b58f818181810944a0300030e0020d18ba0a7a",
+    "0000000049454e44ae426082",
+);
+#[cfg(feature = "image-preflight")]
+const DAMAGED_PNG: &str = concat!(
+    "89504e470d0a1a0a0000000d4948445200000002000000030806000000b9eade81",
+    "0000000549444154789c07000100f08ac8",
+    "0000000049454e44ae426082",
+);
+
+fn hex_bytes(hex: &str) -> Vec<u8> {
+    (0..hex.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
+        .collect()
+}
+
+fn single_file(manifest: &str) -> Vec<u8> {
+    format!("--[[rigpanel\n{manifest}\n]]\nreturn {{ read = function() return nil end }}\n")
+        .into_bytes()
+}
+
+fn zip_package(manifest: &str, assets: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut writer = ZipWriter::new(&mut cursor);
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        writer.start_file("manifest.toml", options).unwrap();
+        writer.write_all(manifest.as_bytes()).unwrap();
+        writer.start_file("plugin.luau", options).unwrap();
+        writer
+            .write_all(b"return { read = function() return nil end }\n")
+            .unwrap();
+        for (path, bytes) in assets {
+            writer.start_file(*path, options).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    cursor.into_inner()
+}
+
+const ATK_DUAL_MODE_V4: &str = r#"
+schema_version = 4
+version = "0.1.0"
+grant_version = 1
+plugin_id = "atk.f1-extreme-2"
+device = "ATK F1 EXTREME 2.0"
+short_name = "F1 Extreme 2.0"
+category = "mouse"
+power_source = "battery"
+
+[[matches]]
+vid = 0x373B
+pid = 0x11D8
+connection = "wireless_24g"
+role = "receiver"
+sub_device_probe = true
+control_report_id = 0x08
+
+[[matches]]
+vid = 0x373B
+pid = 0x11E3
+connection = "usb"
+role = "direct"
+
+[[hid_collections]]
+alias = "control"
+role = "control"
+interface = 1
+usage_page = 0xFF02
+usage = 0x0002
+input_bytes = 17
+output_bytes = 17
+input_report_id = 0x08
+output_report_id = 0x08
+
+[input_surface]
+views = [
+  { id = "top", image = "assets/preview-top.png" },
+]
+triggers = [
+  { input = "mouse_left", label = "左键", remappable = true, source = "standard_hid", view = "top", hotspot_polygon = [[0.2, 0.1], [0.45, 0.1], [0.45, 0.35], [0.2, 0.35]] },
+  { input = "mouse_back", label = "后退", remappable = false, source = "standard_hid" },
+]
+
+[onboard_macro]
+supported_ops = ["key_down", "key_up", "mouse_down", "mouse_up", "delay"]
+supported_triggers = ["hold_repeat", "toggle_repeat", "toggle_any_key", "repeat_count"]
+max_slots = 12
+max_events_per_slot = 70
+delay_granularity_ms = 1
+max_delay_ms = 65535
+readback = "normalized"
+
+[[capabilities]]
+id = "device.firmware_version"
+type = "firmware_version"
+access = "read"
+readback = "exact"
+
+[[capabilities]]
+id = "mouse.dpi.stage"
+type = "dpi_stage"
+selector = "stage"
+access = ["read", "onboard"]
+readback = "exact"
+
+[[capabilities]]
+id = "mouse.remap"
+type = "trigger_binding"
+selector = "trigger"
+access = ["read", "onboard"]
+readback = "exact"
+
+[[capabilities]]
+id = "macro.onboard"
+type = "onboard_macro"
+selector = "macro_slot"
+access = ["read", "onboard"]
+readback = "normalized"
+"#;
+
+#[test]
+fn external_match_default_serializes_identically_to_legacy_schema() {
+    let legacy = ExternalMatch::new(0x3302, 0x4322, Connection::UsbTypeC);
+    let json = serde_json::to_string(&legacy).unwrap();
+    assert_eq!(
+        json,
+        r#"{"vid":13058,"pid":17186,"connection":"usb_type_c"}"#
+    );
+}
+
+#[test]
+fn dual_mode_atk_v4_parses_indexes_both_pids_and_validates_selectors() {
+    let pkg = parse(
+        PackageFormat::Zip,
+        &zip_package(
+            ATK_DUAL_MODE_V4,
+            &[("assets/preview-top.png", hex_bytes(PNG))],
+        ),
+    )
+    .unwrap();
+    assert_eq!(pkg.manifest().schema_version, 4);
+    assert_eq!(pkg.manifest().all_matches().count(), 2);
+    assert!(pkg.manifest().hid_collection("control").is_some());
+
+    let index = PackageIndex::from_packages(vec![pkg]);
+    assert_eq!(
+        index.external_models(),
+        vec![(0x373B, 0x11D8), (0x373B, 0x11E3)]
+    );
+
+    let manifest = index.find("atk.f1-extreme-2").unwrap().manifest();
+    let mut dpi = BTreeMap::new();
+    dpi.insert("x".into(), Value::Integer(800));
+    dpi.insert("y".into(), Value::Integer(800));
+    assert_eq!(
+        manifest.validate_v4_patch(
+            CapabilityId::MouseDpiStage,
+            Some(&PatchSelector::Stage { index: 0 }),
+            &Value::Record(dpi.clone()),
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        manifest.validate_v4_patch(CapabilityId::MouseDpiStage, None, &Value::Record(dpi),),
+        Err(CapabilityError::ConstraintViolation)
+    );
+    assert_eq!(
+        manifest.validate_v4_patch(
+            CapabilityId::MouseRemap,
+            Some(&PatchSelector::Trigger {
+                input: "mouse_left".parse().unwrap(),
+                profile: None,
+                layer: None,
+            }),
+            &Value::TriggerBinding(TriggerBindingValue::Passthrough),
+        ),
+        Ok(())
+    );
+    // Non-remappable trigger must be rejected.
+    assert_eq!(
+        manifest.validate_v4_patch(
+            CapabilityId::MouseRemap,
+            Some(&PatchSelector::Trigger {
+                input: "mouse_back".parse().unwrap(),
+                profile: None,
+                layer: None,
+            }),
+            &Value::TriggerBinding(TriggerBindingValue::Passthrough),
+        ),
+        Err(CapabilityError::ConstraintViolation)
+    );
+
+    let macro_ir = OnboardMacroIr {
+        ir_version: MACRO_IR_VERSION,
+        trigger_mode: MacroTriggerMode::RepeatCount,
+        repeat_interval_ms: None,
+        repeat_count: Some(2),
+        events: vec![
+            MacroHidAction::KeyDown {
+                input: "KeyW".parse().unwrap(),
+            },
+            MacroHidAction::Delay { ms: 10 },
+            MacroHidAction::KeyUp {
+                input: "KeyW".parse().unwrap(),
+            },
+        ],
+    };
+    assert_eq!(
+        manifest.validate_v4_patch(
+            CapabilityId::MacroOnboard,
+            Some(&PatchSelector::MacroSlot {
+                slot: 11,
+                profile: Some(0),
+            }),
+            &Value::OnboardMacro(macro_ir.clone()),
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        manifest.validate_v4_patch(
+            CapabilityId::MacroOnboard,
+            Some(&PatchSelector::MacroSlot {
+                slot: 12,
+                profile: None,
+            }),
+            &Value::OnboardMacro(macro_ir),
+        ),
+        Err(CapabilityError::ConstraintViolation)
+    );
+}
+
+#[test]
+fn charging_s_twin_collections_and_tx75_asymmetric_event_push_disambiguate() {
+    let charging_s = r#"
+schema_version = 4
+version = "0.1.0"
+grant_version = 1
+plugin_id = "atk.charging-s"
+device = "ATK Charging-S"
+short_name = "Charging-S"
+category = "mouse"
+power_source = "battery"
+
+[match]
+vid = 0x373B
+pid = 0x1342
+connection = "wireless_24g"
+role = "receiver"
+sub_device_probe = true
+
+[[hid_collections]]
+alias = "control"
+role = "control"
+interface = 1
+usage_page = 0xFF02
+usage = 0x0002
+input_bytes = 17
+output_bytes = 17
+input_report_id = 0x08
+output_report_id = 0x08
+
+[[hid_collections]]
+alias = "lcd"
+role = "auxiliary"
+interface = 1
+usage_page = 0xFF02
+usage = 0x0002
+input_bytes = 42
+output_bytes = 42
+input_report_id = 0x0D
+output_report_id = 0x0D
+
+[[capabilities]]
+id = "power.battery"
+type = "battery_status"
+access = "read"
+readback = "exact"
+"#;
+    let pkg = parse(PackageFormat::SingleFile, &single_file(charging_s)).unwrap();
+    assert_eq!(pkg.manifest().hid_collections.len(), 2);
+    assert_eq!(
+        pkg.manifest()
+            .hid_collection("control")
+            .unwrap()
+            .input_report_id,
+        0x08
+    );
+    assert_eq!(
+        pkg.manifest()
+            .hid_collection("lcd")
+            .unwrap()
+            .input_report_id,
+        0x0D
+    );
+
+    let tx75 = r#"
+schema_version = 4
+version = "0.1.0"
+grant_version = 1
+plugin_id = "asus.tx75-analog"
+device = "ASUS TX75 Analog"
+short_name = "TX75"
+category = "keyboard"
+power_source = "battery"
+
+[match]
+vid = 0x0B05
+pid = 0x1D6A
+connection = "wireless_24g"
+control_report_id = 2
+
+[[hid_collections]]
+alias = "control"
+role = "control"
+interface = 2
+usage_page = 0xFF00
+usage = 0x0001
+input_bytes = 64
+output_bytes = 65
+input_report_id = 2
+output_report_id = 2
+
+[[hid_collections]]
+alias = "events"
+role = "event_push"
+interface = 3
+usage_page = 0xFFC0
+usage = 0x0001
+input_bytes = 21
+input_report_id = 4
+
+[[capabilities]]
+id = "keyboard.actuation"
+type = "integer"
+unit = "micrometer"
+min = 100
+max = 3400
+step = 10
+access = ["read", "onboard"]
+readback = "exact"
+"#;
+    let pkg = parse(PackageFormat::SingleFile, &single_file(tx75)).unwrap();
+    assert_eq!(pkg.manifest().hid.input_bytes, 64);
+    assert_eq!(pkg.manifest().hid.output_bytes, 65);
+    assert_eq!(
+        pkg.manifest().hid_collection("events").unwrap().role,
+        HidCollectionRole::EventPush
+    );
+}
+
+#[test]
+fn v4_rejects_os_exclusive_mouse_and_keyboard_tlcs_and_legacy_rejects_v4_fields() {
+    for (usage_page, usage) in [(0x0001, 0x0002), (0x0001, 0x0006)] {
+        let bad = format!(
+            r#"
+schema_version = 4
+version = "0.1.0"
+grant_version = 1
+plugin_id = "bad.tlc"
+device = "Bad TLC"
+short_name = "Bad"
+category = "mouse"
+power_source = "wired_only"
+
+[match]
+vid = 0x373B
+pid = 0x11E3
+connection = "usb"
+
+[[hid_collections]]
+alias = "control"
+role = "control"
+interface = 0
+usage_page = {usage_page}
+usage = {usage}
+input_bytes = 8
+output_bytes = 2
+
+[[capabilities]]
+id = "device.firmware_version"
+type = "firmware_version"
+access = "read"
+readback = "exact"
+"#
+        );
+        assert_eq!(
+            parse(PackageFormat::SingleFile, &single_file(&bad)).unwrap_err(),
+            LoadError::InvalidManifest
+        );
+    }
+
+    let v3_with_v4_conn = r#"
+schema_version = 3
+version = "1.0.0"
+grant_version = 1
+plugin_id = "legacy.bad"
+device = "Legacy"
+short_name = "Legacy"
+category = "mouse"
+power_source = "wired_only"
+
+[match]
+vid = 0x373B
+pid = 0x11D8
+connection = "wireless_24g"
+
+[hid]
+interface = 1
+usage_page = 0xFF02
+usage = 0x0002
+input_bytes = 17
+output_bytes = 17
+input_report_id = 0x08
+output_report_id = 0x08
+
+[[capabilities]]
+id = "device.firmware_version"
+type = "firmware_version"
+access = "read"
+readback = "exact"
+"#;
+    assert_eq!(
+        parse(PackageFormat::SingleFile, &single_file(v3_with_v4_conn)).unwrap_err(),
+        LoadError::InvalidManifest
+    );
+
+    let v3_with_normalized = r#"
+schema_version = 3
+version = "1.0.0"
+grant_version = 1
+plugin_id = "legacy.norm"
+device = "Legacy"
+short_name = "Legacy"
+category = "mouse"
+power_source = "wired_only"
+
+[match]
+vid = 0x373B
+pid = 0x11D8
+connection = "usb"
+
+[hid]
+interface = 1
+usage_page = 0xFF02
+usage = 0x0002
+input_bytes = 17
+output_bytes = 17
+input_report_id = 0x08
+output_report_id = 0x08
+
+[[settings]]
+id = "mode"
+label = "Mode"
+group = "General"
+type = "bool"
+access = "adjust"
+readback = "normalized"
+"#;
+    assert_eq!(
+        parse(PackageFormat::SingleFile, &single_file(v3_with_normalized)).unwrap_err(),
+        LoadError::InvalidManifest
+    );
+}
+
+#[test]
+fn v4_enforces_exact_64_settings_16_groups_and_32_choices_boundaries() {
+    fn build_settings(count: usize, groups: usize, choices: usize) -> String {
+        let mut out = String::from(
+            r#"
+schema_version = 4
+version = "1.0.0"
+grant_version = 1
+plugin_id = "test.limits"
+device = "Limits"
+short_name = "Limits"
+category = "mouse"
+power_source = "wired_only"
+
+[match]
+vid = 0x1234
+pid = 0x5678
+connection = "usb"
+
+[hid]
+interface = 1
+usage_page = 0xFF02
+usage = 0x0002
+input_bytes = 17
+output_bytes = 17
+input_report_id = 0x08
+output_report_id = 0x08
+"#,
+        );
+        for index in 0..count {
+            let group = index % groups;
+            out.push_str(&format!(
+                "\n[[settings]]\nid = \"s{index}\"\nlabel = \"Setting {index}\"\ngroup = \"Group {group}\"\n"
+            ));
+            if index == 0 {
+                let values: Vec<String> = (0..choices)
+                    .map(|c| format!("{{ id = \"v{c}\", label = \"Val {c}\" }}"))
+                    .collect();
+                out.push_str(&format!(
+                    "type = \"choice\"\nvalues = [{}]\naccess = \"adjust\"\nreadback = \"slot_digest\"\n",
+                    values.join(", ")
+                ));
+            } else {
+                out.push_str("type = \"bool\"\naccess = \"read\"\nreadback = \"exact\"\n");
+            }
+        }
+        out
+    }
+
+    let ok = parse(
+        PackageFormat::SingleFile,
+        &single_file(&build_settings(64, 16, 32)),
+    )
+    .unwrap();
+    assert_eq!(ok.manifest().settings.len(), 64);
+    assert_eq!(
+        ok.manifest().settings[0].readback(),
+        ReadbackRule::SlotDigest
+    );
+
+    assert_eq!(
+        parse(
+            PackageFormat::SingleFile,
+            &single_file(&build_settings(65, 16, 4))
+        )
+        .unwrap_err(),
+        LoadError::InvalidManifest
+    );
+    assert_eq!(
+        parse(
+            PackageFormat::SingleFile,
+            &single_file(&build_settings(17, 17, 4))
+        )
+        .unwrap_err(),
+        LoadError::InvalidManifest
+    );
+    assert_eq!(
+        parse(
+            PackageFormat::SingleFile,
+            &single_file(&build_settings(1, 1, 33))
+        )
+        .unwrap_err(),
+        LoadError::InvalidManifest
+    );
+}
+
+#[cfg(feature = "image-preflight")]
+#[test]
+fn v4_zip_preflights_input_surface_view_images() {
+    let valid_zip = zip_package(
+        ATK_DUAL_MODE_V4,
+        &[("assets/preview-top.png", hex_bytes(PNG))],
+    );
+    let pkg = parse(PackageFormat::Zip, &valid_zip).unwrap();
+    assert!(
+        pkg.preflight_resources(Instant::now() + Duration::from_secs(5))
+            .is_ok()
+    );
+
+    let missing_img_zip = zip_package(ATK_DUAL_MODE_V4, &[]);
+    assert_eq!(
+        parse(PackageFormat::Zip, &missing_img_zip).unwrap_err(),
+        LoadError::MissingResource
+    );
+
+    let corrupt_img_zip = zip_package(
+        ATK_DUAL_MODE_V4,
+        &[("assets/preview-top.png", hex_bytes(DAMAGED_PNG))],
+    );
+    let corrupt_pkg = parse(PackageFormat::Zip, &corrupt_img_zip).unwrap();
+    assert_eq!(
+        corrupt_pkg.preflight_resources(Instant::now() + Duration::from_secs(5)),
+        Err(ResourcePreflightError::ImageDecode)
+    );
+}

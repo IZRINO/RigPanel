@@ -252,7 +252,7 @@ impl PackageIndex {
         let mut models: Vec<_> = self
             .packages
             .iter()
-            .map(|p| (p.manifest.matches.vid, p.manifest.matches.pid))
+            .flat_map(|p| p.manifest.all_matches().map(|m| (m.vid, m.pid)))
             .collect();
         models.sort_unstable();
         models.dedup();
@@ -384,6 +384,15 @@ impl Package {
             };
             Error::check_deadline(deadline)?;
             image?;
+            if let Some(surface) = &self.manifest.input_surface {
+                for view in &surface.views {
+                    Error::check_deadline(deadline)?;
+                    let bytes = self.asset(&view.image).ok_or(Error::InvalidImage)?;
+                    let view_image =
+                        DeviceImage::prepare(&view.image, bytes).ok_or(Error::InvalidImage)?;
+                    view_image.verify_pixels(deadline)?;
+                }
+            }
         }
         #[cfg(feature = "model-preflight")]
         if let Some(spec) = self.device_model_spec() {
@@ -817,6 +826,16 @@ fn build_single_file_package(
         parsed.eq_presets.as_deref(),
         safe_presets_path,
     )?;
+    if let Some(surface) = &parsed.input_surface {
+        for view in &surface.views {
+            validate_resource_path(
+                format,
+                &asset_names,
+                Some(view.image.as_str()),
+                safe_image_path,
+            )?;
+        }
+    }
 
     let (content_hash, code_hash, asset_hash) = init_digests(&manifest, source, 0);
     let content_sha256 = finish_content_hash(content_hash, format, package);
@@ -1063,6 +1082,16 @@ fn parse_zip_package(bytes: &[u8], retain_assets: bool) -> Result<Package, LoadE
         parsed.eq_presets.as_deref(),
         safe_presets_path,
     )?;
+    if let Some(surface) = &parsed.input_surface {
+        for view in &surface.views {
+            validate_resource_path(
+                PackageFormat::Zip,
+                &asset_names,
+                Some(view.image.as_str()),
+                safe_image_path,
+            )?;
+        }
+    }
 
     let content_sha256 = finish_content_hash(content_hash, PackageFormat::Zip, bytes);
     let code_sha256 = lower_hex(&code_hash.finalize());

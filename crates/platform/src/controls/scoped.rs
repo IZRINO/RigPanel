@@ -270,7 +270,7 @@ fn read_direct_batch_with(
         let key = expected_key.attach(manifest);
         let reply = match reading {
             Ok(reply) => reply,
-            Err(error) if manifest.schema_version == 3 && error.is_item_read_rejection() => {
+            Err(error) if manifest.schema_version >= 3 && error.is_item_read_rejection() => {
                 match key {
                     SettingKey::Standard(id) => {
                         descriptors.push(manifest.descriptor(id)?.into());

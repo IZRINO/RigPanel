@@ -134,8 +134,8 @@ impl Entry {
     pub fn compatibility(&self, host: Version) -> Result<(), Incompatibility> {
         match self.schema_version {
             1 => Err(Incompatibility::MissingManifestVersion),
-            2 | 3 if self.min_rigpanel_version > host => Err(Incompatibility::RequiresNewerHost),
-            2 | 3 => Ok(()),
+            2..=4 if self.min_rigpanel_version > host => Err(Incompatibility::RequiresNewerHost),
+            2..=4 => Ok(()),
             _ => Err(Incompatibility::UnsupportedManifest),
         }
     }
