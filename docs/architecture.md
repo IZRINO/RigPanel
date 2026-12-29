@@ -22,7 +22,9 @@ RigPanel 提供控制面。**游戏播放和语音应用采集直接经 Windows 
 
 - **`#50` / `#43` / `#42`**：PureAural `0.5` 实机检查点（热插拔/休眠/同型号双机隔离、分协议时延实测、强杀与 `WorkerFence` 围栏回收、独立播放与采集连续性）。软件测试与夹具不等价于硬件验收。
 
-### 严格阻塞（等待 `docs/research/` 脱敏真实鼠标/键盘协议证据）
+### 待评审解锁与实机验证（已完成首批只读协议调研归档）
+
+已完成三份脱敏静态资源与零权限 HID 描述符调研归档（均未执行物理写入或掉电实测）：[ATK Wireless Charging-S dongle（`373B:1342`）](research/atk-wireless-charging-s-dongle.md)、[ATK 8k dongle-H（`373B:11D8`）/ `ATK F1 EXTREME 2.0`（`373B:11E3`）](research/atk-wireless-mouse-8k-dongle-h.md) 与 [ASUS TX75 Analog（`0B05:1D6A`）](research/asus-tx75-analog.md)。`ATK F1 EXTREME 2.0` 双模（`373B:11D8` + `373B:11E3`）只读描述符与静态调研均已完备，已解锁 `P4 / #46` 推进 Manifest v4 底座；以下演进阶段进度如下：
 
 - **`P4`（`#46`）**：Manifest v4 / 五维设备身份 / `CanonicalInputId` / 多集合 `on_report` / `CoreAudio` / 可选 `BleGatt`（[ADR 0015](adr/0015-universal-peripheral-plugin-platform.md)）。
 - **`P5`（`#44`）**：原生 Windows 10/11 Layered Direct2D 预乘 BGRA 多设备任务栏电量浮窗（[ADR 0013](adr/0013-native-win11-taskbar-battery-widget.md)）。
@@ -116,6 +118,6 @@ PureAural 桌面调节走单项设置的路径。未来的应用联动与 CLI �
 | --- | --- |
 | 显式 `PlatformContext` / `DataDir`、`plugin-package`（静态与资源预检）与 `plugin-luau`（运行时）物理拆分；三摘要内容寻址索引缓存与 O(1) `for_id`；OS 内核事件总线与零分配原子代次 `DirectHidSession`。[平台核心](../crates/platform/src/controls.rs) · [标准接口](../crates/plugin-api/src/settings.rs) | **待真机验证**：PureAural `0.5` 热插拔、休眠唤醒与双机物理隔离检查点（`#50` / `#43`）。 |
 | 独立微型 `rigpanel-worker.exe` 与 `WorkerSupervisor`（`RGP0`/`RGP2`/`RGP3` 按需持久池、单事务 Luau 重置、预派发 `WorkerFence` 稳态零刷盘、`CompareAndCommit`、`PhysicalDeviceKey` 串行化与拔出驱逐）；`criterion` 微基准与 `--fault-inject`。[宿主说明](../crates/plugin-host/README.md) | **待真机验证**：PureAural `0.5` 分协议延迟实测、强杀围栏与独立播放/采集连续性验收（`#50` / `#42`）。 |
-| 桌面无头状态机（`controls/state.rs`、`equalizer/state.rs`）、Manifest v3 透明 `preview.webp` 大卡片与有界 LRU、多设备电量快照、本机自定义 EQ 曲线（`custom.json`）、可选设置页 D3D11 PBR/IBL/AgX 3D 视口（`[device_model]` / `[[model_hotspots]]`、GLB `KHR_mesh_quantization`、回退 `preview.webp` 与离开即释放）、统一 `worker_fixture` `RGP3` 烟测、模块化 `scripts/smoke/`、安装器正式签名快照门禁（`#27`）与 `scripts/collect-hardware-evidence.py`。[桌面](../crates/desktop/src/panel/controls.rs) · [CLI](../crates/cli/src/main.rs) | **待 `docs/research/` 脱敏鼠键协议证据**：`P4`（`#46` Manifest v4 / 五维身份 / `CanonicalInputId` / 多集合 `on_report` / `CoreAudio` / 可选 `BleGatt`）、`P5`（`#44` Windows 10/11 Layered 任务栏电量浮窗）、`P6-B`（`#48` Schema 工作台）、`P6-C`（`#49` 全局 Profile / 前景联动 / Macro IR 与三层后端）。 |
+| 桌面无头状态机（`controls/state.rs`、`equalizer/state.rs`）、Manifest v3 透明 `preview.webp` 大卡片与有界 LRU、多设备电量快照、本机自定义 EQ 曲线（`custom.json`）、可选设置页 D3D11 PBR/IBL/AgX 3D 视口（`[device_model]` / `[[model_hotspots]]`、GLB `KHR_mesh_quantization`、回退 `preview.webp` 与离开即释放）、统一 `worker_fixture` `RGP3` 烟测、模块化 `scripts/smoke/`、安装器正式签名快照门禁（`#27`）与 `scripts/collect-hardware-evidence.py`。[桌面](../crates/desktop/src/panel/controls.rs) · [CLI](../crates/cli/src/main.rs) | **已完成三份只读协议调研与 `ATK F1 EXTREME 2.0` 双模（`373B:11D8` + `373B:11E3`）描述符采集，已解锁 `P4 / #46` 推进 Manifest v4 底座**：`P4`（`#46` Manifest v4 / 五维身份 / `CanonicalInputId` / 多集合 `on_report` / `CoreAudio` / 可选 `BleGatt`）、`P5`（`#44` Windows 10/11 Layered 任务栏电量浮窗）、`P6-B`（`#48` Schema 工作台）、`P6-C`（`#49` 全局 Profile / 前景联动 / Macro IR 与三层后端）按阶段推进并待授权真机验证。 |
 
 新增设备、写入能力和架构演进路线见[插件开发说明](plugin-development.md)与[架构 2.0 演进蓝图](architecture-v2-blueprint.md)。

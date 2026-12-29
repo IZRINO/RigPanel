@@ -67,7 +67,7 @@ RigPanel 与厂商驱动套件或通用音频增强工具的本质差异，在�
 
 ### 明确未决 / 尚未证实的边界
 - `nicehck.pureaural` `0.2.0` 正式外部包的实物切换、同型号双机隔离、休眠唤醒隔离及可写插件专属设置仍待实机验收。
-- 华硕天选磁轴键盘、ATK 鼠标等新外设的协议证据尚未采集完备，Manifest v4 完整词表、HID 缓冲深度及板载宏硬件参数（回读语义、最大步数、延时粒度与分块写入预算）将在实测取证后锁定。
+- 华硕天选 TX75 磁轴键盘（`0B05:1D6A`）与 ATK 接收器/有线鼠标（`373B:1342`、`373B:11D8` + `373B:11E3` `ATK F1 EXTREME 2.0` 双模描述符已完备）已完成脱敏静态与零权限描述符调研归档，已解锁 `P4 / #46` 推进 Manifest v4 底座；RigPanel 实机 `(cid, mid)` 在线读回、物理读写与断电持久化、板载宏实测参数及上报推送频率均尚未经授权真机验证，具体硬件上限与分块写入预算将在实测取证后校准。
 - 远期可选 D3D11 3D 视口（`#47`）分辨率上限、Staging 缓冲深度与任务栏电量 10 分钟空闲 ETW 实测指标尚未冻结，以原型与 WPR/ETW 实测数据为准。
 - ARM64 与低于 Windows 10 2004（Build 19041）的旧版系统不在当前认证范围。
 
@@ -91,13 +91,13 @@ RigPanel 与厂商驱动套件或通用音频增强工具的本质差异，在�
   - `crates/desktop/assets/illustrations/keyboard.svg`
 - **已验证插件制品与设备文档**：
   - `plugins/nicehck-pureaural/candidate/nicehck.pureaural.rgp`（层 1 离线验证通过的 v3 候选包）与 `plugins/examples/` 示例包及假 HID 夹具
-  - `docs/pureaural-development.md`（PureAural `0.5` 历史内置验收与单机直通试点实测记录）与 `docs/research/nicehck-pureaural.md`
+  - `docs/pureaural-development.md`（PureAural `0.5` 历史内置验收与单机直通试点实测记录）、`docs/research/nicehck-pureaural.md`、`docs/research/atk-wireless-charging-s-dongle.md`、`docs/research/atk-wireless-mouse-8k-dongle-h.md` 与 `docs/research/asus-tx75-analog.md`
   - `crates/desktop/src/theme/tests.rs`（双主题 sRGB 叠合对比度自动化回归测试）与 `scripts/smoke-desktop.ps1`（Windows UI Automation 合成烟测脚本）
 
 ### 明确缺口（严禁编造或替代）
 - **无已提交黄金截图（Golden Screenshots）**：`scripts/smoke-desktop.ps1` 仅在运行期向系统临时目录输出截屏供人工核对，仓库内尚无长期提交的基线视觉黄金截图集。
 - **无已交付的透明产品渲染图与可选 3D 模型资产**：`preview.webp`（含多视角 2D 热点基础图）将在 `#41` 起随 Blender 导出管线与外设插件同步补齐，`.glb` 模型资产仅属远期可选实验项 `#47`。
-- **无鼠标/磁轴键盘真机协议记录与 10 分钟 WPR/ETW 基线报告**：新外设实机取证、任务栏电量浮窗内存/CPU 实测与 D3D11 桥接帧时分段基准均属待产出证据，不得提前杜撰性能倍率或硬件支持声明。
+- **无鼠标/磁轴键盘授权真机读写与断电实测记录，以及 10 分钟 WPR/ETW 基线报告**：静态协议调研与零权限描述符观测不等价于硬件实测；新外设物理读写与断电持久化、任务栏电量浮窗内存/CPU 实测与 D3D11 桥接帧时分段基准均属待产出证据，不得提前杜撰性能倍率或硬件支持声明。
 
 ## Product Principles
 

@@ -61,7 +61,7 @@ RigPanel 只声明具备实机验证证据的功能。
 | 设备 | 目标固件 / 接口 | 当前状态 | 已验证能力 |
 | --- | --- | --- | --- |
 | **NICEHCK PureAural** | USB-C · 固件 `0.5` | `0.2.0` 外部包层 1 离线验证通过 | `0.1.0` 实物验收覆盖音量、输出增益、功放模式、数字滤波、麦克风增益（`1.5 dB` 步进 / `0.5 dB` 读回）、左右平衡、10 段 PEQ 与独立 DAC 全局增益（[历史内置验收](docs/pureaural-development.md#2026-12-02-实机验收) · [直通试点](docs/pureaural-development.md#2026-12-06-里程碑-3-单机试点)）；`0.2.0` 候选外部包已通过离线编解码、随包合成预设与本地自建曲线验收，正式包实物切换验收待完成 |
-| 华硕天选磁轴键盘 / ATK 鼠标 | HID | 规划中 | 按 `P4` 证据驱动准入流程补齐协议证据后以 `.rgp` 外部插件接入 |
+| 华硕天选 TX75 磁轴键盘（`0B05:1D6A`） / `ATK F1 EXTREME 2.0`（`373B:11D8` 接收器 / `373B:11E3` 有线） / ATK Charging-S（`373B:1342`） | HID | 双模只读调研完备 / 已解锁 `P4`（待实机验证） | `ATK F1 EXTREME 2.0` 双模（`373B:11D8` 与 `373B:11E3` 全部 9 集合一致）只读描述符与静态调研均已完备，已解锁 `P4 / #46` 推进 Manifest v4 底座；`373B:1342`（Charging-S）与 `0B05:1D6A` 已完成脱敏静态与零权限描述符调研（[F1 EXTREME 2.0 / 8k dongle-H](docs/research/atk-wireless-mouse-8k-dongle-h.md) · [Charging-S](docs/research/atk-wireless-charging-s-dongle.md) · [TX75](docs/research/asus-tx75-analog.md)）；**均未进行 RigPanel 授权物理读写或断电持久化验收** |
 
 > 待补齐的实机验证项：同型号双机隔离、休眠唤醒隔离、新外设免编译接入及可写专属设置。完整记录见 [PureAural 开发记录](docs/pureaural-development.md)。
 
@@ -157,7 +157,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-installe
 | --- | --- |
 | **架构与决策** | [架构 2.0 演进蓝图](docs/architecture-v2-blueprint.md) · [架构与职责分工](docs/architecture.md) · [视觉与设计规范](DESIGN.md) · [术语表](GLOSSARY.md) · [ADR 决策记录](docs/adr) |
 | **插件与分发** | [插件开发 Wiki](https://github.com/IZRINO/RigPanel/wiki) · [插件开发说明](docs/plugin-development.md) · [源仓发布指南](docs/plugin-source-publishing.md) |
-| **测试与设备证据** | [测试与实机验收](docs/testing.md) · [PureAural 开发记录](docs/pureaural-development.md) · [PureAural 调研](docs/research/nicehck-pureaural.md) |
+| **测试与设备证据** | [测试与实机验收](docs/testing.md) · [PureAural 开发记录](docs/pureaural-development.md) · [PureAural 调研](docs/research/nicehck-pureaural.md) · [ATK F1 EXTREME 2.0 / 8k dongle-H（`373B:11D8`）调研](docs/research/atk-wireless-mouse-8k-dongle-h.md) · [ATK Charging-S（`373B:1342`）调研](docs/research/atk-wireless-charging-s-dongle.md) · [ASUS TX75（`0B05:1D6A`）调研](docs/research/asus-tx75-analog.md) |
 
 ## 免责声明与许可
 

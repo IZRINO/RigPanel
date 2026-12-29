@@ -31,7 +31,7 @@
 
 - **当前实际配对鼠标型号未核实**：`ATK HUB` 静态表不将 `4930` 硬绑定至某一鼠标 PID，而是在运行时通过 `0x08` 控制通道发送 `GetMouseCIDMID`（操作码 `0x10`），以回报的 `(cid, mid)` 索引 `CompxFiltersCustomMap["cid,mid"]` 动态识别鼠标型号与传感器参数。
 - **连接模式枚举与 BLE 缺失**：`keymap-i18n-keys` 定义的 `connectType` 枚举覆盖 `dongle1K(0)`、`dongle4K(1)`、`wired1K(2)`、`wired8K(3)`、`dongle2K(4)`、`dongle8K(5)`、`wired2K(6)`、`wired4K(7)`、`nearlink(8)`；`filter-BBP-ukXM.js` 设备表中**未收录任何 BLE VID:PID**（BLE 模式若存在，不经由该 Compx USB HID 表驱动）。
-- **其他相关接收器**：表中同时存在 `ATK Mouse 1K/8K Dongle`、`Wireless mouse 8k dongle-H/L/M`、`NANO dongle`、`TOWER dongle` 等（均为 `0xFF04:0x0002` 过滤、`receiver: true`）；部分条目带 `is54H20: true`、`singleRgb: true`、`noDongleRGB: true`、`upgradeTogether: true`。另有 `13652`（`0x3554`）的 `49` 条旧系/恢复模式条目（含 `16` 条 `0xFF02:0x0002` 恢复模式）。
+- **其他相关接收器**：表中同时存在 `ATK Mouse 1K/8K Dongle`、`Wireless mouse 8k dongle-H/L/M`、`NANO dongle`、`TOWER dongle` 等（均为 `0xFF04:0x0002` 过滤、`receiver: true`）；部分条目带 `is54H20: true`、`singleRgb: true`、`noDongleRGB: true`、`upgradeTogether: true`。另一只本机实测接收器 `373B:11D8`（`Wireless mouse 8k dongle-H`，`singleRgb: true`、`is54H20: true`、无 LCD `0x0D` 通道且 `IF1/FF02:0002` 唯一，本机配对鼠标已确认为 `ATK F1 EXTREME 2.0` / `373B:11E3` / `PAW3950Ultra`）已另立专项调研，见 [atk-wireless-mouse-8k-dongle-h.md](atk-wireless-mouse-8k-dongle-h.md)。另有 `13652`（`0x3554`）的 `49` 条旧系/恢复模式条目（含 `16` 条 `0xFF02:0x0002` 恢复模式）。
 
 ## Windows 只读 HID 集合与歧义消解
 
