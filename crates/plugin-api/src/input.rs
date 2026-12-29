@@ -18,17 +18,16 @@ const MAX_INPUT_LABEL_CHARS: usize = 48;
 const MAX_IMAGE_STEM_BYTES: usize = 192;
 const MIN_POLYGON_AREA: f32 = 1e-6;
 
-const STANDARD_MOUSE_INPUTS: &[&str] = &[
+const STANDARD_MOUSE_BUTTONS: &[&str] = &[
     "mouse_left",
     "mouse_right",
     "mouse_middle",
     "mouse_back",
     "mouse_forward",
-    "wheel_up",
-    "wheel_down",
-    "wheel_left",
-    "wheel_right",
 ];
+
+const STANDARD_MOUSE_WHEEL_INPUTS: &[&str] =
+    &["wheel_up", "wheel_down", "wheel_left", "wheel_right"];
 
 const STANDARD_KEYBOARD_INPUTS: &[&str] = &[
     "KeyA",
@@ -194,7 +193,8 @@ impl CanonicalInputId {
         {
             return false;
         }
-        if STANDARD_MOUSE_INPUTS.contains(&id)
+        if STANDARD_MOUSE_BUTTONS.contains(&id)
+            || STANDARD_MOUSE_WHEEL_INPUTS.contains(&id)
             || STANDARD_KEYBOARD_INPUTS.contains(&id)
             || STANDARD_MEDIA_INPUTS.contains(&id)
         {
@@ -209,8 +209,12 @@ impl CanonicalInputId {
         &self.0
     }
 
+    pub fn is_standard_mouse_button(&self) -> bool {
+        STANDARD_MOUSE_BUTTONS.contains(&self.0.as_str())
+    }
+
     pub fn is_standard_mouse(&self) -> bool {
-        STANDARD_MOUSE_INPUTS.contains(&self.0.as_str())
+        self.is_standard_mouse_button() || STANDARD_MOUSE_WHEEL_INPUTS.contains(&self.0.as_str())
     }
 }
 

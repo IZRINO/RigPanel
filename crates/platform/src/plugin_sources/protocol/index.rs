@@ -375,30 +375,16 @@ impl WireEntry {
             WireFormat::SingleFile => PackageFormat::SingleFile,
             WireFormat::Zip => PackageFormat::Zip,
         };
-        if !self.extra_matches.is_empty() && self.schema_version < 4 {
+        let mut all_matches = Vec::with_capacity(1 + self.extra_matches.len());
+        all_matches.push(self.device_match.0);
+        all_matches.extend(self.extra_matches.into_iter().map(|Object(item)| item));
+        if rigpanel_plugin_api::validate_external_matches(self.schema_version, &all_matches)
+            .is_err()
+        {
             return Err(ProtocolError::InvalidIndex);
         }
-        let extra_matches: Vec<ExternalMatch> = self
-            .extra_matches
-            .into_iter()
-            .map(|Object(item)| item)
-            .collect();
-        if extra_matches.len() >= rigpanel_plugin_api::MAX_MATCHES_V4 {
-            return Err(ProtocolError::InvalidIndex);
-        }
-        let mut seen = vec![self.device_match.0];
-        for item in &extra_matches {
-            if item.validate().is_err()
-                || seen.iter().any(|prev| {
-                    prev.vid == item.vid
-                        && prev.pid == item.pid
-                        && prev.connection == item.connection
-                })
-            {
-                return Err(ProtocolError::InvalidIndex);
-            }
-            seen.push(*item);
-        }
+        let device_match = all_matches[0];
+        let extra_matches = all_matches.split_off(1);
         let artifact = Artifact::parse(&self.download_url, index_url, &self.raw_sha256, format)?;
         Ok(Entry {
             plugin_id: self.plugin_id,
@@ -406,7 +392,7 @@ impl WireEntry {
             device: self.device,
             short_name: self.short_name,
             category: self.category,
-            device_match: self.device_match.0,
+            device_match,
             extra_matches,
             format,
             artifact,

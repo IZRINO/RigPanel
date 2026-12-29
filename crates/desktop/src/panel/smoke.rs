@@ -467,17 +467,25 @@ impl Panel {
         audio.direct_authorization = Some(DirectAuthorizationEpoch::fixture(1));
         audio.direct_inspect_authorization = Some(DirectAuthorizationEpoch::fixture(1));
 
-        let devices = vec![amp, mouse, keyboard, offline, audio];
         let mut mouse_telemetry = CardTelemetry::default();
         mouse_telemetry.battery = Some(BatteryTelemetry {
             percent: 18,
             charging: false,
         });
-        mouse_telemetry.mouse = MouseTelemetry {
-            dpi: Some(1600),
-            report_rate_hz: Some(4000),
-            profile: Some("灵敏度 A".into()),
-        };
+        if let Some(evidence) = crate::panel::readbacks::ReadEvidence::capture(
+            &mouse,
+            crate::panel::readbacks::Scope::Read,
+        ) {
+            mouse_telemetry.record_mouse(
+                evidence,
+                MouseTelemetry {
+                    dpi: Some((1600, 1600)),
+                    report_rate_hz: Some(4000),
+                    profile: Some("灵敏度 A".into()),
+                },
+            );
+        }
+        let devices = vec![amp, mouse, keyboard, offline, audio];
         panel
             .telemetry
             .insert("fixture.mouse".into(), mouse_telemetry);

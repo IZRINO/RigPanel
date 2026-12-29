@@ -543,3 +543,88 @@ fn physical_choice_parser_enforces_domain_bounds() {
         None
     );
 }
+
+#[test]
+fn onboard_macro_rejects_expanded_step_overflow_and_wheel_as_mouse_button() {
+    let spec = OnboardMacroSpec {
+        supported_ops: vec![
+            MacroOpKind::KeyDown,
+            MacroOpKind::KeyUp,
+            MacroOpKind::KeyTap,
+            MacroOpKind::MouseDown,
+            MacroOpKind::MouseUp,
+            MacroOpKind::MouseClick,
+            MacroOpKind::Delay,
+        ],
+        supported_triggers: vec![MacroTriggerMode::OnceOnPress],
+        max_slots: 12,
+        max_events_per_slot: 70,
+        delay_granularity_ms: 1,
+        max_delay_ms: 65_535,
+        readback: ReadbackRule::Normalized,
+    };
+
+    let overflow_ir = OnboardMacroIr {
+        ir_version: MACRO_IR_VERSION,
+        trigger_mode: MacroTriggerMode::OnceOnPress,
+        repeat_interval_ms: None,
+        repeat_count: None,
+        events: (0..40)
+            .map(|_| MacroHidAction::KeyTap {
+                input: "KeyA".parse().unwrap(),
+                hold_ms: Some(10),
+            })
+            .collect(),
+    };
+    assert_eq!(
+        overflow_ir.validate_against(&spec),
+        Err(CapabilityError::ConstraintViolation)
+    );
+
+    let exact_limit_ir = OnboardMacroIr {
+        events: (0..35)
+            .map(|_| MacroHidAction::KeyTap {
+                input: "KeyA".parse().unwrap(),
+                hold_ms: Some(10),
+            })
+            .collect(),
+        ..overflow_ir
+    };
+    assert_eq!(exact_limit_ir.validate_against(&spec), Ok(()));
+
+    for wheel in ["wheel_up", "wheel_down", "wheel_left", "wheel_right"] {
+        let input: CanonicalInputId = wheel.parse().unwrap();
+        for action in [
+            MacroHidAction::MouseDown {
+                input: input.clone(),
+            },
+            MacroHidAction::MouseUp {
+                input: input.clone(),
+            },
+            MacroHidAction::MouseClick {
+                input,
+                hold_ms: Some(10),
+            },
+        ] {
+            assert_eq!(
+                action.validate(),
+                Err(CapabilityError::ConstraintViolation),
+                "expected wheel input {wheel} to be rejected in {action:?}"
+            );
+        }
+    }
+
+    for button in [
+        "mouse_left",
+        "mouse_right",
+        "mouse_middle",
+        "mouse_back",
+        "mouse_forward",
+    ] {
+        let action = MacroHidAction::MouseClick {
+            input: button.parse().unwrap(),
+            hold_ms: Some(10),
+        };
+        assert_eq!(action.validate(), Ok(()), "expected {button} allowed");
+    }
+}

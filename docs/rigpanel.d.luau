@@ -55,13 +55,20 @@ export type RigPanelMacroTriggerMode =
     | "while_held"
     | "on_release"
 
+export type RigPanelMouseButtonInput =
+    "mouse_left"
+    | "mouse_right"
+    | "mouse_middle"
+    | "mouse_back"
+    | "mouse_forward"
+
 export type RigPanelMacroHidAction =
     { op: "key_down", input: RigPanelCanonicalInputId }
     | { op: "key_up", input: RigPanelCanonicalInputId }
     | { op: "key_tap", input: RigPanelCanonicalInputId, hold_ms: number? }
-    | { op: "mouse_down", input: RigPanelCanonicalInputId }
-    | { op: "mouse_up", input: RigPanelCanonicalInputId }
-    | { op: "mouse_click", input: RigPanelCanonicalInputId, hold_ms: number? }
+    | { op: "mouse_down", input: RigPanelMouseButtonInput }
+    | { op: "mouse_up", input: RigPanelMouseButtonInput }
+    | { op: "mouse_click", input: RigPanelMouseButtonInput, hold_ms: number? }
     | { op: "mouse_move_rel", dx: number, dy: number }
     | { op: "mouse_wheel", delta_x: number?, delta_y: number? }
     | { op: "delay", ms: number }

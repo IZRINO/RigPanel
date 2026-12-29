@@ -348,6 +348,28 @@ impl TryFrom<ManifestFields> for ExternalManifest {
     }
 }
 
+/// Shared match-list validation for both package manifests and source indexes.
+pub fn validate_external_matches(
+    schema_version: u16,
+    matches: &[ExternalMatch],
+) -> Result<(), CapabilityError> {
+    if matches.is_empty() || matches.len() > MAX_MATCHES_V4 {
+        return Err(CapabilityError::InvalidDescriptor);
+    }
+    if schema_version < 4 && (matches.len() != 1 || matches[0].has_v4_fields()) {
+        return Err(CapabilityError::InvalidDescriptor);
+    }
+    for (index, item) in matches.iter().enumerate() {
+        item.validate()?;
+        if matches[..index].iter().any(|prev| {
+            prev.vid == item.vid && prev.pid == item.pid && prev.connection == item.connection
+        }) {
+            return Err(CapabilityError::InvalidDescriptor);
+        }
+    }
+    Ok(())
+}
+
 impl ExternalManifest {
     pub fn primary_match(&self) -> ExternalMatch {
         self.matches[0]
@@ -417,30 +439,19 @@ impl ExternalManifest {
                     || self.device_model.is_some()
                     || !self.model_hotspots.is_empty())
             || !is_v4
-                && (self.matches.len() != 1
-                    || !self.hid_collections.is_empty()
+                && (!self.hid_collections.is_empty()
                     || self.input_surface.is_some()
-                    || self.onboard_macro.is_some()
-                    || self.matches[0].has_v4_fields())
+                    || self.onboard_macro.is_some())
             || self.capabilities.is_empty() && self.settings.is_empty()
             || self.capabilities.len() > max_capabilities
             || self.settings.len() > max_settings
             || (self.device_model.is_none() && !self.model_hotspots.is_empty())
             || self.model_hotspots.len() > MAX_MODEL_HOTSPOTS
-            || self.matches.is_empty()
-            || self.matches.len() > MAX_MATCHES_V4
             || self.hid_collections.len() > MAX_HID_COLLECTIONS_V4
         {
             return Err(CapabilityError::InvalidDescriptor);
         }
-        for (index, item) in self.matches.iter().enumerate() {
-            item.validate()?;
-            if self.matches[..index].iter().any(|prev| {
-                prev.vid == item.vid && prev.pid == item.pid && prev.connection == item.connection
-            }) {
-                return Err(CapabilityError::InvalidDescriptor);
-            }
-        }
+        validate_external_matches(self.schema_version, &self.matches)?;
         self.hid.validate()?;
         if is_v4 && is_os_exclusive_hid_tlc(self.hid.usage_page, self.hid.usage) {
             return Err(CapabilityError::InvalidDescriptor);
@@ -576,6 +587,14 @@ impl ExternalManifest {
             .find(|capability| capability.id == id)
             .map(ExternalCapability::descriptor)
             .ok_or(CapabilityError::UnsupportedCapability)
+    }
+
+    /// Returns the manifest-declared readback rule for a setting key.
+    /// Custom settings always require `ReadbackRule::Exact`.
+    pub fn readback_rule(&self, key: &crate::SettingKey) -> ReadbackRule {
+        key.capability()
+            .and_then(|id| self.descriptor(id).ok())
+            .map_or(ReadbackRule::Exact, |descriptor| descriptor.readback)
     }
 
     pub fn required_grant(
@@ -901,14 +920,6 @@ impl ExternalCapability {
                                 ReadbackRule::Exact | ReadbackRule::Normalized
                             )
                             && onboard_macro.is_some_and(|spec| spec.readback == self.readback)
-                }
-                MouseRemap | KeyboardRemap => {
-                    self.access.len() == 1 && self.readback == ReadbackRule::Exact
-                        || self.access.len() > 1
-                            && matches!(
-                                self.readback,
-                                ReadbackRule::Exact | ReadbackRule::Normalized
-                            )
                 }
                 _ => {
                     self.access.len() == 1 && self.readback != ReadbackRule::Normalized

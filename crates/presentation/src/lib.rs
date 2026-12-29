@@ -206,7 +206,7 @@ pub fn setting(value: &Setting) -> String {
     }
 }
 
-fn input_label(input: &rigpanel_platform::CanonicalInputId) -> String {
+pub fn input_label(input: &rigpanel_platform::CanonicalInputId) -> String {
     let id = input.as_str();
     let label = match id {
         "mouse_left" => "左键",

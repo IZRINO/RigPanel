@@ -127,7 +127,89 @@ pub struct Controls {
     pub eq_sample_rate_hz: Option<u32>,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MouseSummary {
+    pub dpi: Option<(u32, u32)>,
+    pub report_rate_hz: Option<u32>,
+    pub profile: Option<String>,
+}
+
 impl Controls {
+    pub fn active_dpi_stage_index(&self) -> Option<u16> {
+        self.readings.iter().find_map(|(capability, reading)| {
+            if *capability != CapabilityId::MouseDpiActive {
+                return None;
+            }
+            let Ok(Setting::Canonical {
+                value: Value::Integer(stage),
+                ..
+            }) = reading
+            else {
+                return None;
+            };
+            (1..=8)
+                .contains(stage)
+                .then_some(u16::try_from(*stage - 1).ok())?
+        })
+    }
+
+    /// Extract verified mouse summary fields without falling back to stage 0
+    /// when `mouse.dpi.active` is missing or unmatched.
+    pub fn mouse_summary(&self) -> MouseSummary {
+        let mut mouse = MouseSummary::default();
+        for (capability, reading) in &self.readings {
+            let Ok(Setting::Canonical { value, .. }) = reading else {
+                continue;
+            };
+            match (capability, value) {
+                (CapabilityId::MousePollingRate, Value::Integer(hz)) => {
+                    mouse.report_rate_hz = u32::try_from(*hz).ok();
+                }
+                (CapabilityId::MousePollingRate, Value::Choice(choice)) => {
+                    mouse.report_rate_hz = parse_physical_choice(*capability, choice)
+                        .and_then(|hz| u32::try_from(hz).ok());
+                }
+                (CapabilityId::DeviceActiveProfile, Value::Integer(profile)) => {
+                    mouse.profile = Some(format!("配置 {profile}"));
+                }
+                (CapabilityId::DeviceActiveProfile, Value::Choice(profile)) => {
+                    mouse.profile = Some(profile.clone());
+                }
+                _ => {}
+            }
+        }
+        if let Some(wanted) = self.active_dpi_stage_index() {
+            mouse.dpi = self
+                .indexed_readings
+                .iter()
+                .find_map(|(cap, selector, reading)| {
+                    if *cap != CapabilityId::MouseDpiStage {
+                        return None;
+                    }
+                    let PatchSelector::Stage { index } = selector else {
+                        return None;
+                    };
+                    if *index != wanted {
+                        return None;
+                    }
+                    let Ok(Setting::Canonical {
+                        value: Value::Record(fields),
+                        ..
+                    }) = reading
+                    else {
+                        return None;
+                    };
+                    let (Some(Value::Integer(x)), Some(Value::Integer(y))) =
+                        (fields.get("x"), fields.get("y"))
+                    else {
+                        return None;
+                    };
+                    Some((u32::try_from(*x).ok()?, u32::try_from(*y).ok()?))
+                });
+        }
+        mouse
+    }
+
     pub fn custom_descriptor(&self, key: &CustomSettingKey) -> Option<&ExternalSetting> {
         if key.plugin_id != self.binding.plugin_id {
             return None;

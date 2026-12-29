@@ -708,3 +708,36 @@ fn official_cutover_entry_enforces_0_2_0_host_gate_for_old_and_prerelease_hosts(
         Err(Incompatibility::UnsupportedManifest)
     );
 }
+
+#[test]
+fn v3_source_index_rejects_v4_match_fields_in_primary_match() {
+    let url = IndexUrl::parse("https://mirror.example/catalog/index.json").unwrap();
+    for bad_match in [
+        json!({"vid": 0x373B, "pid": 0x11D8, "connection": "wireless_24g"}),
+        json!({"vid": 0x373B, "pid": 0x11FF, "connection": "ble"}),
+        json!({"vid": 0x373B, "pid": 0x11D8, "connection": "usb", "role": "receiver"}),
+        json!({"vid": 0x373B, "pid": 0x11D8, "connection": "usb", "control_report_id": 8}),
+    ] {
+        let mut entry = example_entry();
+        entry["schema_version"] = json!(3);
+        entry["match"] = bad_match.clone();
+        assert_eq!(
+            parse_index(&index_json(&[entry]), &url, None).unwrap_err(),
+            ProtocolError::InvalidIndex,
+            "expected v3 primary match rejection for {bad_match}"
+        );
+    }
+
+    let mut valid_v4 = example_entry();
+    valid_v4["schema_version"] = json!(4);
+    valid_v4["match"] = json!({
+        "vid": 0x373B,
+        "pid": 0x11D8,
+        "connection": "wireless_24g",
+        "role": "receiver"
+    });
+    valid_v4["extra_matches"] = json!([
+        {"vid": 0x373B, "pid": 0x11E3, "connection": "usb"}
+    ]);
+    assert!(parse_index(&index_json(&[valid_v4]), &url, None).is_ok());
+}

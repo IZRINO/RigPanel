@@ -4,9 +4,9 @@ use crate::runtime::{self, Context, HidCall, Runtime};
 use crate::transport::{HidPhase, HidTransport, MockHidTransport, PlannedReport};
 use mlua::Value as LuaValue;
 use rigpanel_plugin_api::{
-    CanonicalPatch, CapabilityError, CapabilityId, CustomValue, DeviceControl, ExternalManifest,
+    CanonicalPatch, CapabilityError, CapabilityId, DeviceControl, ExternalManifest,
     FirmwareVersion, GrantClass, Inspection, Observation, ObservedState, Operation, ReadbackRule,
-    Setting, SettingKey, SettingValue, Unit, Value, ValueSpecView,
+    Setting, SettingKey, SettingValue, Unit, Value, ValueSpecView, readback_matches,
 };
 use rigpanel_plugin_package::loader::Package;
 use std::time::Instant;
@@ -119,6 +119,10 @@ impl<T: HidTransport> LuauControl<T> {
         self.transport.verify_direct_target()
     }
 
+    pub fn readback_rule_for_key(&self, key: &SettingKey) -> ReadbackRule {
+        self.manifest.readback_rule(key)
+    }
+
     pub fn readback_rule(&self, capability: CapabilityId) -> Option<ReadbackRule> {
         self.manifest
             .descriptor(capability)
@@ -220,25 +224,7 @@ impl<T: HidTransport> LuauControl<T> {
             return Err(CapabilityError::UnsupportedCapability);
         }
         let value = self.read_key_value_in(key, phase)?;
-        match key {
-            SettingKey::Standard(capability) => {
-                Setting::from_value(*capability, &value).map(SettingValue::Standard)
-            }
-            SettingKey::Indexed {
-                capability,
-                selector,
-            } => Setting::from_value(*capability, &value).map(|setting| SettingValue::Indexed {
-                selector: selector.clone(),
-                setting,
-            }),
-            SettingKey::Custom(key) => {
-                CustomValue::try_from(value).map(|value| SettingValue::Custom {
-                    key: key.clone(),
-                    value,
-                })
-            }
-        }
-        .map_err(|_| CapabilityError::InvalidResponse)
+        SettingValue::from_key_and_value(key, &value).map_err(|_| CapabilityError::InvalidResponse)
     }
 
     fn read_key_value_in(
@@ -247,7 +233,11 @@ impl<T: HidTransport> LuauControl<T> {
         phase: HidPhase,
     ) -> Result<Value, CapabilityError> {
         let result = self.read_value_in_phase(key, phase);
-        if let Err(error) = result {
+        if let Err(error) = result
+            && !(self.transport.is_direct()
+                && matches!(phase, HidPhase::Read | HidPhase::BatchRead)
+                && error == CapabilityError::UnsupportedFirmware)
+        {
             self.transport.halt_hid(error);
         }
         result
@@ -483,11 +473,15 @@ impl<T: HidTransport> LuauControl<T> {
             return Err(CapabilityError::UnsupportedOperation);
         }
         let key = desired.key();
-        if before.key() != key
-            || self
-                .sample(&key)
-                .is_none_or(|sample| sample.value != before.to_value())
-        {
+        let rule = self.manifest.readback_rule(&key);
+        let observed = self
+            .sample(&key)
+            .ok_or(CapabilityError::UnsafeWrite)
+            .and_then(|sample| {
+                SettingValue::from_key_and_value(&key, &sample.value)
+                    .map_err(|_| CapabilityError::UnsafeWrite)
+            })?;
+        if before.key() != key || !readback_matches(rule, before, &observed) {
             return Err(CapabilityError::UnsafeWrite);
         }
         self.check_setting_encoding(before)?;

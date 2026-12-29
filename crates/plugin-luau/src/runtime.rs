@@ -276,7 +276,11 @@ impl Runtime {
                 Ok(result)
             }
             Err(CapabilityError::UnsupportedFirmware)
-                if direct && policy.phase == HidPhase::Compatibility =>
+                if direct
+                    && matches!(
+                        policy.phase,
+                        HidPhase::Compatibility | HidPhase::Read | HidPhase::BatchRead
+                    ) =>
             {
                 // A deliberate refusal still needs a fully resolved query
                 // on the current handle and must allow the final recheck.

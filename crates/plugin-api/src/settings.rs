@@ -423,11 +423,6 @@ pub fn readback_matches(
                     Value::OnboardMacro(wanted),
                     Value::OnboardMacro(actual),
                 ) => wanted.normalize() == actual.normalize(),
-                (
-                    Some(CapabilityId::MouseRemap | CapabilityId::KeyboardRemap),
-                    Value::TriggerBinding(wanted),
-                    Value::TriggerBinding(actual),
-                ) => wanted == actual,
                 _ => false,
             }
         }

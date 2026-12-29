@@ -1098,3 +1098,559 @@ return { read = function() return nil end, encode = function() return {} end }
     );
     assert_eq!(applied, Ok(ApplyResult::Applied));
 }
+
+#[test]
+fn exchange_apply_accepts_unexpanded_normalized_macro_expected_and_detects_already_set() {
+    use rigpanel_plugin_api::{
+        MACRO_IR_VERSION, MacroHidAction, MacroTriggerMode, OnboardMacroIr, Value,
+    };
+    const MACRO_ID: &str = "test.norm-apply";
+    const MACRO_SOURCE: &str = r#"--[[rigpanel
+schema_version = 4
+version = "0.1.0"
+grant_version = 1
+plugin_id = "test.norm-apply"
+device = "Norm Apply"
+short_name = "NormApply"
+category = "mouse"
+power_source = "battery"
+
+[match]
+vid = 0x373B
+pid = 0x11E3
+connection = "usb"
+
+[hid]
+interface = 1
+usage_page = 0xFF02
+usage = 0x0002
+input_bytes = 17
+output_bytes = 17
+input_report_id = 0x08
+output_report_id = 0x08
+
+[onboard_macro]
+supported_ops = ["key_down", "key_up", "key_tap", "delay"]
+supported_triggers = ["once_on_press"]
+max_slots = 12
+max_events_per_slot = 70
+delay_granularity_ms = 1
+max_delay_ms = 65535
+readback = "normalized"
+
+[[capabilities]]
+id = "macro.onboard"
+type = "onboard_macro"
+selector = "macro_slot"
+access = ["read", "onboard"]
+readback = "normalized"
+]]
+return { read = function() return nil end, encode = function() return {} end }
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("grants");
+    let plugins = dir.path().join("plugins");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&plugins).unwrap();
+    fs::write(plugins.join("norm.rgp.luau"), MACRO_SOURCE).unwrap();
+    let registry = Registry::scan(&plugins);
+    let package = registry.find(MACRO_ID).unwrap();
+    let generation = enable_custom(
+        &root,
+        package,
+        ControlPermissions {
+            read: true,
+            adjust: false,
+            onboard: true,
+        },
+    );
+    let slot0 = PatchSelector::MacroSlot {
+        slot: 0,
+        profile: None,
+    };
+    let wire_key = Key::Indexed {
+        capability: CapabilityId::MacroOnboard,
+        selector: slot0.clone(),
+    };
+    let binding = SessionBinding {
+        plugin_id: MACRO_ID.into(),
+        content_sha256: Some(package.content_sha256().into()),
+        usb: package.manifest().primary_match().usb(),
+        attachment: AttachmentProof::from_raw(BINDING),
+        contexts: Vec::new(),
+        direct: Some(DirectBinding {
+            generation,
+            settings: vec![wire_key.clone()],
+        }),
+        active: Arc::new(AtomicBool::new(true)),
+    };
+    let make_val = |events: Vec<MacroHidAction>| SettingValue::Indexed {
+        selector: slot0.clone(),
+        setting: Setting::from_value(
+            CapabilityId::MacroOnboard,
+            &Value::OnboardMacro(OnboardMacroIr {
+                ir_version: MACRO_IR_VERSION,
+                trigger_mode: MacroTriggerMode::OnceOnPress,
+                repeat_interval_ms: None,
+                repeat_count: None,
+                events,
+            }),
+        )
+        .unwrap(),
+    };
+    let key_w_expanded = make_val(vec![
+        MacroHidAction::KeyDown {
+            input: "KeyW".parse().unwrap(),
+        },
+        MacroHidAction::Delay { ms: 15 },
+        MacroHidAction::KeyUp {
+            input: "KeyW".parse().unwrap(),
+        },
+    ]);
+    let key_w_tap = make_val(vec![MacroHidAction::KeyTap {
+        input: "KeyW".parse().unwrap(),
+        hold_ms: Some(15),
+    }]);
+    let key_s_tap = make_val(vec![MacroHidAction::KeyTap {
+        input: "KeyS".parse().unwrap(),
+        hold_ms: Some(20),
+    }]);
+    let keys = vec![wire_key];
+    let applied = apply_direct_rechecked(
+        &root,
+        package,
+        &binding,
+        key_w_tap.clone(),
+        key_s_tap,
+        || Ok(()),
+        |req| {
+            let parsed = decode::<Body<Command>>(req).unwrap().body();
+            let outcome = match parsed.outcome {
+                Command::Snapshot { .. } => Outcome::Snapshot(ScopedReadback {
+                    value: key_w_expanded.clone().into(),
+                    writable: true,
+                    context: None,
+                }),
+                Command::Commit { .. } => Outcome::Committed(ApplyResult::Applied),
+                _ => panic!("unexpected command"),
+            };
+            encode(&Body::with_usb(
+                DirectTrust::DirectHid,
+                keys.clone(),
+                Ok::<_, CapabilityError>(outcome),
+                Some(Stamp::DirectHid(generation)),
+                Some((0x373B, 0x11E3)),
+            ))
+        },
+    );
+    assert_eq!(applied, Ok(ApplyResult::Applied));
+
+    let already = apply_direct_rechecked(
+        &root,
+        package,
+        &binding,
+        key_w_tap,
+        key_w_expanded.clone(),
+        || Ok(()),
+        |req| {
+            let parsed = decode::<Body<Command>>(req).unwrap().body();
+            assert!(matches!(parsed.outcome, Command::Snapshot { .. }));
+            encode(&Body::with_usb(
+                DirectTrust::DirectHid,
+                keys.clone(),
+                Ok::<_, CapabilityError>(Outcome::Snapshot(ScopedReadback {
+                    value: key_w_expanded.clone().into(),
+                    writable: true,
+                    context: None,
+                })),
+                Some(Stamp::DirectHid(generation)),
+                Some((0x373B, 0x11E3)),
+            ))
+        },
+    );
+    assert_eq!(already, Ok(ApplyResult::AlreadySet));
+}
+
+#[test]
+fn v4_mouse_foreground_read_supplements_active_dpi_stage_and_reuses_binding_for_indexed_write() {
+    use rigpanel_plugin_api::Value;
+    use std::collections::BTreeMap;
+    const MOUSE_ID: &str = "atk.f1-dpi-test";
+    const MOUSE_SOURCE: &str = r#"--[[rigpanel
+schema_version = 4
+version = "0.1.0"
+grant_version = 1
+plugin_id = "atk.f1-dpi-test"
+device = "ATK F1 DPI Test"
+short_name = "F1 DPI Test"
+category = "mouse"
+power_source = "battery"
+
+[[matches]]
+vid = 0x373B
+pid = 0x11D8
+connection = "wireless_24g"
+role = "receiver"
+
+[[matches]]
+vid = 0x373B
+pid = 0x11E3
+connection = "usb"
+
+[[hid_collections]]
+alias = "control"
+role = "control"
+interface = 1
+usage_page = 0xFF02
+usage = 0x0002
+input_bytes = 17
+output_bytes = 17
+input_report_id = 0x08
+output_report_id = 0x08
+
+[input_surface]
+triggers = [
+  { input = "mouse_left", label = "左键", remappable = false, source = "standard_hid" },
+  { input = "mouse_back", label = "后退", remappable = true, source = "standard_hid" },
+]
+
+[onboard_macro]
+supported_ops = ["key_down", "key_up", "delay"]
+supported_triggers = ["once_on_press"]
+max_slots = 4
+max_events_per_slot = 32
+delay_granularity_ms = 1
+max_delay_ms = 1000
+readback = "normalized"
+
+[[capabilities]]
+id = "mouse.dpi.active"
+type = "integer"
+unit = "count"
+min = 1
+max = 8
+step = 1
+access = ["read", "onboard"]
+readback = "exact"
+
+[[capabilities]]
+id = "mouse.dpi.stage"
+type = "dpi_stage"
+selector = "stage"
+access = ["read", "onboard"]
+readback = "exact"
+
+[[capabilities]]
+id = "mouse.polling_rate"
+type = "choice"
+values = ["125", "250", "500", "1000", "2000", "4000", "8000"]
+access = ["read", "onboard"]
+readback = "exact"
+
+[[capabilities]]
+id = "mouse.remap"
+type = "trigger_binding"
+selector = "trigger"
+access = ["read", "onboard"]
+readback = "exact"
+
+[[capabilities]]
+id = "macro.onboard"
+type = "onboard_macro"
+selector = "macro_slot"
+access = ["read", "onboard"]
+readback = "normalized"
+]]
+return { read = function() return nil end, encode = function() return {} end }
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("grants");
+    let plugins = dir.path().join("plugins");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&plugins).unwrap();
+    fs::write(plugins.join("mouse.rgp.luau"), MOUSE_SOURCE).unwrap();
+    let registry = Registry::scan(&plugins);
+    let package = registry.find(MOUSE_ID).unwrap();
+    let generation = enable_custom(
+        &root,
+        package,
+        ControlPermissions {
+            read: true,
+            adjust: false,
+            onboard: true,
+        },
+    );
+    let wired_target = [42_u64, 99, 1, 2, 3, 4, 10, 20];
+    let epoch = DiscoveryEvidence {
+        power: [10, 20],
+        arrivals: vec![(42, 99)],
+    };
+    let mut row = Platform::new(root.clone(), Windows)
+        .dashboard(Discovery {
+            version: DISCOVERY_VERSION,
+            models: Vec::new(),
+            external: vec![
+                (
+                    0x373B,
+                    0x11D8,
+                    ConnectedModel {
+                        count: 0,
+                        epoch: None,
+                    },
+                ),
+                (
+                    0x373B,
+                    0x11E3,
+                    ConnectedModel {
+                        count: 1,
+                        epoch: Some(epoch),
+                    },
+                ),
+            ],
+            connected_models: vec![(0x373B, 0x11E3)],
+        })
+        .unwrap()
+        .devices
+        .into_iter()
+        .find(|r| r.plugin_id == MOUSE_ID)
+        .unwrap();
+    row.hid_topology = Some(HidTopologyEpoch::fixture(wired_target));
+
+    let dpi_active = Setting::from_value(CapabilityId::MouseDpiActive, &Value::Integer(2)).unwrap();
+    let polling = Setting::from_value(
+        CapabilityId::MousePollingRate,
+        &Value::Choice("1000".into()),
+    )
+    .unwrap();
+    let stage_setting = |x: i64, y: i64| {
+        let mut map = BTreeMap::new();
+        map.insert("x".into(), Value::Integer(x));
+        map.insert("y".into(), Value::Integer(y));
+        Setting::from_value(CapabilityId::MouseDpiStage, &Value::Record(map)).unwrap()
+    };
+    let stage1_val = stage_setting(1600, 1800);
+    let call_count = std::cell::Cell::new(0usize);
+    let controls = read_foreground_direct_with_registry(&root, &registry, &row, |_, usb, req| {
+        assert_eq!(
+            usb,
+            UsbId {
+                vid: 0x373B,
+                pid: 0x11E3
+            }
+        );
+        let parsed = decode::<Body<Command>>(req).unwrap().body();
+        let idx = call_count.get();
+        call_count.set(idx + 1);
+        let readings = if idx == 0 {
+            assert!(
+                parsed.keys
+                    == vec![
+                        Key::Standard(CapabilityId::MouseDpiActive),
+                        Key::Standard(CapabilityId::MousePollingRate),
+                    ]
+            );
+            vec![
+                (
+                    BatchKey::from(&parsed.keys[0]),
+                    Ok(ScopedReadback {
+                        value: WireValue::Standard(dpi_active.clone()),
+                        writable: true,
+                        context: None,
+                    }),
+                ),
+                (
+                    BatchKey::from(&parsed.keys[1]),
+                    Ok(ScopedReadback {
+                        value: WireValue::Standard(polling.clone()),
+                        writable: true,
+                        context: None,
+                    }),
+                ),
+            ]
+        } else if idx == 1 {
+            assert!(
+                parsed.keys
+                    == vec![Key::Indexed {
+                        capability: CapabilityId::MouseDpiStage,
+                        selector: PatchSelector::Stage { index: 1 },
+                    }]
+            );
+            assert!(matches!(
+                parsed.outcome,
+                Command::ReadAll {
+                    target: Some(t),
+                    ..
+                } if t == wired_target
+            ));
+            vec![(
+                BatchKey::from(&parsed.keys[0]),
+                Ok(ScopedReadback {
+                    value: WireValue::Standard(stage1_val.clone()),
+                    writable: true,
+                    context: Some(77),
+                }),
+            )]
+        } else {
+            panic!("unexpected extra ReadAll call #{idx}");
+        };
+        encode(&Body::with_usb(
+            DirectTrust::DirectHid,
+            parsed.keys,
+            Ok::<_, CapabilityError>(Outcome::Settings(ScopedBatch {
+                target: wired_target,
+                readings,
+                firmware: None,
+            })),
+            Some(Stamp::DirectHid(generation)),
+            Some((0x373B, 0x11E3)),
+        ))
+    })
+    .unwrap();
+    assert_eq!(call_count.get(), 2);
+    assert_eq!(
+        controls.indexed_readings,
+        vec![(
+            CapabilityId::MouseDpiStage,
+            PatchSelector::Stage { index: 1 },
+            Ok(stage1_val.clone())
+        )]
+    );
+    assert_eq!(
+        controls.indexed_writable,
+        vec![(
+            CapabilityId::MouseDpiStage,
+            PatchSelector::Stage { index: 1 }
+        )]
+    );
+
+    // 1. Write stage 0 (not in initial non-indexed d.settings) using reused controls.binding.
+    let stage0 = PatchSelector::Stage { index: 0 };
+    let stage0_before = stage_setting(800, 800);
+    let stage0_after = stage_setting(1200, 1200);
+    let res = apply_direct_rechecked(
+        &root,
+        package,
+        &controls.binding,
+        SettingValue::Indexed {
+            selector: stage0.clone(),
+            setting: stage0_before.clone(),
+        },
+        SettingValue::Indexed {
+            selector: stage0.clone(),
+            setting: stage0_after,
+        },
+        || Ok(()),
+        |req| {
+            let parsed = decode::<Body<Command>>(req).unwrap().body();
+            let outcome = match parsed.outcome {
+                Command::Snapshot { .. } => Outcome::Snapshot(ScopedReadback {
+                    value: WireValue::Standard(stage0_before.clone()),
+                    writable: true,
+                    context: None,
+                }),
+                Command::Commit { .. } => Outcome::Committed(ApplyResult::Applied),
+                _ => panic!("unexpected command"),
+            };
+            encode(&Body::with_usb(
+                DirectTrust::DirectHid,
+                parsed.keys,
+                Ok::<_, CapabilityError>(outcome),
+                Some(Stamp::DirectHid(generation)),
+                Some((0x373B, 0x11E3)),
+            ))
+        },
+    );
+    assert_eq!(res, Ok(ApplyResult::Applied));
+    assert!(controls.binding.matches_model(&row));
+
+    // 2. Write stage 1 with cached context 77 via production CompareAndCommit single-tx path.
+    let stage1 = PatchSelector::Stage { index: 1 };
+    let res_ctx = apply_direct_single_tx_with(
+        &root,
+        package,
+        &controls.binding,
+        SettingValue::Indexed {
+            selector: stage1.clone(),
+            setting: stage1_val.clone(),
+        },
+        SettingValue::Indexed {
+            selector: stage1,
+            setting: stage_setting(1600, 2000),
+        },
+        |req| {
+            let parsed = decode::<Body<Command>>(req).unwrap().body();
+            match parsed.outcome {
+                Command::CompareAndCommit { context, .. } => {
+                    assert_eq!(context, Some(77));
+                }
+                _ => panic!("expected CompareAndCommit"),
+            }
+            encode(&Body::with_usb(
+                DirectTrust::DirectHid,
+                parsed.keys,
+                Ok::<_, CapabilityError>(Outcome::Committed(ApplyResult::Applied)),
+                Some(Stamp::DirectHid(generation)),
+                Some((0x373B, 0x11E3)),
+            ))
+        },
+    );
+    assert_eq!(res_ctx, Ok(ApplyResult::Applied));
+
+    // 3. Invalid non-remappable trigger fails ConstraintViolation without invalidating binding.
+    let bad_trigger = PatchSelector::Trigger {
+        input: "mouse_left".parse().unwrap(),
+        profile: None,
+        layer: None,
+    };
+    let passthrough = Setting::from_value(
+        CapabilityId::MouseRemap,
+        &Value::TriggerBinding(rigpanel_plugin_api::TriggerBindingValue::Passthrough),
+    )
+    .unwrap();
+    let bad = apply_direct_rechecked(
+        &root,
+        package,
+        &controls.binding,
+        SettingValue::Indexed {
+            selector: bad_trigger.clone(),
+            setting: passthrough.clone(),
+        },
+        SettingValue::Indexed {
+            selector: bad_trigger,
+            setting: passthrough,
+        },
+        || Ok(()),
+        |_| panic!("must reject non-remappable trigger before dispatch"),
+    );
+    assert_eq!(bad, Err(CapabilityError::ConstraintViolation));
+    assert!(controls.binding.matches_model(&row));
+
+    // 4. Revoked onboard permission returns PermissionDenied and invalidates binding.
+    let new_gen = enable_custom(
+        &root,
+        package,
+        ControlPermissions {
+            read: true,
+            adjust: false,
+            onboard: false,
+        },
+    );
+    assert_ne!(new_gen, generation);
+    let denied = apply_direct_rechecked(
+        &root,
+        package,
+        &controls.binding,
+        SettingValue::Indexed {
+            selector: stage0.clone(),
+            setting: stage0_before.clone(),
+        },
+        SettingValue::Indexed {
+            selector: stage0,
+            setting: stage_setting(900, 900),
+        },
+        || Ok(()),
+        |_| panic!("must reject revoked grant before dispatch"),
+    );
+    assert_eq!(denied, Err(CapabilityError::PermissionDenied));
+    assert!(!controls.binding.matches_model(&row));
+}

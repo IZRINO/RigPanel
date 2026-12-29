@@ -663,6 +663,47 @@ readback = "normalized"
         .unwrap_err(),
         LoadError::InvalidManifest
     );
+
+    let remap_normalized = r#"
+schema_version = 4
+version = "1.0.0"
+grant_version = 1
+plugin_id = "bad.remap-norm"
+device = "Bad"
+short_name = "Bad"
+category = "mouse"
+power_source = "wired_only"
+
+[match]
+vid = 0x373B
+pid = 0x11E3
+connection = "usb"
+
+[hid]
+interface = 1
+usage_page = 0xFF02
+usage = 0x0002
+input_bytes = 17
+output_bytes = 17
+input_report_id = 0x08
+output_report_id = 0x08
+
+[input_surface]
+triggers = [
+  { input = "mouse_back", label = "后退", remappable = true, source = "standard_hid" },
+]
+
+[[capabilities]]
+id = "mouse.remap"
+type = "trigger_binding"
+selector = "trigger"
+access = ["read", "onboard"]
+readback = "normalized"
+"#;
+    assert_eq!(
+        parse(PackageFormat::SingleFile, &single_file(remap_normalized)).unwrap_err(),
+        LoadError::InvalidManifest
+    );
 }
 
 #[test]

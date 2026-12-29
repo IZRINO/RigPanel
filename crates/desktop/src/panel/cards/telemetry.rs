@@ -13,8 +13,6 @@ pub(in crate::panel) struct CardTelemetry {
     direct_settings: Option<(ReadEvidence, SettingsTelemetry)>,
     eq_presets: Option<Vec<EqPreset>>,
     pub(in crate::panel) battery: Option<BatteryTelemetry>,
-    pub(in crate::panel) mouse: MouseTelemetry,
-    pub(in crate::panel) keyboard: KeyboardTelemetry,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -23,18 +21,41 @@ pub(in crate::panel) struct BatteryTelemetry {
     pub(in crate::panel) charging: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::panel) struct MouseTelemetry {
-    pub(in crate::panel) dpi: Option<u32>,
+    pub(in crate::panel) dpi: Option<(u32, u32)>,
     pub(in crate::panel) report_rate_hz: Option<u32>,
     pub(in crate::panel) profile: Option<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+impl MouseTelemetry {
+    fn is_empty(&self) -> bool {
+        self.dpi.is_none() && self.report_rate_hz.is_none() && self.profile.is_none()
+    }
+
+    fn dpi_text(&self) -> Option<String> {
+        let (x, y) = self.dpi?;
+        Some(if x == y {
+            x.to_string()
+        } else {
+            format!("{x} / {y}")
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::panel) struct KeyboardTelemetry {
     pub(in crate::panel) actuation_hundredths_mm: Option<u16>,
     pub(in crate::panel) rapid_trigger: Option<bool>,
     pub(in crate::panel) profile: Option<String>,
+}
+
+impl KeyboardTelemetry {
+    fn is_empty(&self) -> bool {
+        self.actuation_hundredths_mm.is_none()
+            && self.rapid_trigger.is_none()
+            && self.profile.is_none()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -43,6 +64,8 @@ struct SettingsTelemetry {
     amplifier: Option<AmplifierMode>,
     gain: Option<OutputGain>,
     eq: Option<EqCurve>,
+    mouse: MouseTelemetry,
+    keyboard: KeyboardTelemetry,
 }
 
 #[derive(Clone, Debug)]
@@ -160,8 +183,7 @@ impl CardTelemetry {
         }
         if !(same_connection && row.direct_permissions.settings.read && row.connected_count == 1) {
             self.battery = None;
-            self.mouse = MouseTelemetry::default();
-            self.keyboard = KeyboardTelemetry::default();
+            self.direct_settings = None;
         }
         if self
             .direct_settings
@@ -179,6 +201,58 @@ impl CardTelemetry {
         }
     }
 
+    pub(in crate::panel) fn record_mouse(&mut self, evidence: ReadEvidence, mouse: MouseTelemetry) {
+        match evidence.scope() {
+            Scope::Read => {
+                if let Some((existing, settings)) = self.direct_settings.as_mut()
+                    && *existing == evidence
+                {
+                    settings.mouse = mouse;
+                } else {
+                    self.direct_settings = Some((
+                        evidence,
+                        SettingsTelemetry {
+                            mouse,
+                            ..SettingsTelemetry::default()
+                        },
+                    ));
+                }
+            }
+            Scope::Inspect => unreachable!("mouse telemetry needs read evidence"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::panel) fn record_keyboard(
+        &mut self,
+        evidence: ReadEvidence,
+        keyboard: KeyboardTelemetry,
+    ) {
+        match evidence.scope() {
+            Scope::Read => {
+                if let Some((existing, settings)) = self.direct_settings.as_mut()
+                    && *existing == evidence
+                {
+                    settings.keyboard = keyboard;
+                } else {
+                    self.direct_settings = Some((
+                        evidence,
+                        SettingsTelemetry {
+                            keyboard,
+                            ..SettingsTelemetry::default()
+                        },
+                    ));
+                }
+            }
+            Scope::Inspect => unreachable!("keyboard telemetry needs read evidence"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::panel) fn mouse(&self, row: &ModelRow) -> Option<&MouseTelemetry> {
+        self.valid_settings(row).map(|settings| &settings.mouse)
+    }
+
     pub(in crate::panel) fn record_settings<'a>(
         &mut self,
         evidence: ReadEvidence,
@@ -187,7 +261,14 @@ impl CardTelemetry {
     ) {
         match evidence.scope() {
             Scope::Read => {
-                self.direct_settings = Some((evidence, SettingsTelemetry::from_values(values)));
+                let mut next = SettingsTelemetry::from_values(values);
+                if let Some((existing, previous)) = self.direct_settings.as_ref()
+                    && *existing == evidence
+                {
+                    next.mouse = previous.mouse.clone();
+                    next.keyboard = previous.keyboard.clone();
+                }
+                self.direct_settings = Some((evidence, next));
             }
             Scope::Inspect => unreachable!("settings need read evidence"),
         }
@@ -209,16 +290,16 @@ impl CardTelemetry {
         let mut telemetry = Self::default();
         if let Some(evidence) = ReadEvidence::capture(row, Scope::Read) {
             telemetry.record_settings(
-                evidence,
+                evidence.clone(),
                 confirmed
                     .readings
                     .iter()
                     .filter_map(|(_, reading)| reading.as_ref().ok()),
                 presets,
             );
-        }
-        if row.category == DeviceCategory::Mouse {
-            telemetry.mouse = MouseTelemetry::from_controls(confirmed);
+            if row.category == DeviceCategory::Mouse {
+                telemetry.record_mouse(evidence, MouseTelemetry::from_controls(confirmed));
+            }
         }
         telemetry
     }
@@ -226,7 +307,6 @@ impl CardTelemetry {
     pub(in crate::panel) fn replace_settings(&mut self, fresh: Self) {
         self.direct_settings = fresh.direct_settings;
         self.eq_presets = fresh.eq_presets;
-        self.mouse = fresh.mouse;
     }
 
     fn valid_settings<'a>(&'a self, row: &ModelRow) -> Option<&'a SettingsTelemetry> {
@@ -259,77 +339,17 @@ impl CardTelemetry {
                 .as_ref()
                 .is_none_or(|(_, settings)| settings.is_empty())
             && self.battery.is_none()
-            && self.mouse.dpi.is_none()
-            && self.mouse.report_rate_hz.is_none()
-            && self.mouse.profile.is_none()
-            && self.keyboard.actuation_hundredths_mm.is_none()
-            && self.keyboard.rapid_trigger.is_none()
-            && self.keyboard.profile.is_none()
     }
 }
 
 impl MouseTelemetry {
     fn from_controls(controls: &Controls) -> Self {
-        use rigpanel_platform::{PatchSelector, Value};
-        let mut mouse = Self::default();
-        let mut active_stage = None::<u16>;
-        for (capability, reading) in &controls.readings {
-            let Ok(Setting::Canonical { value, .. }) = reading else {
-                continue;
-            };
-            match (capability, value) {
-                (CapabilityId::MousePollingRate, Value::Integer(hz)) => {
-                    mouse.report_rate_hz = u32::try_from(*hz).ok();
-                }
-                (CapabilityId::MousePollingRate, Value::Choice(choice)) => {
-                    mouse.report_rate_hz =
-                        rigpanel_platform::parse_physical_choice(*capability, choice)
-                            .and_then(|hz| u32::try_from(hz).ok());
-                }
-                (CapabilityId::MouseDpiActive, Value::Integer(stage)) => {
-                    active_stage = u16::try_from(*stage).ok().and_then(|s| s.checked_sub(1));
-                }
-                (CapabilityId::DeviceActiveProfile, Value::Integer(profile)) => {
-                    mouse.profile = Some(format!("配置 {profile}"));
-                }
-                (CapabilityId::DeviceActiveProfile, Value::Choice(profile)) => {
-                    mouse.profile = Some(profile.clone());
-                }
-                _ => {}
-            }
+        let summary = controls.mouse_summary();
+        Self {
+            dpi: summary.dpi,
+            report_rate_hz: summary.report_rate_hz,
+            profile: summary.profile,
         }
-        let dpi_stage = controls
-            .indexed_readings
-            .iter()
-            .filter_map(|(cap, selector, reading)| {
-                let Ok(Setting::Canonical {
-                    value: Value::Record(fields),
-                    ..
-                }) = reading
-                else {
-                    return None;
-                };
-                if *cap != CapabilityId::MouseDpiStage {
-                    return None;
-                }
-                let PatchSelector::Stage { index } = selector else {
-                    return None;
-                };
-                let Value::Integer(x) = fields.get("x")? else {
-                    return None;
-                };
-                Some((*index, u32::try_from(*x).ok()?))
-            })
-            .collect::<Vec<_>>();
-        mouse.dpi = active_stage
-            .and_then(|wanted| {
-                dpi_stage
-                    .iter()
-                    .find(|(index, _)| *index == wanted)
-                    .map(|(_, dpi)| *dpi)
-            })
-            .or_else(|| dpi_stage.first().map(|(_, dpi)| *dpi));
-        mouse
     }
 }
 
@@ -353,6 +373,8 @@ impl SettingsTelemetry {
             && self.amplifier.is_none()
             && self.gain.is_none()
             && self.eq.is_none()
+            && self.mouse.is_empty()
+            && self.keyboard.is_empty()
     }
 }
 
@@ -510,25 +532,31 @@ pub(in crate::panel) fn summary(
                 _ => None,
             },
             DeviceCategory::Mouse if single_readable => {
-                if let Some(dpi) = telemetry.mouse.dpi {
-                    metrics.push(Metric::number("DPI", dpi.to_string()));
+                let mouse = telemetry
+                    .valid_settings(row)
+                    .map(|settings| &settings.mouse);
+                if let Some(dpi) = mouse.and_then(MouseTelemetry::dpi_text) {
+                    metrics.push(Metric::number("DPI", dpi));
                 }
-                if let Some(rate) = telemetry.mouse.report_rate_hz {
+                if let Some(rate) = mouse.and_then(|m| m.report_rate_hz) {
                     metrics.push(Metric::number("回报率", format!("{rate} Hz")));
                 }
-                telemetry.mouse.profile.as_deref().map(profile)
+                mouse.and_then(|m| m.profile.as_deref()).map(profile)
             }
             DeviceCategory::Keyboard if single_readable => {
-                if let Some(actuation) = telemetry.keyboard.actuation_hundredths_mm {
+                let keyboard = telemetry
+                    .valid_settings(row)
+                    .map(|settings| &settings.keyboard);
+                if let Some(actuation) = keyboard.and_then(|k| k.actuation_hundredths_mm) {
                     metrics.push(Metric::number(
                         "触发点",
                         format!("{}.{:02} mm", actuation / 100, actuation % 100),
                     ));
                 }
-                if let Some(rt) = telemetry.keyboard.rapid_trigger {
+                if let Some(rt) = keyboard.and_then(|k| k.rapid_trigger) {
                     metrics.push(Metric::text("RT", if rt { "开" } else { "关" }));
                 }
-                telemetry.keyboard.profile.as_deref().map(profile)
+                keyboard.and_then(|k| k.profile.as_deref()).map(profile)
             }
             DeviceCategory::Mouse | DeviceCategory::Keyboard => None,
         };

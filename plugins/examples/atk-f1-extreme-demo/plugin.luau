@@ -25,9 +25,22 @@ local ADDR_MOTION_SYNC = 171
 local ADDR_SENSOR_ANGLE = 189
 local ADDR_MACRO_BASE = 0x0300
 local MACRO_SLOT_STRIDE = 384
+local MACRO_HEADER_LEN = 31
 local MACRO_PAYLOAD_LEN = 383
 local MACRO_CHUNK_LEN = 10
 local MACRO_MAX_EVENTS = 70
+
+-- Fixed 31-byte slot header observed in ATK HUB getMacro/setMacro:
+-- [8, 2x8, 255x22].
+local MACRO_HEADER: { number } = {
+    8,
+    2, 2, 2, 2, 2, 2, 2, 2,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+}
+
+-- Per-transaction target verification guard (LuauControl resets the VM per tx).
+local verified_target = false
 
 local RATE_TO_CODE: { [string]: number } = {
     ["125"] = 8,
@@ -117,21 +130,6 @@ local USAGE_TO_KEY_INPUT: { [number]: string } = {
     [0x16] = "KeyS",
     [0x1A] = "KeyW",
     [0x2C] = "Space",
-}
-
-local TRIGGER_MODE_TO_BYTE: { [string]: number } = {
-    once_on_press = 1,
-    hold_repeat = 254,
-    toggle_repeat = 253,
-    toggle_any_key = 255,
-    repeat_count = 2,
-}
-local BYTE_TO_TRIGGER_MODE: { [number]: string } = {
-    [1] = "once_on_press",
-    [254] = "hold_repeat",
-    [253] = "toggle_repeat",
-    [255] = "toggle_any_key",
-    [2] = "repeat_count",
 }
 
 local function checksum85(bytes: buffer, len: number): number
@@ -226,6 +224,18 @@ local function verify_cid_mid(hid: HidHandle): ()
     if cid ~= EXPECTED_CID or mid ~= EXPECTED_MID then
         rigpanel.err("unsupported_firmware")
     end
+end
+
+local function ensure_online_and_target(hid: HidHandle): ()
+    if verified_target then
+        return
+    end
+    local online = query_cmd(hid, CMD_ONLINE, 0, {})
+    if buffer.readu8(online, 6) ~= 1 then
+        rigpanel.err("invalid_response")
+    end
+    verify_cid_mid(hid)
+    verified_target = true
 end
 
 local function encode_paw3950_axis(value: number): (number, number)
@@ -336,32 +346,56 @@ local function normalize_macro_steps(ir: RigPanelOnboardMacroIr): { { kind: numb
 end
 
 local function read_macro_slot(hid: HidHandle, base: number): RigPanelOnboardMacroIr
-    local hdr = read_eeprom(hid, base, 4)
-    local count = buffer.readu8(hdr, 6)
-    local mode_byte = buffer.readu8(hdr, 7)
-    local repeat_hi = buffer.readu8(hdr, 8)
-    local repeat_lo = buffer.readu8(hdr, 9)
-    local mode = BYTE_TO_TRIGGER_MODE[mode_byte]
-    if mode == nil or count == 0 or count > MACRO_MAX_EVENTS then
+    -- Read 31-byte fixed header + byte 31 macroCount (32 bytes total in 10/10/10/2 chunks).
+    local hdr = buffer.create(MACRO_HEADER_LEN + 1)
+    local hdr_offset = 0
+    while hdr_offset < MACRO_HEADER_LEN + 1 do
+        local chunk = math.min(MACRO_CHUNK_LEN, MACRO_HEADER_LEN + 1 - hdr_offset)
+        local reply = read_eeprom(hid, base + hdr_offset, chunk)
+        for i = 0, chunk - 1 do
+            buffer.writeu8(hdr, hdr_offset + i, buffer.readu8(reply, 6 + i))
+        end
+        hdr_offset += chunk
+    end
+    for i = 1, MACRO_HEADER_LEN do
+        if buffer.readu8(hdr, i - 1) ~= MACRO_HEADER[i] then
+            rigpanel.err("invalid_response")
+        end
+    end
+    local count = buffer.readu8(hdr, MACRO_HEADER_LEN)
+    if count == 0 or count > MACRO_MAX_EVENTS then
         rigpanel.err("invalid_response")
     end
-    local total_bytes = count * 5
-    local raw = buffer.create(total_bytes)
+    -- Read count * 5-byte _e entries + 1 trailing (0x55 - sum([count, ...entries])) checksum.
+    local entry_bytes = count * 5
+    local tail_len = entry_bytes + 1
+    local raw = buffer.create(tail_len)
     local offset = 0
-    while offset < total_bytes do
-        local chunk = math.min(MACRO_CHUNK_LEN, total_bytes - offset)
-        local reply = read_eeprom(hid, base + 4 + offset, chunk)
+    while offset < tail_len do
+        local chunk = math.min(MACRO_CHUNK_LEN, tail_len - offset)
+        local reply = read_eeprom(hid, base + MACRO_HEADER_LEN + 1 + offset, chunk)
         for i = 0, chunk - 1 do
             buffer.writeu8(raw, offset + i, buffer.readu8(reply, 6 + i))
         end
         offset += chunk
+    end
+    local sum = count
+    for i = 0, entry_bytes - 1 do
+        sum += buffer.readu8(raw, i)
+    end
+    if buffer.readu8(raw, entry_bytes) ~= (0x55 - sum) % 256 then
+        rigpanel.err("invalid_response")
     end
     local events: { RigPanelMacroHidAction } = {}
     for i = 0, count - 1 do
         local pos = i * 5
         local kind = buffer.readu8(raw, pos)
         local code = buffer.readu8(raw, pos + 1)
-        local delay_ms = buffer.readu8(raw, pos + 2) * 256 + buffer.readu8(raw, pos + 3)
+        local val2 = buffer.readu8(raw, pos + 2)
+        local delay_ms = buffer.readu8(raw, pos + 3) * 256 + buffer.readu8(raw, pos + 4)
+        if val2 ~= 0 then
+            rigpanel.err("invalid_response")
+        end
         if kind == 0x81 then
             local input = USAGE_TO_KEY_INPUT[code]
             if input == nil then rigpanel.err("invalid_response") end
@@ -378,25 +412,20 @@ local function read_macro_slot(hid: HidHandle, base: number): RigPanelOnboardMac
             local input = MASK_TO_MOUSE_INPUT[code]
             if input == nil then rigpanel.err("invalid_response") end
             events[#events + 1] = { op = "mouse_up", input = input }
-        elseif kind ~= 0x00 then
+        elseif kind == 0x00 then
+            if code ~= 0 or delay_ms == 0 then
+                rigpanel.err("invalid_response")
+            end
+        else
             rigpanel.err("invalid_response")
         end
         if delay_ms > 0 then
             events[#events + 1] = { op = "delay", ms = delay_ms }
         end
     end
-    local repeat_count = repeat_hi * 256 + repeat_lo
-    if mode == "repeat_count" then
-        return {
-            ir_version = 1,
-            trigger_mode = mode,
-            repeat_count = repeat_count,
-            events = events,
-        }
-    end
     return {
         ir_version = 1,
-        trigger_mode = mode,
+        trigger_mode = "once_on_press",
         events = events,
     }
 end
@@ -405,10 +434,7 @@ local function read(hid: HidHandle, key: RigPanelSettingKey, selector: RigPanelP
     if key == "device.firmware_version" then
         return read_firmware(hid), nil
     elseif key == "power.battery" then
-        local online = query_cmd(hid, CMD_ONLINE, 0, {})
-        if buffer.readu8(online, 6) ~= 1 then
-            rigpanel.err("invalid_response")
-        end
+        ensure_online_and_target(hid)
         local reply = query_cmd(hid, CMD_BATTERY, 0, {})
         local percent = buffer.readu8(reply, 6)
         local charge = buffer.readu8(reply, 7)
@@ -417,6 +443,7 @@ local function read(hid: HidHandle, key: RigPanelSettingKey, selector: RigPanelP
         end
         return { percent = percent, charging = charge == 1 }, nil
     elseif key == "mouse.dpi.active" then
+        ensure_online_and_target(hid)
         local raw = read_eeprom_u8_checked(hid, ADDR_ACTIVE_DPI)
         if raw > 7 then
             rigpanel.err("invalid_response")
@@ -424,6 +451,7 @@ local function read(hid: HidHandle, key: RigPanelSettingKey, selector: RigPanelP
         return raw + 1, nil
     elseif key == "mouse.dpi.stage" then
         local addr = stage_addr(selector)
+        ensure_online_and_target(hid)
         local reply = read_eeprom(hid, addr, 4)
         check_record_crc(reply, 6, 3)
         return decode_paw3950_dpi(
@@ -432,6 +460,7 @@ local function read(hid: HidHandle, key: RigPanelSettingKey, selector: RigPanelP
             buffer.readu8(reply, 8)
         ), nil
     elseif key == "mouse.polling_rate" then
+        ensure_online_and_target(hid)
         local code = read_eeprom_u8_checked(hid, ADDR_POLLING_RATE)
         local rate = CODE_TO_RATE[code]
         if rate == nil then
@@ -439,6 +468,7 @@ local function read(hid: HidHandle, key: RigPanelSettingKey, selector: RigPanelP
         end
         return rate, nil
     elseif key == "mouse.lod" then
+        ensure_online_and_target(hid)
         local code = read_eeprom_u8_checked(hid, ADDR_LOD)
         local lod = CODE_TO_LOD[code]
         if lod == nil then
@@ -446,6 +476,7 @@ local function read(hid: HidHandle, key: RigPanelSettingKey, selector: RigPanelP
         end
         return lod, nil
     elseif key == "mouse.debounce" then
+        ensure_online_and_target(hid)
         local ms = read_eeprom_u8_checked(hid, ADDR_DEBOUNCE)
         local label = MS_TO_DEBOUNCE[ms]
         if label == nil then
@@ -453,13 +484,23 @@ local function read(hid: HidHandle, key: RigPanelSettingKey, selector: RigPanelP
         end
         return label, nil
     elseif key == "mouse.sensor_angle" then
-        local raw = read_eeprom_u8_checked(hid, ADDR_SENSOR_ANGLE)
+        ensure_online_and_target(hid)
+        local reply = read_eeprom(hid, ADDR_SENSOR_ANGLE, 4)
+        check_record_crc(reply, 6, 1)
+        check_record_crc(reply, 8, 1)
+        local raw = buffer.readu8(reply, 6)
+        local enabled = buffer.readu8(reply, 8)
         local angle = if raw > 30 then raw - 256 else raw
-        if angle < -30 or angle > 30 then
+        if angle < -30 or angle > 30 or enabled > 1 then
+            rigpanel.err("invalid_response")
+        end
+        local expected_enabled = if angle ~= 0 then 1 else 0
+        if enabled ~= expected_enabled then
             rigpanel.err("invalid_response")
         end
         return angle, nil
     elseif key == "mouse.motion_sync" then
+        ensure_online_and_target(hid)
         local raw = read_eeprom_u8_checked(hid, ADDR_MOTION_SYNC)
         if raw > 1 then
             rigpanel.err("invalid_response")
@@ -467,6 +508,7 @@ local function read(hid: HidHandle, key: RigPanelSettingKey, selector: RigPanelP
         return raw == 1, nil
     elseif key == "mouse.remap" then
         local input_name, addr = trigger_addr(selector)
+        ensure_online_and_target(hid)
         local reply = read_eeprom(hid, addr, 4)
         check_record_crc(reply, 6, 3)
         local class = buffer.readu8(reply, 6)
@@ -487,7 +529,9 @@ local function read(hid: HidHandle, key: RigPanelSettingKey, selector: RigPanelP
         end
         rigpanel.err("invalid_response")
     elseif key == "macro.onboard" then
-        return read_macro_slot(hid, macro_addr(selector)), nil
+        local addr = macro_addr(selector)
+        ensure_online_and_target(hid)
+        return read_macro_slot(hid, addr), nil
     end
     rigpanel.err("unsupported_capability")
 end
@@ -547,7 +591,14 @@ local function encode(
             rigpanel.err("constraint_violation")
         end
         local byte = if value < 0 then value + 256 else value
-        return { make_frame(CMD_SET_EEPROM, ADDR_SENSOR_ANGLE, with_record_crc({ byte })) }
+        local angle_switch = if value ~= 0 then 1 else 0
+        return {
+            make_frame(
+                CMD_SET_EEPROM,
+                ADDR_SENSOR_ANGLE,
+                { byte, (0x55 - byte) % 256, angle_switch, (0x55 - angle_switch) % 256 }
+            ),
+        }
     elseif key == "mouse.motion_sync" then
         if type(value) ~= "boolean" then
             rigpanel.err("constraint_violation")
@@ -585,33 +636,31 @@ local function encode(
             rigpanel.err("constraint_violation")
         end
         local ir = value :: RigPanelOnboardMacroIr
-        local mode_byte = TRIGGER_MODE_TO_BYTE[ir.trigger_mode]
-        if mode_byte == nil then
-            rigpanel.err("constraint_violation")
-        end
-        local repeat_count = if ir.trigger_mode == "repeat_count" then (ir.repeat_count or 0) else 0
-        if ir.trigger_mode == "repeat_count" and repeat_count <= 0 then
+        if ir.trigger_mode ~= "once_on_press" then
             rigpanel.err("constraint_violation")
         end
         local steps = normalize_macro_steps(ir)
         local payload = table.create(MACRO_PAYLOAD_LEN, 0)
-        payload[1] = #steps
-        payload[2] = mode_byte
-        payload[3] = bit32.rshift(repeat_count, 8) % 256
-        payload[4] = repeat_count % 256
+        for i = 1, MACRO_HEADER_LEN do
+            payload[i] = MACRO_HEADER[i]
+        end
+        payload[MACRO_HEADER_LEN + 1] = #steps
+        local sum = #steps
         for i, step in ipairs(steps) do
-            local pos = 4 + (i - 1) * 5
+            if step.delay_ms < 0 or step.delay_ms > 65535 then
+                rigpanel.err("constraint_violation")
+            end
+            local delay_hi = bit32.rshift(step.delay_ms, 8) % 256
+            local delay_lo = step.delay_ms % 256
+            local pos = MACRO_HEADER_LEN + 1 + (i - 1) * 5
             payload[pos + 1] = step.kind
             payload[pos + 2] = step.code
-            payload[pos + 3] = bit32.rshift(step.delay_ms, 8) % 256
-            payload[pos + 4] = step.delay_ms % 256
-            payload[pos + 5] = 0
+            payload[pos + 3] = 0
+            payload[pos + 4] = delay_hi
+            payload[pos + 5] = delay_lo
+            sum += step.kind + step.code + 0 + delay_hi + delay_lo
         end
-        local sum = 0
-        for i = 1, MACRO_PAYLOAD_LEN - 1 do
-            sum += payload[i]
-        end
-        payload[MACRO_PAYLOAD_LEN] = (0x55 - sum) % 256
+        payload[MACRO_HEADER_LEN + 1 + #steps * 5 + 1] = (0x55 - sum) % 256
 
         -- 383 B / 10 B = 39 frames (38 full chunks + 1 trailing 3-byte chunk).
         local frames: { RigPanelPlannedReport } = {}
@@ -636,7 +685,7 @@ end
 return {
     inspect = read_firmware,
     check_write_support = function(hid: HidHandle): string?
-        verify_cid_mid(hid)
+        ensure_online_and_target(hid)
         local version = read_firmware(hid)
         return if version == "3.00" then version else nil
     end,

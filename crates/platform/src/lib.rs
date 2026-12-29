@@ -23,7 +23,7 @@ pub use controls::PureAuralCandidateFixture;
 #[cfg(all(windows, feature = "test-fixtures"))]
 pub use controls::set_test_worker_executable;
 pub use controls::{
-    ApplyResult, ControlPermissions, Controls, SessionBinding, apply_custom_setting,
+    ApplyResult, ControlPermissions, Controls, MouseSummary, SessionBinding, apply_custom_setting,
     apply_custom_setting_with, apply_indexed_setting_with, apply_setting, apply_setting_with,
     check_eq_band_encoding, controls_direct, controls_direct_with, controls_for_settings,
     controls_for_settings_with, inspect_direct, inspect_direct_for_model,
@@ -48,15 +48,15 @@ pub use presets::{
 use registry::{DirectTrust, Registry};
 use rigpanel_devices::{DiscoveryError, HidTopologyRequest, UsbId, UsbPresence};
 pub use rigpanel_plugin_api::{
-    AmplifierMode, AttachmentProof, BatteryReading, CanonicalInputId, CapabilityDescriptor,
-    CapabilityError, CapabilityId, Connection, CustomSettingKey, CustomValue, DeviceCategory,
-    DeviceModelSpec, DigitalFilter, EndpointCounts, EqBand, EqCurve, ExternalMatch,
+    AmplifierMode, AtomicUnit, AttachmentProof, BatteryReading, CanonicalInputId,
+    CapabilityDescriptor, CapabilityError, CapabilityId, Connection, CustomSettingKey, CustomValue,
+    DeviceCategory, DeviceModelSpec, DigitalFilter, EndpointCounts, EqBand, EqCurve, ExternalMatch,
     ExternalSetting, FirmwareVersion, GrantClass, GrantIdentity, HidCollectionSpec,
     InputSurfaceSpec, Inspection, LogicalDeviceId, ModelCameraPreset, ModelHotspot, Observation,
     ObservedState, OnboardMacroIr, OnboardMacroSpec, Operation, OutputGain,
-    OwnedCapabilityDescriptor, PatchSelector, PhysicalDeviceKey, PowerSource, Reason, Setting,
-    SettingKey, SettingValue, TriggerBindingValue, Unit, Value, ValueSpec, ValueSpecView,
-    WorkerPoolKey, parse_physical_choice,
+    OwnedCapabilityDescriptor, OwnedValueSpec, PatchSelector, PhysicalDeviceKey, PowerSource,
+    ReadbackRule, Reason, Setting, SettingKey, SettingValue, TargetRole, TriggerBindingValue, Unit,
+    Value, ValueSpec, ValueSpecView, WorkerPoolKey, parse_physical_choice,
 };
 pub use rigpanel_plugin_host::worker_fence_flush_count;
 use rigpanel_plugin_host::{self as host, HostError};
@@ -514,6 +514,58 @@ struct Platform<B> {
     backend: B,
 }
 
+pub(crate) struct UsbMatchSelection<T> {
+    pub(crate) selected: Option<(ExternalMatch, T)>,
+    pub(crate) total_count: usize,
+}
+
+pub(crate) fn select_online_usb_match<T>(
+    manifest: &rigpanel_plugin_api::ExternalManifest,
+    mut lookup: impl FnMut(UsbId) -> (usize, T),
+) -> UsbMatchSelection<T> {
+    let mut selected = None;
+    let mut total_count = 0usize;
+    for item in manifest.usb_matches() {
+        let (count, value) = lookup(item.usb());
+        if count > 0 {
+            total_count += count;
+            if selected.is_none() {
+                selected = Some((item, value));
+            }
+        }
+    }
+    UsbMatchSelection {
+        selected,
+        total_count,
+    }
+}
+
+pub(crate) fn probe_unique_online_usb_match(
+    manifest: &rigpanel_plugin_api::ExternalManifest,
+) -> Result<Option<ExternalMatch>, CapabilityError> {
+    let matches: Vec<ExternalMatch> = manifest.usb_matches().collect();
+    match matches.as_slice() {
+        [] => Err(CapabilityError::TargetInvalid),
+        [only] => Ok(Some(*only)),
+        many => {
+            let usb_ids: Vec<UsbId> = many.iter().map(|item| item.usb()).collect();
+            let (presence, _) = rigpanel_devices::usb_presence_and_models(&usb_ids)
+                .map_err(|_| CapabilityError::EnumerationFailed)?;
+            let selection = select_online_usb_match(manifest, |usb| {
+                usb_ids
+                    .iter()
+                    .position(|other| *other == usb)
+                    .map_or((0, ()), |idx| (presence[idx].count, ()))
+            });
+            match (selection.selected, selection.total_count) {
+                (Some((item, ())), 1) => Ok(Some(item)),
+                (None, _) => Ok(None),
+                _ => Err(CapabilityError::TargetAmbiguous),
+            }
+        }
+    }
+}
+
 impl<B: Backend> Platform<B> {
     #[cfg(test)]
     fn new(grants: PathBuf, backend: B) -> Self {
@@ -573,10 +625,7 @@ impl<B: Backend> Platform<B> {
         let mut devices = Vec::new();
         for package in registry.entries() {
             let m = package.manifest();
-            let mut active_match = None;
-            let mut total_count = 0usize;
-            for item in m.usb_matches() {
-                let usb = item.usb();
+            let selection = select_online_usb_match(m, |usb| {
                 let presence = connected
                     .external
                     .iter()
@@ -586,14 +635,9 @@ impl<B: Backend> Platform<B> {
                         count: 0,
                         epoch: None,
                     });
-                if presence.count > 0 {
-                    total_count += presence.count;
-                    if active_match.is_none() {
-                        active_match = Some((item, presence));
-                    }
-                }
-            }
-            let (selected, count, epoch) = match (active_match, total_count) {
+                (presence.count, presence)
+            });
+            let (selected, count, epoch) = match (selection.selected, selection.total_count) {
                 (Some((item, presence)), 1) if presence.count == 1 => (item, 1, presence.epoch),
                 (Some((item, _)), count) => (item, count, None),
                 (None, _) => (m.primary_match(), 0, None),

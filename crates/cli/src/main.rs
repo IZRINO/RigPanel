@@ -2,7 +2,9 @@ mod direct;
 mod hid;
 mod plugin;
 
-use rigpanel_platform::{CapabilityError, CapabilityId, CustomValue, PlatformContext, Setting};
+use rigpanel_platform::{
+    CapabilityError, CapabilityId, CustomValue, PatchSelector, PlatformContext, Setting,
+};
 use rigpanel_presentation as text;
 use std::{
     ffi::OsString,
@@ -149,6 +151,8 @@ fn run(args: &[OsString], ctx: Option<&PlatformContext>) -> Result<(), String> {
 fn show_settings(controls: rigpanel_platform::Controls) -> Result<(), String> {
     let mut incomplete = write_standard_settings(&controls.readings, &mut io::stdout().lock())
         .expect("failed printing to stdout");
+    incomplete |= write_indexed_settings(&controls.indexed_readings, &mut io::stdout().lock())
+        .expect("failed printing to stdout");
     if !controls.custom_readings.is_empty() {
         println!("插件专属设置");
         for (key, reading) in &controls.custom_readings {
@@ -177,6 +181,41 @@ fn show_settings(controls: rigpanel_platform::Controls) -> Result<(), String> {
         return Err("部分设备设置未能读取".into());
     }
     Ok(())
+}
+
+fn selector_label(selector: &PatchSelector) -> String {
+    match selector {
+        PatchSelector::Stage { index } => format!("档 {}", index + 1),
+        PatchSelector::Profile { index } => format!("配置 {}", index + 1),
+        PatchSelector::Band { index } => format!("频段 {}", index + 1),
+        PatchSelector::Layer { index } => format!("层 {}", index + 1),
+        PatchSelector::MacroSlot { slot, .. } => format!("槽位 {}", slot + 1),
+        PatchSelector::Trigger { input, .. } => text::input_label(input),
+    }
+}
+
+fn write_indexed_settings(
+    readings: &[(
+        CapabilityId,
+        PatchSelector,
+        Result<Setting, CapabilityError>,
+    )],
+    out: &mut impl Write,
+) -> io::Result<bool> {
+    let mut incomplete = false;
+    for (id, selector, reading) in readings {
+        let label = text::capability(*id);
+        let scope = selector_label(selector);
+        let value = match reading {
+            Ok(value) => text::setting(value),
+            Err(error) => {
+                incomplete = true;
+                text::error(*error).into()
+            }
+        };
+        writeln!(out, "{label} ({scope})：{value}")?;
+    }
+    Ok(incomplete)
 }
 
 fn write_standard_settings(
@@ -249,5 +288,45 @@ mod tests {
                 format!("麦克风增益：{expected}\n")
             );
         }
+    }
+
+    #[test]
+    fn indexed_settings_stdout_formats_stage_and_asymmetric_dpi() {
+        use rigpanel_platform::Value;
+        use std::collections::BTreeMap;
+
+        let dpi = |x: i64, y: i64| {
+            let mut map = BTreeMap::new();
+            map.insert("x".into(), Value::Integer(x));
+            map.insert("y".into(), Value::Integer(y));
+            Setting::from_value(CapabilityId::MouseDpiStage, &Value::Record(map)).unwrap()
+        };
+        let mut stdout = Vec::new();
+        let incomplete = write_indexed_settings(
+            &[
+                (
+                    CapabilityId::MouseDpiStage,
+                    PatchSelector::Stage { index: 0 },
+                    Ok(dpi(1600, 1600)),
+                ),
+                (
+                    CapabilityId::MouseDpiStage,
+                    PatchSelector::Stage { index: 1 },
+                    Ok(dpi(1600, 1800)),
+                ),
+                (
+                    CapabilityId::MouseDpiStage,
+                    PatchSelector::Stage { index: 2 },
+                    Err(CapabilityError::UnsupportedCapability),
+                ),
+            ],
+            &mut stdout,
+        )
+        .unwrap();
+        assert!(incomplete);
+        assert_eq!(
+            String::from_utf8(stdout).unwrap(),
+            "DPI 档位 (档 1)：1600 DPI\nDPI 档位 (档 2)：1600 / 1800 DPI\nDPI 档位 (档 3)：这台设备不支持此功能\n"
+        );
     }
 }

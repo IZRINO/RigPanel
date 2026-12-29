@@ -646,3 +646,319 @@ fn dual_mode_worker_resolves_explicit_usb_rejects_ambiguous_and_supports_v4_batc
         fault_report.findings
     );
 }
+
+#[test]
+fn consecutive_normalized_macro_compare_and_commit_accepts_unexpanded_expected_after_expanded_readback()
+ {
+    let source = V4_MOUSE_SOURCE
+        .replace(
+            concat!(
+                "            if mode == 0 then\n",
+                "                return {\n",
+                "                    ir_version = 1,\n",
+                "                    trigger_mode = \"once_on_press\",\n",
+                "                    events = {\n",
+                "                        { op = \"key_down\", input = \"KeyA\" },\n",
+                "                        { op = \"delay\", ms = delay_ms },\n",
+                "                        { op = \"key_up\", input = \"KeyA\" },\n",
+                "                    },\n",
+                "                }, nil\n",
+                "            end\n",
+                "            return {\n",
+                "                ir_version = 1,\n",
+                "                trigger_mode = \"repeat_count\",\n",
+                "                repeat_count = mode,\n",
+                "                events = {\n",
+                "                    { op = \"key_down\", input = \"KeyC\" },\n",
+                "                    { op = \"delay\", ms = delay_ms },\n",
+                "                    { op = \"key_up\", input = \"KeyC\" },\n",
+                "                },\n",
+                "            }, nil",
+            ),
+            concat!(
+                "            local key_name = \"KeyA\"\n",
+                "            if mode == 1 then key_name = \"KeyW\" elseif mode == 2 then key_name = \"KeyS\" end\n",
+                "            return {\n",
+                "                ir_version = 1,\n",
+                "                trigger_mode = \"once_on_press\",\n",
+                "                events = {\n",
+                "                    { op = \"key_down\", input = key_name },\n",
+                "                    { op = \"delay\", ms = delay_ms },\n",
+                "                    { op = \"key_up\", input = key_name },\n",
+                "                },\n",
+                "            }, nil",
+            ),
+        )
+        .replace(
+            "local count = value.trigger_mode == \"repeat_count\" and value.repeat_count or 0",
+            "local count = 0\n            for _, ev in value.events do\n                if ev.input == \"KeyW\" then count = 1 elseif ev.input == \"KeyS\" then count = 2 end\n            end",
+        );
+    let (_dir, root, plugins) = install_source("v4-macro-consecutive.rgp.luau", source.as_bytes());
+    let package = scan_package(&plugins, V4_PLUGIN_ID);
+    let generation = save_grant(
+        &root,
+        &package,
+        PluginPermissions {
+            inspect: true,
+            settings: ControlPermissions {
+                read: true,
+                adjust: false,
+                onboard: true,
+            },
+            background_battery: false,
+        },
+    );
+    let mut cache = BytecodeCache::new();
+    let slot0 = PatchSelector::MacroSlot {
+        slot: 0,
+        profile: None,
+    };
+    let macro_key = vec![Key::Indexed {
+        capability: CapabilityId::MacroOnboard,
+        selector: slot0,
+    }];
+    let make_setting = |events: Vec<MacroHidAction>| {
+        Setting::from_value(
+            CapabilityId::MacroOnboard,
+            &Value::OnboardMacro(OnboardMacroIr {
+                ir_version: MACRO_IR_VERSION,
+                trigger_mode: MacroTriggerMode::OnceOnPress,
+                repeat_interval_ms: None,
+                repeat_count: None,
+                events,
+            }),
+        )
+        .unwrap()
+    };
+    let expanded = |input: &str, ms: u32| {
+        make_setting(vec![
+            MacroHidAction::KeyDown {
+                input: input.parse().unwrap(),
+            },
+            MacroHidAction::Delay { ms },
+            MacroHidAction::KeyUp {
+                input: input.parse().unwrap(),
+            },
+        ])
+    };
+    let tap = |input: &str, hold_ms: u32| {
+        make_setting(vec![MacroHidAction::KeyTap {
+            input: input.parse().unwrap(),
+            hold_ms: Some(hold_ms),
+        }])
+    };
+    let make_commit_req = |expected: Setting, desired: Setting| {
+        encode(&Body::with_usb(
+            DirectTrust::DirectHid,
+            macro_key.clone(),
+            Command::CompareAndCommit {
+                target: TARGET,
+                expected: WireValue::Standard(expected),
+                desired: WireValue::Standard(desired),
+                context: None,
+            },
+            Some(Stamp::DirectHid(generation)),
+            Some((0x373B, 0x11E3)),
+        ))
+        .unwrap()
+    };
+    let make_exchanges = |old_code: u8, old_ms: u8, new_code: u8, new_ms: u8| {
+        let mut exchanges = vec![MockExchange::Query {
+            request: frame17(0x24, 0, 0, 0, 0),
+            replies: vec![frame17(0x24, old_code, old_ms, 0, 0)],
+        }];
+        for i in 1u8..=39 {
+            exchanges.push(MockExchange::TimedSend {
+                request: frame17(0x34, 0, new_code, i, new_ms),
+                after_ms: 0,
+            });
+        }
+        exchanges.push(MockExchange::Query {
+            request: frame17(0x24, 0, 0, 0, 0),
+            replies: vec![frame17(0x24, new_code, new_ms, 0, 0)],
+        });
+        exchanges
+    };
+
+    // 1. KeyA(10) expanded -> KeyW(15) unexpanded KeyTap
+    let req1 = make_commit_req(expanded("KeyA", 10), tap("KeyW", 15));
+    let wire1 = worker_using_usb(
+        &root,
+        &plugins,
+        target_for(&package),
+        &req1,
+        &mut cache,
+        |pkg, _usb, bytecode, _spec, deadline| {
+            LuauControl::new_direct_simulated_with_bytecode(
+                pkg,
+                bytecode,
+                MockHidTransport::new(TARGET, make_exchanges(0, 10, 1, 15)),
+                deadline,
+            )
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        decode_outcome(&wire1),
+        Ok(Outcome::Committed(ApplyResult::Applied))
+    ));
+
+    // 2. Unexpanded KeyW(15) as expected against expanded readback -> KeyS(20) KeyTap
+    let req2 = make_commit_req(tap("KeyW", 15), tap("KeyS", 20));
+    let wire2 = worker_using_usb(
+        &root,
+        &plugins,
+        target_for(&package),
+        &req2,
+        &mut cache,
+        |pkg, _usb, bytecode, _spec, deadline| {
+            LuauControl::new_direct_simulated_with_bytecode(
+                pkg,
+                bytecode,
+                MockHidTransport::new(TARGET, make_exchanges(1, 15, 2, 20)),
+                deadline,
+            )
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            decode_outcome(&wire2),
+            Ok(Outcome::Committed(ApplyResult::Applied))
+        ),
+        "second CompareAndCommit failed: {wire2}"
+    );
+
+    // 3. Unexpanded KeyS(20) expected + expanded KeyS(20) desired -> AlreadySet with zero writes
+    let req3 = make_commit_req(tap("KeyS", 20), expanded("KeyS", 20));
+    let wire3 = worker_using_usb(
+        &root,
+        &plugins,
+        target_for(&package),
+        &req3,
+        &mut cache,
+        |pkg, _usb, bytecode, _spec, deadline| {
+            LuauControl::new_direct_simulated_with_bytecode(
+                pkg,
+                bytecode,
+                MockHidTransport::new(
+                    TARGET,
+                    vec![MockExchange::Query {
+                        request: frame17(0x24, 0, 0, 0, 0),
+                        replies: vec![frame17(0x24, 2, 20, 0, 0)],
+                    }],
+                ),
+                deadline,
+            )
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            decode_outcome(&wire3),
+            Ok(Outcome::Committed(ApplyResult::AlreadySet))
+        ),
+        "AlreadySet check failed: {wire3}"
+    );
+}
+
+#[test]
+fn readonly_atk_demo_rejects_mismatched_cid_mid_before_reading_eeprom() {
+    let demo_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins/examples/atk-f1-extreme-demo.rgp");
+    let demo_bytes = std::fs::read(&demo_path).expect("atk-f1-extreme-demo.rgp exists");
+    let (_dir, root, plugins) = install_source("atk-f1-extreme-demo.rgp", &demo_bytes);
+    let package = scan_package(&plugins, "example.atk-f1-extreme-demo");
+    let generation = save_grant(
+        &root,
+        &package,
+        PluginPermissions {
+            inspect: false,
+            settings: ControlPermissions {
+                read: true,
+                adjust: false,
+                onboard: false,
+            },
+            background_battery: false,
+        },
+    );
+    let mut cache = BytecodeCache::new();
+    let checksum85 = |bytes: &[u8]| -> u8 {
+        let sum: u32 = bytes.iter().map(|&b| u32::from(b)).sum();
+        ((0x55_u32.wrapping_sub(sum)) & 0xFF) as u8
+    };
+    let atk_frame = |cmd: u8, addr: u16, data: &[u8]| -> Vec<u8> {
+        let mut frame = vec![0u8; 17];
+        frame[0] = 0x08;
+        frame[1] = cmd;
+        frame[2] = 0;
+        frame[3] = (addr >> 8) as u8;
+        frame[4] = (addr & 0xFF) as u8;
+        frame[5] = data.len() as u8;
+        frame[6..6 + data.len()].copy_from_slice(data);
+        frame[16] = checksum85(&frame[..16]);
+        frame
+    };
+    let req = encode(&Body::with_usb(
+        DirectTrust::DirectHid,
+        vec![
+            Key::Standard(CapabilityId::MouseDpiActive),
+            Key::Indexed {
+                capability: CapabilityId::MouseDpiStage,
+                selector: PatchSelector::Stage { index: 0 },
+            },
+        ],
+        Command::ReadAll {
+            epoch: None,
+            target: None,
+        },
+        Some(Stamp::DirectHid(generation)),
+        Some((0x373B, 0x11D8)),
+    ))
+    .unwrap();
+    let mismatched_exchanges = vec![
+        MockExchange::Query {
+            request: atk_frame(0x03, 0, &[]),
+            replies: vec![atk_frame(0x03, 0, &[1, 0, 0, 0])],
+        },
+        MockExchange::Query {
+            request: atk_frame(0x10, 0, &[]),
+            // Simulate paired PAW3955MASTER (1, 58) instead of (1, 7).
+            replies: vec![atk_frame(0x10, 0, &[1, 58])],
+        },
+    ];
+    let wire = worker_using_usb(
+        &root,
+        &plugins,
+        target_for(&package),
+        &req,
+        &mut cache,
+        |pkg, _usb, bytecode, _spec, deadline| {
+            let mock = MockHidTransport::new(TARGET, mismatched_exchanges.clone());
+            LuauControl::new_direct_simulated_with_bytecode(pkg, bytecode, mock, deadline)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        decode_outcome(&wire).err(),
+        Some(CapabilityError::UnsupportedFirmware),
+        "mismatched (cid, mid) must be rejected before reading EEPROM; wire={wire}"
+    );
+
+    // Strictly verify the mock transport consumed only 0x03 and 0x10 with zero EEPROM reads.
+    let mut direct_ctrl = LuauControl::new_direct_simulated(
+        &package,
+        MockHidTransport::new(TARGET, mismatched_exchanges),
+        Instant::now() + rigpanel_plugin_api::DEVICE_BUDGET,
+    )
+    .unwrap();
+    assert_eq!(
+        direct_ctrl.read_setting(&SettingKey::Indexed {
+            capability: CapabilityId::MouseDpiStage,
+            selector: PatchSelector::Stage { index: 0 },
+        }),
+        Err(CapabilityError::UnsupportedFirmware)
+    );
+    assert_eq!(direct_ctrl.verify_direct_target(), Ok(()));
+    assert!(direct_ctrl.into_transport().into_inner().is_complete());
+}

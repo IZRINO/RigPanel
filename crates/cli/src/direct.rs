@@ -58,11 +58,37 @@ fn describe(
     let hid = plugin.hid;
     writeln!(output, "社区直通授权")?;
     writeln!(output, "插件 {} · {}", plugin.plugin_id, plugin.name)?;
-    writeln!(
-        output,
-        "VID:PID {:04X}:{:04X} · MI_{:02X} · UsagePage {:04X} · Usage {:04X}",
-        plugin.vendor_id, plugin.product_id, hid.interface, hid.usage_page, hid.usage
-    )?;
+    if plugin.all_matches.len() > 1 {
+        let targets = plugin
+            .all_matches
+            .iter()
+            .map(|item| {
+                format!(
+                    "{:04X}:{:04X} ({})",
+                    item.vid,
+                    item.pid,
+                    rigpanel_presentation::connection_label(item.connection)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" / ");
+        writeln!(
+            output,
+            "VID:PID {targets} · MI_{:02X} · UsagePage {:04X} · Usage {:04X}",
+            hid.interface, hid.usage_page, hid.usage
+        )?;
+    } else {
+        writeln!(
+            output,
+            "VID:PID {:04X}:{:04X} ({}) · MI_{:02X} · UsagePage {:04X} · Usage {:04X}",
+            plugin.vendor_id,
+            plugin.product_id,
+            rigpanel_presentation::connection_label(plugin.connection),
+            hid.interface,
+            hid.usage_page,
+            hid.usage
+        )?;
+    }
     writeln!(
         output,
         "输入 Report ID 0x{:02X} · {} 字节；输出 Report ID 0x{:02X} · {} 字节",
@@ -154,5 +180,55 @@ mod tests {
         for invalid in ["", "onboard", "inspect,adjust", "read,read", "read, adjust"] {
             assert!(permissions(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn describe_lists_all_matches_for_dual_mode_plugin() {
+        use rigpanel_platform::{
+            Connection, ControlPermissions, ExternalMatch, HidCollectionSpec,
+            plugin_management::PluginInfo,
+        };
+        let preview = DirectGrantPreview::fixture(
+            PluginInfo {
+                name: "ATK F1 EXTREME 2.0".into(),
+                plugin_id: "example.atk-f1-extreme-demo".into(),
+                distribution_version: "0.1.0".into(),
+                vendor_id: 0x373B,
+                product_id: 0x11E3,
+                connection: Connection::Usb,
+                all_matches: vec![
+                    ExternalMatch::new(0x373B, 0x11D8, Connection::Wireless24g),
+                    ExternalMatch::new(0x373B, 0x11E3, Connection::Usb),
+                ],
+                hid: HidCollectionSpec {
+                    interface: 1,
+                    usage_page: 0xFF02,
+                    usage: 2,
+                    input_bytes: 17,
+                    output_bytes: 17,
+                    input_report_id: 8,
+                    output_report_id: 8,
+                },
+                capabilities: Vec::new(),
+                custom_setting_labels: Vec::new(),
+                content_sha256: "a".repeat(64),
+            },
+            PluginPermissions {
+                inspect: true,
+                settings: ControlPermissions {
+                    read: true,
+                    adjust: false,
+                    onboard: true,
+                },
+                background_battery: false,
+            },
+            PluginPermissions::default(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let mut buf = Vec::new();
+        describe(&mut buf, &preview, permissions("read").unwrap()).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("373B:11D8 (2.4G 无线) / 373B:11E3 (USB)"));
     }
 }

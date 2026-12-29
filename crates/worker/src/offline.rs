@@ -5,10 +5,9 @@
 //! contains zero image decoder crates.
 
 use rigpanel_plugin_api::{
-    CapabilityError, CapabilityId, CustomSettingKey, CustomValue, DEVICE_BUDGET, DeviceControl,
-    ExternalManifest, Observation, ObservedState, Operation, ReadbackRule, Setting, SettingKey,
-    SettingValue, Value, ValueSpecView, diagnostics::LogLevel, fault_report::FaultReport,
-    readback_matches,
+    CapabilityError, CapabilityId, CustomSettingKey, DEVICE_BUDGET, DeviceControl,
+    ExternalManifest, Observation, ObservedState, Operation, SettingKey, SettingValue,
+    ValueSpecView, diagnostics::LogLevel, fault_report::FaultReport, readback_matches,
 };
 use rigpanel_plugin_host::{
     HostError, MAX_REPLY_BYTES,
@@ -236,23 +235,6 @@ fn case_descriptor<'a>(
     }
 }
 
-fn case_value(key: &SettingKey, value: &Value) -> Result<SettingValue, CapabilityError> {
-    match key {
-        SettingKey::Standard(id) => Ok(SettingValue::Standard(Setting::from_value(*id, value)?)),
-        SettingKey::Indexed {
-            capability,
-            selector,
-        } => Ok(SettingValue::Indexed {
-            selector: selector.clone(),
-            setting: Setting::from_value(*capability, value)?,
-        }),
-        SettingKey::Custom(key) => Ok(SettingValue::Custom {
-            key: key.clone(),
-            value: CustomValue::try_from(value)?,
-        }),
-    }
-}
-
 fn run_fixture(
     package: &Package,
     version: u8,
@@ -398,8 +380,9 @@ fn run_case<T: HidTransport>(
         phase(Phase::Boundary);
         for invalid in &case.reject {
             let result = if writable {
-                spec.validate(invalid)
-                    .and_then(|()| control.check_setting_encoding(&case_value(key, invalid)?))
+                spec.validate(invalid).and_then(|()| {
+                    control.check_setting_encoding(&SettingValue::from_key_and_value(key, invalid)?)
+                })
             } else {
                 spec.validate_reading(invalid)
             };
@@ -411,10 +394,11 @@ fn run_case<T: HidTransport>(
         }
 
         if let Some(desired) = &case.write {
-            let before = case_value(key, &before).map_err(|error| Phase::Fixture.failure(error))?;
+            let before = SettingValue::from_key_and_value(key, &before)
+                .map_err(|error| Phase::Fixture.failure(error))?;
             let desired = spec
                 .validate(desired)
-                .and_then(|()| case_value(key, desired))
+                .and_then(|()| SettingValue::from_key_and_value(key, desired))
                 .map_err(|error| Phase::Fixture.failure(error))?;
             phase(Phase::Encode);
             if direct {
@@ -443,10 +427,7 @@ fn run_case<T: HidTransport>(
             let observed = control
                 .read_setting_after_write(key)
                 .map_err(|error| Phase::Readback.failure(error))?;
-            let rule = key
-                .capability()
-                .and_then(|id| package.manifest().descriptor(id).ok())
-                .map_or(ReadbackRule::Exact, |descriptor| descriptor.readback);
+            let rule = package.manifest().readback_rule(key);
             if !readback_matches(rule, &desired, &observed)
                 || control.setting_context(key) != context
             {

@@ -176,6 +176,24 @@ pub enum SettingValue {
 }
 
 impl SettingValue {
+    /// Construct a typed `SettingValue` from a `SettingKey` and raw `Value`.
+    pub fn from_key_and_value(key: &SettingKey, value: &Value) -> Result<Self, CapabilityError> {
+        match key {
+            SettingKey::Standard(id) => Ok(Self::Standard(Setting::from_value(*id, value)?)),
+            SettingKey::Indexed {
+                capability,
+                selector,
+            } => Ok(Self::Indexed {
+                selector: selector.clone(),
+                setting: Setting::from_value(*capability, value)?,
+            }),
+            SettingKey::Custom(key) => Ok(Self::Custom {
+                key: key.clone(),
+                value: CustomValue::try_from(value)?,
+            }),
+        }
+    }
+
     pub fn key(&self) -> SettingKey {
         match self {
             Self::Standard(setting) => SettingKey::Standard(setting.capability()),

@@ -208,13 +208,7 @@ pub(super) fn open(
                                         .child(
                                             value_telemetry(
                                                 "direct-consent-target",
-                                                format!(
-                                                    "VID:PID  {:04X}:{:04X} · 接口 MI_{:02X} · {}",
-                                                    plugin.vendor_id,
-                                                    plugin.product_id,
-                                                    hid.interface,
-                                                    text::connection_label(plugin.connection)
-                                                ),
+                                                direct_target_text(plugin),
                                                 p.ink,
                                                 cx,
                                             )
@@ -478,6 +472,34 @@ fn tech_capability_ids(
     ids
 }
 
+fn direct_target_text(plugin: &rigpanel_platform::plugin_management::PluginInfo) -> String {
+    let hid = plugin.hid;
+    if plugin.all_matches.len() > 1 {
+        let targets = plugin
+            .all_matches
+            .iter()
+            .map(|item| {
+                format!(
+                    "{:04X}:{:04X} · {}",
+                    item.vid,
+                    item.pid,
+                    text::connection_label(item.connection)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" / ");
+        format!("VID:PID  {targets} · 接口 MI_{:02X}", hid.interface)
+    } else {
+        format!(
+            "VID:PID  {:04X}:{:04X} · 接口 MI_{:02X} · {}",
+            plugin.vendor_id,
+            plugin.product_id,
+            hid.interface,
+            text::connection_label(plugin.connection)
+        )
+    }
+}
+
 fn direct_scope_text(preview: &DirectGrantPreview) -> String {
     let items = scope_items(
         preview.available,
@@ -719,6 +741,23 @@ mod tests {
         assert_eq!(
             dialog_metrics(size(px(1920.), px(1080.))),
             (px(624.), px(660.))
+        );
+    }
+
+    #[test]
+    fn direct_target_text_lists_all_dual_mode_matches() {
+        let mut plugin = info();
+        plugin.vendor_id = 0x373B;
+        plugin.product_id = 0x11E3;
+        plugin.connection = Connection::Usb;
+        plugin.hid.interface = 1;
+        plugin.all_matches = vec![
+            rigpanel_platform::ExternalMatch::new(0x373B, 0x11D8, Connection::Wireless24g),
+            rigpanel_platform::ExternalMatch::new(0x373B, 0x11E3, Connection::Usb),
+        ];
+        assert_eq!(
+            super::direct_target_text(&plugin),
+            "VID:PID  373B:11D8 · 2.4G 无线 / 373B:11E3 · USB · 接口 MI_01"
         );
     }
 }

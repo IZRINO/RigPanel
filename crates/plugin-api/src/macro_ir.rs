@@ -279,7 +279,7 @@ impl MacroHidAction {
             Self::MouseDown { input }
             | Self::MouseUp { input }
             | Self::MouseClick { input, .. } => {
-                if !input.is_standard_mouse() {
+                if !input.is_standard_mouse_button() {
                     return Err(CapabilityError::ConstraintViolation);
                 }
             }
@@ -508,11 +508,13 @@ impl OnboardMacroIr {
     pub fn validate_against(&self, spec: &OnboardMacroSpec) -> Result<(), CapabilityError> {
         spec.validate()?;
         self.validate_standalone()?;
-        if !spec.supported_triggers.contains(&self.trigger_mode)
-            || self.events.len() > usize::from(spec.max_events_per_slot)
-        {
+        let max_steps = usize::from(spec.max_events_per_slot);
+        if !spec.supported_triggers.contains(&self.trigger_mode) || self.events.len() > max_steps {
             return Err(CapabilityError::ConstraintViolation);
         }
+        let max_delay = u64::from(spec.max_delay_ms);
+        let mut expanded_steps = 0usize;
+        let mut pending_delay = 0u64;
         for event in &self.events {
             if !spec.supported_ops.contains(&event.op_kind()) {
                 return Err(CapabilityError::ConstraintViolation);
@@ -529,6 +531,39 @@ impl OnboardMacroIr {
                 }
                 _ => {}
             }
+            match event {
+                MacroHidAction::KeyTap { hold_ms, .. }
+                | MacroHidAction::MouseClick { hold_ms, .. } => {
+                    expanded_steps += 2;
+                    pending_delay = 0;
+                    if u64::from(hold_ms.unwrap_or(0)) > max_delay {
+                        return Err(CapabilityError::ConstraintViolation);
+                    }
+                }
+                MacroHidAction::Delay { ms } => {
+                    if *ms > 0 {
+                        if expanded_steps == 0 {
+                            expanded_steps = 1;
+                            pending_delay = u64::from(*ms);
+                        } else {
+                            pending_delay = pending_delay.saturating_add(u64::from(*ms));
+                        }
+                        if pending_delay > max_delay {
+                            return Err(CapabilityError::ConstraintViolation);
+                        }
+                    }
+                }
+                _ => {
+                    expanded_steps += 1;
+                    pending_delay = 0;
+                }
+            }
+            if expanded_steps > max_steps {
+                return Err(CapabilityError::ConstraintViolation);
+            }
+        }
+        if expanded_steps == 0 {
+            return Err(CapabilityError::ConstraintViolation);
         }
         Ok(())
     }

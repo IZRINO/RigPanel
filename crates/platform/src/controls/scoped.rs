@@ -63,34 +63,9 @@ fn wire_usb(manifest: &rigpanel_plugin_api::ExternalManifest, usb: UsbId) -> Opt
 }
 
 fn resolve_cli_usb(package: &Package) -> Result<UsbId, CapabilityError> {
-    let usb_ids: Vec<UsbId> = package
-        .manifest()
-        .usb_matches()
-        .map(|item| item.usb())
-        .collect();
-    match usb_ids.as_slice() {
-        [] => Err(CapabilityError::TargetInvalid),
-        [only] => Ok(*only),
-        many => {
-            let (presence, _) = rigpanel_devices::usb_presence_and_models(many)
-                .map_err(|_| CapabilityError::EnumerationFailed)?;
-            let mut active = None;
-            let mut total = 0usize;
-            for (usb, state) in many.iter().copied().zip(presence) {
-                if state.count > 0 {
-                    total += state.count;
-                    if active.is_none() {
-                        active = Some(usb);
-                    }
-                }
-            }
-            match (active, total) {
-                (Some(usb), 1) => Ok(usb),
-                (None, _) => Err(CapabilityError::TargetInvalid),
-                _ => Err(CapabilityError::TargetAmbiguous),
-            }
-        }
-    }
+    crate::probe_unique_online_usb_match(package.manifest())?
+        .map(ExternalMatch::usb)
+        .ok_or(CapabilityError::TargetInvalid)
 }
 
 #[derive(Clone)]
@@ -269,22 +244,82 @@ pub fn controls_direct_with(
     })
 }
 
+fn active_dpi_stage_key(
+    manifest: &rigpanel_plugin_api::ExternalManifest,
+    controls: &Controls,
+) -> Option<Key> {
+    if manifest.schema_version < 4 {
+        return None;
+    }
+    let index = controls.active_dpi_stage_index()?;
+    let selector = PatchSelector::Stage { index };
+    if manifest
+        .validate_selector(CapabilityId::MouseDpiStage, Some(&selector), false)
+        .is_err()
+        || rigpanel_plugin_host::protocol::scoped_wire::standard_write_class(
+            manifest,
+            CapabilityId::MouseDpiStage,
+        )
+        .is_err()
+    {
+        return None;
+    }
+    Some(Key::Indexed {
+        capability: CapabilityId::MouseDpiStage,
+        selector,
+    })
+}
+
 fn read_direct_with(
     root: &Path,
     package: &Package,
     usb: UsbId,
     epoch: Option<DiscoveryEvidence>,
     target: Option<[u64; 8]>,
-    call: impl FnOnce(&str) -> Result<String, CapabilityError>,
+    call: impl Fn(&str) -> Result<String, CapabilityError>,
 ) -> Result<Controls, CapabilityError> {
-    read_direct_batch_with(
+    let mut controls = read_direct_batch_with(
         root,
         package,
         usb,
         direct_read_keys(package.manifest()),
-        Command::ReadAll { epoch, target },
-        call,
-    )
+        Command::ReadAll {
+            epoch: epoch.clone(),
+            target,
+        },
+        &call,
+    )?;
+    if let Some(stage_key) = active_dpi_stage_key(package.manifest(), &controls) {
+        let bound_target = controls.binding.attachment.as_raw();
+        let followup_target = epoch.as_ref().map(|_| bound_target);
+        let followup = read_direct_batch_with(
+            root,
+            package,
+            usb,
+            vec![stage_key.clone()],
+            Command::ReadAll {
+                epoch,
+                target: followup_target,
+            },
+            &call,
+        )?;
+        let same_generation = match (&controls.binding.direct, &followup.binding.direct) {
+            (Some(a), Some(b)) => a.generation == b.generation,
+            _ => false,
+        };
+        if followup.binding.attachment.as_raw() != bound_target || !same_generation {
+            return Err(CapabilityError::Unconfirmed);
+        }
+        controls.indexed_readings.extend(followup.indexed_readings);
+        controls.indexed_writable.extend(followup.indexed_writable);
+        controls.binding.contexts.extend(followup.binding.contexts);
+        if let Some(direct) = controls.binding.direct.as_mut()
+            && !direct.settings.contains(&stage_key)
+        {
+            direct.settings.push(stage_key);
+        }
+    }
+    Ok(controls)
 }
 
 pub fn read_indexed_settings_with(
@@ -873,6 +908,28 @@ fn wire_key(key: &SettingKey) -> Key {
     }
 }
 
+fn check_direct_write_binding(
+    manifest: &rigpanel_plugin_api::ExternalManifest,
+    binding: &SessionBinding,
+    generation: Generation,
+    grants: ControlPermissions,
+    key: &SettingKey,
+    wire_key: &Key,
+) -> Result<(), CapabilityError> {
+    let allowed = binding.direct.as_ref().is_some_and(|d| {
+        d.generation == generation
+            && (matches!(key, SettingKey::Indexed { .. }) || d.settings.contains(wire_key))
+    });
+    if !allowed {
+        return Err(CapabilityError::PermissionDenied);
+    }
+    let class = direct_write_scope(manifest, key)?;
+    if !grants.permits(class) {
+        return Err(CapabilityError::PermissionDenied);
+    }
+    Ok(())
+}
+
 fn apply_direct_single_tx(
     ctx: Option<&PlatformContext>,
     root: &Path,
@@ -880,6 +937,19 @@ fn apply_direct_single_tx(
     binding: &SessionBinding,
     expected: SettingValue,
     desired: SettingValue,
+) -> Result<ApplyResult, CapabilityError> {
+    apply_direct_single_tx_with(root, package, binding, expected, desired, |body| {
+        call_scoped_worker(ctx, root, package, binding.usb, body, direct_host_error)
+    })
+}
+
+fn apply_direct_single_tx_with(
+    root: &Path,
+    package: &Package,
+    binding: &SessionBinding,
+    expected: SettingValue,
+    desired: SettingValue,
+    call: impl FnOnce(&str) -> Result<String, CapabilityError>,
 ) -> Result<ApplyResult, CapabilityError> {
     let manifest = package.manifest();
     let key = desired.key();
@@ -892,17 +962,14 @@ fn apply_direct_single_tx(
         binding.check_active()?;
         external::recheck(root, package)?;
         let (generation, grants) = direct_details(root, package)?;
-        if !binding
-            .direct
-            .as_ref()
-            .is_some_and(|d| d.generation == generation && d.settings.contains(&wire_key))
-        {
-            return Err(CapabilityError::PermissionDenied);
-        }
-        let class = direct_write_scope(manifest, &key)?;
-        if !grants.settings.permits(class) {
-            return Err(CapabilityError::PermissionDenied);
-        }
+        check_direct_write_binding(
+            manifest,
+            binding,
+            generation,
+            grants.settings,
+            &key,
+            &wire_key,
+        )?;
         validate_typed_value(manifest, &expected, Operation::Read)?;
         validate_typed_value(manifest, &desired, Operation::Write)?;
         let context = binding.setting_context(&key);
@@ -916,7 +983,7 @@ fn apply_direct_single_tx(
                 desired: desired.into(),
                 context,
             },
-            |body| call_scoped_worker(ctx, root, package, binding.usb, body, direct_host_error),
+            call,
         )?
         else {
             return Err(CapabilityError::Unconfirmed);
@@ -951,17 +1018,14 @@ fn apply_direct_rechecked(
         binding.check_active()?;
         recheck()?;
         let (generation, grants) = direct_details(root, package)?;
-        if !binding
-            .direct
-            .as_ref()
-            .is_some_and(|d| d.generation == generation && d.settings.contains(&wire_key))
-        {
-            return Err(CapabilityError::PermissionDenied);
-        }
-        let class = direct_write_scope(manifest, &key)?;
-        if !grants.settings.permits(class) {
-            return Err(CapabilityError::PermissionDenied);
-        }
+        check_direct_write_binding(
+            manifest,
+            binding,
+            generation,
+            grants.settings,
+            &key,
+            &wire_key,
+        )?;
         validate_typed_value(manifest, &expected, Operation::Read)?;
         validate_typed_value(manifest, &desired, Operation::Write)?;
         exchange_apply(binding, package, expected, desired, |command| {
@@ -1017,13 +1081,16 @@ fn exchange_apply(
     };
     let value = validate_value(package.manifest(), &key, &fresh.value, Operation::Read)
         .map_err(|_| CapabilityError::Unconfirmed)?;
-    if fresh.context != binding.setting_context(&key) || value != expected {
+    let rule = package.manifest().readback_rule(&key);
+    if fresh.context != binding.setting_context(&key)
+        || !rigpanel_plugin_api::readback_matches(rule, &expected, &value)
+    {
         return Err(CapabilityError::ExternalChange);
     }
     if !fresh.writable {
         return Err(CapabilityError::UnsafeWrite);
     }
-    if value == desired {
+    if rigpanel_plugin_api::readback_matches(rule, &desired, &value) {
         return Ok(ApplyResult::AlreadySet);
     }
     let Outcome::Committed(result) = exchange(Command::Commit {

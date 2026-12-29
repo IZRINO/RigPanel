@@ -43,7 +43,9 @@ triggers = [
 
 [onboard_macro]
 supported_ops = ["key_down", "key_up", "key_tap", "mouse_down", "mouse_up", "mouse_click", "delay"]
-supported_triggers = ["once_on_press", "hold_repeat", "toggle_repeat", "toggle_any_key", "repeat_count"]
+# Trigger repeat modes (253/254/255/N) are stored per button slot in button.val2,
+# not inside the 0x0300 macro slot itself (31 B header + count + entries + crc).
+supported_triggers = ["once_on_press"]
 max_slots = 12
 max_events_per_slot = 70
 delay_granularity_ms = 1

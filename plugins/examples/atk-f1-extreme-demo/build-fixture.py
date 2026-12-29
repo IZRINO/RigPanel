@@ -33,8 +33,11 @@ ADDR_MOTION_SYNC = 171
 ADDR_SENSOR_ANGLE = 189
 ADDR_MACRO_BASE = 0x0300
 MACRO_SLOT_STRIDE = 384
+MACRO_HEADER_LEN = 31
 MACRO_PAYLOAD_LEN = 383
 MACRO_CHUNK_LEN = 10
+MACRO_HEADER = bytes([8] + [2] * 8 + [255] * 22)
+assert len(MACRO_HEADER) == MACRO_HEADER_LEN
 
 KEY_ADDRS = {
     "mouse_left": 96,
@@ -57,13 +60,6 @@ KEY_USAGE = {
 }
 RATE_CODE = {"125": 8, "250": 4, "500": 2, "1000": 1, "2000": 16, "4000": 32, "8000": 64}
 LOD_CODE = {"0.7mm": 3, "1mm": 1, "2mm": 2}
-MODE_BYTE = {
-    "once_on_press": 1,
-    "hold_repeat": 254,
-    "toggle_repeat": 253,
-    "toggle_any_key": 255,
-    "repeat_count": 2,
-}
 
 
 def checksum85(data):
@@ -104,11 +100,24 @@ def q_get_eeprom(addr, length, reply_data):
     return query(CMD_GET_EEPROM, addr, bytes([length]), reply_data)
 
 
-def q_write_support():
+def q_online_and_target():
     return [
+        query(CMD_ONLINE, 0, b"", bytes([1, 0, 0, 0])),
         query(CMD_GET_CID_MID, 0, b"", bytes([1, 7])),
+    ]
+
+
+def q_write_support():
+    # ensure_online_and_target already ran during the Read phase of the same transaction.
+    return [
         query(CMD_GET_MOUSE_VERSION, 0, b"", bytes([3, 0])),
     ]
+
+
+def sensor_angle_record(angle):
+    angle_u8 = angle + 256 if angle < 0 else angle
+    angle_switch = 1 if angle != 0 else 0
+    return with_record_crc(bytes([angle_u8])) + with_record_crc(bytes([angle_switch]))
 
 
 def encode_paw3950_axis(val):
@@ -128,39 +137,48 @@ def dpi_record(x, y):
     return with_record_crc(bytes([cx & 0xFF, cy & 0xFF, ex]))
 
 
-def macro_payload(mode, repeat_count, steps):
+def macro_payload(steps):
     buf = bytearray(MACRO_PAYLOAD_LEN)
-    buf[0] = len(steps)
-    buf[1] = MODE_BYTE[mode]
-    buf[2] = (repeat_count >> 8) & 0xFF
-    buf[3] = repeat_count & 0xFF
+    buf[:MACRO_HEADER_LEN] = MACRO_HEADER
+    buf[MACRO_HEADER_LEN] = len(steps)
+    checksum_data = bytearray([len(steps)])
     for idx, (kind, code, delay_ms) in enumerate(steps):
-        pos = 4 + idx * 5
-        buf[pos] = kind
-        buf[pos + 1] = code
-        buf[pos + 2] = (delay_ms >> 8) & 0xFF
-        buf[pos + 3] = delay_ms & 0xFF
-        buf[pos + 4] = 0
-    buf[MACRO_PAYLOAD_LEN - 1] = checksum85(buf[:-1])
+        pos = MACRO_HEADER_LEN + 1 + idx * 5
+        entry = bytes([kind, code, 0, (delay_ms >> 8) & 0xFF, delay_ms & 0xFF])
+        buf[pos : pos + 5] = entry
+        checksum_data.extend(entry)
+    buf[MACRO_HEADER_LEN + 1 + len(steps) * 5] = checksum85(checksum_data)
     return bytes(buf)
 
 
-def macro_read_exchanges(slot, mode, repeat_count, steps):
+def macro_read_exchanges(slot, steps):
     base = ADDR_MACRO_BASE + slot * MACRO_SLOT_STRIDE
-    raw = macro_payload(mode, repeat_count, steps)
-    out = [q_get_eeprom(base, 4, raw[:4])]
-    total = len(steps) * 5
+    raw = macro_payload(steps)
+    out = []
+    hdr_total = MACRO_HEADER_LEN + 1
     offset = 0
-    while offset < total:
-        chunk = min(MACRO_CHUNK_LEN, total - offset)
-        out.append(q_get_eeprom(base + 4 + offset, chunk, raw[4 + offset : 4 + offset + chunk]))
+    while offset < hdr_total:
+        chunk = min(MACRO_CHUNK_LEN, hdr_total - offset)
+        out.append(q_get_eeprom(base + offset, chunk, raw[offset : offset + chunk]))
+        offset += chunk
+    tail_total = len(steps) * 5 + 1
+    offset = 0
+    while offset < tail_total:
+        chunk = min(MACRO_CHUNK_LEN, tail_total - offset)
+        out.append(
+            q_get_eeprom(
+                base + hdr_total + offset,
+                chunk,
+                raw[hdr_total + offset : hdr_total + offset + chunk],
+            )
+        )
         offset += chunk
     return out
 
 
-def macro_write_exchanges(slot, mode, repeat_count, steps):
+def macro_write_exchanges(slot, steps):
     base = ADDR_MACRO_BASE + slot * MACRO_SLOT_STRIDE
-    raw = macro_payload(mode, repeat_count, steps)
+    raw = macro_payload(steps)
     frames = []
     offset = 0
     while offset < MACRO_PAYLOAD_LEN:
@@ -230,8 +248,7 @@ def build():
     # Write uses compact key_tap actions; normalized readback returns explicit down/delay/up.
     macro_write = {
         "ir_version": 1,
-        "trigger_mode": "repeat_count",
-        "repeat_count": 2,
+        "trigger_mode": "once_on_press",
         "events": [
             {"op": "key_tap", "input": "KeyA", "hold_ms": 20},
             {"op": "delay", "ms": 10},
@@ -263,7 +280,7 @@ def build():
                 }
             },
             "exchanges": [
-                query(CMD_ONLINE, 0, b"", bytes([1, 0, 0, 0])),
+                *q_online_and_target(),
                 query(CMD_BATTERY, 0, b"", bytes([76, 0, 0x0F, 0xA0])),
             ],
         },
@@ -273,6 +290,7 @@ def build():
             "write": {"integer": 3},
             "reject": [{"integer": 9}],
             "exchanges": [
+                *q_online_and_target(),
                 q_get_eeprom(ADDR_ACTIVE_DPI, 2, with_record_crc(bytes([1]))),
                 *q_write_support(),
                 send(CMD_SET_EEPROM, ADDR_ACTIVE_DPI, with_record_crc(bytes([2]))),
@@ -286,6 +304,7 @@ def build():
             "write": {"record": dpi_stage0_write},
             "reject": [{"record": dpi_stage0_bad}],
             "exchanges": [
+                *q_online_and_target(),
                 q_get_eeprom(ADDR_DPI_STAGE_BASE, 4, dpi_record(400, 400)),
                 *q_write_support(),
                 send(CMD_SET_EEPROM, ADDR_DPI_STAGE_BASE, dpi_record(800, 1600)),
@@ -298,6 +317,7 @@ def build():
             "write": {"choice": "2000"},
             "reject": [{"choice": "3000"}],
             "exchanges": [
+                *q_online_and_target(),
                 q_get_eeprom(ADDR_POLLING_RATE, 2, with_record_crc(bytes([RATE_CODE["1000"]]))),
                 *q_write_support(),
                 send(CMD_SET_EEPROM, ADDR_POLLING_RATE, with_record_crc(bytes([RATE_CODE["2000"]]))),
@@ -310,6 +330,7 @@ def build():
             "write": {"choice": "2mm"},
             "reject": [{"choice": "3mm"}],
             "exchanges": [
+                *q_online_and_target(),
                 q_get_eeprom(ADDR_LOD, 2, with_record_crc(bytes([LOD_CODE["1mm"]]))),
                 *q_write_support(),
                 send(CMD_SET_EEPROM, ADDR_LOD, with_record_crc(bytes([LOD_CODE["2mm"]]))),
@@ -322,6 +343,7 @@ def build():
             "write": {"choice": "4ms"},
             "reject": [{"choice": "3ms"}],
             "exchanges": [
+                *q_online_and_target(),
                 q_get_eeprom(ADDR_DEBOUNCE, 2, with_record_crc(bytes([2]))),
                 *q_write_support(),
                 send(CMD_SET_EEPROM, ADDR_DEBOUNCE, with_record_crc(bytes([4]))),
@@ -334,10 +356,11 @@ def build():
             "write": {"integer": -3},
             "reject": [{"integer": 31}],
             "exchanges": [
-                q_get_eeprom(ADDR_SENSOR_ANGLE, 2, with_record_crc(bytes([0]))),
+                *q_online_and_target(),
+                q_get_eeprom(ADDR_SENSOR_ANGLE, 4, sensor_angle_record(0)),
                 *q_write_support(),
-                send(CMD_SET_EEPROM, ADDR_SENSOR_ANGLE, with_record_crc(bytes([253]))),
-                q_get_eeprom(ADDR_SENSOR_ANGLE, 2, with_record_crc(bytes([253]))),
+                send(CMD_SET_EEPROM, ADDR_SENSOR_ANGLE, sensor_angle_record(-3)),
+                q_get_eeprom(ADDR_SENSOR_ANGLE, 4, sensor_angle_record(-3)),
             ],
         },
         {
@@ -346,6 +369,7 @@ def build():
             "write": {"bool": True},
             "reject": [{"integer": 1}],
             "exchanges": [
+                *q_online_and_target(),
                 q_get_eeprom(ADDR_MOTION_SYNC, 2, with_record_crc(bytes([0]))),
                 *q_write_support(),
                 send(CMD_SET_EEPROM, ADDR_MOTION_SYNC, with_record_crc(bytes([1]))),
@@ -359,6 +383,7 @@ def build():
             "write": {"trigger_binding": {"kind": "macro_slot", "slot": 1}},
             "reject": [{"trigger_binding": {"kind": "macro_slot", "slot": 12}}],
             "exchanges": [
+                *q_online_and_target(),
                 q_get_eeprom(KEY_ADDRS["mouse_back"], 4, with_record_crc(bytes([1, MOUSE_MASK["mouse_back"], 0]))),
                 *q_write_support(),
                 send(CMD_SET_EEPROM, KEY_ADDRS["mouse_back"], with_record_crc(bytes([6, 1, 254]))),
@@ -372,10 +397,11 @@ def build():
             "write": {"onboard_macro": macro_write},
             "reject": [{"onboard_macro": macro_reject}],
             "exchanges": [
-                *macro_read_exchanges(0, "once_on_press", 0, macro_before_steps),
+                *q_online_and_target(),
+                *macro_read_exchanges(0, macro_before_steps),
                 *q_write_support(),
-                *macro_write_exchanges(0, "repeat_count", 2, macro_after_steps),
-                *macro_read_exchanges(0, "repeat_count", 2, macro_after_steps),
+                *macro_write_exchanges(0, macro_after_steps),
+                *macro_read_exchanges(0, macro_after_steps),
             ],
         },
     ]

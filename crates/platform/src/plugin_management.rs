@@ -170,8 +170,12 @@ pub struct PluginInfo {
 }
 
 impl PluginInfo {
-    fn new(manifest: &rigpanel_plugin_api::ExternalManifest, fingerprint: &str) -> Self {
-        let primary = manifest.primary_match();
+    fn new(
+        manifest: &rigpanel_plugin_api::ExternalManifest,
+        fingerprint: &str,
+        active: Option<ExternalMatch>,
+    ) -> Self {
+        let primary = active.unwrap_or_else(|| manifest.primary_match());
         Self {
             name: manifest.device.clone(),
             plugin_id: manifest.plugin_id.clone(),
@@ -195,7 +199,11 @@ impl PluginInfo {
     }
 
     fn from_package(package: &Package) -> Self {
-        Self::new(package.manifest(), package.content_sha256())
+        Self::new(package.manifest(), package.content_sha256(), None)
+    }
+
+    fn from_package_with_active(package: &Package, active: Option<ExternalMatch>) -> Self {
+        Self::new(package.manifest(), package.content_sha256(), active)
     }
 }
 
@@ -597,7 +605,7 @@ impl Manager {
                     .manifest
                     .as_ref()
                     .zip(rejected.fingerprint.as_deref())
-                    .map(|(manifest, sha)| PluginInfo::new(manifest, sha)),
+                    .map(|(manifest, sha)| PluginInfo::new(manifest, sha, None)),
                 raw_sha256: rejected.raw_sha256,
                 error: rejected.error,
             })
@@ -822,8 +830,15 @@ impl Manager {
         }
         let (generation, selected) = super::direct_grants::current(&self.grants, package)?;
         let path = package.path().ok_or(ManagementError::Changed)?;
+        let active_match = if package.manifest().usb_matches().count() > 1 {
+            super::probe_unique_online_usb_match(package.manifest())
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         Ok(DirectGrantPreview {
-            plugin: PluginInfo::from_package(package),
+            plugin: PluginInfo::from_package_with_active(package, active_match),
             settings: support.settings,
             custom_settings: support.custom_settings,
             available: support.operations,

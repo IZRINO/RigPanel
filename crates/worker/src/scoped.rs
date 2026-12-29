@@ -3,8 +3,8 @@
 
 use rigpanel_devices::DirectHidTarget;
 use rigpanel_plugin_api::{
-    CapabilityError, CapabilityId, DEVICE_BUDGET, DeviceControl, Inspection, Operation,
-    ReadbackRule, SettingKey, SettingValue, UsbId, readback_matches,
+    CapabilityError, CapabilityId, DEVICE_BUDGET, DeviceControl, Inspection, Operation, SettingKey,
+    SettingValue, UsbId, readback_matches,
 };
 use rigpanel_plugin_host::{
     ExternalTarget,
@@ -569,9 +569,10 @@ fn direct_commit<T: HidTransport>(
     current_unwritable: Option<&mut bool>,
 ) -> Result<ApplyResult, CapabilityError> {
     let manifest = package.manifest();
+    let rule = manifest.readback_rule(key);
     let current = device.read_setting(key)?;
     validate_typed_value(manifest, &current, Operation::Read)?;
-    if &current != before || device.setting_context(key) != context {
+    if !readback_matches(rule, before, &current) || device.setting_context(key) != context {
         return Err(CapabilityError::ExternalChange);
     }
     device.check_setting_write_support(key)?;
@@ -582,16 +583,12 @@ fn direct_commit<T: HidTransport>(
         return Err(CapabilityError::UnsafeWrite);
     }
     device.prepare_direct_setting_write(before, desired)?;
-    if before == desired {
+    if readback_matches(rule, desired, &current) {
         return Ok(ApplyResult::AlreadySet);
     }
     device.write_setting_with_preflight(desired, guard)?;
     let verified = device.read_setting_after_write(key)?;
     validate_typed_value(manifest, &verified, Operation::Read)?;
-    let rule = key
-        .capability()
-        .and_then(|id| manifest.descriptor(id).ok())
-        .map_or(ReadbackRule::Exact, |descriptor| descriptor.readback);
     if !readback_matches(rule, desired, &verified) || device.setting_context(key) != context {
         return Err(CapabilityError::ReadbackMismatch);
     }

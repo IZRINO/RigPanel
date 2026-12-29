@@ -13,8 +13,8 @@ use crate::{
 };
 use rigpanel_devices::HidQueryError;
 use rigpanel_plugin_api::{
-    CapabilityError, CapabilityId, CustomValue, DeviceControl, Setting, SettingKey, SettingValue,
-    Value, readback_matches,
+    CapabilityError, CapabilityId, DeviceControl, Setting, SettingKey, SettingValue, Value,
+    readback_matches,
 };
 use rigpanel_plugin_package::loader::Package;
 use std::{
@@ -712,8 +712,8 @@ fn execute_trial<T: HidTransport>(
         return Ok(());
     }
     if let Some(desired) = &case.write {
-        let before_val = setting_value(&case.key, &before)?;
-        let desired_val = setting_value(&case.key, desired)?;
+        let before_val = SettingValue::from_key_and_value(&case.key, &before)?;
+        let desired_val = SettingValue::from_key_and_value(&case.key, desired)?;
         if direct {
             control.prepare_direct_setting_write(&before_val, &desired_val)?;
         } else if let (SettingValue::Standard(before_s), SettingValue::Standard(desired_s)) =
@@ -728,11 +728,7 @@ fn execute_trial<T: HidTransport>(
         }
         control.write_setting_with_preflight(&desired_val, &|| Ok(()))?;
         let observed = control.read_setting_after_write(&case.key)?;
-        let rule = case
-            .key
-            .capability()
-            .and_then(|id| control.readback_rule(id))
-            .unwrap_or(rigpanel_plugin_api::ReadbackRule::Exact);
+        let rule = control.readback_rule_for_key(&case.key);
         if !readback_matches(rule, &desired_val, &observed) {
             return Err(CapabilityError::ReadbackMismatch);
         }
@@ -834,23 +830,6 @@ fn baseline_send_counts(steps: &[MockExchange]) -> BTreeMap<Vec<u8>, usize> {
         }
     }
     counts
-}
-
-fn setting_value(key: &SettingKey, value: &Value) -> Result<SettingValue, CapabilityError> {
-    match key {
-        SettingKey::Standard(id) => Ok(SettingValue::Standard(Setting::from_value(*id, value)?)),
-        SettingKey::Indexed {
-            capability,
-            selector,
-        } => Ok(SettingValue::Indexed {
-            selector: selector.clone(),
-            setting: Setting::from_value(*capability, value)?,
-        }),
-        SettingKey::Custom(key) => Ok(SettingValue::Custom {
-            key: key.clone(),
-            value: CustomValue::try_from(value)?,
-        }),
-    }
 }
 
 fn phase_label(phase: Option<HidPhase>) -> &'static str {

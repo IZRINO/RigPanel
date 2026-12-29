@@ -79,7 +79,23 @@ fn fixture(device: &ModelRow) -> CardTelemetry {
     }];
     let mut telemetry = CardTelemetry::default();
     if let Some(evidence) = ReadEvidence::capture(device, Scope::Read) {
-        telemetry.record_settings(evidence, &settings, Some(&presets));
+        telemetry.record_settings(evidence.clone(), &settings, Some(&presets));
+        telemetry.record_mouse(
+            evidence.clone(),
+            MouseTelemetry {
+                dpi: Some((1600, 1600)),
+                report_rate_hz: Some(4000),
+                profile: Some("竞技".into()),
+            },
+        );
+        telemetry.record_keyboard(
+            evidence,
+            KeyboardTelemetry {
+                actuation_hundredths_mm: Some(35),
+                rapid_trigger: Some(false),
+                profile: Some("日常".into()),
+            },
+        );
     }
     if let Some(evidence) = ReadEvidence::capture(device, Scope::Inspect) {
         telemetry.record_inspection(
@@ -97,16 +113,6 @@ fn fixture(device: &ModelRow) -> CardTelemetry {
         percent: 86,
         charging: false,
     });
-    telemetry.mouse = MouseTelemetry {
-        dpi: Some(1600),
-        report_rate_hz: Some(4000),
-        profile: Some("竞技".into()),
-    };
-    telemetry.keyboard = KeyboardTelemetry {
-        actuation_hundredths_mm: Some(35),
-        rapid_trigger: Some(false),
-        profile: Some("日常".into()),
-    };
     telemetry
 }
 
@@ -676,7 +682,107 @@ fn mouse_telemetry_extracts_active_dpi_polling_rate_and_profile_from_v4_controls
     ));
 
     let telemetry = CardTelemetry::from_controls(&row, &controls, None);
-    assert_eq!(telemetry.mouse.dpi, Some(1600));
-    assert_eq!(telemetry.mouse.report_rate_hz, Some(4000));
-    assert_eq!(telemetry.mouse.profile.as_deref(), Some("配置 3"));
+    let mouse = telemetry.mouse(&row).expect("valid read evidence");
+    assert_eq!(mouse.dpi, Some((1600, 1600)));
+    assert_eq!(mouse.report_rate_hz, Some(4000));
+    assert_eq!(mouse.profile.as_deref(), Some("配置 3"));
+}
+
+#[test]
+fn mouse_telemetry_enforces_read_evidence_shows_asymmetric_xy_and_never_fabricates_stage0() {
+    use rigpanel_platform::{PatchSelector, Value};
+    use std::collections::BTreeMap;
+
+    let base_row = row(DeviceCategory::Mouse, PowerSource::Battery);
+    let stage = |index: u16, x: i64, y: i64| {
+        let mut fields = BTreeMap::new();
+        fields.insert("x".into(), Value::Integer(x));
+        fields.insert("y".into(), Value::Integer(y));
+        (
+            CapabilityId::MouseDpiStage,
+            PatchSelector::Stage { index },
+            Ok(Setting::from_value(CapabilityId::MouseDpiStage, &Value::Record(fields)).unwrap()),
+        )
+    };
+    let make_controls = |active: Option<i64>, stages: Vec<_>| {
+        let mut controls = Controls::fixture(Vec::new(), None);
+        controls.readings.push((
+            CapabilityId::MousePollingRate,
+            Ok(Setting::from_value(
+                CapabilityId::MousePollingRate,
+                &Value::Choice("4000".into()),
+            )
+            .unwrap()),
+        ));
+        if let Some(stage_num) = active {
+            controls.readings.push((
+                CapabilityId::MouseDpiActive,
+                Ok(
+                    Setting::from_value(CapabilityId::MouseDpiActive, &Value::Integer(stage_num))
+                        .unwrap(),
+                ),
+            ));
+        }
+        controls.indexed_readings = stages;
+        controls
+    };
+
+    // Asymmetric X/Y must display both axes.
+    let asym = CardTelemetry::from_controls(
+        &base_row,
+        &make_controls(Some(2), vec![stage(1, 1600, 1800)]),
+        None,
+    );
+    let asym_summary = summary(&base_row, Some(&asym), None).unwrap();
+    let asym_metrics: Vec<_> = asym_summary
+        .metrics
+        .iter()
+        .map(|m| (m.label, m.value.as_str()))
+        .collect();
+    assert_eq!(
+        asym_metrics,
+        vec![("DPI", "1600 / 1800"), ("回报率", "4000 Hz")]
+    );
+
+    // Symmetric X/Y displays a single number.
+    let sym = CardTelemetry::from_controls(
+        &base_row,
+        &make_controls(Some(2), vec![stage(1, 1600, 1600)]),
+        None,
+    );
+    let sym_summary = summary(&base_row, Some(&sym), None).unwrap();
+    assert_eq!(sym_summary.metrics[0].value, "1600");
+
+    // Evidence invalidation under the same connection_epoch.
+    for mutate in [
+        (|r: &mut ModelRow| r.content_sha256 = Some("b".repeat(64))) as fn(&mut ModelRow),
+        |r: &mut ModelRow| r.direct_read_authorization = Some(DirectAuthorizationEpoch::fixture(2)),
+        |r: &mut ModelRow| {
+            r.hid_topology = Some(HidTopologyEpoch::fixture([9, 9, 9, 9, 9, 9, 0, 0]))
+        },
+    ] {
+        let mut changed = base_row.clone();
+        mutate(&mut changed);
+        assert!(summary(&changed, Some(&asym), None).is_none());
+        let mut retained = asym.clone();
+        retained.retain_for(&changed, true);
+        assert!(retained.is_empty());
+    }
+
+    // Missing active stage or unmatched active stage must never fabricate stage 0.
+    let no_active = CardTelemetry::from_controls(
+        &base_row,
+        &make_controls(None, vec![stage(0, 800, 800)]),
+        None,
+    );
+    let no_active_summary = summary(&base_row, Some(&no_active), None).unwrap();
+    assert!(no_active_summary.metrics.iter().all(|m| m.label != "DPI"));
+
+    let mismatch_active = CardTelemetry::from_controls(
+        &base_row,
+        &make_controls(Some(3), vec![stage(0, 800, 800)]),
+        None,
+    );
+    let mismatch_summary = summary(&base_row, Some(&mismatch_active), None).unwrap();
+    assert!(mismatch_summary.metrics.iter().all(|m| m.label != "DPI"));
 }
