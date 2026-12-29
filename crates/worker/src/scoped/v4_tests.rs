@@ -962,3 +962,569 @@ fn readonly_atk_demo_rejects_mismatched_cid_mid_before_reading_eeprom() {
     assert_eq!(direct_ctrl.verify_direct_target(), Ok(()));
     assert!(direct_ctrl.into_transport().into_inner().is_complete());
 }
+
+fn atk_checksum85(bytes: &[u8]) -> u8 {
+    let sum: u32 = bytes.iter().map(|&b| u32::from(b)).sum();
+    ((0x55_u32.wrapping_sub(sum)) & 0xFF) as u8
+}
+
+fn atk_frame(cmd: u8, addr: u16, data: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0u8; 17];
+    frame[0] = 0x08;
+    frame[1] = cmd;
+    frame[2] = 0;
+    frame[3] = (addr >> 8) as u8;
+    frame[4] = (addr & 0xFF) as u8;
+    frame[5] = data.len() as u8;
+    frame[6..6 + data.len()].copy_from_slice(data);
+    frame[16] = atk_checksum85(&frame[..16]);
+    frame
+}
+
+fn atk_with_record_crc(bytes: &[u8]) -> Vec<u8> {
+    let mut out = bytes.to_vec();
+    out.push(atk_checksum85(bytes));
+    out
+}
+
+fn atk_handshake_exchanges() -> Vec<MockExchange> {
+    vec![
+        MockExchange::Query {
+            request: atk_frame(0x03, 0, &[]),
+            replies: vec![atk_frame(0x03, 0, &[1, 0, 0, 0])],
+        },
+        MockExchange::Query {
+            request: atk_frame(0x10, 0, &[]),
+            replies: vec![atk_frame(0x10, 0, &[1, 7])],
+        },
+    ]
+}
+
+fn atk_macro_payload(taps: usize) -> Vec<u8> {
+    let mut payload = vec![0u8; 383];
+    payload[0] = 8;
+    for byte in &mut payload[1..9] {
+        *byte = 2;
+    }
+    for byte in &mut payload[9..31] {
+        *byte = 255;
+    }
+    let count = taps * 2;
+    payload[31] = count as u8;
+    let mut sum = count as u32;
+    for i in 0..taps {
+        let down_delay = 10_u16;
+        let up_delay = if i + 1 < taps { 10_u16 } else { 0_u16 };
+        let entries = [
+            [0x81_u8, 0x04, 0, 0, down_delay as u8],
+            [0x41_u8, 0x04, 0, 0, up_delay as u8],
+        ];
+        for (j, entry) in entries.iter().enumerate() {
+            let pos = 32 + (i * 2 + j) * 5;
+            payload[pos..pos + 5].copy_from_slice(entry);
+            sum += entry.iter().map(|&b| u32::from(b)).sum::<u32>();
+        }
+    }
+    payload[32 + count * 5] = ((0x55_u32.wrapping_sub(sum)) & 0xFF) as u8;
+    payload
+}
+
+fn atk_macro_read_exchanges(base: u16, payload: &[u8]) -> Vec<MockExchange> {
+    let mut exchanges = Vec::new();
+    let mut offset = 0usize;
+    while offset < 32 {
+        let chunk = (32 - offset).min(10);
+        exchanges.push(MockExchange::Query {
+            request: atk_frame(0x08, base + offset as u16, &[chunk as u8]),
+            replies: vec![atk_frame(
+                0x08,
+                base + offset as u16,
+                &payload[offset..offset + chunk],
+            )],
+        });
+        offset += chunk;
+    }
+    let tail_len = usize::from(payload[31]) * 5 + 1;
+    let mut tail_offset = 0usize;
+    while tail_offset < tail_len {
+        let chunk = (tail_len - tail_offset).min(10);
+        let start = 32 + tail_offset;
+        exchanges.push(MockExchange::Query {
+            request: atk_frame(0x08, base + start as u16, &[chunk as u8]),
+            replies: vec![atk_frame(
+                0x08,
+                base + start as u16,
+                &payload[start..start + chunk],
+            )],
+        });
+        tail_offset += chunk;
+    }
+    exchanges
+}
+
+fn atk_macro_write_exchanges(base: u16, payload: &[u8]) -> Vec<MockExchange> {
+    let mut exchanges = Vec::new();
+    let mut offset = 0usize;
+    while offset < payload.len() {
+        let chunk = (payload.len() - offset).min(10);
+        exchanges.push(MockExchange::TimedSend {
+            request: atk_frame(0x07, base + offset as u16, &payload[offset..offset + chunk]),
+            after_ms: 0,
+        });
+        offset += chunk;
+    }
+    assert_eq!(exchanges.len(), 39);
+    exchanges
+}
+
+fn delayed_tap_ir(taps: usize) -> OnboardMacroIr {
+    let mut events = Vec::with_capacity(taps * 2 - 1);
+    for i in 0..taps {
+        events.push(MacroHidAction::KeyTap {
+            input: "KeyA".parse().unwrap(),
+            hold_ms: Some(10),
+        });
+        if i + 1 < taps {
+            events.push(MacroHidAction::Delay { ms: 10 });
+        }
+    }
+    OnboardMacroIr {
+        ir_version: MACRO_IR_VERSION,
+        trigger_mode: MacroTriggerMode::OnceOnPress,
+        repeat_interval_ms: None,
+        repeat_count: None,
+        events,
+    }
+}
+
+#[test]
+fn real_atk_demo_delayed_macros_48_and_70_steps_roundtrip_normalized() {
+    let demo_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins/examples/atk-f1-extreme-demo.rgp");
+    let demo_bytes = std::fs::read(&demo_path).expect("atk-f1-extreme-demo.rgp exists");
+    let (_dir, root, plugins) = install_source("atk-f1-extreme-demo.rgp", &demo_bytes);
+    let package = scan_package(&plugins, "example.atk-f1-extreme-demo");
+    let generation = save_grant(
+        &root,
+        &package,
+        PluginPermissions {
+            inspect: false,
+            settings: ControlPermissions {
+                read: true,
+                adjust: false,
+                onboard: true,
+            },
+            background_battery: false,
+        },
+    );
+    let mut cache = BytecodeCache::new();
+    let base = 0x0300_u16;
+    let slot0 = PatchSelector::MacroSlot {
+        slot: 0,
+        profile: None,
+    };
+    let key = vec![Key::Indexed {
+        capability: CapabilityId::MacroOnboard,
+        selector: slot0,
+    }];
+    let before_payload = atk_macro_payload(1);
+    let before_ir = delayed_tap_ir(1).normalize();
+    assert_eq!(before_ir.events.len(), 3);
+    let before_setting =
+        Setting::from_value(CapabilityId::MacroOnboard, &Value::OnboardMacro(before_ir)).unwrap();
+
+    for (taps, expected_ir_events) in [(24_usize, 95_usize), (35_usize, 139_usize)] {
+        let desired_ir = delayed_tap_ir(taps);
+        let desired_norm = desired_ir.normalize();
+        assert_eq!(desired_norm.events.len(), expected_ir_events);
+        let desired_payload = atk_macro_payload(taps);
+        let desired_crc_pos = 32 + taps * 2 * 5;
+        let expected_sum: u32 = desired_payload[31..desired_crc_pos]
+            .iter()
+            .map(|&b| u32::from(b))
+            .sum();
+        assert_eq!(
+            desired_payload[desired_crc_pos],
+            ((0x55_u32.wrapping_sub(expected_sum)) & 0xFF) as u8
+        );
+
+        let desired_setting = Setting::from_value(
+            CapabilityId::MacroOnboard,
+            &Value::OnboardMacro(desired_ir.clone()),
+        )
+        .unwrap();
+        let commit_req = encode(&Body::with_usb(
+            DirectTrust::DirectHid,
+            key.clone(),
+            Command::CompareAndCommit {
+                target: TARGET,
+                expected: WireValue::Standard(before_setting.clone()),
+                desired: WireValue::Standard(desired_setting.clone()),
+                context: None,
+            },
+            Some(Stamp::DirectHid(generation)),
+            Some((0x373B, 0x11D8)),
+        ))
+        .unwrap();
+
+        let mut exchanges = atk_handshake_exchanges();
+        exchanges.extend(atk_macro_read_exchanges(base, &before_payload));
+        exchanges.push(MockExchange::Query {
+            request: atk_frame(0x12, 0, &[]),
+            replies: vec![atk_frame(0x12, 0, &[3, 0])],
+        });
+        let write_exchanges = atk_macro_write_exchanges(base, &desired_payload);
+        assert_eq!(write_exchanges.len(), 39);
+        exchanges.extend(write_exchanges);
+        exchanges.extend(atk_macro_read_exchanges(base, &desired_payload));
+
+        let wire = worker_using_usb(
+            &root,
+            &plugins,
+            target_for(&package),
+            &commit_req,
+            &mut cache,
+            |pkg, _usb, bytecode, _spec, deadline| {
+                LuauControl::new_direct_simulated_with_bytecode(
+                    pkg,
+                    bytecode,
+                    MockHidTransport::new(TARGET, exchanges),
+                    deadline,
+                )
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                decode_outcome(&wire),
+                Ok(Outcome::Committed(ApplyResult::Applied))
+            ),
+            "taps={taps} CompareAndCommit failed: {wire}"
+        );
+
+        // Verify readback event count directly and AlreadySet idempotency with normalized form.
+        let mut read_exchanges = atk_handshake_exchanges();
+        read_exchanges.extend(atk_macro_read_exchanges(base, &desired_payload));
+        let mut ctrl = LuauControl::new_direct_simulated(
+            &package,
+            MockHidTransport::new(TARGET, read_exchanges.clone()),
+            Instant::now() + rigpanel_plugin_api::DEVICE_BUDGET,
+        )
+        .unwrap();
+        let observed = ctrl
+            .read_setting(&SettingKey::Indexed {
+                capability: CapabilityId::MacroOnboard,
+                selector: PatchSelector::MacroSlot {
+                    slot: 0,
+                    profile: None,
+                },
+            })
+            .unwrap();
+        let Value::OnboardMacro(observed_ir) = observed.to_value() else {
+            panic!("expected onboard macro");
+        };
+        assert_eq!(observed_ir.events.len(), expected_ir_events);
+        assert_eq!(observed_ir, desired_norm);
+        assert!(ctrl.into_transport().into_inner().is_complete());
+
+        let already_setting = Setting::from_value(
+            CapabilityId::MacroOnboard,
+            &Value::OnboardMacro(desired_norm),
+        )
+        .unwrap();
+        let idempotent_req = encode(&Body::with_usb(
+            DirectTrust::DirectHid,
+            key.clone(),
+            Command::CompareAndCommit {
+                target: TARGET,
+                expected: WireValue::Standard(desired_setting),
+                desired: WireValue::Standard(already_setting),
+                context: None,
+            },
+            Some(Stamp::DirectHid(generation)),
+            Some((0x373B, 0x11D8)),
+        ))
+        .unwrap();
+        let mut idempotent_exchanges = atk_handshake_exchanges();
+        idempotent_exchanges.extend(atk_macro_read_exchanges(base, &desired_payload));
+        idempotent_exchanges.push(MockExchange::Query {
+            request: atk_frame(0x12, 0, &[]),
+            replies: vec![atk_frame(0x12, 0, &[3, 0])],
+        });
+        let idempotent_wire = worker_using_usb(
+            &root,
+            &plugins,
+            target_for(&package),
+            &idempotent_req,
+            &mut cache,
+            |pkg, _usb, bytecode, _spec, deadline| {
+                LuauControl::new_direct_simulated_with_bytecode(
+                    pkg,
+                    bytecode,
+                    MockHidTransport::new(TARGET, idempotent_exchanges),
+                    deadline,
+                )
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                decode_outcome(&idempotent_wire),
+                Ok(Outcome::Committed(ApplyResult::AlreadySet))
+            ),
+            "taps={taps} AlreadySet check failed: {idempotent_wire}"
+        );
+    }
+}
+
+#[test]
+fn real_atk_demo_dpi_stage_4_and_7_stay_strictly_below_led_eeprom() {
+    let demo_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins/examples/atk-f1-extreme-demo.rgp");
+    let demo_bytes = std::fs::read(&demo_path).expect("atk-f1-extreme-demo.rgp exists");
+    let (_dir, root, plugins) = install_source("atk-f1-extreme-demo.rgp", &demo_bytes);
+    let package = scan_package(&plugins, "example.atk-f1-extreme-demo");
+    let generation = save_grant(
+        &root,
+        &package,
+        PluginPermissions {
+            inspect: false,
+            settings: ControlPermissions {
+                read: true,
+                adjust: false,
+                onboard: true,
+            },
+            background_battery: false,
+        },
+    );
+    let mut cache = BytecodeCache::new();
+    let dpi_value = |x: i64, y: i64| {
+        Setting::from_value(
+            CapabilityId::MouseDpiStage,
+            &Value::Record(BTreeMap::from([
+                ("x".into(), Value::Integer(x)),
+                ("y".into(), Value::Integer(y)),
+            ])),
+        )
+        .unwrap()
+    };
+
+    for (stage_index, expected_addr, before_xy, before_raw, desired_xy, desired_raw) in [
+        (
+            4_u16,
+            28_u16,
+            (800_i64, 800_i64),
+            [79_u8, 79, 0],
+            (1600_i64, 1200_i64),
+            [159_u8, 119, 0],
+        ),
+        (
+            7_u16,
+            40_u16,
+            (1000_i64, 1000_i64),
+            [99_u8, 99, 0],
+            (3200_i64, 3200_i64),
+            [0x3F_u8, 0x3F, 0x44],
+        ),
+    ] {
+        assert!(expected_addr + 4 <= 44, "DPI stage must never enter 44..75");
+        let before_rec = atk_with_record_crc(&before_raw);
+        let desired_rec = atk_with_record_crc(&desired_raw);
+        let mut exchanges = atk_handshake_exchanges();
+        exchanges.push(MockExchange::Query {
+            request: atk_frame(0x08, expected_addr, &[4]),
+            replies: vec![atk_frame(0x08, expected_addr, &before_rec)],
+        });
+        exchanges.push(MockExchange::Query {
+            request: atk_frame(0x12, 0, &[]),
+            replies: vec![atk_frame(0x12, 0, &[3, 0])],
+        });
+        exchanges.push(MockExchange::TimedSend {
+            request: atk_frame(0x07, expected_addr, &desired_rec),
+            after_ms: 0,
+        });
+        exchanges.push(MockExchange::Query {
+            request: atk_frame(0x08, expected_addr, &[4]),
+            replies: vec![atk_frame(0x08, expected_addr, &desired_rec)],
+        });
+
+        // Assert every EEPROM command in the mock exchange sequence stays strictly < 44.
+        for exchange in &exchanges {
+            let req = match exchange {
+                MockExchange::Query { request, .. }
+                | MockExchange::Send { request }
+                | MockExchange::TimedSend { request, .. }
+                | MockExchange::CleanInputTimeout { request }
+                | MockExchange::FailedQuery { request, .. } => request,
+            };
+            if matches!(req[1], 0x07 | 0x08) {
+                let addr = u16::from_be_bytes([req[3], req[4]]);
+                let len = u16::from(req[5]);
+                assert!(
+                    addr + len <= 44,
+                    "EEPROM access [{addr}..{}) touched LED area",
+                    addr + len
+                );
+            }
+        }
+
+        let commit_req = encode(&Body::with_usb(
+            DirectTrust::DirectHid,
+            vec![Key::Indexed {
+                capability: CapabilityId::MouseDpiStage,
+                selector: PatchSelector::Stage { index: stage_index },
+            }],
+            Command::CompareAndCommit {
+                target: TARGET,
+                expected: WireValue::Standard(dpi_value(before_xy.0, before_xy.1)),
+                desired: WireValue::Standard(dpi_value(desired_xy.0, desired_xy.1)),
+                context: None,
+            },
+            Some(Stamp::DirectHid(generation)),
+            Some((0x373B, 0x11D8)),
+        ))
+        .unwrap();
+        let wire = worker_using_usb(
+            &root,
+            &plugins,
+            target_for(&package),
+            &commit_req,
+            &mut cache,
+            |pkg, _usb, bytecode, _spec, deadline| {
+                LuauControl::new_direct_simulated_with_bytecode(
+                    pkg,
+                    bytecode,
+                    MockHidTransport::new(TARGET, exchanges),
+                    deadline,
+                )
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                decode_outcome(&wire),
+                Ok(Outcome::Committed(ApplyResult::Applied))
+            ),
+            "stage {stage_index} CompareAndCommit failed: {wire}"
+        );
+    }
+}
+
+#[test]
+fn real_asus_tx75_demo_manifest_and_error_frame_rejection() {
+    let demo_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins/examples/asus-tx75-analog-demo.rgp");
+    let demo_bytes = std::fs::read(&demo_path).expect("asus-tx75-analog-demo.rgp exists");
+    let (_dir, root, plugins) = install_source("asus-tx75-analog-demo.rgp", &demo_bytes);
+    let package = scan_package(&plugins, "example.asus-tx75-analog-demo");
+    let manifest = package.manifest();
+
+    assert_eq!(manifest.schema_version, 4);
+    let matches: Vec<(u16, u16)> = manifest
+        .all_matches()
+        .iter()
+        .map(|m| (m.vid, m.pid))
+        .collect();
+    assert_eq!(matches, vec![(0x0B05, 0x1D6A), (0x0B05, 0x1D68)]);
+    assert_eq!(manifest.hid.interface, 2);
+    assert_eq!(manifest.hid.usage_page, 0xFF00);
+    assert_eq!(manifest.hid.usage, 0x0001);
+    assert_eq!(manifest.hid.input_bytes, 64);
+    assert_eq!(manifest.hid.output_bytes, 65);
+    assert_eq!(manifest.hid.input_report_id, 2);
+    assert_eq!(manifest.hid.output_report_id, 2);
+
+    let event_col = manifest
+        .hid_collection("event")
+        .expect("event_push collection");
+    assert_eq!(
+        event_col.role,
+        rigpanel_plugin_api::HidCollectionRole::EventPush
+    );
+    assert_eq!(event_col.interface, 3);
+    assert_eq!(event_col.usage_page, 0xFFC0);
+    assert_eq!(event_col.usage, 0x0001);
+    assert_eq!(event_col.input_bytes, 21);
+    assert_eq!(event_col.output_bytes, 0);
+    assert_eq!(event_col.input_report_id, 4);
+
+    let surface = manifest.input_surface.as_ref().expect("input_surface");
+    assert_eq!(surface.views.len(), 2);
+    assert_eq!(surface.views[0].id, "top");
+    assert_eq!(surface.views[1].id, "side");
+    assert_eq!(surface.triggers.len(), 6);
+    assert!(manifest.onboard_macro.is_none());
+
+    let generation = save_grant(
+        &root,
+        &package,
+        PluginPermissions {
+            inspect: true,
+            settings: ControlPermissions {
+                read: true,
+                adjust: false,
+                onboard: false,
+            },
+            background_battery: false,
+        },
+    );
+    let mut cache = BytecodeCache::new();
+    let mut req_frame = vec![0u8; 65];
+    req_frame[0] = 0x02;
+    req_frame[1] = 0x25;
+    req_frame[2] = 0xA5;
+    let mut err_reply = vec![0u8; 64];
+    err_reply[0] = 0x02;
+    err_reply[1] = 0xFF;
+    err_reply[2] = 0xAA;
+    let err_exchanges = vec![MockExchange::Query {
+        request: req_frame,
+        replies: vec![err_reply],
+    }];
+
+    // Direct read rejects 0xFF 0xAA with CapabilityError::InvalidResponse.
+    let mut ctrl = LuauControl::new_direct_simulated(
+        &package,
+        MockHidTransport::new(TARGET, err_exchanges.clone()),
+        Instant::now() + rigpanel_plugin_api::DEVICE_BUDGET,
+    )
+    .unwrap();
+    assert_eq!(
+        ctrl.read_setting(&SettingKey::Standard(CapabilityId::KeyboardActuation)),
+        Err(CapabilityError::InvalidResponse)
+    );
+    assert!(ctrl.into_transport().into_inner().is_complete());
+
+    // Scoped worker batch escalates post-I/O InvalidResponse to Unconfirmed (after_output).
+    let batch_req = encode(&Body::with_usb(
+        DirectTrust::DirectHid,
+        vec![Key::Standard(CapabilityId::KeyboardActuation)],
+        Command::ReadAll {
+            epoch: None,
+            target: None,
+        },
+        Some(Stamp::DirectHid(generation)),
+        Some((0x0B05, 0x1D68)),
+    ))
+    .unwrap();
+    let wire = worker_using_usb(
+        &root,
+        &plugins,
+        target_for(&package),
+        &batch_req,
+        &mut cache,
+        |pkg, _usb, bytecode, _spec, deadline| {
+            LuauControl::new_direct_simulated_with_bytecode(
+                pkg,
+                bytecode,
+                MockHidTransport::new(TARGET, err_exchanges),
+                deadline,
+            )
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        decode_outcome(&wire).err(),
+        Some(CapabilityError::Unconfirmed)
+    );
+}
