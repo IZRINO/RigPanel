@@ -1,7 +1,7 @@
 use rigpanel_plugin_api::{
-    CapabilityError, CapabilityId, Connection, ExternalMatch, HidCollectionRole, MACRO_IR_VERSION,
-    MacroHidAction, MacroTriggerMode, OnboardMacroIr, PatchSelector, ReadbackRule,
-    TriggerBindingValue, Value,
+    CanonicalPatch, CapabilityError, CapabilityId, Connection, ExternalMatch, HidCollectionRole,
+    MACRO_IR_VERSION, MacroHidAction, MacroTriggerMode, OnboardMacroIr, PatchSelector,
+    ReadbackRule, TriggerBindingValue, Value,
 };
 #[cfg(feature = "image-preflight")]
 use rigpanel_plugin_package::loader::ResourcePreflightError;
@@ -159,7 +159,7 @@ fn dual_mode_atk_v4_parses_indexes_both_pids_and_validates_selectors() {
     )
     .unwrap();
     assert_eq!(pkg.manifest().schema_version, 4);
-    assert_eq!(pkg.manifest().all_matches().count(), 2);
+    assert_eq!(pkg.manifest().all_matches().len(), 2);
     assert!(pkg.manifest().hid_collection("control").is_some());
 
     let index = PackageIndex::from_packages(vec![pkg]);
@@ -173,40 +173,44 @@ fn dual_mode_atk_v4_parses_indexes_both_pids_and_validates_selectors() {
     dpi.insert("x".into(), Value::Integer(800));
     dpi.insert("y".into(), Value::Integer(800));
     assert_eq!(
-        manifest.validate_v4_patch(
-            CapabilityId::MouseDpiStage,
-            Some(&PatchSelector::Stage { index: 0 }),
-            &Value::Record(dpi.clone()),
-        ),
+        manifest.validate_patch(&CanonicalPatch {
+            capability: CapabilityId::MouseDpiStage,
+            selector: Some(PatchSelector::Stage { index: 0 }),
+            value: Value::Record(dpi.clone()),
+        }),
         Ok(())
     );
     assert_eq!(
-        manifest.validate_v4_patch(CapabilityId::MouseDpiStage, None, &Value::Record(dpi),),
+        manifest.validate_patch(&CanonicalPatch {
+            capability: CapabilityId::MouseDpiStage,
+            selector: None,
+            value: Value::Record(dpi),
+        }),
         Err(CapabilityError::ConstraintViolation)
     );
     assert_eq!(
-        manifest.validate_v4_patch(
-            CapabilityId::MouseRemap,
-            Some(&PatchSelector::Trigger {
+        manifest.validate_patch(&CanonicalPatch {
+            capability: CapabilityId::MouseRemap,
+            selector: Some(PatchSelector::Trigger {
                 input: "mouse_left".parse().unwrap(),
                 profile: None,
                 layer: None,
             }),
-            &Value::TriggerBinding(TriggerBindingValue::Passthrough),
-        ),
+            value: Value::TriggerBinding(TriggerBindingValue::Passthrough),
+        }),
         Ok(())
     );
     // Non-remappable trigger must be rejected.
     assert_eq!(
-        manifest.validate_v4_patch(
-            CapabilityId::MouseRemap,
-            Some(&PatchSelector::Trigger {
+        manifest.validate_patch(&CanonicalPatch {
+            capability: CapabilityId::MouseRemap,
+            selector: Some(PatchSelector::Trigger {
                 input: "mouse_back".parse().unwrap(),
                 profile: None,
                 layer: None,
             }),
-            &Value::TriggerBinding(TriggerBindingValue::Passthrough),
-        ),
+            value: Value::TriggerBinding(TriggerBindingValue::Passthrough),
+        }),
         Err(CapabilityError::ConstraintViolation)
     );
 
@@ -226,25 +230,25 @@ fn dual_mode_atk_v4_parses_indexes_both_pids_and_validates_selectors() {
         ],
     };
     assert_eq!(
-        manifest.validate_v4_patch(
-            CapabilityId::MacroOnboard,
-            Some(&PatchSelector::MacroSlot {
+        manifest.validate_patch(&CanonicalPatch {
+            capability: CapabilityId::MacroOnboard,
+            selector: Some(PatchSelector::MacroSlot {
                 slot: 11,
                 profile: Some(0),
             }),
-            &Value::OnboardMacro(macro_ir.clone()),
-        ),
+            value: Value::OnboardMacro(macro_ir.clone()),
+        }),
         Ok(())
     );
     assert_eq!(
-        manifest.validate_v4_patch(
-            CapabilityId::MacroOnboard,
-            Some(&PatchSelector::MacroSlot {
+        manifest.validate_patch(&CanonicalPatch {
+            capability: CapabilityId::MacroOnboard,
+            selector: Some(PatchSelector::MacroSlot {
                 slot: 12,
                 profile: None,
             }),
-            &Value::OnboardMacro(macro_ir),
-        ),
+            value: Value::OnboardMacro(macro_ir),
+        }),
         Err(CapabilityError::ConstraintViolation)
     );
 }
@@ -521,7 +525,7 @@ output_report_id = 0x08
                     .map(|c| format!("{{ id = \"v{c}\", label = \"Val {c}\" }}"))
                     .collect();
                 out.push_str(&format!(
-                    "type = \"choice\"\nvalues = [{}]\naccess = \"adjust\"\nreadback = \"slot_digest\"\n",
+                    "type = \"choice\"\nvalues = [{}]\naccess = \"adjust\"\nreadback = \"exact\"\n",
                     values.join(", ")
                 ));
             } else {
@@ -537,10 +541,7 @@ output_report_id = 0x08
     )
     .unwrap();
     assert_eq!(ok.manifest().settings.len(), 64);
-    assert_eq!(
-        ok.manifest().settings[0].readback(),
-        ReadbackRule::SlotDigest
-    );
+    assert_eq!(ok.manifest().settings[0].readback(), ReadbackRule::Exact);
 
     assert_eq!(
         parse(
@@ -565,6 +566,153 @@ output_report_id = 0x08
         )
         .unwrap_err(),
         LoadError::InvalidManifest
+    );
+}
+
+#[test]
+fn v4_rejects_relaxed_readback_on_custom_and_scalar_capabilities_and_allows_choice_physical_caps() {
+    let custom_normalized = r#"
+schema_version = 4
+version = "1.0.0"
+grant_version = 1
+plugin_id = "bad.custom-norm"
+device = "Bad"
+short_name = "Bad"
+category = "mouse"
+power_source = "wired_only"
+
+[match]
+vid = 0x373B
+pid = 0x11E3
+connection = "usb"
+
+[hid]
+interface = 1
+usage_page = 0xFF02
+usage = 0x0002
+input_bytes = 17
+output_bytes = 17
+input_report_id = 0x08
+output_report_id = 0x08
+
+[[settings]]
+id = "mode"
+label = "Mode"
+group = "General"
+type = "bool"
+access = "adjust"
+readback = "normalized"
+"#;
+    assert_eq!(
+        parse(PackageFormat::SingleFile, &single_file(custom_normalized)).unwrap_err(),
+        LoadError::InvalidManifest
+    );
+
+    let custom_slot_digest = custom_normalized.replace("normalized", "slot_digest");
+    assert_eq!(
+        parse(PackageFormat::SingleFile, &single_file(&custom_slot_digest)).unwrap_err(),
+        LoadError::InvalidManifest
+    );
+
+    let scalar_normalized = r#"
+schema_version = 4
+version = "1.0.0"
+grant_version = 1
+plugin_id = "bad.scalar-norm"
+device = "Bad"
+short_name = "Bad"
+category = "mouse"
+power_source = "wired_only"
+
+[match]
+vid = 0x373B
+pid = 0x11E3
+connection = "usb"
+
+[hid]
+interface = 1
+usage_page = 0xFF02
+usage = 0x0002
+input_bytes = 17
+output_bytes = 17
+input_report_id = 0x08
+output_report_id = 0x08
+
+[[capabilities]]
+id = "mouse.polling_rate"
+type = "choice"
+values = ["125", "250", "500", "1000", "2000", "4000", "8000"]
+access = ["read", "onboard"]
+readback = "normalized"
+"#;
+    assert_eq!(
+        parse(PackageFormat::SingleFile, &single_file(scalar_normalized)).unwrap_err(),
+        LoadError::InvalidManifest
+    );
+
+    let valid_choice_rates =
+        scalar_normalized.replace(r#"readback = "normalized""#, r#"readback = "exact""#);
+    assert!(parse(PackageFormat::SingleFile, &single_file(&valid_choice_rates)).is_ok());
+
+    let out_of_range_choice = valid_choice_rates.replace(r#""8000""#, r#""16000""#);
+    assert_eq!(
+        parse(
+            PackageFormat::SingleFile,
+            &single_file(&out_of_range_choice)
+        )
+        .unwrap_err(),
+        LoadError::InvalidManifest
+    );
+}
+
+#[test]
+fn package_index_external_models_excludes_ble_matches() {
+    let manifest = r#"
+schema_version = 4
+version = "1.0.0"
+grant_version = 1
+plugin_id = "test.trimode"
+device = "Tri-Mode Mouse"
+short_name = "Tri-Mode"
+category = "mouse"
+power_source = "battery"
+
+[[matches]]
+vid = 0x373B
+pid = 0x11D8
+connection = "wireless_24g"
+role = "receiver"
+
+[[matches]]
+vid = 0x373B
+pid = 0x11E3
+connection = "usb"
+
+[[matches]]
+vid = 0x373B
+pid = 0x11FF
+connection = "ble"
+
+[hid]
+interface = 1
+usage_page = 0xFF02
+usage = 0x0002
+input_bytes = 17
+output_bytes = 17
+input_report_id = 0x08
+output_report_id = 0x08
+
+[[capabilities]]
+id = "device.firmware_version"
+type = "firmware_version"
+access = "read"
+readback = "exact"
+"#;
+    let pkg = parse(PackageFormat::SingleFile, &single_file(manifest)).unwrap();
+    let index = PackageIndex::from_packages(vec![pkg]);
+    assert_eq!(
+        index.external_models(),
+        vec![(0x373B, 0x11D8), (0x373B, 0x11E3)]
     );
 }
 

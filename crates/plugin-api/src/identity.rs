@@ -4,15 +4,18 @@
 
 use crate::model::valid_single_line_text;
 use crate::{CapabilityError, UsbId, valid_plugin_id};
+use serde::{Deserialize, Serialize};
 
 const MAX_DISCRIMINATOR_BYTES: usize = 64;
 
 /// Logical peripheral identity shared across wired USB, 2.4G receiver, and BLE
 /// modes of the same physical product (plus optional sub-device discriminator
 /// such as a receiver `(cid, mid)` pair).
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LogicalDeviceId {
     pub plugin_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discriminator: Option<String>,
 }
 
@@ -82,12 +85,12 @@ impl PhysicalDeviceKey {
 /// Ephemeral attachment proof binding an open control session to one physical
 /// connection generation and optional receiver sub-device identity.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct SessionBinding {
+pub struct AttachmentProof {
     raw: [u64; 8],
     sub_device: Option<String>,
 }
 
-impl SessionBinding {
+impl AttachmentProof {
     pub const fn from_raw(raw: [u64; 8]) -> Self {
         Self {
             raw,

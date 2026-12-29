@@ -17,7 +17,7 @@ impl fmt::Display for TraceLine<'_> {
         let key = event.setting_key();
         let setting = key
             .as_ref()
-            .map_or(Cow::Borrowed("-"), |key| key.luau_name());
+            .map_or(Cow::Borrowed("-"), |key| key.display_name());
         let phase = event.phase.as_deref().unwrap_or("-");
         write!(
             out,
@@ -115,6 +115,7 @@ mod tests {
             sequence: 7,
             elapsed_us: 42,
             capability: Some(CapabilityId::DeviceFirmwareVersion),
+            selector: None,
             custom_setting: None,
             phase: Some("read".into()),
             exchange: 3,

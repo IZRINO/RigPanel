@@ -64,7 +64,7 @@ pub fn capability(id: CapabilityId) -> &'static str {
         CapabilityId::MouseDpiStage => "DPI 档位",
         CapabilityId::MouseDpiActive => "当前 DPI 档",
         CapabilityId::MousePollingRate => "鼠标回报率",
-        CapabilityId::MouseLod => "静默高度 (LOD)",
+        CapabilityId::MouseLod => "静默高度",
         CapabilityId::MouseDebounce => "按键防抖",
         CapabilityId::MouseRemap => "鼠标改键",
         CapabilityId::MouseMotionSync => "移动同步",
@@ -72,11 +72,11 @@ pub fn capability(id: CapabilityId) -> &'static str {
         CapabilityId::MouseRippleControl => "波纹修正",
         CapabilityId::MouseSensorAngle => "传感器旋转",
         CapabilityId::MouseSensorMode => "传感器模式",
-        CapabilityId::MouseBhopDelay => "滚轮防误触 (BHOP)",
+        CapabilityId::MouseBhopDelay => "滚轮防误触",
         CapabilityId::KeyboardActuation => "触发行程",
-        CapabilityId::KeyboardRapidTrigger => "Rapid Trigger",
+        CapabilityId::KeyboardRapidTrigger => "快速触发",
         CapabilityId::KeyboardDeadZone => "上下死区",
-        CapabilityId::KeyboardSocd => "SOCD / SpeedTap",
+        CapabilityId::KeyboardSocd => "反向急停优先",
         CapabilityId::KeyboardPollingRate => "键盘回报率",
         CapabilityId::KeyboardRemap => "键盘改键",
         CapabilityId::PowerSleepTimeout => "休眠时间",
@@ -146,6 +146,63 @@ pub fn setting(value: &Setting) -> String {
             format!("{side} {}", position.unsigned_abs())
         }
         Setting::Peq(curve) => format!("{} 段，全局增益 {} dB", curve.bands.len(), curve.preamp_db),
+        Setting::Canonical { capability, value } => match value {
+            rigpanel_platform::Value::Bool(true) => "开启".into(),
+            rigpanel_platform::Value::Bool(false) => "关闭".into(),
+            rigpanel_platform::Value::Integer(number) => match capability {
+                CapabilityId::MousePollingRate | CapabilityId::KeyboardPollingRate => {
+                    format!("{number} Hz")
+                }
+                CapabilityId::MouseDebounce | CapabilityId::MouseBhopDelay => {
+                    format!("{number} ms")
+                }
+                CapabilityId::MouseSensorAngle => format!("{number}°"),
+                CapabilityId::PowerSleepTimeout => format!("{number} s"),
+                CapabilityId::KeyboardActuation | CapabilityId::KeyboardDeadZone => {
+                    format!("{number} µm")
+                }
+                _ => number.to_string(),
+            },
+            rigpanel_platform::Value::Choice(choice) => choice.clone(),
+            rigpanel_platform::Value::FirmwareVersion(version) => version.clone(),
+            rigpanel_platform::Value::TriggerBinding(binding) => match binding {
+                rigpanel_platform::TriggerBindingValue::Disabled => "已禁用".into(),
+                rigpanel_platform::TriggerBindingValue::Passthrough => "默认".into(),
+                rigpanel_platform::TriggerBindingValue::Input { input } => input.as_str().into(),
+                rigpanel_platform::TriggerBindingValue::MacroSlot { slot } => {
+                    format!("板载宏槽位 {slot}")
+                }
+                rigpanel_platform::TriggerBindingValue::LayerMomentary { layer } => {
+                    format!("瞬时层 {layer}")
+                }
+                rigpanel_platform::TriggerBindingValue::LayerToggle { layer } => {
+                    format!("切换层 {layer}")
+                }
+            },
+            rigpanel_platform::Value::OnboardMacro(ir) => {
+                format!("{} 步动作", ir.events.len())
+            }
+            rigpanel_platform::Value::Record(fields) => {
+                if let (
+                    Some(rigpanel_platform::Value::Integer(x)),
+                    Some(rigpanel_platform::Value::Integer(y)),
+                ) = (fields.get("x"), fields.get("y"))
+                {
+                    if x == y {
+                        format!("{x} DPI")
+                    } else {
+                        format!("{x} / {y} DPI")
+                    }
+                } else {
+                    "结构化设置".into()
+                }
+            }
+            rigpanel_platform::Value::HalfDecibel(ticks) => half_decibel(i64::from(*ticks)),
+            rigpanel_platform::Value::Peq(curve) => {
+                format!("{} 段，全局增益 {} dB", curve.bands.len(), curve.preamp_db)
+            }
+            rigpanel_platform::Value::List(items) => format!("{} 项", items.len()),
+        },
     }
 }
 

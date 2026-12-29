@@ -2,7 +2,9 @@
 //! 2D `[input_surface]` metadata, and strongly-typed `PatchSelector`.
 
 use crate::CapabilityError;
-use crate::model::{valid_model_element_id, valid_path_component, valid_single_line_text};
+use crate::model::{
+    valid_asset_path_with_extensions, valid_model_element_id, valid_single_line_text,
+};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
@@ -166,15 +168,7 @@ const EXTENDED_INPUT_PREFIXES: &[&str] = &[
 /// Validate a static PNG/WebP resource path under `assets/` using POSIX
 /// relative components with no traversal or Windows-reserved names.
 pub fn valid_image_asset_path(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix("assets/") else {
-        return false;
-    };
-    let Some((stem, extension)) = rest.rsplit_once('.') else {
-        return false;
-    };
-    matches!(extension, "png" | "webp")
-        && stem.len() <= MAX_IMAGE_STEM_BYTES
-        && stem.split('/').all(valid_path_component)
+    valid_asset_path_with_extensions(path, &["png", "webp"], MAX_IMAGE_STEM_BYTES)
 }
 
 /// Canonical logical input identifier anchored to USB HID Usage semantics.
@@ -401,7 +395,7 @@ pub enum SelectorKind {
 }
 
 /// Strongly-typed target selector for Manifest v4 indexed capabilities.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PatchSelector {
     Profile {
@@ -409,14 +403,14 @@ pub enum PatchSelector {
     },
     Trigger {
         input: CanonicalInputId,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         profile: Option<u16>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         layer: Option<u16>,
     },
     MacroSlot {
         slot: u16,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         profile: Option<u16>,
     },
     Band {

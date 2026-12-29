@@ -121,13 +121,13 @@ return {{ }}
         let parsed = loader::parse(format, bytes).unwrap();
         let manifest = parsed.manifest();
         let raw = loader::raw_sha256(bytes);
-        json!({
+        let mut obj = json!({
             "plugin_id": manifest.plugin_id,
             "version": manifest.version,
             "device": manifest.device,
             "short_name": manifest.short_name,
             "category": manifest.category,
-            "match": manifest.matches,
+            "match": manifest.primary_match(),
             "format": format.suffix(),
             "download_url": format!("artifacts/{}/{raw}/{filename}", "aa01".repeat(10)),
             "size_bytes": bytes.len(),
@@ -136,7 +136,11 @@ return {{ }}
             "schema_version": manifest.schema_version,
             "min_rigpanel_version": "0.1.0",
             "verification_status": "offline_checked",
-        })
+        });
+        if manifest.all_matches().len() > 1 {
+            obj["extra_matches"] = json!(&manifest.all_matches()[1..]);
+        }
+        obj
     }
 
     pub fn index_bytes(entries: &[Value], seq: Option<u64>) -> Vec<u8> {

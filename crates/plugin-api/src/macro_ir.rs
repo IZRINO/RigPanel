@@ -3,10 +3,11 @@
 
 use crate::model::{valid_model_element_id, valid_single_line_text};
 use crate::{
-    CanonicalInputId, CapabilityError, CapabilityId, DeviceCategory, PatchSelector, ReadbackRule,
-    valid_plugin_id,
+    CanonicalInputId, CapabilityError, CapabilityId, DeviceCategory, LogicalDeviceId,
+    PatchSelector, ReadbackRule, valid_plugin_id,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 pub const MACRO_IR_VERSION: u16 = 1;
 pub const MAX_MACRO_RULES: usize = 128;
@@ -83,7 +84,10 @@ impl OnboardMacroSpec {
             || !(1..=MAX_ONBOARD_MACRO_EVENTS).contains(&self.max_events_per_slot)
             || self.delay_granularity_ms == 0
             || self.max_delay_ms < self.delay_granularity_ms
-            || self.readback == ReadbackRule::Unavailable
+            || !matches!(
+                self.readback,
+                ReadbackRule::Exact | ReadbackRule::Normalized
+            )
         {
             return Err(CapabilityError::InvalidDescriptor);
         }
@@ -101,14 +105,81 @@ fn has_duplicates<T: Eq>(items: &[T]) -> bool {
         .any(|(index, item)| items[..index].contains(item))
 }
 
+fn validate_repeat_and_delay(
+    trigger_mode: MacroTriggerMode,
+    repeat_interval_ms: Option<u32>,
+    repeat_count: Option<u16>,
+    total_delay_ms: u64,
+) -> Result<(), CapabilityError> {
+    if trigger_mode == MacroTriggerMode::RepeatCount {
+        if !repeat_count.is_some_and(|count| count > 0) {
+            return Err(CapabilityError::ConstraintViolation);
+        }
+    } else if repeat_count.is_some() {
+        return Err(CapabilityError::ConstraintViolation);
+    }
+    if trigger_mode.is_repeating() && repeat_interval_ms.unwrap_or(0) == 0 && total_delay_ms == 0 {
+        return Err(CapabilityError::ConstraintViolation);
+    }
+    Ok(())
+}
+
+fn validate_hid_action_pairing<'a>(
+    actions: impl IntoIterator<Item = &'a MacroHidAction>,
+) -> Result<(), CapabilityError> {
+    let mut held_keys = BTreeSet::new();
+    let mut held_mouse = BTreeSet::new();
+    for action in actions {
+        match action {
+            MacroHidAction::KeyDown { input } => {
+                if !held_keys.insert(input.as_str()) {
+                    return Err(CapabilityError::ConstraintViolation);
+                }
+            }
+            MacroHidAction::KeyUp { input } => {
+                if !held_keys.remove(input.as_str()) {
+                    return Err(CapabilityError::ConstraintViolation);
+                }
+            }
+            MacroHidAction::KeyTap { input, .. } => {
+                if held_keys.contains(input.as_str()) {
+                    return Err(CapabilityError::ConstraintViolation);
+                }
+            }
+            MacroHidAction::MouseDown { input } => {
+                if !held_mouse.insert(input.as_str()) {
+                    return Err(CapabilityError::ConstraintViolation);
+                }
+            }
+            MacroHidAction::MouseUp { input } => {
+                if !held_mouse.remove(input.as_str()) {
+                    return Err(CapabilityError::ConstraintViolation);
+                }
+            }
+            MacroHidAction::MouseClick { input, .. } => {
+                if held_mouse.contains(input.as_str()) {
+                    return Err(CapabilityError::ConstraintViolation);
+                }
+            }
+            MacroHidAction::MouseMoveRel { .. }
+            | MacroHidAction::MouseWheel { .. }
+            | MacroHidAction::Delay { .. } => {}
+        }
+    }
+    if !held_keys.is_empty() || !held_mouse.is_empty() {
+        return Err(CapabilityError::ConstraintViolation);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceTargetMatcher {
-    #[serde(default)]
-    pub logical_device_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_device_id: Option<LogicalDeviceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<DeviceCategory>,
 }
 
@@ -117,10 +188,9 @@ impl DeviceTargetMatcher {
         if self.logical_device_id.is_none() && self.plugin_id.is_none() && self.category.is_none() {
             return Err(CapabilityError::ConstraintViolation);
         }
-        if let Some(id) = self.logical_device_id.as_deref()
-            && !valid_single_line_text(id, 128)
-        {
-            return Err(CapabilityError::ConstraintViolation);
+        if let Some(id) = &self.logical_device_id {
+            id.validate()
+                .map_err(|_| CapabilityError::ConstraintViolation)?;
         }
         if let Some(id) = self.plugin_id.as_deref()
             && !valid_plugin_id(id)
@@ -142,7 +212,7 @@ pub enum MacroHidAction {
     },
     KeyTap {
         input: CanonicalInputId,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         hold_ms: Option<u32>,
     },
     MouseDown {
@@ -153,7 +223,7 @@ pub enum MacroHidAction {
     },
     MouseClick {
         input: CanonicalInputId,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         hold_ms: Option<u32>,
     },
     MouseMoveRel {
@@ -344,25 +414,21 @@ impl MacroRule {
         {
             return Err(CapabilityError::ConstraintViolation);
         }
-        if self.trigger_mode == MacroTriggerMode::RepeatCount {
-            if !self.repeat_count.is_some_and(|count| count > 0) {
-                return Err(CapabilityError::ConstraintViolation);
-            }
-        } else if self.repeat_count.is_some() {
-            return Err(CapabilityError::ConstraintViolation);
-        }
         let mut total_delay_ms = 0_u64;
         for action in &self.actions {
             action.validate()?;
             total_delay_ms = total_delay_ms.saturating_add(u64::from(action.delay_ms()));
         }
-        if self.trigger_mode.is_repeating()
-            && self.repeat_interval_ms.unwrap_or(0) == 0
-            && total_delay_ms == 0
-        {
-            return Err(CapabilityError::ConstraintViolation);
-        }
-        Ok(())
+        validate_hid_action_pairing(self.actions.iter().filter_map(|action| match action {
+            MacroAction::Hid(hid) => Some(hid),
+            MacroAction::Layer(_) | MacroAction::DeviceControl(_) => None,
+        }))?;
+        validate_repeat_and_delay(
+            self.trigger_mode,
+            self.repeat_interval_ms,
+            self.repeat_count,
+            total_delay_ms,
+        )
     }
 }
 
@@ -408,33 +474,46 @@ impl MacroProgram {
 pub struct OnboardMacroIr {
     pub ir_version: u16,
     pub trigger_mode: MacroTriggerMode,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeat_interval_ms: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeat_count: Option<u16>,
     pub events: Vec<MacroHidAction>,
 }
 
 impl OnboardMacroIr {
-    pub fn validate_against(&self, spec: &OnboardMacroSpec) -> Result<(), CapabilityError> {
-        spec.validate()?;
+    /// Validate an onboard macro IR without a device-specific `[onboard_macro]`
+    /// spec (used by schema validation and Luau boundary decoding).
+    pub fn validate_standalone(&self) -> Result<(), CapabilityError> {
         if self.ir_version != MACRO_IR_VERSION
-            || !spec.supported_triggers.contains(&self.trigger_mode)
             || self.events.is_empty()
-            || self.events.len() > usize::from(spec.max_events_per_slot)
+            || self.events.len() > usize::from(MAX_ONBOARD_MACRO_EVENTS)
         {
-            return Err(CapabilityError::ConstraintViolation);
-        }
-        if self.trigger_mode == MacroTriggerMode::RepeatCount {
-            if !self.repeat_count.is_some_and(|count| count > 0) {
-                return Err(CapabilityError::ConstraintViolation);
-            }
-        } else if self.repeat_count.is_some() {
             return Err(CapabilityError::ConstraintViolation);
         }
         let mut total_delay_ms = 0_u64;
         for event in &self.events {
             event.validate()?;
+            total_delay_ms = total_delay_ms.saturating_add(u64::from(event.delay_ms()));
+        }
+        validate_hid_action_pairing(&self.events)?;
+        validate_repeat_and_delay(
+            self.trigger_mode,
+            self.repeat_interval_ms,
+            self.repeat_count,
+            total_delay_ms,
+        )
+    }
+
+    pub fn validate_against(&self, spec: &OnboardMacroSpec) -> Result<(), CapabilityError> {
+        spec.validate()?;
+        self.validate_standalone()?;
+        if !spec.supported_triggers.contains(&self.trigger_mode)
+            || self.events.len() > usize::from(spec.max_events_per_slot)
+        {
+            return Err(CapabilityError::ConstraintViolation);
+        }
+        for event in &self.events {
             if !spec.supported_ops.contains(&event.op_kind()) {
                 return Err(CapabilityError::ConstraintViolation);
             }
@@ -445,22 +524,65 @@ impl OnboardMacroIr {
                 }
                 | MacroHidAction::MouseClick {
                     hold_ms: Some(ms), ..
-                } => {
-                    if *ms > spec.max_delay_ms || !ms.is_multiple_of(spec.delay_granularity_ms) {
-                        return Err(CapabilityError::ConstraintViolation);
-                    }
-                    total_delay_ms = total_delay_ms.saturating_add(u64::from(*ms));
+                } if *ms > spec.max_delay_ms || !ms.is_multiple_of(spec.delay_granularity_ms) => {
+                    return Err(CapabilityError::ConstraintViolation);
                 }
                 _ => {}
             }
         }
-        if self.trigger_mode.is_repeating()
-            && self.repeat_interval_ms.unwrap_or(0) == 0
-            && total_delay_ms == 0
-        {
-            return Err(CapabilityError::ConstraintViolation);
-        }
         Ok(())
+    }
+
+    /// Canonical form used by `ReadbackRule::Normalized`: expands taps/clicks
+    /// into explicit down/up pairs, merges consecutive delays, removes zero
+    /// delays, and normalizes `repeat_interval_ms: Some(0)` to `None`.
+    pub fn normalize(&self) -> Self {
+        let mut expanded = Vec::with_capacity(self.events.len());
+        let push_delay = |out: &mut Vec<MacroHidAction>, ms: u32| {
+            if ms == 0 {
+                return;
+            }
+            if let Some(MacroHidAction::Delay { ms: previous }) = out.last_mut() {
+                *previous = previous.saturating_add(ms);
+            } else {
+                out.push(MacroHidAction::Delay { ms });
+            }
+        };
+        for event in &self.events {
+            match event {
+                MacroHidAction::KeyTap { input, hold_ms } => {
+                    expanded.push(MacroHidAction::KeyDown {
+                        input: input.clone(),
+                    });
+                    if let Some(ms) = hold_ms {
+                        push_delay(&mut expanded, *ms);
+                    }
+                    expanded.push(MacroHidAction::KeyUp {
+                        input: input.clone(),
+                    });
+                }
+                MacroHidAction::MouseClick { input, hold_ms } => {
+                    expanded.push(MacroHidAction::MouseDown {
+                        input: input.clone(),
+                    });
+                    if let Some(ms) = hold_ms {
+                        push_delay(&mut expanded, *ms);
+                    }
+                    expanded.push(MacroHidAction::MouseUp {
+                        input: input.clone(),
+                    });
+                }
+                MacroHidAction::Delay { ms } => push_delay(&mut expanded, *ms),
+                other => expanded.push(other.clone()),
+            }
+        }
+        Self {
+            ir_version: self.ir_version,
+            trigger_mode: self.trigger_mode,
+            repeat_interval_ms: self.repeat_interval_ms.filter(|ms| *ms > 0),
+            repeat_count: self.repeat_count,
+            events: expanded,
+        }
     }
 }
 

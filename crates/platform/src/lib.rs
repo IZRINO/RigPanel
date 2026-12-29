@@ -24,10 +24,11 @@ pub use controls::PureAuralCandidateFixture;
 pub use controls::set_test_worker_executable;
 pub use controls::{
     ApplyResult, ControlPermissions, Controls, SessionBinding, apply_custom_setting,
-    apply_custom_setting_with, apply_setting, apply_setting_with, check_eq_band_encoding,
-    controls_direct, controls_direct_with, controls_for_settings, controls_for_settings_with,
-    inspect_direct, inspect_direct_for_model, inspect_direct_for_model_with,
-    inspect_direct_with_context, read_device_battery, read_device_battery_with,
+    apply_custom_setting_with, apply_indexed_setting_with, apply_setting, apply_setting_with,
+    check_eq_band_encoding, controls_direct, controls_direct_with, controls_for_settings,
+    controls_for_settings_with, inspect_direct, inspect_direct_for_model,
+    inspect_direct_for_model_with, inspect_direct_with_context, read_device_battery,
+    read_device_battery_with, read_indexed_settings_with,
 };
 pub use direct_grants::{DirectCustomSetting, DirectSetting};
 pub use event_bus::{
@@ -47,12 +48,15 @@ pub use presets::{
 use registry::{DirectTrust, Registry};
 use rigpanel_devices::{DiscoveryError, HidTopologyRequest, UsbId, UsbPresence};
 pub use rigpanel_plugin_api::{
-    AmplifierMode, BatteryReading, CapabilityDescriptor, CapabilityError, CapabilityId, Connection,
-    CustomSettingKey, CustomValue, DeviceCategory, DeviceModelSpec, DigitalFilter, EndpointCounts,
-    EqBand, EqCurve, ExternalSetting, FirmwareVersion, GrantClass, GrantIdentity,
-    HidCollectionSpec, Inspection, ModelCameraPreset, ModelHotspot, Observation, ObservedState,
-    Operation, OutputGain, OwnedCapabilityDescriptor, PhysicalDeviceKey, PowerSource, Reason,
-    Setting, SettingKey, SettingValue, Unit, ValueSpec, ValueSpecView, WorkerPoolKey,
+    AmplifierMode, AttachmentProof, BatteryReading, CanonicalInputId, CapabilityDescriptor,
+    CapabilityError, CapabilityId, Connection, CustomSettingKey, CustomValue, DeviceCategory,
+    DeviceModelSpec, DigitalFilter, EndpointCounts, EqBand, EqCurve, ExternalMatch,
+    ExternalSetting, FirmwareVersion, GrantClass, GrantIdentity, HidCollectionSpec,
+    InputSurfaceSpec, Inspection, LogicalDeviceId, ModelCameraPreset, ModelHotspot, Observation,
+    ObservedState, OnboardMacroIr, OnboardMacroSpec, Operation, OutputGain,
+    OwnedCapabilityDescriptor, PatchSelector, PhysicalDeviceKey, PowerSource, Reason, Setting,
+    SettingKey, SettingValue, TriggerBindingValue, Unit, Value, ValueSpec, ValueSpecView,
+    WorkerPoolKey, parse_physical_choice,
 };
 pub use rigpanel_plugin_host::worker_fence_flush_count;
 use rigpanel_plugin_host::{self as host, HostError};
@@ -317,11 +321,13 @@ fn collect_hid_topologies(
 ) -> HidTopologies {
     let interfaces = registry
         .entries()
-        .map(|package| {
-            (
-                package.manifest().matches.usb(),
-                package.manifest().hid.interface,
-            )
+        .flat_map(|package| {
+            let interface = package.manifest().hid.interface;
+            package
+                .manifest()
+                .usb_matches()
+                .map(move |item| (item.usb(), interface))
+                .collect::<Vec<_>>()
         })
         .collect::<BTreeSet<_>>();
     let requests = interfaces
@@ -567,26 +573,45 @@ impl<B: Backend> Platform<B> {
         let mut devices = Vec::new();
         for package in registry.entries() {
             let m = package.manifest();
-            let usb = m.matches.usb();
-            let presence = connected
-                .external
-                .iter()
-                .find(|(vid, pid, _)| (*vid, *pid) == (usb.vid, usb.pid))
-                .map(|(_, _, model)| model.clone());
-            let ConnectedModel { count, epoch } = presence.unwrap_or(ConnectedModel {
-                count: 0,
-                epoch: None,
-            });
+            let mut active_match = None;
+            let mut total_count = 0usize;
+            for item in m.usb_matches() {
+                let usb = item.usb();
+                let presence = connected
+                    .external
+                    .iter()
+                    .find(|(vid, pid, _)| (*vid, *pid) == (usb.vid, usb.pid))
+                    .map(|(_, _, model)| model.clone())
+                    .unwrap_or(ConnectedModel {
+                        count: 0,
+                        epoch: None,
+                    });
+                if presence.count > 0 {
+                    total_count += presence.count;
+                    if active_match.is_none() {
+                        active_match = Some((item, presence));
+                    }
+                }
+            }
+            let (selected, count, epoch) = match (active_match, total_count) {
+                (Some((item, presence)), 1) if presence.count == 1 => (item, 1, presence.epoch),
+                (Some((item, _)), count) => (item, count, None),
+                (None, _) => (m.primary_match(), 0, None),
+            };
+            let usb = selected.usb();
             let direct = direct_grants::support(package);
             let direct_authorization = direct_grants::authorization(&self.grants, package).ok();
             let hid_interface = Some(m.hid.interface);
-            let hid_topology =
-                hid_interface.and_then(|interface| hid_topologies.get(&(usb, interface)).cloned());
+            let hid_topology = if count == 1 {
+                hid_interface.and_then(|interface| hid_topologies.get(&(usb, interface)).cloned())
+            } else {
+                None
+            };
             devices.push(ModelRow {
                 name: m.device.clone(),
                 vendor_id: usb.vid,
                 product_id: usb.pid,
-                connection: m.matches.connection,
+                connection: selected.connection,
                 category: m.category,
                 power_source: m.power_source,
                 package_image_declared: m.device_image.is_some(),

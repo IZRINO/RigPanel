@@ -1,5 +1,5 @@
 use crate::{
-    CapabilityError, CapabilityId, DescriptorView, ExternalManifest, Selector, Unit, Value,
+    CapabilityError, CapabilityId, DescriptorView, ExternalManifest, PatchSelector, Unit, Value,
     ValueSpec,
 };
 use serde::{Deserialize, Serialize};
@@ -29,7 +29,7 @@ pub enum Observation {
 pub struct ObservedState {
     pub capability: CapabilityId,
     #[serde(deserialize_with = "Option::deserialize")]
-    pub selector: Option<Selector>,
+    pub selector: Option<PatchSelector>,
     pub result: Observation,
 }
 

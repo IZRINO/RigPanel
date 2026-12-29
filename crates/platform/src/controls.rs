@@ -12,9 +12,10 @@ pub use scoped::PureAuralCandidateFixture;
 #[cfg(all(windows, feature = "test-fixtures"))]
 pub use scoped::set_test_worker_executable;
 pub use scoped::{
-    apply_custom_setting, apply_custom_setting_with, controls_direct, controls_direct_with,
-    controls_for_settings, controls_for_settings_with, inspect_direct, inspect_direct_for_model,
-    inspect_direct_for_model_with, inspect_direct_with_context,
+    apply_custom_setting, apply_custom_setting_with, apply_indexed_setting_with, controls_direct,
+    controls_direct_with, controls_for_settings, controls_for_settings_with, inspect_direct,
+    inspect_direct_for_model, inspect_direct_for_model_with, inspect_direct_with_context,
+    read_indexed_settings_with,
 };
 
 pub use rigpanel_plugin_host::protocol::ControlPermissions;
@@ -30,13 +31,22 @@ pub fn check_eq_band_encoding(sample_rate_hz: u32, band: &EqBand) -> Result<(), 
 pub struct SessionBinding {
     plugin_id: String,
     content_sha256: Option<String>,
-    target: [u64; 8],
+    usb: UsbId,
+    attachment: AttachmentProof,
     contexts: Vec<(SettingKey, u64)>,
     direct: Option<scoped::DirectBinding>,
     active: Arc<AtomicBool>,
 }
 
 impl SessionBinding {
+    pub fn attachment(&self) -> &AttachmentProof {
+        &self.attachment
+    }
+
+    pub fn usb(&self) -> UsbId {
+        self.usb
+    }
+
     /// Reconcile an open device page with current discovery and consent metadata.
     pub fn matches_model(&self, row: &ModelRow) -> bool {
         self.matches_physical_model(row)
@@ -51,12 +61,17 @@ impl SessionBinding {
         self.check_active().is_ok()
             && self.plugin_id == row.plugin_id
             && self.content_sha256 == row.content_sha256
+            && self.usb
+                == UsbId {
+                    vid: row.vendor_id,
+                    pid: row.product_id,
+                }
             && row.connected
             && row.connected_count == 1
             && row
                 .connection_epoch
                 .as_ref()
-                .is_some_and(|epoch| epoch.0.matches_hid_target(self.target))
+                .is_some_and(|epoch| epoch.0.matches_hid_target(self.attachment.as_raw()))
     }
 
     /// Prove a desktop observation against the requesting snapshot.
@@ -67,7 +82,7 @@ impl SessionBinding {
             && row
                 .hid_topology
                 .as_ref()
-                .is_some_and(|topology| topology.contains_target(self.target))
+                .is_some_and(|topology| topology.contains_target(self.attachment.as_raw()))
             && self.direct.as_ref().is_some_and(|direct| {
                 row.direct_permissions.settings.read
                     && row.direct_authorization == Some(DirectAuthorizationEpoch(direct.generation))
@@ -96,10 +111,16 @@ impl SessionBinding {
 pub struct Controls {
     pub binding: SessionBinding,
     pub readings: Vec<(CapabilityId, Result<Setting, CapabilityError>)>,
+    pub indexed_readings: Vec<(
+        CapabilityId,
+        PatchSelector,
+        Result<Setting, CapabilityError>,
+    )>,
     pub firmware: Option<FirmwareVersion>,
     pub direct_permissions: ControlPermissions,
     pub descriptors: Vec<OwnedCapabilityDescriptor>,
     pub writable: Vec<CapabilityId>,
+    pub indexed_writable: Vec<(CapabilityId, PatchSelector)>,
     pub custom_descriptors: Vec<ExternalSetting>,
     pub custom_readings: Vec<(CustomSettingKey, Result<CustomValue, CapabilityError>)>,
     pub custom_writable: Vec<CustomSettingKey>,
@@ -265,16 +286,19 @@ impl Controls {
             binding: SessionBinding {
                 plugin_id: String::new(),
                 content_sha256: None,
-                target: [0; 8],
+                usb: UsbId { vid: 0, pid: 0 },
+                attachment: AttachmentProof::from_raw([0; 8]),
                 contexts: Vec::new(),
                 direct: None,
                 active: Arc::new(AtomicBool::new(false)),
             },
             readings,
+            indexed_readings: Vec::new(),
             firmware,
             direct_permissions: ControlPermissions::default(),
             descriptors,
             writable,
+            indexed_writable: Vec::new(),
             custom_descriptors: Vec::new(),
             custom_readings: Vec::new(),
             custom_writable: Vec::new(),
@@ -365,11 +389,11 @@ fn model_lock_name(usb: rigpanel_devices::UsbId) -> Option<&'static str> {
 pub(super) fn lock(
     root: &Path,
     package: &rigpanel_plugin_package::loader::Package,
+    usb: UsbId,
     from_worker: bool,
 ) -> Result<(File, Option<File>), CapabilityError> {
     let manifest = package.manifest();
     let id = &manifest.plugin_id;
-    let usb = manifest.matches.usb();
     let grant_lock = Some(lock_external_grants(root, id, from_worker)?);
     // All adapters for this USB model share the same physical-operation lock.
     // Use the legacy model lock name when one exists for that VID:PID.
@@ -411,11 +435,11 @@ fn call_worker_with_supervisor(
     supervisor: Option<&host::WorkerSupervisor>,
     root: &Path,
     package: &rigpanel_plugin_package::loader::Package,
+    usb: UsbId,
     body: &str,
     map_error: fn(HostError) -> CapabilityError,
 ) -> Result<String, CapabilityError> {
     let directory = lock_directory(root)?;
-    let usb = package.manifest().matches.usb();
     let pool_key = WorkerPoolKey::new(
         &package.manifest().plugin_id,
         package.content_sha256(),

@@ -81,13 +81,21 @@ fn an_explicit_direct_inspection_grant_enables_the_existing_model_and_only_inspe
     )
     .unwrap();
     let (generation, _) = direct_details(&root, package).unwrap();
-    let result = read_direct_with(&root, package, None, None, |_| {
-        panic!("the host must not dispatch settings reads with only inspect");
-    });
+    let result = read_direct_with(
+        &root,
+        package,
+        package.manifest().primary_match().usb(),
+        None,
+        None,
+        |_| {
+            panic!("the host must not dispatch settings reads with only inspect");
+        },
+    );
     assert!(matches!(result, Err(CapabilityError::PermissionDenied)));
     let inspection = inspect_direct_rechecked(
         &root,
         package,
+        package.manifest().primary_match().usb(),
         || Ok(()),
         |_| {
             encode(&Body::new(
@@ -129,7 +137,7 @@ fn foreground_inspection_rejects_an_old_grant_even_when_inspect_is_allowed_again
     let (revoked, _) = direct_details(&root, package).unwrap();
     direct_grants::save(&root, package, revoked, allow).unwrap();
     assert_eq!(
-        inspect_foreground_direct_with_registry(&root, &registry, &row, |_, _| {
+        inspect_foreground_direct_with_registry(&root, &registry, &row, |_, _, _| {
             panic!("an expired inspection grant must not dispatch a worker")
         }),
         Err(CapabilityError::PermissionDenied)
@@ -156,7 +164,7 @@ fn foreground_firmware_inspection_requires_the_observed_hid_collection() {
     let other_collection = [14, 20, 16, 40, 19, 70, 0, 0];
     row.hid_topology = Some(HidTopologyEpoch(vec![TARGET, other_collection]));
 
-    let inspection = inspect_foreground_direct_with_registry(&root, &registry, &row, |_, _| {
+    let inspection = inspect_foreground_direct_with_registry(&root, &registry, &row, |_, _, _| {
         encode(&Body::new(
             DirectTrust::DirectHid,
             vec![Key::Standard(FIRMWARE)],
@@ -176,7 +184,7 @@ fn foreground_firmware_inspection_requires_the_observed_hid_collection() {
     let mut reattached_collection = TARGET;
     reattached_collection[5] += 1;
     assert_eq!(
-        inspect_foreground_direct_with_registry(&root, &registry, &row, |_, _| {
+        inspect_foreground_direct_with_registry(&root, &registry, &row, |_, _, _| {
             encode(&Body::new(
                 DirectTrust::DirectHid,
                 vec![Key::Standard(FIRMWARE)],
@@ -225,6 +233,7 @@ fn old_pilot_setting_read_grant_never_authorizes_exported_firmware_inspection() 
         inspect_direct_rechecked(
             &root,
             package,
+            package.manifest().primary_match().usb(),
             || Ok(()),
             |_| {
                 panic!("host dispatched fixed inspection using settings read authority");
@@ -310,7 +319,7 @@ readback = "exact"
         .unwrap();
     let keys = direct_read_keys(package.manifest());
     let dispatches = Cell::new(0);
-    let controls = read_foreground_direct_with_registry(&root, &registry, &row, |_, _| {
+    let controls = read_foreground_direct_with_registry(&root, &registry, &row, |_, _, _| {
         dispatches.set(dispatches.get() + 1);
         encode(&Body::new(
             DirectTrust::DirectHid,
@@ -441,7 +450,7 @@ fn direct_battery_enforces_consent_generation_binding_and_worker_validation() {
     assert!(no_grant_row.direct_battery_available());
     assert!(!no_grant_row.direct_battery_authorized());
     assert_eq!(
-        read_battery_direct_with_registry(&root, &registry, &no_grant_row, |_, _| {
+        read_battery_direct_with_registry(&root, &registry, &no_grant_row, |_, _, _| {
             panic!("must not dispatch without consent")
         }),
         Err(CapabilityError::PermissionDenied)
@@ -459,7 +468,7 @@ fn direct_battery_enforces_consent_generation_binding_and_worker_validation() {
     let read_only_row = battery_model_row(&root, id);
     assert!(!read_only_row.direct_battery_authorized());
     assert_eq!(
-        read_battery_direct_with_registry(&root, &registry, &read_only_row, |_, _| {
+        read_battery_direct_with_registry(&root, &registry, &read_only_row, |_, _, _| {
             panic!("must not dispatch with read-only grant")
         }),
         Err(CapabilityError::PermissionDenied)
@@ -475,24 +484,25 @@ fn direct_battery_enforces_consent_generation_binding_and_worker_validation() {
     assert!(authorized_row.direct_battery_authorized());
     let (auth_gen, _) = direct_details(&root, package).unwrap();
 
-    let reading = read_battery_direct_with_registry(&root, &registry, &authorized_row, |_, _| {
-        encode(&Body::new(
-            DirectTrust::DirectHid,
-            vec![Key::Standard(BATTERY)],
-            Ok::<_, CapabilityError>(Outcome::Battery(BatteryReadback {
-                target: TARGET,
-                reading: BatteryReading::new(73, true).unwrap(),
-            })),
-            Some(Stamp::DirectHid(auth_gen)),
-        ))
-    })
-    .unwrap();
+    let reading =
+        read_battery_direct_with_registry(&root, &registry, &authorized_row, |_, _, _| {
+            encode(&Body::new(
+                DirectTrust::DirectHid,
+                vec![Key::Standard(BATTERY)],
+                Ok::<_, CapabilityError>(Outcome::Battery(BatteryReadback {
+                    target: TARGET,
+                    reading: BatteryReading::new(73, true).unwrap(),
+                })),
+                Some(Stamp::DirectHid(auth_gen)),
+            ))
+        })
+        .unwrap();
     assert_eq!(reading, BatteryReading::new(73, true).unwrap());
 
     let mut ambiguous = authorized_row.clone();
     ambiguous.connected_count = 2;
     assert_eq!(
-        read_battery_direct_with_registry(&root, &registry, &ambiguous, |_, _| {
+        read_battery_direct_with_registry(&root, &registry, &ambiguous, |_, _, _| {
             panic!("ambiguous target must not dispatch")
         }),
         Err(CapabilityError::TargetAmbiguous)
@@ -501,7 +511,7 @@ fn direct_battery_enforces_consent_generation_binding_and_worker_validation() {
     let mut missing_topology = authorized_row.clone();
     missing_topology.hid_topology = None;
     assert_eq!(
-        read_battery_direct_with_registry(&root, &registry, &missing_topology, |_, _| {
+        read_battery_direct_with_registry(&root, &registry, &missing_topology, |_, _, _| {
             panic!("missing hid_topology must not dispatch")
         }),
         Err(CapabilityError::TargetInvalid)
@@ -509,7 +519,7 @@ fn direct_battery_enforces_consent_generation_binding_and_worker_validation() {
     let mut empty_topology = authorized_row.clone();
     empty_topology.hid_topology = Some(HidTopologyEpoch(Vec::new()));
     assert_eq!(
-        read_battery_direct_with_registry(&root, &registry, &empty_topology, |_, _| {
+        read_battery_direct_with_registry(&root, &registry, &empty_topology, |_, _, _| {
             panic!("empty hid_topology must not dispatch")
         }),
         Err(CapabilityError::TargetInvalid)
@@ -518,7 +528,7 @@ fn direct_battery_enforces_consent_generation_binding_and_worker_validation() {
     let mut foreign_collection = TARGET;
     foreign_collection[5] += 1;
     assert_eq!(
-        read_battery_direct_with_registry(&root, &registry, &authorized_row, |_, _| {
+        read_battery_direct_with_registry(&root, &registry, &authorized_row, |_, _, _| {
             encode(&Body::new(
                 DirectTrust::DirectHid,
                 vec![Key::Standard(BATTERY)],
@@ -537,7 +547,7 @@ fn direct_battery_enforces_consent_generation_binding_and_worker_validation() {
     let (after_revoke, _) = direct_details(&root, package).unwrap();
     direct_grants::save(&root, package, after_revoke, with_battery).unwrap();
     assert_eq!(
-        read_battery_direct_with_registry(&root, &registry, &authorized_row, |_, _| {
+        read_battery_direct_with_registry(&root, &registry, &authorized_row, |_, _, _| {
             panic!("stale grant generation must not dispatch")
         }),
         Err(CapabilityError::PermissionDenied)

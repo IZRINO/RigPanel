@@ -252,7 +252,7 @@ impl PackageIndex {
         let mut models: Vec<_> = self
             .packages
             .iter()
-            .flat_map(|p| p.manifest.all_matches().map(|m| (m.vid, m.pid)))
+            .flat_map(|p| p.manifest.usb_matches().map(|m| (m.vid, m.pid)))
             .collect();
         models.sort_unstable();
         models.dedup();
@@ -805,37 +805,7 @@ fn build_single_file_package(
         toml::from_str(&manifest).map_err(|_| LoadError::InvalidManifest)?;
     parsed.validate().map_err(|_| LoadError::InvalidManifest)?;
     let asset_names = BTreeSet::new();
-    validate_resource_path(
-        format,
-        &asset_names,
-        parsed.device_image.as_deref(),
-        safe_image_path,
-    )?;
-    validate_resource_path(
-        format,
-        &asset_names,
-        parsed
-            .device_model
-            .as_ref()
-            .map(|model| model.path.as_str()),
-        safe_model_path,
-    )?;
-    validate_resource_path(
-        format,
-        &asset_names,
-        parsed.eq_presets.as_deref(),
-        safe_presets_path,
-    )?;
-    if let Some(surface) = &parsed.input_surface {
-        for view in &surface.views {
-            validate_resource_path(
-                format,
-                &asset_names,
-                Some(view.image.as_str()),
-                safe_image_path,
-            )?;
-        }
-    }
+    validate_manifest_resources(format, &asset_names, &parsed)?;
 
     let (content_hash, code_hash, asset_hash) = init_digests(&manifest, source, 0);
     let content_sha256 = finish_content_hash(content_hash, format, package);
@@ -868,6 +838,45 @@ fn lower_hex(bytes: &[u8]) -> String {
         result.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     result
+}
+
+fn validate_manifest_resources(
+    format: PackageFormat,
+    asset_names: &BTreeSet<String>,
+    parsed: &ExternalManifest,
+) -> Result<(), LoadError> {
+    validate_resource_path(
+        format,
+        asset_names,
+        parsed.device_image.as_deref(),
+        safe_image_path,
+    )?;
+    validate_resource_path(
+        format,
+        asset_names,
+        parsed
+            .device_model
+            .as_ref()
+            .map(|model| model.path.as_str()),
+        safe_model_path,
+    )?;
+    validate_resource_path(
+        format,
+        asset_names,
+        parsed.eq_presets.as_deref(),
+        safe_presets_path,
+    )?;
+    if let Some(surface) = &parsed.input_surface {
+        for view in &surface.views {
+            validate_resource_path(
+                format,
+                asset_names,
+                Some(view.image.as_str()),
+                safe_image_path,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_resource_path(
@@ -1061,37 +1070,7 @@ fn parse_zip_package(bytes: &[u8], retain_assets: bool) -> Result<Package, LoadE
     let parsed: ExternalManifest =
         toml::from_str(&manifest).map_err(|_| LoadError::InvalidManifest)?;
     parsed.validate().map_err(|_| LoadError::InvalidManifest)?;
-    validate_resource_path(
-        PackageFormat::Zip,
-        &asset_names,
-        parsed.device_image.as_deref(),
-        safe_image_path,
-    )?;
-    validate_resource_path(
-        PackageFormat::Zip,
-        &asset_names,
-        parsed
-            .device_model
-            .as_ref()
-            .map(|model| model.path.as_str()),
-        safe_model_path,
-    )?;
-    validate_resource_path(
-        PackageFormat::Zip,
-        &asset_names,
-        parsed.eq_presets.as_deref(),
-        safe_presets_path,
-    )?;
-    if let Some(surface) = &parsed.input_surface {
-        for view in &surface.views {
-            validate_resource_path(
-                PackageFormat::Zip,
-                &asset_names,
-                Some(view.image.as_str()),
-                safe_image_path,
-            )?;
-        }
-    }
+    validate_manifest_resources(PackageFormat::Zip, &asset_names, &parsed)?;
 
     let content_sha256 = finish_content_hash(content_hash, PackageFormat::Zip, bytes);
     let code_sha256 = lower_hex(&code_hash.finalize());

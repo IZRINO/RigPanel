@@ -1,0 +1,131 @@
+schema_version = 4
+version = "0.1.0"
+grant_version = 1
+plugin_id = "example.atk-f1-extreme-demo"
+device = "ATK F1 EXTREME 2.0"
+short_name = "ATK F1 Extreme Demo"
+category = "mouse"
+power_source = "battery"
+
+[[matches]]
+vid = 0x373B
+pid = 0x11D8
+connection = "wireless_24g"
+role = "receiver"
+
+[[matches]]
+vid = 0x373B
+pid = 0x11E3
+connection = "usb"
+
+[[hid_collections]]
+alias = "control"
+role = "control"
+interface = 1
+usage_page = 0xFF02
+usage = 0x0002
+input_bytes = 17
+output_bytes = 17
+input_report_id = 0x08
+output_report_id = 0x08
+
+[input_surface]
+views = [
+    { id = "top", image = "assets/preview-top.png" },
+]
+triggers = [
+    { input = "mouse_left", label = "左键", remappable = true, source = "standard_hid", view = "top", hotspot_polygon = [[0.20, 0.08], [0.47, 0.08], [0.47, 0.36], [0.20, 0.36]] },
+    { input = "mouse_right", label = "右键", remappable = true, source = "standard_hid", view = "top", hotspot_polygon = [[0.53, 0.08], [0.80, 0.08], [0.80, 0.36], [0.53, 0.36]] },
+    { input = "mouse_middle", label = "中键", remappable = true, source = "standard_hid", view = "top", hotspot_polygon = [[0.47, 0.14], [0.53, 0.14], [0.53, 0.30], [0.47, 0.30]] },
+    { input = "mouse_back", label = "后退", remappable = true, source = "standard_hid", view = "top", hotspot_polygon = [[0.14, 0.44], [0.24, 0.44], [0.24, 0.56], [0.14, 0.56]] },
+    { input = "mouse_forward", label = "前进", remappable = true, source = "standard_hid", view = "top", hotspot_polygon = [[0.14, 0.30], [0.24, 0.30], [0.24, 0.42], [0.14, 0.42]] },
+]
+
+[onboard_macro]
+supported_ops = ["key_down", "key_up", "key_tap", "mouse_down", "mouse_up", "mouse_click", "delay"]
+supported_triggers = ["once_on_press", "hold_repeat", "toggle_repeat", "toggle_any_key", "repeat_count"]
+max_slots = 12
+max_events_per_slot = 70
+delay_granularity_ms = 1
+max_delay_ms = 65535
+readback = "normalized"
+
+[[capabilities]]
+id = "device.firmware_version"
+type = "firmware_version"
+access = "read"
+readback = "exact"
+
+[[capabilities]]
+id = "power.battery"
+type = "battery_status"
+access = "read"
+readback = "exact"
+
+[[capabilities]]
+id = "mouse.dpi.active"
+type = "integer"
+unit = "count"
+min = 1
+max = 8
+step = 1
+access = ["read", "onboard"]
+readback = "exact"
+
+[[capabilities]]
+id = "mouse.dpi.stage"
+type = "dpi_stage"
+selector = "stage"
+access = ["read", "onboard"]
+readback = "exact"
+
+[[capabilities]]
+id = "mouse.polling_rate"
+type = "choice"
+values = ["125", "250", "500", "1000", "2000", "4000", "8000"]
+access = ["read", "onboard"]
+readback = "exact"
+
+[[capabilities]]
+id = "mouse.lod"
+type = "choice"
+values = ["0.7mm", "1mm", "2mm"]
+access = ["read", "onboard"]
+readback = "exact"
+
+[[capabilities]]
+id = "mouse.debounce"
+type = "choice"
+values = ["0ms", "1ms", "2ms", "4ms", "8ms", "15ms", "20ms"]
+access = ["read", "onboard"]
+readback = "exact"
+
+[[capabilities]]
+id = "mouse.sensor_angle"
+type = "integer"
+unit = "degree"
+min = -30
+max = 30
+step = 1
+access = ["read", "onboard"]
+readback = "exact"
+
+[[capabilities]]
+id = "mouse.motion_sync"
+type = "bool"
+access = ["read", "onboard"]
+readback = "exact"
+
+[[capabilities]]
+id = "mouse.remap"
+type = "trigger_binding"
+selector = "trigger"
+access = ["read", "onboard"]
+readback = "exact"
+
+[[capabilities]]
+id = "macro.onboard"
+type = "onboard_macro"
+selector = "macro_slot"
+access = ["read", "onboard"]
+readback = "normalized"

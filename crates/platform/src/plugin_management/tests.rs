@@ -458,8 +458,8 @@ fn template_prefills_requested_fields_and_supplies_types() {
     let package = loader::load(&first).unwrap();
     let manifest = package.manifest();
     assert_eq!(manifest.device, request.device_name);
-    assert_eq!(manifest.matches.vid, request.vendor_id);
-    assert_eq!(manifest.matches.pid, request.product_id);
+    assert_eq!(manifest.primary_match().vid, request.vendor_id);
+    assert_eq!(manifest.primary_match().pid, request.product_id);
     assert_eq!(manifest.category, request.category);
     assert_eq!(manifest.power_source, request.power_source);
     assert_eq!(

@@ -22,6 +22,39 @@ const CANDIDATE_LIMIT: usize = 32;
 const RETRY_LIMIT: usize = 3;
 const EXCHANGE_BUDGET: Duration = Duration::from_millis(650);
 
+/// Tiered frame, delay, and query limits enforced by the scoped transport.
+/// Manifest v1-v3 and all non-macro capabilities stay on `STANDARD`.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriteBudget {
+    pub(crate) max_write_frames: usize,
+    pub(crate) max_frame_after_ms: u8,
+    pub(crate) max_plan_wait_ms: u16,
+    pub(crate) max_queries: usize,
+    pub(crate) max_outputs: usize,
+    pub(crate) max_inputs: usize,
+}
+
+impl WriteBudget {
+    pub(crate) const STANDARD: Self = Self {
+        max_write_frames: SETTING_LIMIT,
+        max_frame_after_ms: 50,
+        max_plan_wait_ms: 500,
+        max_queries: QUERY_LIMIT,
+        max_outputs: OUTPUT_LIMIT,
+        max_inputs: INPUT_LIMIT,
+    };
+
+    pub(crate) const V4_ONBOARD_MACRO: Self = Self {
+        max_write_frames: 64,
+        max_frame_after_ms: 50,
+        max_plan_wait_ms: 1200,
+        max_queries: 128,
+        max_outputs: 192,
+        max_inputs: 1024,
+    };
+}
+
 /// The device backend proves handle identity and accounts for each observed
 /// input frame, including cleanup. This layer limits the Luau entry points
 /// and freezes the only reports that may be sent in the setting phase.
@@ -30,6 +63,7 @@ pub struct ScopedDirectHidTransport<B = DirectHidSession> {
     report: HidCollectionSpec,
     binding: [u64; 8],
     deadline: Instant,
+    budget: WriteBudget,
     phase: Option<(SettingKey, HidPhase)>,
     stopped: Option<CapabilityError>,
     matched_in_phase: bool,
@@ -103,6 +137,7 @@ impl<B: ScopedBackend> ScopedDirectHidTransport<B> {
             binding: backend.binding(),
             backend,
             report,
+            budget: WriteBudget::STANDARD,
             phase: None,
             stopped: None,
             matched_in_phase: false,
@@ -110,7 +145,7 @@ impl<B: ScopedBackend> ScopedDirectHidTransport<B> {
             queries: 0,
             phase_start_queries: 0,
             sends: 0,
-            input_remaining: INPUT_LIMIT,
+            input_remaining: WriteBudget::STANDARD.max_inputs,
             output_may_have_submitted: false,
             setting_may_have_submitted: false,
             timed_out: None,
@@ -215,8 +250,8 @@ impl<B: ScopedBackend> ScopedDirectHidTransport<B> {
             None if try_query
                 && !retry
                 && self.input_remaining > 0
-                && self.queries < QUERY_LIMIT
-                && self.queries + self.sends < OUTPUT_LIMIT
+                && self.queries < self.budget.max_queries
+                && self.queries + self.sends < self.budget.max_outputs
                 && self.retry_phases.len() < RETRY_LIMIT
                 && !self.retry_phases.contains(phase) =>
             {
@@ -250,7 +285,9 @@ impl<B: ScopedBackend> ScopedDirectHidTransport<B> {
         // Every setting report still needs at least one input and one
         // query for confirmation. Never write when readback is impossible.
         self.check_query_budget()?;
-        if self.sends >= SETTING_LIMIT || self.queries + self.sends >= OUTPUT_LIMIT {
+        if self.sends >= self.budget.max_write_frames
+            || self.queries + self.sends >= self.budget.max_outputs
+        {
             return Err(CapabilityError::UnsafeWrite);
         }
         let deadline = self.before_output()?;
@@ -265,8 +302,8 @@ impl<B: ScopedBackend> ScopedDirectHidTransport<B> {
     }
 
     fn check_query_budget(&self) -> Result<(), CapabilityError> {
-        if self.queries >= QUERY_LIMIT
-            || self.queries + self.sends >= OUTPUT_LIMIT
+        if self.queries >= self.budget.max_queries
+            || self.queries + self.sends >= self.budget.max_outputs
             || self.input_remaining == 0
         {
             Err(CapabilityError::ResponseTooLarge)
@@ -405,25 +442,39 @@ impl<B: ScopedBackend> HidTransport for ScopedDirectHidTransport<B> {
         self.verify_current()
     }
 
+    fn configure_budget(&mut self, budget: WriteBudget) {
+        if budget.max_inputs > self.budget.max_inputs {
+            self.input_remaining += budget.max_inputs - self.budget.max_inputs;
+        }
+        self.budget = WriteBudget {
+            max_write_frames: budget.max_write_frames,
+            max_frame_after_ms: budget.max_frame_after_ms,
+            max_plan_wait_ms: budget.max_plan_wait_ms,
+            max_queries: self.budget.max_queries.max(budget.max_queries),
+            max_outputs: self.budget.max_outputs.max(budget.max_outputs),
+            max_inputs: self.budget.max_inputs.max(budget.max_inputs),
+        };
+    }
+
     fn freeze_write_plan(&mut self, reports: &[PlannedReport]) -> Result<(), CapabilityError> {
         self.verify_current()?;
         self.check_query_budget()?;
         if self.plan.is_some()
             || reports.is_empty()
-            || reports.len() > SETTING_LIMIT
-            || self.queries + reports.len() > OUTPUT_LIMIT
+            || reports.len() > self.budget.max_write_frames
+            || self.queries + reports.len() > self.budget.max_outputs
         {
             return Err(CapabilityError::UnsafeWrite);
         }
         let mut wait = Duration::ZERO;
         for report in reports {
             self.verify_output(&report.bytes)?;
-            if report.after_ms > 50 {
+            if report.after_ms > self.budget.max_frame_after_ms {
                 return Err(CapabilityError::UnsafeWrite);
             }
             wait += Duration::from_millis(report.after_ms.into());
         }
-        if wait > Duration::from_millis(500) {
+        if wait > Duration::from_millis(u64::from(self.budget.max_plan_wait_ms)) {
             return Err(CapabilityError::UnsafeWrite);
         }
         self.reserve_wait(wait)?;

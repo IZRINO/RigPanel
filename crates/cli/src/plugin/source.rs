@@ -112,7 +112,7 @@ fn output(bytes: &[u8]) -> Result<(), String> {
 
 fn describe(path: &Path) -> Result<(), String> {
     let metadata = artifact_metadata(path).map_err(|error| error.to_string())?;
-    let fields = json!({
+    let mut fields = json!({
         "plugin_id": metadata.plugin_id,
         "version": metadata.version,
         "device": metadata.device,
@@ -125,6 +125,9 @@ fn describe(path: &Path) -> Result<(), String> {
         "raw_sha256": metadata.raw_sha256,
         "schema_version": metadata.schema_version,
     });
+    if !metadata.extra_matches.is_empty() {
+        fields["extra_matches"] = json!(metadata.extra_matches);
+    }
     output(&serde_json::to_vec(&fields).map_err(|error| error.to_string())?)
 }
 

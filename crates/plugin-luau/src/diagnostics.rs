@@ -186,15 +186,20 @@ impl DiagnosticCollector {
         if let TraceKind::Output { frame, .. } | TraceKind::Candidate { frame, .. } = &kind {
             state.trace.slot.truncated |= frame.truncated;
         }
-        let (capability, custom_setting) = match stamp.context.0 {
-            Some(SettingKey::Standard(id)) => (Some(id), None),
-            Some(SettingKey::Custom(key)) => (None, Some(key)),
-            None => (None, None),
+        let (capability, selector, custom_setting) = match stamp.context.0 {
+            Some(SettingKey::Standard(id)) => (Some(id), None, None),
+            Some(SettingKey::Indexed {
+                capability,
+                selector,
+            }) => (Some(capability), Some(selector), None),
+            Some(SettingKey::Custom(key)) => (None, None, Some(key)),
+            None => (None, None, None),
         };
         let event = TraceEvent {
             sequence: stamp.sequence,
             elapsed_us: stamp.elapsed_us,
             capability,
+            selector,
             custom_setting,
             phase: Some(stamp.context.1.into()),
             exchange,

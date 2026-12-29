@@ -38,7 +38,14 @@ impl PureAuralCandidateFixture {
     }
 
     fn call(&self, body: &str) -> Result<String, CapabilityError> {
-        call_scoped_worker(None, &self.root, &self.package, body, direct_host_error)
+        call_scoped_worker(
+            None,
+            &self.root,
+            &self.package,
+            self.package.manifest().primary_match().usb(),
+            body,
+            direct_host_error,
+        )
     }
 
     pub fn grant(&self, permissions: PluginPermissions) -> Result<(), CapabilityError> {
@@ -54,17 +61,28 @@ impl PureAuralCandidateFixture {
         inspect_direct_rechecked(
             &self.root,
             &self.package,
+            self.package.manifest().primary_match().usb(),
             || self.recheck(),
             |body| self.call(body),
         )
     }
 
     pub fn read(&self) -> Result<Controls, CapabilityError> {
-        let _lock = lock(&self.root, &self.package, false)?;
+        let _lock = lock(
+            &self.root,
+            &self.package,
+            self.package.manifest().primary_match().usb(),
+            false,
+        )?;
         self.recheck()?;
-        read_direct_with(&self.root, &self.package, None, None, |body| {
-            self.call(body)
-        })
+        read_direct_with(
+            &self.root,
+            &self.package,
+            self.package.manifest().primary_match().usb(),
+            None,
+            None,
+            |body| self.call(body),
+        )
     }
 
     pub fn apply(

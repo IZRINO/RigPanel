@@ -8,14 +8,17 @@ use mlua::{
     Buffer, ChunkMode, Error, Function, IntoLuaMulti, Lua, LuaOptions, StdLib, Table,
     Value as LuaValue, VmState,
 };
-use rigpanel_plugin_api::{CapabilityError, EqBand, EqCurve, HidCollectionSpec, SettingKey, Value};
+use rigpanel_plugin_api::{
+    CanonicalInputId, CapabilityError, EqBand, EqCurve, HidCollectionSpec, MacroHidAction,
+    MacroTriggerMode, OnboardMacroIr, PatchSelector, SettingKey, TriggerBindingValue, Value,
+    ValueSpecView,
+};
 use std::cell::{Cell, RefCell};
 use std::io::Read as _;
 use std::time::Instant;
 
 const MEMORY_LIMIT: usize = 16 * 1024 * 1024;
 const ACTIVE_HID: &str = "rigpanel.current_hid";
-const MAX_OUTPUT_FRAMES: usize = 32;
 const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
 const MAX_VALUE_TEXT_BYTES: usize = 128;
 
@@ -755,11 +758,12 @@ pub(crate) fn read_frames(
     value: LuaValue,
     report: HidCollectionSpec,
     direct: bool,
+    budget: crate::direct::WriteBudget,
 ) -> Result<Vec<PlannedReport>, CapabilityError> {
-    array(value, 1, MAX_OUTPUT_FRAMES, |value| {
+    array(value, 1, budget.max_write_frames, |value| {
         let (buffer, after_ms) = match value {
             LuaValue::Buffer(buffer) => (buffer, 0),
-            value if direct => planned_report(value)?,
+            value if direct => planned_report(value, budget.max_frame_after_ms)?,
             _ => return Err(CapabilityError::UnsafeWrite),
         };
         Ok(PlannedReport {
@@ -772,7 +776,7 @@ pub(crate) fn read_frames(
             .iter()
             .map(|report| u16::from(report.after_ms))
             .sum::<u16>();
-        if total > 500 {
+        if total > budget.max_plan_wait_ms {
             return Err(CapabilityError::UnsafeWrite);
         }
         Ok(reports)
@@ -780,7 +784,7 @@ pub(crate) fn read_frames(
     .map_err(|_| CapabilityError::UnsafeWrite)
 }
 
-fn planned_report(value: LuaValue) -> Result<(Buffer, u8), CapabilityError> {
+fn planned_report(value: LuaValue, max_after_ms: u8) -> Result<(Buffer, u8), CapabilityError> {
     let table = plain_table(value)?;
     let mut report = None;
     let mut after_ms = 0;
@@ -795,7 +799,7 @@ fn planned_report(value: LuaValue) -> Result<(Buffer, u8), CapabilityError> {
             }
             "after_ms" => {
                 after_ms = integer(value)?;
-                if after_ms > 50 {
+                if after_ms > max_after_ms {
                     return Err(CapabilityError::UnsafeWrite);
                 }
             }
@@ -976,6 +980,308 @@ impl Context {
     }
 }
 
+pub(crate) fn read_record(
+    fields: &[(&str, rigpanel_plugin_api::ValueSpec)],
+    value: LuaValue,
+) -> Result<Value, CapabilityError> {
+    let table = plain_table(value)?;
+    let mut out = std::collections::BTreeMap::new();
+    let mut visited = 0;
+    for pair in table.pairs::<LuaValue, LuaValue>() {
+        let (key, value) = pair.map_err(|_| CapabilityError::ConstraintViolation)?;
+        let key_str = required_string(key, MAX_VALUE_TEXT_BYTES)?;
+        let (_, spec) = fields
+            .iter()
+            .find(|(name, _)| *name == key_str.as_str())
+            .ok_or(CapabilityError::ConstraintViolation)?;
+        let decoded = read_typed_value(spec.view(), value)?;
+        if out.insert(key_str, decoded).is_some() {
+            return Err(CapabilityError::ConstraintViolation);
+        }
+        visited += 1;
+    }
+    if visited != fields.len() {
+        return Err(CapabilityError::ConstraintViolation);
+    }
+    Ok(Value::Record(out))
+}
+
+fn read_typed_value(spec: ValueSpecView<'_>, value: LuaValue) -> Result<Value, CapabilityError> {
+    match (spec, value) {
+        (ValueSpecView::Bool, LuaValue::Boolean(value)) => Ok(Value::Bool(value)),
+        (
+            ValueSpecView::Integer {
+                unit: rigpanel_plugin_api::Unit::HalfDecibel,
+                ..
+            },
+            value,
+        ) => integer(value).map(Value::HalfDecibel),
+        (ValueSpecView::Integer { .. }, value) => integer(value).map(Value::Integer),
+        (ValueSpecView::Choice(_), value) => read_text(value).map(Value::Choice),
+        (ValueSpecView::FirmwareVersion, value) => read_text(value).map(Value::FirmwareVersion),
+        (ValueSpecView::Peq, value) => read_curve(value).map(Value::Peq),
+        (ValueSpecView::Record(fields), value) => read_record(fields, value),
+        (ValueSpecView::TriggerBinding, value) => {
+            read_trigger_binding(value).map(Value::TriggerBinding)
+        }
+        (ValueSpecView::OnboardMacro, value) => read_onboard_macro(value).map(Value::OnboardMacro),
+        _ => Err(CapabilityError::ConstraintViolation),
+    }
+}
+
+pub(crate) fn read_trigger_binding(
+    value: LuaValue,
+) -> Result<TriggerBindingValue, CapabilityError> {
+    let table = plain_table(value)?;
+    let kind = required_string(
+        table
+            .raw_get("kind")
+            .map_err(|_| CapabilityError::ConstraintViolation)?,
+        32,
+    )?;
+    let count = table.pairs::<LuaValue, LuaValue>().count();
+    let binding = match kind.as_str() {
+        "disabled" if count == 1 => TriggerBindingValue::Disabled,
+        "passthrough" if count == 1 => TriggerBindingValue::Passthrough,
+        "input" if count == 2 => TriggerBindingValue::Input {
+            input: CanonicalInputId::parse(&required_string(
+                table
+                    .raw_get("input")
+                    .map_err(|_| CapabilityError::ConstraintViolation)?,
+                48,
+            )?)?,
+        },
+        "macro_slot" if count == 2 => TriggerBindingValue::MacroSlot {
+            slot: integer(
+                table
+                    .raw_get("slot")
+                    .map_err(|_| CapabilityError::ConstraintViolation)?,
+            )?,
+        },
+        "layer_momentary" if count == 2 => TriggerBindingValue::LayerMomentary {
+            layer: integer(
+                table
+                    .raw_get("layer")
+                    .map_err(|_| CapabilityError::ConstraintViolation)?,
+            )?,
+        },
+        "layer_toggle" if count == 2 => TriggerBindingValue::LayerToggle {
+            layer: integer(
+                table
+                    .raw_get("layer")
+                    .map_err(|_| CapabilityError::ConstraintViolation)?,
+            )?,
+        },
+        _ => return Err(CapabilityError::ConstraintViolation),
+    };
+    binding.validate()?;
+    Ok(binding)
+}
+
+fn read_macro_trigger_mode(value: LuaValue) -> Result<MacroTriggerMode, CapabilityError> {
+    match required_string(value, 32)?.as_str() {
+        "once_on_press" => Ok(MacroTriggerMode::OnceOnPress),
+        "hold_repeat" => Ok(MacroTriggerMode::HoldRepeat),
+        "toggle_repeat" => Ok(MacroTriggerMode::ToggleRepeat),
+        "toggle_any_key" => Ok(MacroTriggerMode::ToggleAnyKey),
+        "repeat_count" => Ok(MacroTriggerMode::RepeatCount),
+        "while_held" => Ok(MacroTriggerMode::WhileHeld),
+        "on_release" => Ok(MacroTriggerMode::OnRelease),
+        _ => Err(CapabilityError::ConstraintViolation),
+    }
+}
+
+fn read_macro_hid_action(value: LuaValue) -> Result<MacroHidAction, CapabilityError> {
+    let table = plain_table(value)?;
+    let op = required_string(
+        table
+            .raw_get("op")
+            .map_err(|_| CapabilityError::ConstraintViolation)?,
+        32,
+    )?;
+    let mut keys = Vec::new();
+    for pair in table.pairs::<LuaValue, LuaValue>() {
+        let (k, _) = pair.map_err(|_| CapabilityError::ConstraintViolation)?;
+        keys.push(required_string(k, 32)?);
+    }
+    let only_allowed = |allowed: &[&str]| keys.iter().all(|k| allowed.contains(&k.as_str()));
+    let opt_u32 = |name: &str| -> Result<Option<u32>, CapabilityError> {
+        match table
+            .raw_get::<LuaValue>(name)
+            .map_err(|_| CapabilityError::ConstraintViolation)?
+        {
+            LuaValue::Nil => Ok(None),
+            other => integer(other).map(Some),
+        }
+    };
+    let opt_i16 = |name: &str| -> Result<i16, CapabilityError> {
+        match table
+            .raw_get::<LuaValue>(name)
+            .map_err(|_| CapabilityError::ConstraintViolation)?
+        {
+            LuaValue::Nil => Ok(0),
+            other => integer(other),
+        }
+    };
+    let req_input = || -> Result<CanonicalInputId, CapabilityError> {
+        CanonicalInputId::parse(&required_string(
+            table
+                .raw_get("input")
+                .map_err(|_| CapabilityError::ConstraintViolation)?,
+            48,
+        )?)
+    };
+    let action = match op.as_str() {
+        "key_down" if only_allowed(&["op", "input"]) => MacroHidAction::KeyDown {
+            input: req_input()?,
+        },
+        "key_up" if only_allowed(&["op", "input"]) => MacroHidAction::KeyUp {
+            input: req_input()?,
+        },
+        "key_tap" if only_allowed(&["op", "input", "hold_ms"]) => MacroHidAction::KeyTap {
+            input: req_input()?,
+            hold_ms: opt_u32("hold_ms")?,
+        },
+        "mouse_down" if only_allowed(&["op", "input"]) => MacroHidAction::MouseDown {
+            input: req_input()?,
+        },
+        "mouse_up" if only_allowed(&["op", "input"]) => MacroHidAction::MouseUp {
+            input: req_input()?,
+        },
+        "mouse_click" if only_allowed(&["op", "input", "hold_ms"]) => MacroHidAction::MouseClick {
+            input: req_input()?,
+            hold_ms: opt_u32("hold_ms")?,
+        },
+        "mouse_move_rel" if only_allowed(&["op", "dx", "dy"]) => MacroHidAction::MouseMoveRel {
+            dx: integer(
+                table
+                    .raw_get("dx")
+                    .map_err(|_| CapabilityError::ConstraintViolation)?,
+            )?,
+            dy: integer(
+                table
+                    .raw_get("dy")
+                    .map_err(|_| CapabilityError::ConstraintViolation)?,
+            )?,
+        },
+        "mouse_wheel" if only_allowed(&["op", "delta_x", "delta_y"]) => {
+            MacroHidAction::MouseWheel {
+                delta_x: opt_i16("delta_x")?,
+                delta_y: opt_i16("delta_y")?,
+            }
+        }
+        "delay" if only_allowed(&["op", "ms"]) => MacroHidAction::Delay {
+            ms: integer(
+                table
+                    .raw_get("ms")
+                    .map_err(|_| CapabilityError::ConstraintViolation)?,
+            )?,
+        },
+        _ => return Err(CapabilityError::ConstraintViolation),
+    };
+    action.validate()?;
+    Ok(action)
+}
+
+pub(crate) fn read_onboard_macro(value: LuaValue) -> Result<OnboardMacroIr, CapabilityError> {
+    let table = plain_table(value)?;
+    let mut ir_version = None;
+    let mut trigger_mode = None;
+    let mut repeat_interval_ms = None;
+    let mut repeat_count = None;
+    let mut events = None;
+    for pair in table.pairs::<LuaValue, LuaValue>() {
+        let (key, value) = pair.map_err(|_| CapabilityError::ConstraintViolation)?;
+        match required_string(key, 32)?.as_str() {
+            "ir_version" => ir_version = Some(integer(value)?),
+            "trigger_mode" => trigger_mode = Some(read_macro_trigger_mode(value)?),
+            "repeat_interval_ms" => repeat_interval_ms = Some(integer(value)?),
+            "repeat_count" => repeat_count = Some(integer(value)?),
+            "events" => {
+                events = Some(array(
+                    value,
+                    1,
+                    usize::from(rigpanel_plugin_api::MAX_ONBOARD_MACRO_EVENTS),
+                    read_macro_hid_action,
+                )?)
+            }
+            _ => return Err(CapabilityError::ConstraintViolation),
+        }
+    }
+    let ir = OnboardMacroIr {
+        ir_version: ir_version.ok_or(CapabilityError::ConstraintViolation)?,
+        trigger_mode: trigger_mode.ok_or(CapabilityError::ConstraintViolation)?,
+        repeat_interval_ms,
+        repeat_count,
+        events: events.ok_or(CapabilityError::ConstraintViolation)?,
+    };
+    ir.validate_standalone()?;
+    Ok(ir)
+}
+
+pub(crate) fn selector_to_luau(
+    lua: &Lua,
+    selector: Option<&PatchSelector>,
+) -> mlua::Result<LuaValue> {
+    let Some(selector) = selector else {
+        return Ok(LuaValue::Nil);
+    };
+    let table = lua.create_table_with_capacity(0, 4)?;
+    match selector {
+        PatchSelector::Profile { index } => {
+            table.raw_set("kind", "profile")?;
+            table.raw_set("index", *index)?;
+        }
+        PatchSelector::Trigger {
+            input,
+            profile,
+            layer,
+        } => {
+            table.raw_set("kind", "trigger")?;
+            table.raw_set("input", input.as_str())?;
+            if let Some(profile) = profile {
+                table.raw_set("profile", *profile)?;
+            }
+            if let Some(layer) = layer {
+                table.raw_set("layer", *layer)?;
+            }
+        }
+        PatchSelector::MacroSlot { slot, profile } => {
+            table.raw_set("kind", "macro_slot")?;
+            table.raw_set("slot", *slot)?;
+            if let Some(profile) = profile {
+                table.raw_set("profile", *profile)?;
+            }
+        }
+        PatchSelector::Band { index } => {
+            table.raw_set("kind", "band")?;
+            table.raw_set("index", *index)?;
+        }
+        PatchSelector::Stage { index } => {
+            table.raw_set("kind", "stage")?;
+            table.raw_set("index", *index)?;
+        }
+        PatchSelector::Layer { index } => {
+            table.raw_set("kind", "layer")?;
+            table.raw_set("index", *index)?;
+        }
+    }
+    table.set_readonly(true);
+    Ok(LuaValue::Table(table))
+}
+
+fn macro_trigger_mode_str(mode: MacroTriggerMode) -> &'static str {
+    match mode {
+        MacroTriggerMode::OnceOnPress => "once_on_press",
+        MacroTriggerMode::HoldRepeat => "hold_repeat",
+        MacroTriggerMode::ToggleRepeat => "toggle_repeat",
+        MacroTriggerMode::ToggleAnyKey => "toggle_any_key",
+        MacroTriggerMode::RepeatCount => "repeat_count",
+        MacroTriggerMode::WhileHeld => "while_held",
+        MacroTriggerMode::OnRelease => "on_release",
+    }
+}
+
 pub(crate) fn to_luau(lua: &Lua, value: &Value) -> mlua::Result<LuaValue> {
     match value {
         Value::Bool(value) => Ok(LuaValue::Boolean(*value)),
@@ -999,6 +1305,101 @@ pub(crate) fn to_luau(lua: &Lua, value: &Value) -> mlua::Result<LuaValue> {
             value.raw_set("bands", bands)?;
             value.raw_set("preamp_db", curve.preamp_db)?;
             Ok(LuaValue::Table(value))
+        }
+        Value::Record(fields) => {
+            let table = lua.create_table_with_capacity(0, fields.len())?;
+            for (key, item) in fields {
+                table.raw_set(key.as_str(), to_luau(lua, item)?)?;
+            }
+            Ok(LuaValue::Table(table))
+        }
+        Value::TriggerBinding(binding) => {
+            let table = lua.create_table_with_capacity(0, 2)?;
+            match binding {
+                TriggerBindingValue::Disabled => table.raw_set("kind", "disabled")?,
+                TriggerBindingValue::Passthrough => table.raw_set("kind", "passthrough")?,
+                TriggerBindingValue::Input { input } => {
+                    table.raw_set("kind", "input")?;
+                    table.raw_set("input", input.as_str())?;
+                }
+                TriggerBindingValue::MacroSlot { slot } => {
+                    table.raw_set("kind", "macro_slot")?;
+                    table.raw_set("slot", *slot)?;
+                }
+                TriggerBindingValue::LayerMomentary { layer } => {
+                    table.raw_set("kind", "layer_momentary")?;
+                    table.raw_set("layer", *layer)?;
+                }
+                TriggerBindingValue::LayerToggle { layer } => {
+                    table.raw_set("kind", "layer_toggle")?;
+                    table.raw_set("layer", *layer)?;
+                }
+            }
+            Ok(LuaValue::Table(table))
+        }
+        Value::OnboardMacro(ir) => {
+            let events = lua.create_table_with_capacity(ir.events.len(), 0)?;
+            for (index, event) in ir.events.iter().enumerate() {
+                let row = lua.create_table_with_capacity(0, 3)?;
+                match event {
+                    MacroHidAction::KeyDown { input } => {
+                        row.raw_set("op", "key_down")?;
+                        row.raw_set("input", input.as_str())?;
+                    }
+                    MacroHidAction::KeyUp { input } => {
+                        row.raw_set("op", "key_up")?;
+                        row.raw_set("input", input.as_str())?;
+                    }
+                    MacroHidAction::KeyTap { input, hold_ms } => {
+                        row.raw_set("op", "key_tap")?;
+                        row.raw_set("input", input.as_str())?;
+                        if let Some(ms) = hold_ms {
+                            row.raw_set("hold_ms", *ms)?;
+                        }
+                    }
+                    MacroHidAction::MouseDown { input } => {
+                        row.raw_set("op", "mouse_down")?;
+                        row.raw_set("input", input.as_str())?;
+                    }
+                    MacroHidAction::MouseUp { input } => {
+                        row.raw_set("op", "mouse_up")?;
+                        row.raw_set("input", input.as_str())?;
+                    }
+                    MacroHidAction::MouseClick { input, hold_ms } => {
+                        row.raw_set("op", "mouse_click")?;
+                        row.raw_set("input", input.as_str())?;
+                        if let Some(ms) = hold_ms {
+                            row.raw_set("hold_ms", *ms)?;
+                        }
+                    }
+                    MacroHidAction::MouseMoveRel { dx, dy } => {
+                        row.raw_set("op", "mouse_move_rel")?;
+                        row.raw_set("dx", *dx)?;
+                        row.raw_set("dy", *dy)?;
+                    }
+                    MacroHidAction::MouseWheel { delta_x, delta_y } => {
+                        row.raw_set("op", "mouse_wheel")?;
+                        row.raw_set("delta_x", *delta_x)?;
+                        row.raw_set("delta_y", *delta_y)?;
+                    }
+                    MacroHidAction::Delay { ms } => {
+                        row.raw_set("op", "delay")?;
+                        row.raw_set("ms", *ms)?;
+                    }
+                }
+                events.raw_set(index + 1, row)?;
+            }
+            let table = lua.create_table_with_capacity(0, 5)?;
+            table.raw_set("ir_version", ir.ir_version)?;
+            table.raw_set("trigger_mode", macro_trigger_mode_str(ir.trigger_mode))?;
+            if let Some(interval) = ir.repeat_interval_ms {
+                table.raw_set("repeat_interval_ms", interval)?;
+            }
+            if let Some(count) = ir.repeat_count {
+                table.raw_set("repeat_count", count)?;
+            }
+            table.raw_set("events", events)?;
+            Ok(LuaValue::Table(table))
         }
         _ => Err(Error::external(CapabilityError::ConstraintViolation)),
     }

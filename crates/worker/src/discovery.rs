@@ -33,7 +33,7 @@ pub(crate) fn discover(plugins_dir: &Path) -> Result<String, String> {
                 .flat_map(|package| {
                     package
                         .manifest()
-                        .all_matches()
+                        .usb_matches()
                         .map(|item| item.usb())
                         .collect::<Vec<_>>()
                 })

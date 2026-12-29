@@ -1,0 +1,648 @@
+use super::regression_tests::{
+    decode_outcome, install_source, save_grant, scan_package, target_for,
+};
+use super::*;
+use crate::offline::{offline_fault_inject_worker, offline_worker};
+use rigpanel_plugin_api::{
+    MACRO_IR_VERSION, MacroHidAction, MacroTriggerMode, OnboardMacroIr, PatchSelector, Setting,
+    Value, diagnostics::LogLevel, fault_report::FaultReport, mock::MockExchange,
+};
+use rigpanel_plugin_host::protocol::{
+    PluginPermissions,
+    offline_wire::{OfflineReport, OfflineResult, WIRE_VERSION},
+    scoped_wire::WireValue,
+};
+use rigpanel_plugin_luau::MockHidTransport;
+use std::collections::BTreeMap;
+
+const V4_PLUGIN_ID: &str = "test.v4-mouse";
+const TARGET: [u64; 8] = [14, 20, 16, 40, 18, 60, 0, 0];
+
+const V4_MOUSE_SOURCE: &str = r#"--[[rigpanel
+schema_version = 4
+version = "0.1.0"
+grant_version = 1
+plugin_id = "test.v4-mouse"
+device = "Synthetic Dual-Mode Mouse"
+short_name = "SynthMouse"
+category = "mouse"
+power_source = "battery"
+
+[[matches]]
+vid = 0x373B
+pid = 0x11D8
+connection = "wireless_24g"
+role = "receiver"
+
+[[matches]]
+vid = 0x373B
+pid = 0x11E3
+connection = "usb"
+
+[[hid_collections]]
+alias = "control"
+role = "control"
+interface = 1
+usage_page = 0xFF02
+usage = 0x0002
+input_bytes = 17
+output_bytes = 17
+input_report_id = 0x08
+output_report_id = 0x08
+
+[input_surface]
+triggers = [
+  { input = "mouse_left", label = "左键", remappable = false, source = "standard_hid" },
+  { input = "mouse_back", label = "后退", remappable = true, source = "standard_hid" },
+]
+
+[onboard_macro]
+supported_ops = ["key_down", "key_up", "key_tap", "delay"]
+supported_triggers = ["once_on_press", "repeat_count"]
+max_slots = 12
+max_events_per_slot = 70
+delay_granularity_ms = 1
+max_delay_ms = 65535
+readback = "normalized"
+
+[[capabilities]]
+id = "device.firmware_version"
+type = "firmware_version"
+access = "read"
+readback = "exact"
+
+[[capabilities]]
+id = "mouse.dpi.stage"
+type = "dpi_stage"
+selector = "stage"
+access = ["read", "onboard"]
+readback = "exact"
+
+[[capabilities]]
+id = "mouse.polling_rate"
+type = "choice"
+values = ["125", "250", "500", "1000", "2000", "4000", "8000"]
+access = ["read", "onboard"]
+readback = "exact"
+
+[[capabilities]]
+id = "mouse.remap"
+type = "trigger_binding"
+selector = "trigger"
+access = ["read", "onboard"]
+readback = "exact"
+
+[[capabilities]]
+id = "macro.onboard"
+type = "onboard_macro"
+selector = "macro_slot"
+access = ["read", "onboard"]
+readback = "normalized"
+]]
+
+local function frame17(cmd, arg1, arg2, arg3, arg4)
+    local b = buffer.create(17)
+    buffer.writeu8(b, 0, 0x08)
+    buffer.writeu8(b, 1, cmd)
+    if arg1 then buffer.writeu8(b, 2, arg1) end
+    if arg2 then buffer.writeu8(b, 3, arg2) end
+    if arg3 then buffer.writeu8(b, 4, arg3) end
+    if arg4 then buffer.writeu8(b, 5, arg4) end
+    return b
+end
+
+local function match_cmd(cmd)
+    return function(buf)
+        return buffer.len(buf) == 17 and buffer.readu8(buf, 0) == 0x08 and buffer.readu8(buf, 1) == cmd
+    end
+end
+
+local function rate_from_code(code)
+    if code == 1 then return "125" end
+    if code == 2 then return "250" end
+    if code == 3 then return "500" end
+    if code == 4 then return "1000" end
+    if code == 5 then return "2000" end
+    if code == 6 then return "4000" end
+    if code == 7 then return "8000" end
+    return rigpanel.err("invalid_response")
+end
+
+local function code_from_rate(rate)
+    if rate == "125" then return 1 end
+    if rate == "250" then return 2 end
+    if rate == "500" then return 3 end
+    if rate == "1000" then return 4 end
+    if rate == "2000" then return 5 end
+    if rate == "4000" then return 6 end
+    if rate == "8000" then return 7 end
+    return rigpanel.err("constraint_violation")
+end
+
+return {
+    read = function(hid, key, selector)
+        if key == "device.firmware_version" then
+            local r = hid.query(frame17(0x12), match_cmd(0x12))
+            return string.format("%d.%02d", buffer.readu8(r, 2), buffer.readu8(r, 3)), nil
+        elseif key == "mouse.dpi.stage" then
+            if selector == nil or selector.kind ~= "stage" then
+                rigpanel.err("constraint_violation")
+            end
+            if selector.index == 7 then
+                rigpanel.err("unsupported_capability")
+            end
+            local r = hid.query(frame17(0x21, selector.index), match_cmd(0x21))
+            return { x = buffer.readu16(r, 2), y = buffer.readu16(r, 4) }, nil
+        elseif key == "mouse.polling_rate" then
+            local r = hid.query(frame17(0x22), match_cmd(0x22))
+            return rate_from_code(buffer.readu8(r, 2)), nil
+        elseif key == "mouse.remap" then
+            if selector == nil or selector.kind ~= "trigger" or selector.input ~= "mouse_back" then
+                rigpanel.err("constraint_violation")
+            end
+            local r = hid.query(frame17(0x23, 3), match_cmd(0x23))
+            local kind = buffer.readu8(r, 2)
+            if kind == 0 then return { kind = "passthrough" }, nil end
+            if kind == 2 then return { kind = "macro_slot", slot = buffer.readu8(r, 3) }, nil end
+            rigpanel.err("invalid_response")
+        elseif key == "macro.onboard" then
+            if selector == nil or selector.kind ~= "macro_slot" then
+                rigpanel.err("constraint_violation")
+            end
+            local r = hid.query(frame17(0x24, selector.slot), match_cmd(0x24))
+            local mode = buffer.readu8(r, 2)
+            local delay_ms = buffer.readu8(r, 3)
+            if mode == 0 then
+                return {
+                    ir_version = 1,
+                    trigger_mode = "once_on_press",
+                    events = {
+                        { op = "key_down", input = "KeyA" },
+                        { op = "delay", ms = delay_ms },
+                        { op = "key_up", input = "KeyA" },
+                    },
+                }, nil
+            end
+            return {
+                ir_version = 1,
+                trigger_mode = "repeat_count",
+                repeat_count = mode,
+                events = {
+                    { op = "key_down", input = "KeyC" },
+                    { op = "delay", ms = delay_ms },
+                    { op = "key_up", input = "KeyC" },
+                },
+            }, nil
+        end
+        rigpanel.err("unsupported_capability")
+    end,
+    encode = function(key, value, _ctx, selector)
+        if key == "mouse.dpi.stage" then
+            local b = frame17(0x31, selector.index)
+            buffer.writeu16(b, 3, value.x)
+            buffer.writeu16(b, 5, value.y)
+            return { b }
+        elseif key == "mouse.polling_rate" then
+            return { frame17(0x32, code_from_rate(value)) }
+        elseif key == "mouse.remap" then
+            if value.kind == "passthrough" then
+                return { frame17(0x33, 3, 0, 0) }
+            elseif value.kind == "macro_slot" then
+                return { frame17(0x33, 3, 2, value.slot) }
+            end
+            rigpanel.err("constraint_violation")
+        elseif key == "macro.onboard" then
+            local count = value.trigger_mode == "repeat_count" and value.repeat_count or 0
+            local delay_ms = 0
+            for _, ev in value.events do
+                if ev.hold_ms then delay_ms = delay_ms + ev.hold_ms end
+                if ev.op == "delay" then delay_ms = delay_ms + ev.ms end
+            end
+            local frames = {}
+            for i = 1, 39 do
+                frames[i] = { report = frame17(0x34, selector.slot, count, i, delay_ms), after_ms = 0 }
+            end
+            return frames
+        end
+        rigpanel.err("unsupported_capability")
+    end,
+}
+"#;
+
+fn frame17(cmd: u8, a: u8, b: u8, c: u8, d: u8) -> Vec<u8> {
+    let mut out = vec![0u8; 17];
+    out[0] = 0x08;
+    out[1] = cmd;
+    out[2] = a;
+    out[3] = b;
+    out[4] = c;
+    out[5] = d;
+    out
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn offline_body(pkg: &[u8], fixture: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&[WIRE_VERSION, 1, 0, LogLevel::Error.wire_byte(), 0]);
+    body.extend_from_slice(&(pkg.len() as u32).to_le_bytes());
+    body.extend_from_slice(pkg);
+    body.extend_from_slice(fixture);
+    body
+}
+
+#[test]
+fn dual_mode_worker_resolves_explicit_usb_rejects_ambiguous_and_supports_v4_batch_and_macro() {
+    let (_dir, root, plugins) = install_source("v4-mouse.rgp.luau", V4_MOUSE_SOURCE.as_bytes());
+    let package = scan_package(&plugins, V4_PLUGIN_ID);
+    let generation = save_grant(
+        &root,
+        &package,
+        PluginPermissions {
+            inspect: true,
+            settings: ControlPermissions {
+                read: true,
+                adjust: false,
+                onboard: true,
+            },
+            background_battery: false,
+        },
+    );
+    let mut cache = BytecodeCache::new();
+
+    let stage0 = PatchSelector::Stage { index: 0 };
+    let stage7 = PatchSelector::Stage { index: 7 };
+    let trig_back = PatchSelector::Trigger {
+        input: "mouse_back".parse().unwrap(),
+        profile: None,
+        layer: None,
+    };
+    let slot0 = PatchSelector::MacroSlot {
+        slot: 0,
+        profile: None,
+    };
+
+    let keys = vec![
+        Key::Standard(CapabilityId::MousePollingRate),
+        Key::Indexed {
+            capability: CapabilityId::MouseDpiStage,
+            selector: stage0.clone(),
+        },
+        Key::Indexed {
+            capability: CapabilityId::MouseDpiStage,
+            selector: stage7,
+        },
+        Key::Indexed {
+            capability: CapabilityId::MouseRemap,
+            selector: trig_back,
+        },
+        Key::Indexed {
+            capability: CapabilityId::MacroOnboard,
+            selector: slot0.clone(),
+        },
+    ];
+
+    // 1. Omitting Scoped.usb on multi-match v4 manifest MUST fail TargetAmbiguous.
+    let ambiguous_req = encode(&Body::new(
+        DirectTrust::DirectHid,
+        keys.clone(),
+        Command::ReadAll {
+            epoch: None,
+            target: None,
+        },
+        Some(Stamp::DirectHid(generation)),
+    ))
+    .unwrap();
+    let reply = worker_using_usb::<ScopedDirectHidTransport<MockHidTransport>>(
+        &root,
+        &plugins,
+        target_for(&package),
+        &ambiguous_req,
+        &mut cache,
+        |_, _, _, _, _| panic!("multi-match manifest must not fall back to matches[0]"),
+    )
+    .unwrap();
+    assert_eq!(
+        decode_outcome(&reply).err(),
+        Some(CapabilityError::TargetAmbiguous)
+    );
+
+    // 2. Explicit second match 373B:11E3 + ReadAll with indexed keys & v4 per-item rejection.
+    let mut dpi_reply = frame17(0x21, 0, 0, 0, 0);
+    dpi_reply[2..4].copy_from_slice(&800u16.to_le_bytes());
+    dpi_reply[4..6].copy_from_slice(&800u16.to_le_bytes());
+    let read_req = encode(&Body::with_usb(
+        DirectTrust::DirectHid,
+        keys,
+        Command::ReadAll {
+            epoch: None,
+            target: None,
+        },
+        Some(Stamp::DirectHid(generation)),
+        Some((0x373B, 0x11E3)),
+    ))
+    .unwrap();
+    let wire = worker_using_usb(
+        &root,
+        &plugins,
+        target_for(&package),
+        &read_req,
+        &mut cache,
+        |pkg, usb, bytecode, _spec, deadline| {
+            assert_eq!(
+                usb,
+                UsbId {
+                    vid: 0x373B,
+                    pid: 0x11E3
+                }
+            );
+            LuauControl::new_direct_simulated_with_bytecode(
+                pkg,
+                bytecode,
+                MockHidTransport::new(
+                    TARGET,
+                    vec![
+                        MockExchange::Query {
+                            request: frame17(0x22, 0, 0, 0, 0),
+                            replies: vec![frame17(0x22, 4, 0, 0, 0)],
+                        },
+                        MockExchange::Query {
+                            request: frame17(0x21, 0, 0, 0, 0),
+                            replies: vec![dpi_reply],
+                        },
+                        MockExchange::Query {
+                            request: frame17(0x23, 3, 0, 0, 0),
+                            replies: vec![frame17(0x23, 0, 0, 0, 0)],
+                        },
+                        MockExchange::Query {
+                            request: frame17(0x24, 0, 0, 0, 0),
+                            replies: vec![frame17(0x24, 0, 10, 0, 0)],
+                        },
+                    ],
+                ),
+                deadline,
+            )
+        },
+    )
+    .unwrap();
+    let decoded = decode::<Body<Result<Outcome, CapabilityError>>>(&wire)
+        .unwrap()
+        .body();
+    assert_eq!(decoded.usb, Some((0x373B, 0x11E3)));
+    let Outcome::Settings(batch) = decoded.outcome.unwrap() else {
+        panic!("expected settings batch");
+    };
+    assert!(batch.readings[0].1.is_ok());
+    assert!(batch.readings[1].1.is_ok());
+    assert_eq!(
+        batch.readings[2].1.as_ref().err().copied(),
+        Some(CapabilityError::UnsupportedCapability)
+    );
+    assert!(batch.readings[3].1.is_ok());
+    assert!(batch.readings[4].1.is_ok());
+
+    // 3. CompareAndCommit 39-frame onboard macro with ReadbackRule::Normalized + mismatch rejection.
+    let before_macro = Setting::from_value(
+        CapabilityId::MacroOnboard,
+        &Value::OnboardMacro(OnboardMacroIr {
+            ir_version: MACRO_IR_VERSION,
+            trigger_mode: MacroTriggerMode::OnceOnPress,
+            repeat_interval_ms: None,
+            repeat_count: None,
+            events: vec![
+                MacroHidAction::KeyDown {
+                    input: "KeyA".parse().unwrap(),
+                },
+                MacroHidAction::Delay { ms: 10 },
+                MacroHidAction::KeyUp {
+                    input: "KeyA".parse().unwrap(),
+                },
+            ],
+        }),
+    )
+    .unwrap();
+    let desired_macro = Setting::from_value(
+        CapabilityId::MacroOnboard,
+        &Value::OnboardMacro(OnboardMacroIr {
+            ir_version: MACRO_IR_VERSION,
+            trigger_mode: MacroTriggerMode::RepeatCount,
+            repeat_interval_ms: None,
+            repeat_count: Some(2),
+            events: vec![
+                MacroHidAction::KeyTap {
+                    input: "KeyC".parse().unwrap(),
+                    hold_ms: Some(15),
+                },
+                MacroHidAction::Delay { ms: 0 },
+            ],
+        }),
+    )
+    .unwrap();
+    let macro_key = vec![Key::Indexed {
+        capability: CapabilityId::MacroOnboard,
+        selector: slot0,
+    }];
+    let commit_req = encode(&Body::with_usb(
+        DirectTrust::DirectHid,
+        macro_key,
+        Command::CompareAndCommit {
+            target: TARGET,
+            expected: WireValue::Standard(before_macro),
+            desired: WireValue::Standard(desired_macro),
+            context: None,
+        },
+        Some(Stamp::DirectHid(generation)),
+        Some((0x373B, 0x11E3)),
+    ))
+    .unwrap();
+    let mut commit_exchanges = vec![MockExchange::Query {
+        request: frame17(0x24, 0, 0, 0, 0),
+        replies: vec![frame17(0x24, 0, 10, 0, 0)],
+    }];
+    for i in 1u8..=39 {
+        commit_exchanges.push(MockExchange::TimedSend {
+            request: frame17(0x34, 0, 2, i, 15),
+            after_ms: 0,
+        });
+    }
+    let mut bad_exchanges = commit_exchanges.clone();
+    commit_exchanges.push(MockExchange::Query {
+        request: frame17(0x24, 0, 0, 0, 0),
+        replies: vec![frame17(0x24, 2, 15, 0, 0)],
+    });
+    bad_exchanges.push(MockExchange::Query {
+        request: frame17(0x24, 0, 0, 0, 0),
+        replies: vec![frame17(0x24, 2, 16, 0, 0)],
+    });
+
+    let ok_wire = worker_using_usb(
+        &root,
+        &plugins,
+        target_for(&package),
+        &commit_req,
+        &mut cache,
+        |pkg, usb, bytecode, _spec, deadline| {
+            assert_eq!(
+                usb,
+                UsbId {
+                    vid: 0x373B,
+                    pid: 0x11E3
+                }
+            );
+            LuauControl::new_direct_simulated_with_bytecode(
+                pkg,
+                bytecode,
+                MockHidTransport::new(TARGET, commit_exchanges),
+                deadline,
+            )
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        decode_outcome(&ok_wire),
+        Ok(Outcome::Committed(ApplyResult::Applied))
+    ));
+
+    let mismatch_wire = worker_using_usb(
+        &root,
+        &plugins,
+        target_for(&package),
+        &commit_req,
+        &mut cache,
+        |pkg, _usb, bytecode, _spec, deadline| {
+            LuauControl::new_direct_simulated_with_bytecode(
+                pkg,
+                bytecode,
+                MockHidTransport::new(TARGET, bad_exchanges),
+                deadline,
+            )
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        decode_outcome(&mismatch_wire).err(),
+        Some(CapabilityError::Unconfirmed)
+    );
+
+    // 4. RGP0 offline worker + fault injection on version-2 v4 mouse fixture.
+    let mut dpi_before_b = frame17(0x21, 0, 0, 0, 0);
+    dpi_before_b[2..4].copy_from_slice(&800u16.to_le_bytes());
+    dpi_before_b[4..6].copy_from_slice(&800u16.to_le_bytes());
+    let mut dpi_write_b = frame17(0x31, 0, 0, 0, 0);
+    dpi_write_b[3..5].copy_from_slice(&1600u16.to_le_bytes());
+    dpi_write_b[5..7].copy_from_slice(&1200u16.to_le_bytes());
+    let mut dpi_after_b = frame17(0x21, 0, 0, 0, 0);
+    dpi_after_b[2..4].copy_from_slice(&1600u16.to_le_bytes());
+    dpi_after_b[4..6].copy_from_slice(&1200u16.to_le_bytes());
+    let mut macro_steps = vec![serde_json::json!({
+        "query": { "request": hex(&frame17(0x24, 0, 0, 0, 0)), "replies": [hex(&frame17(0x24, 0, 10, 0, 0))] }
+    })];
+    for i in 1u8..=39 {
+        macro_steps.push(serde_json::json!({
+            "send": { "request": hex(&frame17(0x34, 0, 2, i, 15)), "after_ms": 0 }
+        }));
+    }
+    macro_steps.push(serde_json::json!({
+        "query": { "request": hex(&frame17(0x24, 0, 0, 0, 0)), "replies": [hex(&frame17(0x24, 2, 15, 0, 0))] }
+    }));
+    let fixture = serde_json::json!({
+        "version": 2,
+        "cases": [
+            {
+                "target": { "standard": "device.firmware_version" },
+                "before": { "firmware_version": "3.00" },
+                "exchanges": [{ "query": { "request": hex(&frame17(0x12, 0, 0, 0, 0)), "replies": [hex(&frame17(0x12, 3, 0, 0, 0))] } }]
+            },
+            {
+                "target": { "standard": "mouse.dpi.stage" },
+                "selector": { "kind": "stage", "index": 0 },
+                "before": { "record": BTreeMap::from([("x", Value::Integer(800)), ("y", Value::Integer(800))]) },
+                "write": { "record": BTreeMap::from([("x", Value::Integer(1600)), ("y", Value::Integer(1200))]) },
+                "reject": [{ "record": BTreeMap::from([("x", Value::Integer(0)), ("y", Value::Integer(800))]) }],
+                "exchanges": [
+                    { "query": { "request": hex(&frame17(0x21, 0, 0, 0, 0)), "replies": [hex(&dpi_before_b)] } },
+                    { "send": { "request": hex(&dpi_write_b), "after_ms": 0 } },
+                    { "query": { "request": hex(&frame17(0x21, 0, 0, 0, 0)), "replies": [hex(&dpi_after_b)] } }
+                ]
+            },
+            {
+                "target": { "standard": "mouse.polling_rate" },
+                "before": { "choice": "1000" },
+                "write": { "choice": "4000" },
+                "reject": [{ "choice": "9000" }],
+                "exchanges": [
+                    { "query": { "request": hex(&frame17(0x22, 0, 0, 0, 0)), "replies": [hex(&frame17(0x22, 4, 0, 0, 0))] } },
+                    { "send": { "request": hex(&frame17(0x32, 6, 0, 0, 0)), "after_ms": 0 } },
+                    { "query": { "request": hex(&frame17(0x22, 0, 0, 0, 0)), "replies": [hex(&frame17(0x22, 6, 0, 0, 0))] } }
+                ]
+            },
+            {
+                "target": { "standard": "mouse.remap" },
+                "selector": { "kind": "trigger", "input": "mouse_back" },
+                "before": { "trigger_binding": { "kind": "passthrough" } },
+                "write": { "trigger_binding": { "kind": "macro_slot", "slot": 0 } },
+                "reject": [{ "trigger_binding": { "kind": "input", "input": "mouse_aux:1" } }],
+                "exchanges": [
+                    { "query": { "request": hex(&frame17(0x23, 3, 0, 0, 0)), "replies": [hex(&frame17(0x23, 0, 0, 0, 0))] } },
+                    { "send": { "request": hex(&frame17(0x33, 3, 2, 0, 0)), "after_ms": 0 } },
+                    { "query": { "request": hex(&frame17(0x23, 3, 0, 0, 0)), "replies": [hex(&frame17(0x23, 2, 0, 0, 0))] } }
+                ]
+            },
+            {
+                "target": { "standard": "macro.onboard" },
+                "selector": { "kind": "macro_slot", "slot": 0 },
+                "before": {
+                    "onboard_macro": {
+                        "ir_version": 1,
+                        "trigger_mode": "once_on_press",
+                        "events": [
+                            { "op": "key_down", "input": "KeyA" },
+                            { "op": "delay", "ms": 10 },
+                            { "op": "key_up", "input": "KeyA" }
+                        ]
+                    }
+                },
+                "write": {
+                    "onboard_macro": {
+                        "ir_version": 1,
+                        "trigger_mode": "repeat_count",
+                        "repeat_count": 2,
+                        "events": [
+                            { "op": "key_tap", "input": "KeyC", "hold_ms": 15 },
+                            { "op": "delay", "ms": 0 }
+                        ]
+                    }
+                },
+                "reject": [{
+                    "onboard_macro": {
+                        "ir_version": 1,
+                        "trigger_mode": "once_on_press",
+                        "events": [{ "op": "key_down", "input": "KeyA" }]
+                    }
+                }],
+                "exchanges": macro_steps
+            }
+        ]
+    });
+    let fixture_bytes = serde_json::to_vec(&fixture).unwrap();
+    let req = offline_body(V4_MOUSE_SOURCE.as_bytes(), &fixture_bytes);
+    let offline_json = offline_worker(&req).unwrap();
+    let offline_report: OfflineReport = serde_json::from_str(&offline_json).unwrap();
+    let OfflineResult::Tested(tested) = offline_report.result else {
+        panic!("expected tested report, got {:?}", offline_report.result);
+    };
+    assert_eq!(tested.cases.len(), 5);
+    for case in &tested.cases {
+        assert!(case.outcome().is_ok(), "case failed: {:?}", case);
+    }
+
+    let fault_json = offline_fault_inject_worker(&req).unwrap();
+    let fault_report: FaultReport = serde_json::from_str(&fault_json).unwrap();
+    assert!(
+        fault_report.passed(),
+        "fault inject findings: {:?}",
+        fault_report.findings
+    );
+}

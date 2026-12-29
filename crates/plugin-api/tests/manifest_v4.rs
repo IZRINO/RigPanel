@@ -1,9 +1,10 @@
 use rigpanel_plugin_api::{
-    CanonicalInputId, CapabilityError, GrantIdentity, InputSurfaceSpec, InputSurfaceView,
-    InputTriggerSpec, LogicalDeviceId, MACRO_IR_VERSION, MacroAction, MacroControlValue,
-    MacroDeviceControlAction, MacroHidAction, MacroOpKind, MacroProgram, MacroRule,
-    MacroTriggerMode, OnboardMacroIr, OnboardMacroSpec, PatchSelector, PhysicalDeviceKey,
-    ReadbackRule, SelectorKind, SessionBinding, TriggerBindingValue, TriggerSource, WorkerPoolKey,
+    AttachmentProof, CanonicalInputId, CapabilityError, GrantIdentity, InputSurfaceSpec,
+    InputSurfaceView, InputTriggerSpec, LogicalDeviceId, MACRO_IR_VERSION, MacroAction,
+    MacroControlValue, MacroDeviceControlAction, MacroHidAction, MacroOpKind, MacroProgram,
+    MacroRule, MacroTriggerMode, OnboardMacroIr, OnboardMacroSpec, PatchSelector,
+    PhysicalDeviceKey, ReadbackRule, SelectorKind, TriggerBindingValue, TriggerSource,
+    WorkerPoolKey, parse_physical_choice,
 };
 
 fn atk_onboard_spec() -> OnboardMacroSpec {
@@ -284,7 +285,7 @@ fn five_key_identity_model_separates_logical_physical_session_worker_and_grant()
     let physical_wired = PhysicalDeviceKey::new(0x373B, 0x11E3);
     assert_ne!(physical_dongle, physical_wired);
 
-    let session = SessionBinding::with_sub_device([1, 2, 3, 4, 5, 6, 7, 8], "1,7");
+    let session = AttachmentProof::with_sub_device([1, 2, 3, 4, 5, 6, 7, 8], "1,7");
     assert_eq!(session.as_raw(), [1, 2, 3, 4, 5, 6, 7, 8]);
     assert_eq!(session.sub_device(), Some("1,7"));
 
@@ -293,4 +294,252 @@ fn five_key_identity_model_separates_logical_physical_session_worker_and_grant()
     assert_eq!(worker.plugin_id, grant.plugin_id);
     assert_eq!(worker.content_sha256, grant.content_sha256);
     assert_eq!(grant.grant_version, 1);
+}
+
+#[test]
+fn macro_ir_rejects_unpaired_press_and_release_and_double_press() {
+    let spec = atk_onboard_spec();
+    let unpaired_sequences: Vec<(&str, Vec<MacroHidAction>)> = vec![
+        (
+            "unpaired key_down",
+            vec![MacroHidAction::KeyDown {
+                input: "KeyA".parse().unwrap(),
+            }],
+        ),
+        (
+            "orphan key_up",
+            vec![MacroHidAction::KeyUp {
+                input: "KeyA".parse().unwrap(),
+            }],
+        ),
+        (
+            "double key_down",
+            vec![
+                MacroHidAction::KeyDown {
+                    input: "KeyA".parse().unwrap(),
+                },
+                MacroHidAction::KeyDown {
+                    input: "KeyA".parse().unwrap(),
+                },
+                MacroHidAction::KeyUp {
+                    input: "KeyA".parse().unwrap(),
+                },
+            ],
+        ),
+        (
+            "key_tap while held",
+            vec![
+                MacroHidAction::KeyDown {
+                    input: "KeyA".parse().unwrap(),
+                },
+                MacroHidAction::KeyTap {
+                    input: "KeyA".parse().unwrap(),
+                    hold_ms: Some(10),
+                },
+                MacroHidAction::KeyUp {
+                    input: "KeyA".parse().unwrap(),
+                },
+            ],
+        ),
+        (
+            "unpaired mouse_down",
+            vec![MacroHidAction::MouseDown {
+                input: "mouse_left".parse().unwrap(),
+            }],
+        ),
+        (
+            "orphan mouse_up",
+            vec![MacroHidAction::MouseUp {
+                input: "mouse_left".parse().unwrap(),
+            }],
+        ),
+    ];
+
+    for (label, events) in unpaired_sequences {
+        let ir = OnboardMacroIr {
+            ir_version: MACRO_IR_VERSION,
+            trigger_mode: MacroTriggerMode::OnceOnPress,
+            repeat_interval_ms: None,
+            repeat_count: None,
+            events: events.clone(),
+        };
+        assert_eq!(
+            ir.validate_standalone(),
+            Err(CapabilityError::ConstraintViolation),
+            "validate_standalone should reject {label}"
+        );
+        assert_eq!(
+            ir.validate_against(&spec),
+            Err(CapabilityError::ConstraintViolation),
+            "validate_against should reject {label}"
+        );
+        assert_eq!(
+            rigpanel_plugin_api::ValueSpec::OnboardMacro
+                .validate(&rigpanel_plugin_api::Value::OnboardMacro(ir)),
+            Err(CapabilityError::ConstraintViolation),
+            "ValueSpec::OnboardMacro should reject {label}"
+        );
+
+        let rule = MacroRule {
+            id: "bad_rule".into(),
+            name: "Bad".into(),
+            trigger: "mouse_back".parse().unwrap(),
+            modifiers: Vec::new(),
+            layer: None,
+            trigger_mode: MacroTriggerMode::OnceOnPress,
+            repeat_interval_ms: None,
+            repeat_count: None,
+            preference: None,
+            actions: events.into_iter().map(MacroAction::Hid).collect(),
+        };
+        assert_eq!(
+            rule.validate(),
+            Err(CapabilityError::ConstraintViolation),
+            "MacroRule should reject {label}"
+        );
+    }
+}
+
+#[test]
+fn onboard_macro_normalize_expands_taps_merges_delays_and_drops_trailing_zero() {
+    let raw = OnboardMacroIr {
+        ir_version: MACRO_IR_VERSION,
+        trigger_mode: MacroTriggerMode::OnceOnPress,
+        repeat_interval_ms: Some(0),
+        repeat_count: None,
+        events: vec![
+            MacroHidAction::KeyTap {
+                input: "KeyC".parse().unwrap(),
+                hold_ms: Some(15),
+            },
+            MacroHidAction::Delay { ms: 10 },
+            MacroHidAction::Delay { ms: 20 },
+            MacroHidAction::MouseClick {
+                input: "mouse_left".parse().unwrap(),
+                hold_ms: None,
+            },
+            MacroHidAction::Delay { ms: 0 },
+        ],
+    };
+    let expanded = OnboardMacroIr {
+        ir_version: MACRO_IR_VERSION,
+        trigger_mode: MacroTriggerMode::OnceOnPress,
+        repeat_interval_ms: None,
+        repeat_count: None,
+        events: vec![
+            MacroHidAction::KeyDown {
+                input: "KeyC".parse().unwrap(),
+            },
+            MacroHidAction::Delay { ms: 15 },
+            MacroHidAction::KeyUp {
+                input: "KeyC".parse().unwrap(),
+            },
+            MacroHidAction::Delay { ms: 30 },
+            MacroHidAction::MouseDown {
+                input: "mouse_left".parse().unwrap(),
+            },
+            MacroHidAction::MouseUp {
+                input: "mouse_left".parse().unwrap(),
+            },
+        ],
+    };
+    assert_eq!(raw.normalize(), expanded);
+
+    let altered_key = OnboardMacroIr {
+        events: vec![
+            MacroHidAction::KeyDown {
+                input: "KeyV".parse().unwrap(),
+            },
+            MacroHidAction::Delay { ms: 15 },
+            MacroHidAction::KeyUp {
+                input: "KeyV".parse().unwrap(),
+            },
+        ],
+        ..expanded.clone()
+    };
+    assert_ne!(raw.normalize(), altered_key.normalize());
+
+    let altered_delay = OnboardMacroIr {
+        events: vec![
+            MacroHidAction::KeyDown {
+                input: "KeyC".parse().unwrap(),
+            },
+            MacroHidAction::Delay { ms: 16 },
+            MacroHidAction::KeyUp {
+                input: "KeyC".parse().unwrap(),
+            },
+            MacroHidAction::Delay { ms: 30 },
+            MacroHidAction::MouseDown {
+                input: "mouse_left".parse().unwrap(),
+            },
+            MacroHidAction::MouseUp {
+                input: "mouse_left".parse().unwrap(),
+            },
+        ],
+        ..expanded
+    };
+    assert_ne!(raw.normalize(), altered_delay.normalize());
+}
+
+#[test]
+fn device_target_matcher_uses_typed_logical_device_id() {
+    let invalid_id = LogicalDeviceId::with_discriminator("atk.f1-extreme-2", "1/7");
+    let matcher = rigpanel_plugin_api::DeviceTargetMatcher {
+        logical_device_id: Some(invalid_id),
+        plugin_id: None,
+        category: None,
+    };
+    assert_eq!(
+        matcher.validate(),
+        Err(CapabilityError::ConstraintViolation)
+    );
+}
+
+#[test]
+fn physical_choice_parser_enforces_domain_bounds() {
+    use rigpanel_plugin_api::CapabilityId;
+    assert_eq!(
+        parse_physical_choice(CapabilityId::MousePollingRate, "8000"),
+        Some(8000)
+    );
+    assert_eq!(
+        parse_physical_choice(CapabilityId::MousePollingRate, "1000hz"),
+        Some(1000)
+    );
+    assert_eq!(
+        parse_physical_choice(CapabilityId::MousePollingRate, "9000"),
+        None
+    );
+    assert_eq!(
+        parse_physical_choice(CapabilityId::MousePollingRate, "100"),
+        None
+    );
+    assert_eq!(
+        parse_physical_choice(CapabilityId::MouseDebounce, "0ms"),
+        Some(0)
+    );
+    assert_eq!(
+        parse_physical_choice(CapabilityId::MouseDebounce, "51ms"),
+        None
+    );
+    assert_eq!(
+        parse_physical_choice(CapabilityId::PowerSleepTimeout, "30m"),
+        Some(1800)
+    );
+    assert_eq!(
+        parse_physical_choice(CapabilityId::PowerSleepTimeout, "05s"),
+        None
+    );
+    assert_eq!(
+        parse_physical_choice(CapabilityId::DeviceActiveProfile, "profile_4"),
+        Some(4)
+    );
+    assert_eq!(
+        parse_physical_choice(CapabilityId::DeviceActiveProfile, "0"),
+        None
+    );
+    assert_eq!(
+        parse_physical_choice(CapabilityId::MousePollingRate, "invalid"),
+        None
+    );
 }

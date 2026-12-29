@@ -3,8 +3,8 @@
 
 use rigpanel_devices::DirectHidTarget;
 use rigpanel_plugin_api::{
-    CapabilityError, CapabilityId, DEVICE_BUDGET, DeviceControl, Inspection, Operation, SettingKey,
-    SettingValue,
+    CapabilityError, CapabilityId, DEVICE_BUDGET, DeviceControl, Inspection, Operation,
+    ReadbackRule, SettingKey, SettingValue, UsbId, readback_matches,
 };
 use rigpanel_plugin_host::{
     ExternalTarget,
@@ -53,17 +53,16 @@ pub(crate) fn worker_external(
     if !text.starts_with("{\"scoped\"") {
         return encode(&Err::<(), _>(CapabilityError::UnsupportedOperation));
     }
-    worker_using(
+    worker_using_usb(
         grants_root,
         plugins_dir,
         target,
         text,
         bytecode_cache,
-        |package, bytecode, binding, deadline| {
+        |package, usb, bytecode, binding, deadline| {
             let m = package.manifest();
-            let session =
-                rigpanel_devices::open_direct_hid(m.matches.usb(), m.hid.into(), binding, deadline)
-                    .map_err(direct_hid_error)?;
+            let session = rigpanel_devices::open_direct_hid(usb, m.hid.into(), binding, deadline)
+                .map_err(direct_hid_error)?;
             LuauControl::new_with_bytecode(
                 package,
                 bytecode,
@@ -91,6 +90,28 @@ fn scan_and_verify<'a>(
     Ok(*package)
 }
 
+fn resolve_target_usb(
+    manifest: &rigpanel_plugin_api::ExternalManifest,
+    requested: Option<(u16, u16)>,
+) -> Result<UsbId, CapabilityError> {
+    if let Some((vid, pid)) = requested {
+        let usb = UsbId { vid, pid };
+        manifest
+            .find_usb_match(usb)
+            .map(|item| item.usb())
+            .ok_or(CapabilityError::TargetInvalid)
+    } else {
+        let mut iter = manifest.usb_matches();
+        let Some(first) = iter.next() else {
+            return Err(CapabilityError::TargetInvalid);
+        };
+        if iter.next().is_some() {
+            return Err(CapabilityError::TargetAmbiguous);
+        }
+        Ok(first.usb())
+    }
+}
+
 #[allow(dead_code)]
 pub(crate) fn worker_using<T: HidTransport>(
     grants_root: &Path,
@@ -100,6 +121,32 @@ pub(crate) fn worker_using<T: HidTransport>(
     bytecode_cache: &mut BytecodeCache,
     open: impl FnOnce(
         &Package,
+        &[u8],
+        DirectHidTarget<'_>,
+        Instant,
+    ) -> Result<LuauControl<T>, CapabilityError>,
+) -> Result<String, CapabilityError> {
+    worker_using_usb(
+        grants_root,
+        plugins_dir,
+        target,
+        text,
+        bytecode_cache,
+        |package, _usb, bytecode, target_spec, deadline| {
+            open(package, bytecode, target_spec, deadline)
+        },
+    )
+}
+
+pub(crate) fn worker_using_usb<T: HidTransport>(
+    grants_root: &Path,
+    plugins_dir: &Path,
+    target: ExternalTarget<'_>,
+    text: &str,
+    bytecode_cache: &mut BytecodeCache,
+    open: impl FnOnce(
+        &Package,
+        UsbId,
         &[u8],
         DirectHidTarget<'_>,
         Instant,
@@ -121,10 +168,11 @@ pub(crate) fn worker_using<T: HidTransport>(
         let scan = loader::scan_control_plane(plugins_dir)
             .map_err(|_| CapabilityError::PermissionDenied)?;
         let package = scan_and_verify(&scan.packages, target)?;
+        let target_usb = resolve_target_usb(package.manifest(), body.usb)?;
         let _locks = grant_reader::lock_worker_device(
             grants_root,
             &package.manifest().plugin_id,
-            package.manifest().matches.usb(),
+            target_usb,
         )?;
         let guard = || {
             if Instant::now() >= deadline {
@@ -155,7 +203,7 @@ pub(crate) fn worker_using<T: HidTransport>(
                 request_target(command).map_or(DirectHidTarget::Discover, DirectHidTarget::Bound)
             }
         };
-        let mut device = open(package, &bytecode, target_spec, deadline)?;
+        let mut device = open(package, target_usb, &bytecode, target_spec, deadline)?;
         guard()?;
         prove_request_target(&body.outcome, &device)?;
         let (_, grants) = grant_reader::current_direct(
@@ -170,6 +218,7 @@ pub(crate) fn worker_using<T: HidTransport>(
         trust: body.trust,
         keys: body.keys,
         generation: body.generation,
+        usb: body.usb,
         outcome: reply,
     }))
 }
@@ -212,9 +261,40 @@ fn authorize_command(
             if !grants.settings.read {
                 return Err(CapabilityError::PermissionDenied);
             }
-            let expected = direct_read_keys(manifest);
-            if expected.is_empty() || body.keys != expected {
-                return Err(CapabilityError::UnsupportedCapability);
+            if manifest.schema_version < 4 {
+                let expected = direct_read_keys(manifest);
+                if expected.is_empty() || body.keys != expected {
+                    return Err(CapabilityError::UnsupportedCapability);
+                }
+            } else {
+                if body.keys.is_empty() {
+                    return Err(CapabilityError::UnsupportedCapability);
+                }
+                for (index, wire_key) in body.keys.iter().enumerate() {
+                    if body.keys[..index].contains(wire_key) {
+                        return Err(CapabilityError::UnsupportedCapability);
+                    }
+                    match wire_key.attach(manifest) {
+                        SettingKey::Standard(id) => {
+                            manifest.validate_selector(id, None, false)?;
+                            rigpanel_plugin_host::protocol::scoped_wire::standard_write_class(
+                                manifest, id,
+                            )?;
+                        }
+                        SettingKey::Indexed {
+                            capability,
+                            selector,
+                        } => {
+                            manifest.validate_selector(capability, Some(&selector), false)?;
+                            rigpanel_plugin_host::protocol::scoped_wire::standard_write_class(
+                                manifest, capability,
+                            )?;
+                        }
+                        SettingKey::Custom(key) => {
+                            manifest.custom_setting(&key)?;
+                        }
+                    }
+                }
             }
             let epoch = command.discovery_evidence();
             if epoch.is_some_and(|epoch| !epoch.valid_for(1)) {
@@ -426,7 +506,7 @@ fn direct_batch<T: HidTransport>(
     let mut readings = Vec::with_capacity(keys.len());
     for wire_key in keys {
         let key = wire_key.attach(manifest);
-        let reading = if manifest.schema_version == 3 {
+        let reading = if manifest.schema_version >= 3 {
             device.read_batch_setting(&key)?
         } else {
             Ok(device.read_setting(&key)?)
@@ -508,7 +588,11 @@ fn direct_commit<T: HidTransport>(
     device.write_setting_with_preflight(desired, guard)?;
     let verified = device.read_setting_after_write(key)?;
     validate_typed_value(manifest, &verified, Operation::Read)?;
-    if &verified != desired || device.setting_context(key) != context {
+    let rule = key
+        .capability()
+        .and_then(|id| manifest.descriptor(id).ok())
+        .map_or(ReadbackRule::Exact, |descriptor| descriptor.readback);
+    if !readback_matches(rule, desired, &verified) || device.setting_context(key) != context {
         return Err(CapabilityError::ReadbackMismatch);
     }
     Ok(ApplyResult::Applied)
@@ -516,6 +600,8 @@ fn direct_commit<T: HidTransport>(
 
 #[cfg(test)]
 mod expansion_tests;
+#[cfg(test)]
+mod v4_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

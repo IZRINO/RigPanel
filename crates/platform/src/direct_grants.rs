@@ -267,7 +267,7 @@ fn legacy_scope_unchanged(
         output_report_id: 0x4b,
     };
     let manifest = package.manifest();
-    if manifest.matches.usb() != USB || HidCollection::from(manifest.hid) != COLLECTION {
+    if manifest.primary_match().usb() != USB || HidCollection::from(manifest.hid) != COLLECTION {
         return true;
     }
     // On this collection firmware was Verified, and both formerly Verified

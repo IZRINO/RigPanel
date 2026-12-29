@@ -5,8 +5,8 @@ use crate::transport::{HidPhase, HidTransport, MockHidTransport, PlannedReport};
 use mlua::Value as LuaValue;
 use rigpanel_plugin_api::{
     CanonicalPatch, CapabilityError, CapabilityId, CustomValue, DeviceControl, ExternalManifest,
-    FirmwareVersion, Inspection, Observation, ObservedState, Operation, Setting, SettingKey,
-    SettingValue, Unit, Value, ValueSpecView,
+    FirmwareVersion, GrantClass, Inspection, Observation, ObservedState, Operation, ReadbackRule,
+    Setting, SettingKey, SettingValue, Unit, Value, ValueSpecView,
 };
 use rigpanel_plugin_package::loader::Package;
 use std::time::Instant;
@@ -119,6 +119,27 @@ impl<T: HidTransport> LuauControl<T> {
         self.transport.verify_direct_target()
     }
 
+    pub fn readback_rule(&self, capability: CapabilityId) -> Option<ReadbackRule> {
+        self.manifest
+            .descriptor(capability)
+            .ok()
+            .map(|descriptor| descriptor.readback)
+    }
+
+    fn budget_for_key(&self, key: &SettingKey) -> crate::direct::WriteBudget {
+        if self.manifest.schema_version >= 4
+            && key.capability() == Some(CapabilityId::MacroOnboard)
+            && self
+                .manifest
+                .required_grant(CapabilityId::MacroOnboard, Operation::Write)
+                == Ok(GrantClass::Onboard)
+        {
+            crate::direct::WriteBudget::V4_ONBOARD_MACRO
+        } else {
+            crate::direct::WriteBudget::STANDARD
+        }
+    }
+
     /// Preserve a per-item rejection only when this direct read attempted no I/O.
     pub fn read_batch_setting(
         &mut self,
@@ -193,7 +214,9 @@ impl<T: HidTransport> LuauControl<T> {
         key: &SettingKey,
         phase: HidPhase,
     ) -> Result<SettingValue, CapabilityError> {
-        if matches!(key, SettingKey::Standard(capability) if !capability.is_device_setting()) {
+        if let Some(capability) = key.capability()
+            && !capability.is_device_setting()
+        {
             return Err(CapabilityError::UnsupportedCapability);
         }
         let value = self.read_key_value_in(key, phase)?;
@@ -201,6 +224,13 @@ impl<T: HidTransport> LuauControl<T> {
             SettingKey::Standard(capability) => {
                 Setting::from_value(*capability, &value).map(SettingValue::Standard)
             }
+            SettingKey::Indexed {
+                capability,
+                selector,
+            } => Setting::from_value(*capability, &value).map(|setting| SettingValue::Indexed {
+                selector: selector.clone(),
+                setting,
+            }),
             SettingKey::Custom(key) => {
                 CustomValue::try_from(value).map(|value| SettingValue::Custom {
                     key: key.clone(),
@@ -232,12 +262,15 @@ impl<T: HidTransport> LuauControl<T> {
         self.reads.retain(|sample| &sample.key != key);
         let spec = Self::read_spec(&self.manifest, self.transport.is_direct(), key)?;
         self.check_target()?;
+        self.transport.configure_budget(self.budget_for_key(key));
         let access = self.read_access(key, phase);
         let name = key.luau_name();
+        let selector_arg = runtime::selector_to_luau(&self.runtime.lua, key.selector())
+            .map_err(|_| CapabilityError::InvalidResponse)?;
         let (value, context): (LuaValue, LuaValue) =
             self.runtime
                 .call_with_hid(&mut self.transport, access, &self.runtime.read, |hid| {
-                    (hid, name.as_ref())
+                    (hid, name.as_ref().to_owned(), selector_arg)
                 })?;
         let value = if *key == SettingKey::Standard(CapabilityId::PowerBattery) {
             runtime::read_battery(value).map(Value::from)
@@ -268,6 +301,15 @@ impl<T: HidTransport> LuauControl<T> {
         match key {
             SettingKey::Standard(capability) => {
                 manifest.required_grant(*capability, Operation::Read)?;
+                manifest.validate_selector(*capability, None, false)?;
+                Ok(manifest.descriptor(*capability)?.value)
+            }
+            SettingKey::Indexed {
+                capability,
+                selector,
+            } => {
+                manifest.required_grant(*capability, Operation::Read)?;
+                manifest.validate_selector(*capability, Some(selector), false)?;
                 Ok(manifest.descriptor(*capability)?.value)
             }
             SettingKey::Custom(key) => {
@@ -301,6 +343,18 @@ impl<T: HidTransport> LuauControl<T> {
         Self::read_spec(&self.manifest, self.transport.is_direct(), key)?
             .validate_reading(value)
             .map_err(|_| CapabilityError::InvalidResponse)?;
+        if key.capability() == Some(CapabilityId::MacroOnboard)
+            && let Value::OnboardMacro(macro_ir) = value
+        {
+            let macro_spec = self
+                .manifest
+                .onboard_macro
+                .as_ref()
+                .ok_or(CapabilityError::InvalidResponse)?;
+            macro_ir
+                .validate_against(macro_spec)
+                .map_err(|_| CapabilityError::InvalidResponse)?;
+        }
         self.transport
             .check_key_read_value(key, value, context.map(Context::value))?;
         self.check_target()
@@ -325,6 +379,13 @@ impl<T: HidTransport> LuauControl<T> {
                 self.manifest.validate_patch(&CanonicalPatch {
                     capability: setting.capability(),
                     selector: None,
+                    value: value.clone(),
+                })?;
+            }
+            SettingValue::Indexed { selector, setting } => {
+                self.manifest.validate_patch(&CanonicalPatch {
+                    capability: setting.capability(),
+                    selector: Some(selector.clone()),
                     value: value.clone(),
                 })?;
             }
@@ -353,7 +414,9 @@ impl<T: HidTransport> LuauControl<T> {
                 None => LuaValue::Nil,
                 Some(context) => context.to_luau(&self.runtime.lua)?,
             };
-            self.runtime.call(encode, (name.as_ref(), value, context))
+            let selector = runtime::selector_to_luau(&self.runtime.lua, key.selector())?;
+            self.runtime
+                .call(encode, (name.as_ref(), value, context, selector))
         })();
         let direct = self.transport.is_direct();
         let output = self
@@ -366,7 +429,8 @@ impl<T: HidTransport> LuauControl<T> {
                     error
                 }
             })?;
-        let frames = runtime::read_frames(output, self.manifest.hid, direct)?;
+        let budget = self.budget_for_key(&key);
+        let frames = runtime::read_frames(output, self.manifest.hid, direct, budget)?;
         self.check_target()?;
         self.transport.check_setting_write(
             setting,
@@ -429,6 +493,7 @@ impl<T: HidTransport> LuauControl<T> {
         self.check_setting_encoding(before)?;
         let frames = self.encode_setting(desired)?;
         self.check_setting_write_support(&key)?;
+        self.transport.configure_budget(self.budget_for_key(&key));
         self.transport.freeze_write_plan(&frames)?;
         self.prepared = Some(PreparedWrite {
             setting: desired.clone(),
@@ -482,7 +547,7 @@ impl<T: HidTransport> LuauControl<T> {
             Ok(()) => Ok(true),
             Err(CapabilityError::UnsupportedFirmware) => Ok(false),
             Err(error)
-                if self.manifest.schema_version == 3
+                if self.manifest.schema_version >= 3
                     && self
                         .transport
                         .discard_pre_io_rejection(HidPhase::Compatibility, error) =>
@@ -584,9 +649,10 @@ impl<T: HidTransport> LuauControl<T> {
                 Ok((
                     runtime::to_luau(&self.runtime.lua, &setting.to_value())?,
                     runtime::write_frames(&self.runtime.lua, &prepared.frames)?,
+                    runtime::selector_to_luau(&self.runtime.lua, key.selector())?,
                 ))
             })();
-            let (value, frames) = self
+            let (value, frames, selector) = self
                 .runtime
                 .result(argument, CapabilityError::UnsafeWrite)?;
             self.runtime.call_with_hid::<_, _, ()>(
@@ -601,7 +667,7 @@ impl<T: HidTransport> LuauControl<T> {
                     error: CapabilityError::UnsafeWrite,
                 },
                 write,
-                |hid| (hid, name.as_ref(), value, frames),
+                |hid| (hid, name.as_ref(), value, frames, selector),
             )?;
         } else {
             if self.transport.is_direct() {
@@ -681,14 +747,18 @@ impl<T: HidTransport> DeviceControl for LuauControl<T> {
     fn read(&mut self, capability: CapabilityId) -> Result<Setting, CapabilityError> {
         match self.read_setting(&SettingKey::Standard(capability))? {
             SettingValue::Standard(setting) => Ok(setting),
-            SettingValue::Custom { .. } => Err(CapabilityError::InvalidResponse),
+            SettingValue::Indexed { .. } | SettingValue::Custom { .. } => {
+                Err(CapabilityError::InvalidResponse)
+            }
         }
     }
 
     fn read_after_write(&mut self, capability: CapabilityId) -> Result<Setting, CapabilityError> {
         match self.read_setting_after_write(&SettingKey::Standard(capability))? {
             SettingValue::Standard(setting) => Ok(setting),
-            SettingValue::Custom { .. } => Err(CapabilityError::InvalidResponse),
+            SettingValue::Indexed { .. } | SettingValue::Custom { .. } => {
+                Err(CapabilityError::InvalidResponse)
+            }
         }
     }
 
@@ -741,6 +811,13 @@ fn read_value(spec: ValueSpecView<'_>, value: LuaValue) -> Result<Value, Capabil
             runtime::read_text(value).map(Value::FirmwareVersion)
         }
         (ValueSpecView::Peq, value) => runtime::read_curve(value).map(Value::Peq),
+        (ValueSpecView::Record(fields), value) => runtime::read_record(fields, value),
+        (ValueSpecView::TriggerBinding, value) => {
+            runtime::read_trigger_binding(value).map(Value::TriggerBinding)
+        }
+        (ValueSpecView::OnboardMacro, value) => {
+            runtime::read_onboard_macro(value).map(Value::OnboardMacro)
+        }
         _ => Err(CapabilityError::InvalidResponse),
     }
 }

@@ -1,6 +1,6 @@
 //! Bounded diagnostic wire types shared by offline tooling and the worker.
 
-use crate::{CapabilityId, CustomSettingKey, SettingKey};
+use crate::{CapabilityId, CustomSettingKey, PatchSelector};
 use serde::{Deserialize, Serialize};
 use std::{fmt::Write as _, str::FromStr};
 
@@ -170,6 +170,8 @@ pub struct TraceEvent {
     pub elapsed_us: u64,
     pub capability: Option<CapabilityId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<PatchSelector>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_setting: Option<CustomSettingKey>,
     pub phase: Option<String>,
     pub exchange: u32,
@@ -178,10 +180,14 @@ pub struct TraceEvent {
 }
 
 impl TraceEvent {
-    pub fn setting_key(&self) -> Option<SettingKey> {
-        match (&self.custom_setting, self.capability) {
-            (Some(key), None) => Some(SettingKey::Custom(key.clone())),
-            (None, Some(id)) => Some(SettingKey::Standard(id)),
+    pub fn setting_key(&self) -> Option<crate::SettingKey> {
+        match (&self.custom_setting, self.capability, &self.selector) {
+            (Some(key), None, None) => Some(crate::SettingKey::Custom(key.clone())),
+            (None, Some(id), Some(selector)) => Some(crate::SettingKey::Indexed {
+                capability: id,
+                selector: selector.clone(),
+            }),
+            (None, Some(id), None) => Some(crate::SettingKey::Standard(id)),
             _ => None,
         }
     }

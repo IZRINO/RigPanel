@@ -475,3 +475,183 @@ fn issue_23_external_legacy_grants_never_authorize_or_open_devices() {
         assert!(!path.exists());
     }
 }
+
+const DUAL_MODE_V4_ID: &str = "atk.f1-extreme-2";
+const DUAL_MODE_V4_SOURCE: &str = r#"--[[rigpanel
+schema_version = 4
+version = "0.1.0"
+grant_version = 1
+plugin_id = "atk.f1-extreme-2"
+device = "ATK F1 EXTREME 2.0"
+short_name = "F1 Extreme 2.0"
+category = "mouse"
+power_source = "battery"
+
+[[matches]]
+vid = 0x373B
+pid = 0x11D8
+connection = "wireless_24g"
+role = "receiver"
+
+[[matches]]
+vid = 0x373B
+pid = 0x11E3
+connection = "usb"
+
+[[matches]]
+vid = 0x373B
+pid = 0x11FF
+connection = "ble"
+
+[[hid_collections]]
+alias = "control"
+role = "control"
+interface = 1
+usage_page = 0xFF02
+usage = 0x0002
+input_bytes = 17
+output_bytes = 17
+input_report_id = 0x08
+output_report_id = 0x08
+
+[[capabilities]]
+id = "device.firmware_version"
+type = "firmware_version"
+access = "read"
+readback = "exact"
+
+[[capabilities]]
+id = "mouse.polling_rate"
+type = "choice"
+values = ["125", "250", "500", "1000", "2000", "4000", "8000"]
+access = ["read", "onboard"]
+readback = "exact"
+]]
+return { read = function() return nil end, encode = function() return {} end }
+"#;
+
+#[test]
+fn dual_mode_v4_discovers_second_usb_match_excludes_ble_and_flags_both_online_ambiguous() {
+    let temp = tempfile::tempdir().unwrap();
+    let panel = Platform::new(temp.path().join("grants"), Fake::default());
+    fs::create_dir_all(&panel.plugins).unwrap();
+    fs::create_dir_all(&panel.grants).unwrap();
+    fs::write(panel.plugins.join("atk.rgp.luau"), DUAL_MODE_V4_SOURCE).unwrap();
+
+    let registry = Registry::scan(&panel.plugins);
+    let dongle = UsbId {
+        vid: 0x373B,
+        pid: 0x11D8,
+    };
+    let wired = UsbId {
+        vid: 0x373B,
+        pid: 0x11E3,
+    };
+    assert_eq!(registry.external_models(), vec![dongle, wired]);
+    let wired_target = [42_u64, 99, 1, 2, 3, 4, 10, 20];
+    let dongle_target = [11_u64, 77, 1, 2, 3, 4, 10, 20];
+
+    // Only second match (wired 373B:11E3) connected.
+    let wired_only = Discovery {
+        version: DISCOVERY_VERSION,
+        models: Vec::new(),
+        external: vec![
+            (
+                dongle.vid,
+                dongle.pid,
+                ConnectedModel {
+                    count: 0,
+                    epoch: None,
+                },
+            ),
+            (
+                wired.vid,
+                wired.pid,
+                ConnectedModel {
+                    count: 1,
+                    epoch: Some(DiscoveryEvidence {
+                        power: [10, 20],
+                        arrivals: vec![(42, 99)],
+                    }),
+                },
+            ),
+        ],
+        connected_models: vec![(wired.vid, wired.pid)],
+    };
+    let mut requested = Vec::new();
+    let topologies = collect_hid_topologies(&wired_only, &registry, |reqs| {
+        requested.extend(reqs.iter().map(|r| (r.model, r.interface_number)));
+        reqs.iter()
+            .map(|r| (r.model == wired).then_some(vec![wired_target]))
+            .collect()
+    });
+    assert_eq!(requested.len(), 1);
+    assert_eq!(requested[0], (wired, 1));
+
+    let dashboard = panel
+        .dashboard_for_registry(wired_only, &registry, &topologies)
+        .unwrap();
+    let row = dashboard
+        .devices
+        .iter()
+        .find(|row| row.plugin_id == DUAL_MODE_V4_ID)
+        .unwrap();
+    assert!(row.connected);
+    assert_eq!(row.connected_count, 1);
+    assert_eq!(row.vendor_id, 0x373B);
+    assert_eq!(row.product_id, 0x11E3);
+    assert_eq!(row.connection, Connection::Usb);
+    assert!(row.connection_epoch.is_some());
+    assert!(
+        row.hid_topology
+            .as_ref()
+            .is_some_and(|t| t.contains_target(wired_target))
+    );
+
+    // Both USB matches connected simultaneously -> TargetAmbiguous metadata.
+    let both_online = Discovery {
+        version: DISCOVERY_VERSION,
+        models: Vec::new(),
+        external: vec![
+            (
+                dongle.vid,
+                dongle.pid,
+                ConnectedModel {
+                    count: 1,
+                    epoch: Some(DiscoveryEvidence {
+                        power: [10, 20],
+                        arrivals: vec![(11, 77)],
+                    }),
+                },
+            ),
+            (
+                wired.vid,
+                wired.pid,
+                ConnectedModel {
+                    count: 1,
+                    epoch: Some(DiscoveryEvidence {
+                        power: [10, 20],
+                        arrivals: vec![(42, 99)],
+                    }),
+                },
+            ),
+        ],
+        connected_models: vec![(dongle.vid, dongle.pid), (wired.vid, wired.pid)],
+    };
+    let both_topologies = collect_hid_topologies(&both_online, &registry, |reqs| {
+        assert_eq!(reqs.len(), 2);
+        vec![Some(vec![dongle_target]), Some(vec![wired_target])]
+    });
+    let both_dashboard = panel
+        .dashboard_for_registry(both_online, &registry, &both_topologies)
+        .unwrap();
+    let both_row = both_dashboard
+        .devices
+        .iter()
+        .find(|row| row.plugin_id == DUAL_MODE_V4_ID)
+        .unwrap();
+    assert!(both_row.connected);
+    assert_eq!(both_row.connected_count, 2);
+    assert!(both_row.connection_epoch.is_none());
+    assert!(both_row.hid_topology.is_none());
+}

@@ -106,7 +106,7 @@ pub trait HidTransport {
         _phase: HidPhase,
     ) -> Result<(), CapabilityError> {
         match key {
-            SettingKey::Standard(capability) => {
+            SettingKey::Standard(capability) | SettingKey::Indexed { capability, .. } => {
                 self.begin_read(*capability);
                 Ok(())
             }
@@ -117,7 +117,9 @@ pub trait HidTransport {
     #[doc(hidden)]
     fn check_key_query(&self, key: &SettingKey, request: &[u8]) -> Result<(), CapabilityError> {
         match key {
-            SettingKey::Standard(capability) => self.check_query(*capability, request),
+            SettingKey::Standard(capability) | SettingKey::Indexed { capability, .. } => {
+                self.check_query(*capability, request)
+            }
             SettingKey::Custom(_) => Err(CapabilityError::PermissionDenied),
         }
     }
@@ -130,7 +132,9 @@ pub trait HidTransport {
         context: Option<u64>,
     ) -> Result<(), CapabilityError> {
         match key {
-            SettingKey::Standard(capability) => self.check_read_value(*capability, value, context),
+            SettingKey::Standard(capability) | SettingKey::Indexed { capability, .. } => {
+                self.check_read_value(*capability, value, context)
+            }
             SettingKey::Custom(_) => Err(CapabilityError::PermissionDenied),
         }
     }
@@ -143,7 +147,9 @@ pub trait HidTransport {
         frames: &[Vec<u8>],
     ) -> Result<(), CapabilityError> {
         match setting {
-            SettingValue::Standard(setting) => self.check_write(setting, context, frames),
+            SettingValue::Standard(setting) | SettingValue::Indexed { setting, .. } => {
+                self.check_write(setting, context, frames)
+            }
             SettingValue::Custom { .. } => Err(CapabilityError::PermissionDenied),
         }
     }
@@ -180,6 +186,9 @@ pub trait HidTransport {
             .map(Some)
             .map_err(hid_error)
     }
+
+    #[doc(hidden)]
+    fn configure_budget(&mut self, _budget: crate::direct::WriteBudget) {}
 
     #[doc(hidden)]
     fn freeze_write_plan(&mut self, _plan: &[PlannedReport]) -> Result<(), CapabilityError> {

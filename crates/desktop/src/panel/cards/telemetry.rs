@@ -217,12 +217,16 @@ impl CardTelemetry {
                 presets,
             );
         }
+        if row.category == DeviceCategory::Mouse {
+            telemetry.mouse = MouseTelemetry::from_controls(confirmed);
+        }
         telemetry
     }
 
     pub(in crate::panel) fn replace_settings(&mut self, fresh: Self) {
         self.direct_settings = fresh.direct_settings;
         self.eq_presets = fresh.eq_presets;
+        self.mouse = fresh.mouse;
     }
 
     fn valid_settings<'a>(&'a self, row: &ModelRow) -> Option<&'a SettingsTelemetry> {
@@ -261,6 +265,71 @@ impl CardTelemetry {
             && self.keyboard.actuation_hundredths_mm.is_none()
             && self.keyboard.rapid_trigger.is_none()
             && self.keyboard.profile.is_none()
+    }
+}
+
+impl MouseTelemetry {
+    fn from_controls(controls: &Controls) -> Self {
+        use rigpanel_platform::{PatchSelector, Value};
+        let mut mouse = Self::default();
+        let mut active_stage = None::<u16>;
+        for (capability, reading) in &controls.readings {
+            let Ok(Setting::Canonical { value, .. }) = reading else {
+                continue;
+            };
+            match (capability, value) {
+                (CapabilityId::MousePollingRate, Value::Integer(hz)) => {
+                    mouse.report_rate_hz = u32::try_from(*hz).ok();
+                }
+                (CapabilityId::MousePollingRate, Value::Choice(choice)) => {
+                    mouse.report_rate_hz =
+                        rigpanel_platform::parse_physical_choice(*capability, choice)
+                            .and_then(|hz| u32::try_from(hz).ok());
+                }
+                (CapabilityId::MouseDpiActive, Value::Integer(stage)) => {
+                    active_stage = u16::try_from(*stage).ok().and_then(|s| s.checked_sub(1));
+                }
+                (CapabilityId::DeviceActiveProfile, Value::Integer(profile)) => {
+                    mouse.profile = Some(format!("配置 {profile}"));
+                }
+                (CapabilityId::DeviceActiveProfile, Value::Choice(profile)) => {
+                    mouse.profile = Some(profile.clone());
+                }
+                _ => {}
+            }
+        }
+        let dpi_stage = controls
+            .indexed_readings
+            .iter()
+            .filter_map(|(cap, selector, reading)| {
+                let Ok(Setting::Canonical {
+                    value: Value::Record(fields),
+                    ..
+                }) = reading
+                else {
+                    return None;
+                };
+                if *cap != CapabilityId::MouseDpiStage {
+                    return None;
+                }
+                let PatchSelector::Stage { index } = selector else {
+                    return None;
+                };
+                let Value::Integer(x) = fields.get("x")? else {
+                    return None;
+                };
+                Some((*index, u32::try_from(*x).ok()?))
+            })
+            .collect::<Vec<_>>();
+        mouse.dpi = active_stage
+            .and_then(|wanted| {
+                dpi_stage
+                    .iter()
+                    .find(|(index, _)| *index == wanted)
+                    .map(|(_, dpi)| *dpi)
+            })
+            .or_else(|| dpi_stage.first().map(|(_, dpi)| *dpi));
+        mouse
     }
 }
 

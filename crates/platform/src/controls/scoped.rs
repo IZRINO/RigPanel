@@ -35,13 +35,13 @@ fn call_scoped_worker(
     ctx: Option<&PlatformContext>,
     root: &Path,
     package: &Package,
+    usb: UsbId,
     body: &str,
     map_error: fn(HostError) -> CapabilityError,
 ) -> Result<String, CapabilityError> {
     #[cfg(all(windows, feature = "test-fixtures"))]
     if let Some(exe) = current_test_worker_exe() {
         let directory = lock_directory(root)?;
-        let usb = package.manifest().matches.usb();
         let worker = host::DeviceWorkerKey::new(usb.vid, usb.pid, &directory);
         let target =
             host::ExternalTarget::new(&package.manifest().plugin_id, package.content_sha256())
@@ -54,7 +54,43 @@ fn call_scoped_worker(
     let sup = ctx.map(|c| c.supervisor().as_ref());
     #[cfg(not(windows))]
     let sup = None;
-    call_worker_with_supervisor(sup, root, package, body, map_error)
+    call_worker_with_supervisor(sup, root, package, usb, body, map_error)
+}
+
+fn wire_usb(manifest: &rigpanel_plugin_api::ExternalManifest, usb: UsbId) -> Option<(u16, u16)> {
+    (manifest.schema_version >= 4 || manifest.usb_matches().count() > 1)
+        .then_some((usb.vid, usb.pid))
+}
+
+fn resolve_cli_usb(package: &Package) -> Result<UsbId, CapabilityError> {
+    let usb_ids: Vec<UsbId> = package
+        .manifest()
+        .usb_matches()
+        .map(|item| item.usb())
+        .collect();
+    match usb_ids.as_slice() {
+        [] => Err(CapabilityError::TargetInvalid),
+        [only] => Ok(*only),
+        many => {
+            let (presence, _) = rigpanel_devices::usb_presence_and_models(many)
+                .map_err(|_| CapabilityError::EnumerationFailed)?;
+            let mut active = None;
+            let mut total = 0usize;
+            for (usb, state) in many.iter().copied().zip(presence) {
+                if state.count > 0 {
+                    total += state.count;
+                    if active.is_none() {
+                        active = Some(usb);
+                    }
+                }
+            }
+            match (active, total) {
+                (Some(usb), 1) => Ok(usb),
+                (None, _) => Err(CapabilityError::TargetInvalid),
+                _ => Err(CapabilityError::TargetAmbiguous),
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -88,14 +124,16 @@ fn direct_host_error(error: HostError) -> CapabilityError {
 fn exchange_scoped_with(
     keys: Vec<Key>,
     generation: Stamp,
+    usb: Option<(u16, u16)>,
     command: Command,
     call: impl FnOnce(&str) -> Result<String, CapabilityError>,
 ) -> Result<Outcome, CapabilityError> {
-    let body = encode(&Body::new(
+    let body = encode(&Body::with_usb(
         DirectTrust::DirectHid,
         keys.clone(),
         command,
         Some(generation),
+        usb,
     ))?;
     let uncertain = CapabilityError::Unconfirmed;
     let text = call(&body)?;
@@ -105,6 +143,7 @@ fn exchange_scoped_with(
     if reply.version != VERSION
         || reply.trust != DirectTrust::DirectHid
         || reply.generation != Some(generation)
+        || reply.usb != usb
         || reply.keys != keys
     {
         return Err(uncertain);
@@ -150,8 +189,8 @@ pub fn controls_for_settings_with(
     }
     let root = ctx.data_dir().grants();
     let registry = ctx.plugin_cache().for_id_verified(&row.plugin_id);
-    read_foreground_direct_with_registry(&root, &registry, row, |package, body| {
-        call_scoped_worker(Some(ctx), &root, package, body, direct_host_error)
+    read_foreground_direct_with_registry(&root, &registry, row, |package, usb, body| {
+        call_scoped_worker(Some(ctx), &root, package, usb, body, direct_host_error)
     })
 }
 
@@ -159,7 +198,7 @@ fn read_foreground_direct_with_registry(
     root: &Path,
     registry: &Registry,
     row: &ModelRow,
-    call: impl Fn(&Package, &str) -> Result<String, CapabilityError>,
+    call: impl Fn(&Package, UsbId, &str) -> Result<String, CapabilityError>,
 ) -> Result<Controls, CapabilityError> {
     if row.connected_count > 1 {
         return Err(CapabilityError::TargetAmbiguous);
@@ -177,12 +216,14 @@ fn read_foreground_direct_with_registry(
             .as_deref()
             .ok_or(CapabilityError::PermissionDenied)?,
     )?;
-    if package.manifest().matches.usb().vid != row.vendor_id
-        || package.manifest().matches.usb().pid != row.product_id
-    {
+    let target_usb = UsbId {
+        vid: row.vendor_id,
+        pid: row.product_id,
+    };
+    if package.manifest().find_usb_match(target_usb).is_none() {
         return Err(CapabilityError::TargetInvalid);
     }
-    let _lock = lock(root, package, false)?;
+    let _lock = lock(root, package, target_usb, false)?;
     external::recheck(root, package)?;
     let (generation, grants) = direct_details(root, package)?;
     if !grants.settings.read
@@ -190,9 +231,14 @@ fn read_foreground_direct_with_registry(
     {
         return Err(CapabilityError::PermissionDenied);
     }
-    read_direct_with(root, package, Some(epoch.0.clone()), None, |body| {
-        call(package, body)
-    })
+    read_direct_with(
+        root,
+        package,
+        target_usb,
+        Some(epoch.0.clone()),
+        None,
+        |body| call(package, target_usb, body),
+    )
 }
 
 pub fn controls_direct(id: &str, sha256: &str) -> Result<Controls, CapabilityError> {
@@ -208,26 +254,117 @@ pub fn controls_direct_with(
     let root = ctx.data_dir().grants();
     let registry = ctx.plugin_cache().for_id_verified(id);
     let package = direct_package(&root, &registry, id, sha256)?;
-    let _lock = lock(&root, package, false)?;
+    let target_usb = resolve_cli_usb(package)?;
+    let _lock = lock(&root, package, target_usb, false)?;
     external::recheck(&root, package)?;
-    read_direct_with(&root, package, None, None, |body| {
-        call_scoped_worker(Some(ctx), &root, package, body, direct_host_error)
+    read_direct_with(&root, package, target_usb, None, None, |body| {
+        call_scoped_worker(
+            Some(ctx),
+            &root,
+            package,
+            target_usb,
+            body,
+            direct_host_error,
+        )
     })
 }
 
 fn read_direct_with(
     root: &Path,
     package: &Package,
+    usb: UsbId,
     epoch: Option<DiscoveryEvidence>,
     target: Option<[u64; 8]>,
     call: impl FnOnce(&str) -> Result<String, CapabilityError>,
 ) -> Result<Controls, CapabilityError> {
-    read_direct_batch_with(root, package, Command::ReadAll { epoch, target }, call)
+    read_direct_batch_with(
+        root,
+        package,
+        usb,
+        direct_read_keys(package.manifest()),
+        Command::ReadAll { epoch, target },
+        call,
+    )
+}
+
+pub fn read_indexed_settings_with(
+    ctx: &PlatformContext,
+    row: &ModelRow,
+    keys: Vec<(CapabilityId, PatchSelector)>,
+) -> Result<Controls, CapabilityError> {
+    if row.content_sha256.is_none() || !row.direct_permissions.settings.read {
+        return Err(CapabilityError::PermissionDenied);
+    }
+    if row.connected_count > 1 {
+        return Err(CapabilityError::TargetAmbiguous);
+    }
+    let epoch = row
+        .connection_epoch
+        .as_ref()
+        .filter(|epoch| row.connected_count == 1 && epoch.0.valid_for(1))
+        .ok_or(CapabilityError::TargetInvalid)?;
+    let root = ctx.data_dir().grants();
+    let registry = ctx.plugin_cache().for_id_verified(&row.plugin_id);
+    let package = direct_package(
+        &root,
+        &registry,
+        &row.plugin_id,
+        row.content_sha256
+            .as_deref()
+            .ok_or(CapabilityError::PermissionDenied)?,
+    )?;
+    let target_usb = UsbId {
+        vid: row.vendor_id,
+        pid: row.product_id,
+    };
+    if package.manifest().find_usb_match(target_usb).is_none() {
+        return Err(CapabilityError::TargetInvalid);
+    }
+    let mut wire_keys = Vec::with_capacity(keys.len());
+    for (capability, selector) in keys {
+        package
+            .manifest()
+            .validate_selector(capability, Some(&selector), false)?;
+        wire_keys.push(Key::Indexed {
+            capability,
+            selector,
+        });
+    }
+    let _lock = lock(&root, package, target_usb, false)?;
+    external::recheck(&root, package)?;
+    let (generation, grants) = direct_details(&root, package)?;
+    if !grants.settings.read
+        || row.direct_authorization != Some(DirectAuthorizationEpoch(generation))
+    {
+        return Err(CapabilityError::PermissionDenied);
+    }
+    read_direct_batch_with(
+        &root,
+        package,
+        target_usb,
+        wire_keys,
+        Command::ReadAll {
+            epoch: Some(epoch.0.clone()),
+            target: None,
+        },
+        |body| {
+            call_scoped_worker(
+                Some(ctx),
+                &root,
+                package,
+                target_usb,
+                body,
+                direct_host_error,
+            )
+        },
+    )
 }
 
 fn read_direct_batch_with(
     root: &Path,
     package: &Package,
+    usb: UsbId,
+    keys: Vec<Key>,
     command: Command,
     call: impl FnOnce(&str) -> Result<String, CapabilityError>,
 ) -> Result<Controls, CapabilityError> {
@@ -236,14 +373,18 @@ fn read_direct_batch_with(
     if !grants.settings.read {
         return Err(CapabilityError::PermissionDenied);
     }
-    let keys = direct_read_keys(manifest);
     if keys.is_empty() {
         return Err(CapabilityError::UnsupportedCapability);
     }
     let epoch = command.discovery_evidence().cloned();
     let target = request_target(&command);
-    let Outcome::Settings(batch) =
-        exchange_scoped_with(keys.clone(), Stamp::DirectHid(generation), command, call)?
+    let Outcome::Settings(batch) = exchange_scoped_with(
+        keys.clone(),
+        Stamp::DirectHid(generation),
+        wire_usb(manifest, usb),
+        command,
+        call,
+    )?
     else {
         return Err(CapabilityError::Unconfirmed);
     };
@@ -262,6 +403,8 @@ fn read_direct_batch_with(
     let mut descriptors = Vec::new();
     let mut readings = Vec::new();
     let mut writable = Vec::new();
+    let mut indexed_readings = Vec::new();
+    let mut indexed_writable = Vec::new();
     let mut custom_descriptors = Vec::new();
     let mut custom_readings = Vec::new();
     let mut custom_writable = Vec::new();
@@ -275,6 +418,12 @@ fn read_direct_batch_with(
                     SettingKey::Standard(id) => {
                         descriptors.push(manifest.descriptor(id)?.into());
                         readings.push((id, Err(error)));
+                    }
+                    SettingKey::Indexed {
+                        capability,
+                        selector,
+                    } => {
+                        indexed_readings.push((capability, selector, Err(error)));
                     }
                     SettingKey::Custom(key) => {
                         custom_descriptors.push(manifest.custom_setting(&key)?.clone());
@@ -304,6 +453,13 @@ fn read_direct_batch_with(
                 }
                 readings.push((id, Ok(value)));
             }
+            SettingValue::Indexed { selector, setting } => {
+                let id = setting.capability();
+                if reply.writable {
+                    indexed_writable.push((id, selector.clone()));
+                }
+                indexed_readings.push((id, selector, Ok(setting)));
+            }
             SettingValue::Custom { key, value } => {
                 custom_descriptors.push(manifest.custom_setting(&key)?.clone());
                 if reply.writable {
@@ -317,7 +473,8 @@ fn read_direct_batch_with(
         binding: SessionBinding {
             plugin_id: manifest.plugin_id.clone(),
             content_sha256: Some(package.content_sha256().into()),
-            target: batch.target,
+            usb,
+            attachment: AttachmentProof::from_raw(batch.target),
             contexts,
             direct: Some(DirectBinding {
                 generation,
@@ -326,10 +483,12 @@ fn read_direct_batch_with(
             active: Arc::new(AtomicBool::new(true)),
         },
         readings,
+        indexed_readings,
         firmware: None,
         direct_permissions: grants.settings,
         descriptors,
         writable,
+        indexed_writable,
         custom_descriptors,
         custom_readings,
         custom_writable,
@@ -340,8 +499,8 @@ fn read_direct_batch_with(
 pub(super) fn read_battery_direct(row: &ModelRow) -> Result<BatteryReading, CapabilityError> {
     let root = root()?;
     let registry = Registry::for_id(&plugin_dir(&root), &row.plugin_id);
-    read_battery_direct_with_registry(&root, &registry, row, |package, body| {
-        call_scoped_worker(None, &root, package, body, direct_host_error)
+    read_battery_direct_with_registry(&root, &registry, row, |package, usb, body| {
+        call_scoped_worker(None, &root, package, usb, body, direct_host_error)
     })
 }
 
@@ -351,8 +510,8 @@ pub(super) fn read_battery_direct_for(
 ) -> Result<BatteryReading, CapabilityError> {
     let root = ctx.data_dir().grants();
     let registry = ctx.plugin_cache().for_id_verified(&row.plugin_id);
-    read_battery_direct_with_registry(&root, &registry, row, |package, body| {
-        call_scoped_worker(Some(ctx), &root, package, body, direct_host_error)
+    read_battery_direct_with_registry(&root, &registry, row, |package, usb, body| {
+        call_scoped_worker(Some(ctx), &root, package, usb, body, direct_host_error)
     })
 }
 
@@ -360,7 +519,7 @@ fn read_battery_direct_with_registry(
     root: &Path,
     registry: &Registry,
     row: &ModelRow,
-    call: impl FnOnce(&Package, &str) -> Result<String, CapabilityError>,
+    call: impl FnOnce(&Package, UsbId, &str) -> Result<String, CapabilityError>,
 ) -> Result<BatteryReading, CapabilityError> {
     if !row.direct_battery_available() {
         return Err(CapabilityError::UnsupportedCapability);
@@ -399,8 +558,11 @@ fn read_battery_direct_with_registry(
         .as_deref()
         .ok_or(CapabilityError::PermissionDenied)?;
     let package = direct_package(root, registry, &row.plugin_id, sha)?;
-    let usb = package.manifest().matches.usb();
-    if (usb.vid, usb.pid) != (row.vendor_id, row.product_id) {
+    let target_usb = UsbId {
+        vid: row.vendor_id,
+        pid: row.product_id,
+    };
+    if package.manifest().find_usb_match(target_usb).is_none() {
         return Err(CapabilityError::TargetInvalid);
     }
     if !direct_grants::support(package)
@@ -409,7 +571,7 @@ fn read_battery_direct_with_registry(
     {
         return Err(CapabilityError::UnsupportedCapability);
     }
-    let _lock = lock(root, package, false)?;
+    let _lock = lock(root, package, target_usb, false)?;
     external::recheck(root, package)?;
     let (generation, grants) = direct_details(root, package)?;
     if !grants.settings.read
@@ -421,11 +583,12 @@ fn read_battery_direct_with_registry(
     let Outcome::Battery(sample) = exchange_scoped_with(
         vec![Key::Standard(BATTERY)],
         Stamp::DirectHid(generation),
+        wire_usb(package.manifest(), target_usb),
         Command::ReadBattery {
             epoch: epoch.0.clone(),
             expected_targets: topology.0.clone(),
         },
-        |body| call(package, body),
+        |body| call(package, target_usb, body),
     )?
     else {
         return Err(CapabilityError::Unconfirmed);
@@ -457,11 +620,22 @@ pub fn inspect_direct_with_context(
     let root = ctx.data_dir().grants();
     let registry = ctx.plugin_cache().for_id_verified(id);
     let package = direct_package(&root, &registry, id, sha256)?;
+    let target_usb = resolve_cli_usb(package)?;
     inspect_direct_rechecked(
         &root,
         package,
+        target_usb,
         || external::recheck(&root, package),
-        |body| call_scoped_worker(Some(ctx), &root, package, body, direct_host_error),
+        |body| {
+            call_scoped_worker(
+                Some(ctx),
+                &root,
+                package,
+                target_usb,
+                body,
+                direct_host_error,
+            )
+        },
     )
 }
 
@@ -478,8 +652,8 @@ pub fn inspect_direct_for_model_with(
 ) -> Result<Inspection, CapabilityError> {
     let root = ctx.data_dir().grants();
     let registry = ctx.plugin_cache().for_id_verified(&row.plugin_id);
-    inspect_foreground_direct_with_registry(&root, &registry, row, |package, body| {
-        call_scoped_worker(Some(ctx), &root, package, body, direct_host_error)
+    inspect_foreground_direct_with_registry(&root, &registry, row, |package, usb, body| {
+        call_scoped_worker(Some(ctx), &root, package, usb, body, direct_host_error)
     })
 }
 
@@ -487,7 +661,7 @@ fn inspect_foreground_direct_with_registry(
     root: &Path,
     registry: &Registry,
     row: &ModelRow,
-    call: impl FnOnce(&Package, &str) -> Result<String, CapabilityError>,
+    call: impl FnOnce(&Package, UsbId, &str) -> Result<String, CapabilityError>,
 ) -> Result<Inspection, CapabilityError> {
     if !row.direct_permissions.inspect {
         return Err(CapabilityError::PermissionDenied);
@@ -510,11 +684,14 @@ fn inspect_foreground_direct_with_registry(
         .as_deref()
         .ok_or(CapabilityError::PermissionDenied)?;
     let package = direct_package(root, registry, &row.plugin_id, sha)?;
-    let usb = package.manifest().matches.usb();
-    if (usb.vid, usb.pid) != (row.vendor_id, row.product_id) {
+    let target_usb = UsbId {
+        vid: row.vendor_id,
+        pid: row.product_id,
+    };
+    if package.manifest().find_usb_match(target_usb).is_none() {
         return Err(CapabilityError::TargetInvalid);
     }
-    let _lock = lock(root, package, false)?;
+    let _lock = lock(root, package, target_usb, false)?;
     external::recheck(root, package)?;
     let authorization = direct_grants::authorization(root, package)
         .map_err(|_| CapabilityError::GrantUnavailable)?;
@@ -527,11 +704,12 @@ fn inspect_foreground_direct_with_registry(
     let Outcome::Inspected { inspection, target } = exchange_scoped_with(
         vec![Key::Standard(FIRMWARE)],
         Stamp::DirectHid(authorization.generation),
+        wire_usb(package.manifest(), target_usb),
         Command::InspectForModel {
             epoch: epoch.0.clone(),
             expected_targets: topology.0.clone(),
         },
-        |body| call(package, body),
+        |body| call(package, target_usb, body),
     )?
     else {
         return Err(CapabilityError::Unconfirmed);
@@ -546,10 +724,11 @@ fn inspect_foreground_direct_with_registry(
 fn inspect_direct_rechecked(
     root: &Path,
     package: &Package,
+    usb: UsbId,
     recheck: impl FnOnce() -> Result<(), CapabilityError>,
     call: impl FnOnce(&str) -> Result<String, CapabilityError>,
 ) -> Result<Inspection, CapabilityError> {
-    let _lock = lock(root, package, false)?;
+    let _lock = lock(root, package, usb, false)?;
     recheck()?;
     let (generation, grants) = direct_details(root, package)?;
     if !grants.inspect {
@@ -558,6 +737,7 @@ fn inspect_direct_rechecked(
     let Outcome::Inspection(inspection) = exchange_scoped_with(
         vec![Key::Standard(FIRMWARE)],
         Stamp::DirectHid(generation),
+        wire_usb(package.manifest(), usb),
         Command::Inspect,
         call,
     )?
@@ -642,6 +822,42 @@ pub fn apply_custom_setting_with(
     )
 }
 
+pub fn apply_indexed_setting_with(
+    ctx: &PlatformContext,
+    binding: &SessionBinding,
+    selector: PatchSelector,
+    expected: Setting,
+    desired: Setting,
+) -> Result<ApplyResult, CapabilityError> {
+    binding.check_active()?;
+    let sha = binding
+        .content_sha256
+        .as_deref()
+        .ok_or(CapabilityError::UnsupportedCapability)?;
+    let root = ctx.data_dir().grants();
+    let registry = ctx.plugin_cache().for_id_verified(&binding.plugin_id);
+    let package =
+        direct_package(&root, &registry, &binding.plugin_id, sha).inspect_err(|error| {
+            if *error == CapabilityError::PermissionDenied {
+                binding.invalidate();
+            }
+        })?;
+    apply_direct_single_tx(
+        Some(ctx),
+        &root,
+        package,
+        binding,
+        SettingValue::Indexed {
+            selector: selector.clone(),
+            setting: expected,
+        },
+        SettingValue::Indexed {
+            selector,
+            setting: desired,
+        },
+    )
+}
+
 /// Production single-transaction `CompareAndCommit` over persistent `RGP3`.
 fn apply_direct_single_tx(
     ctx: Option<&PlatformContext>,
@@ -655,13 +871,20 @@ fn apply_direct_single_tx(
     let key = desired.key();
     let wire_key = match &key {
         SettingKey::Standard(id) => Key::Standard(*id),
+        SettingKey::Indexed {
+            capability,
+            selector,
+        } => Key::Indexed {
+            capability: *capability,
+            selector: selector.clone(),
+        },
         SettingKey::Custom(key) => Key::Custom(key.id.clone()),
     };
     if expected.key() != key {
         return Err(CapabilityError::InvalidResponse);
     }
     let result = (|| {
-        let _lock = lock(root, package, false)?;
+        let _lock = lock(root, package, binding.usb, false)?;
         binding.check_active()?;
         external::recheck(root, package)?;
         let (generation, grants) = direct_details(root, package)?;
@@ -682,13 +905,14 @@ fn apply_direct_single_tx(
         let Outcome::Committed(result) = exchange_scoped_with(
             vec![wire_key.clone()],
             Stamp::DirectHid(generation),
+            wire_usb(manifest, binding.usb),
             Command::CompareAndCommit {
-                target: binding.target,
+                target: binding.attachment.as_raw(),
                 expected: expected.into(),
                 desired: desired.into(),
                 context,
             },
-            |body| call_scoped_worker(ctx, root, package, body, direct_host_error),
+            |body| call_scoped_worker(ctx, root, package, binding.usb, body, direct_host_error),
         )?
         else {
             return Err(CapabilityError::Unconfirmed);
@@ -716,13 +940,20 @@ fn apply_direct_rechecked(
     let key = desired.key();
     let wire_key = match &key {
         SettingKey::Standard(id) => Key::Standard(*id),
+        SettingKey::Indexed {
+            capability,
+            selector,
+        } => Key::Indexed {
+            capability: *capability,
+            selector: selector.clone(),
+        },
         SettingKey::Custom(key) => Key::Custom(key.id.clone()),
     };
     if expected.key() != key {
         return Err(CapabilityError::InvalidResponse);
     }
     let result = (|| {
-        let _lock = lock(root, package, false)?;
+        let _lock = lock(root, package, binding.usb, false)?;
         binding.check_active()?;
         recheck()?;
         let (generation, grants) = direct_details(root, package)?;
@@ -743,6 +974,7 @@ fn apply_direct_rechecked(
             exchange_scoped_with(
                 vec![wire_key.clone()],
                 Stamp::DirectHid(generation),
+                wire_usb(manifest, binding.usb),
                 command,
                 &call,
             )
@@ -785,7 +1017,7 @@ fn exchange_apply(
     exchange: impl Fn(Command) -> Result<Outcome, CapabilityError>,
 ) -> Result<ApplyResult, CapabilityError> {
     let key = desired.key();
-    let target = binding.target;
+    let target = binding.attachment.as_raw();
     let Outcome::Snapshot(fresh) = exchange(Command::Snapshot { target })? else {
         return Err(CapabilityError::Unconfirmed);
     };

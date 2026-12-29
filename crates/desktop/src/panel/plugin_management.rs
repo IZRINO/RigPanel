@@ -221,7 +221,7 @@ impl EventEmitter<PluginManagementEvent> for PluginManagement {}
 
 enum Screen {
     Import(ImportReview),
-    Permissions(ManagedPlugin, PermissionChange),
+    Permissions(Box<ManagedPlugin>, PermissionChange),
     Delete(PluginFile, Option<String>),
     Template(TemplateForm),
     SourceForm(SourceForm),
@@ -1289,7 +1289,7 @@ fn test_feedback(report: &Report, version: Option<&str>) -> Feedback {
             let key = case.key();
             let name = match &key {
                 rigpanel_platform::SettingKey::Standard(id) => text::capability(*id).into(),
-                _ => key.luau_name(),
+                _ => key.display_name(),
             };
             Some(format!(
                 "{}（{}）：{}",

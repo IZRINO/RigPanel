@@ -230,8 +230,10 @@ impl Candidate {
     }
 
     pub fn matches(&self, models: &[(u16, u16)]) -> bool {
-        let device = self.entry().device_match;
-        models.contains(&(device.vid, device.pid))
+        self.entry().all_matches().any(|device| {
+            device.connection != rigpanel_plugin_api::Connection::Ble
+                && models.contains(&(device.vid, device.pid))
+        })
     }
 }
 

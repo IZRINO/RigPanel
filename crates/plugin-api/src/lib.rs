@@ -14,7 +14,7 @@ mod schema;
 mod settings;
 pub use custom::*;
 pub use identity::{
-    GrantIdentity, LogicalDeviceId, PhysicalDeviceKey, SessionBinding, WorkerPoolKey,
+    AttachmentProof, GrantIdentity, LogicalDeviceId, PhysicalDeviceKey, WorkerPoolKey,
 };
 pub use input::*;
 pub use macro_ir::*;
@@ -220,7 +220,6 @@ pub enum ReadbackRule {
     Exact,
     Unavailable,
     Normalized,
-    SlotDigest,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,20 +270,10 @@ pub struct CapabilityDescriptor {
     pub evidence: EvidenceRef,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Selector {
-    Band(u16),
-    Stage(u16),
-    Key(u16),
-    Layer(u16),
-    Slot(u16),
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CanonicalPatch {
     pub capability: CapabilityId,
-    pub selector: Option<Selector>,
+    pub selector: Option<PatchSelector>,
     pub value: Value,
 }
 

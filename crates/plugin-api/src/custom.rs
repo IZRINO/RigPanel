@@ -1,8 +1,8 @@
 //! Settings confined to the device page and the declaring plugin.
 
 use crate::{
-    CapabilityError, CapabilityId, ChoiceValues, GrantClass, ReadbackRule, Setting, Unit, Value,
-    ValueSpecView, valid_plugin_id,
+    CapabilityError, CapabilityId, ChoiceValues, GrantClass, PatchSelector, ReadbackRule, Setting,
+    Unit, Value, ValueSpecView, valid_plugin_id,
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -47,15 +47,68 @@ impl CustomSettingKey {
 #[serde(rename_all = "snake_case")]
 pub enum SettingKey {
     Standard(CapabilityId),
+    Indexed {
+        capability: CapabilityId,
+        selector: PatchSelector,
+    },
     Custom(CustomSettingKey),
 }
 
 impl SettingKey {
+    pub fn standard_with_selector(
+        capability: CapabilityId,
+        selector: Option<PatchSelector>,
+    ) -> Self {
+        match selector {
+            None => Self::Standard(capability),
+            Some(selector) => Self::Indexed {
+                capability,
+                selector,
+            },
+        }
+    }
+
+    pub fn capability(&self) -> Option<CapabilityId> {
+        match self {
+            Self::Standard(id) => Some(*id),
+            Self::Indexed { capability, .. } => Some(*capability),
+            Self::Custom(_) => None,
+        }
+    }
+
+    pub fn selector(&self) -> Option<&PatchSelector> {
+        match self {
+            Self::Indexed { selector, .. } => Some(selector),
+            Self::Standard(_) | Self::Custom(_) => None,
+        }
+    }
+
     /// The callback has only the local key. The host retains the plugin identity.
     pub fn luau_name(&self) -> Cow<'_, str> {
         match self {
             Self::Standard(id) => id.as_str().into(),
+            Self::Indexed { capability, .. } => capability.as_str().into(),
             Self::Custom(key) => format!("setting.{}", key.id).into(),
+        }
+    }
+
+    pub fn display_name(&self) -> Cow<'_, str> {
+        match self {
+            Self::Indexed {
+                capability,
+                selector,
+            } => {
+                let suffix = match selector {
+                    PatchSelector::Profile { index } => format!("profile:{index}"),
+                    PatchSelector::Trigger { input, .. } => format!("trigger:{}", input.as_str()),
+                    PatchSelector::MacroSlot { slot, .. } => format!("macro_slot:{slot}"),
+                    PatchSelector::Band { index } => format!("band:{index}"),
+                    PatchSelector::Stage { index } => format!("stage:{index}"),
+                    PatchSelector::Layer { index } => format!("layer:{index}"),
+                };
+                format!("{}[{suffix}]", capability.as_str()).into()
+            }
+            other => other.luau_name(),
         }
     }
 }
@@ -112,6 +165,10 @@ impl TryFrom<&Value> for CustomValue {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum SettingValue {
     Standard(Setting),
+    Indexed {
+        selector: PatchSelector,
+        setting: Setting,
+    },
     Custom {
         key: CustomSettingKey,
         value: CustomValue,
@@ -122,13 +179,24 @@ impl SettingValue {
     pub fn key(&self) -> SettingKey {
         match self {
             Self::Standard(setting) => SettingKey::Standard(setting.capability()),
+            Self::Indexed { selector, setting } => SettingKey::Indexed {
+                capability: setting.capability(),
+                selector: selector.clone(),
+            },
             Self::Custom { key, .. } => SettingKey::Custom(key.clone()),
+        }
+    }
+
+    pub fn selector(&self) -> Option<&PatchSelector> {
+        match self {
+            Self::Indexed { selector, .. } => Some(selector),
+            Self::Standard(_) | Self::Custom { .. } => None,
         }
     }
 
     pub fn to_value(&self) -> Value {
         match self {
-            Self::Standard(setting) => setting.to_value(),
+            Self::Standard(setting) | Self::Indexed { setting, .. } => setting.to_value(),
             Self::Custom { value, .. } => value.to_value(),
         }
     }
@@ -227,7 +295,7 @@ impl TryFrom<SettingFields> for ExternalSetting {
             }
             _ => return Err(CapabilityError::InvalidDescriptor),
         };
-        if fields.readback == ReadbackRule::Unavailable {
+        if fields.readback != ReadbackRule::Exact {
             return Err(CapabilityError::InvalidDescriptor);
         }
         let setting = Self {
@@ -286,7 +354,8 @@ impl ExternalSetting {
     }
 
     pub(crate) fn validate(&self) -> Result<(), CapabilityError> {
-        if !valid_custom_setting_id(&self.id)
+        if self.readback != ReadbackRule::Exact
+            || !valid_custom_setting_id(&self.id)
             || !valid_setting_text(&self.label)
             || !valid_setting_text(&self.group)
             || self.options().iter().any(|option| {

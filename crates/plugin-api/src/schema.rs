@@ -430,7 +430,7 @@ impl ValueSpecView<'_> {
             (Self::Peq, Value::Peq(curve)) => curve.validate().is_ok(),
             (Self::TriggerBinding, Value::TriggerBinding(binding)) => binding.validate().is_ok(),
             (Self::OnboardMacro, Value::OnboardMacro(macro_ir)) => {
-                macro_ir.ir_version == crate::MACRO_IR_VERSION && !macro_ir.events.is_empty()
+                macro_ir.validate_standalone().is_ok()
             }
             (Self::List { item, max_items }, Value::List(values)) => {
                 values.len() <= usize::from(*max_items)

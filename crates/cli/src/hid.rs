@@ -280,7 +280,10 @@ mod tests {
         let (header, _) = demo.split_once("[match]").unwrap();
         let package = format!("{header}{fragment}]]\nreturn {{}}\n");
         let parsed = parse(PackageFormat::SingleFile, package.as_bytes()).unwrap();
-        assert_eq!(parsed.manifest().matches.connection, Connection::Usb);
+        assert_eq!(
+            parsed.manifest().primary_match().connection,
+            Connection::Usb
+        );
         assert_eq!(parsed.manifest().hid.input_report_id, 0x4b);
     }
 

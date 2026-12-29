@@ -9,6 +9,7 @@ use crate::{
     MAX_CUSTOM_SETTINGS, MAX_CUSTOM_SETTINGS_V4, MAX_MODEL_HOTSPOTS, ModelHotspot,
     OnboardMacroSpec, Operation, OwnedValueSpec, PatchSelector, PowerSource, RAPID_TRIGGER_FIELDS,
     ReadbackRule, SelectorKind, Setting, TargetRole, Unit, UsbId, Value, ValueSpec, ValueSpecView,
+    parse_physical_choice,
 };
 use rigpanel_devices::HidCollection;
 use serde::Deserialize;
@@ -243,8 +244,7 @@ pub struct ExternalManifest {
     pub short_name: String,
     pub category: DeviceCategory,
     pub power_source: PowerSource,
-    pub matches: ExternalMatch,
-    pub extra_matches: Vec<ExternalMatch>,
+    matches: Vec<ExternalMatch>,
     pub hid: HidCollectionSpec,
     pub hid_collections: Vec<NamedHidCollection>,
     pub eq_sample_rate_hz: Option<u32>,
@@ -306,12 +306,9 @@ impl TryFrom<ManifestFields> for ExternalManifest {
         {
             return Err(CapabilityError::InvalidDescriptor);
         }
-        let (matches, extra_matches) = match (fields.single_match, fields.matches) {
-            (Some(single), None) => (single, Vec::new()),
-            (None, Some(mut multi)) if fields.schema_version >= 4 && !multi.is_empty() => {
-                let first = multi.remove(0);
-                (first, multi)
-            }
+        let matches = match (fields.single_match, fields.matches) {
+            (Some(single), None) => vec![single],
+            (None, Some(multi)) if fields.schema_version >= 4 && !multi.is_empty() => multi,
             _ => return Err(CapabilityError::InvalidDescriptor),
         };
         let (hid, hid_collections) = match (fields.hid, fields.hid_collections) {
@@ -336,7 +333,6 @@ impl TryFrom<ManifestFields> for ExternalManifest {
             category: fields.category,
             power_source: fields.power_source,
             matches,
-            extra_matches,
             hid,
             hid_collections,
             eq_sample_rate_hz: fields.eq_sample_rate_hz,
@@ -353,8 +349,23 @@ impl TryFrom<ManifestFields> for ExternalManifest {
 }
 
 impl ExternalManifest {
-    pub fn all_matches(&self) -> impl Iterator<Item = &ExternalMatch> {
-        std::iter::once(&self.matches).chain(self.extra_matches.iter())
+    pub fn primary_match(&self) -> ExternalMatch {
+        self.matches[0]
+    }
+
+    pub fn all_matches(&self) -> &[ExternalMatch] {
+        &self.matches
+    }
+
+    pub fn usb_matches(&self) -> impl Iterator<Item = ExternalMatch> + '_ {
+        self.matches
+            .iter()
+            .copied()
+            .filter(|item| item.connection != Connection::Ble)
+    }
+
+    pub fn find_usb_match(&self, usb: UsbId) -> Option<ExternalMatch> {
+        self.usb_matches().find(|item| item.usb() == usb)
     }
 
     pub fn hid_collection(&self, alias: &str) -> Option<&NamedHidCollection> {
@@ -406,25 +417,25 @@ impl ExternalManifest {
                     || self.device_model.is_some()
                     || !self.model_hotspots.is_empty())
             || !is_v4
-                && (!self.extra_matches.is_empty()
+                && (self.matches.len() != 1
                     || !self.hid_collections.is_empty()
                     || self.input_surface.is_some()
                     || self.onboard_macro.is_some()
-                    || self.matches.has_v4_fields())
+                    || self.matches[0].has_v4_fields())
             || self.capabilities.is_empty() && self.settings.is_empty()
             || self.capabilities.len() > max_capabilities
             || self.settings.len() > max_settings
             || (self.device_model.is_none() && !self.model_hotspots.is_empty())
             || self.model_hotspots.len() > MAX_MODEL_HOTSPOTS
-            || self.extra_matches.len() + 1 > MAX_MATCHES_V4
+            || self.matches.is_empty()
+            || self.matches.len() > MAX_MATCHES_V4
             || self.hid_collections.len() > MAX_HID_COLLECTIONS_V4
         {
             return Err(CapabilityError::InvalidDescriptor);
         }
-        let all_matches: Vec<ExternalMatch> = self.all_matches().copied().collect();
-        for (index, item) in all_matches.iter().enumerate() {
+        for (index, item) in self.matches.iter().enumerate() {
             item.validate()?;
-            if all_matches[..index].iter().any(|prev| {
+            if self.matches[..index].iter().any(|prev| {
                 prev.vid == item.vid && prev.pid == item.pid && prev.connection == item.connection
             }) {
                 return Err(CapabilityError::InvalidDescriptor);
@@ -465,7 +476,11 @@ impl ExternalManifest {
             {
                 return Err(CapabilityError::InvalidDescriptor);
             }
-            capability.validate(is_v4, self.onboard_macro.is_some())?;
+            capability.validate(
+                is_v4,
+                self.onboard_macro.as_ref(),
+                self.input_surface.is_some(),
+            )?;
             if capability.id == CapabilityId::PowerBattery
                 && self.power_source != PowerSource::Battery
             {
@@ -476,7 +491,7 @@ impl ExternalManifest {
         for (index, setting) in self.settings.iter().enumerate() {
             setting.validate()?;
             if setting.options().len() > max_custom_choices
-                || (!is_v4 && setting.readback() != ReadbackRule::Exact)
+                || setting.readback() != ReadbackRule::Exact
             {
                 return Err(CapabilityError::InvalidDescriptor);
             }
@@ -585,43 +600,37 @@ impl ExternalManifest {
         Ok(class)
     }
 
-    pub fn validate_patch(&self, patch: &CanonicalPatch) -> Result<(), CapabilityError> {
-        self.required_grant(patch.capability, Operation::Write)?;
-        if patch.selector.is_some() {
-            return Err(CapabilityError::ConstraintViolation);
-        }
-        self.descriptor(patch.capability)?
-            .value
-            .validate(&patch.value)
-    }
-
-    /// Validate a Manifest v4 patch carrying an optional strongly-typed
-    /// `PatchSelector` against the declared capability, input surface, and
-    /// onboard macro constraints.
-    pub fn validate_v4_patch(
+    /// Validate a capability selector for read or write operations.
+    pub fn validate_selector(
         &self,
         capability: CapabilityId,
         selector: Option<&PatchSelector>,
-        value: &Value,
+        for_write: bool,
     ) -> Result<(), CapabilityError> {
-        self.required_grant(capability, Operation::Write)?;
         let entry = self
             .capabilities
             .iter()
             .find(|item| item.id == capability)
             .ok_or(CapabilityError::UnsupportedCapability)?;
+        if self.schema_version < 4 {
+            return if selector.is_some() {
+                Err(CapabilityError::ConstraintViolation)
+            } else {
+                Ok(())
+            };
+        }
         match (entry.selector, selector) {
-            (None, None) => {}
+            (None, None) => Ok(()),
             (Some(expected), Some(actual)) if expected == actual.kind() => {
                 actual.validate()?;
                 match actual {
                     PatchSelector::Trigger { input, .. } => {
-                        let remappable = self
+                        let trigger = self
                             .input_surface
                             .as_ref()
                             .and_then(|surface| surface.trigger(input))
-                            .is_some_and(|trigger| trigger.remappable);
-                        if !remappable {
+                            .ok_or(CapabilityError::ConstraintViolation)?;
+                        if for_write && !trigger.remappable {
                             return Err(CapabilityError::ConstraintViolation);
                         }
                     }
@@ -634,11 +643,17 @@ impl ExternalManifest {
                     }
                     _ => {}
                 }
+                Ok(())
             }
-            _ => return Err(CapabilityError::ConstraintViolation),
+            _ => Err(CapabilityError::ConstraintViolation),
         }
-        if capability == CapabilityId::MacroOnboard
-            && let Value::OnboardMacro(macro_ir) = value
+    }
+
+    pub fn validate_patch(&self, patch: &CanonicalPatch) -> Result<(), CapabilityError> {
+        self.required_grant(patch.capability, Operation::Write)?;
+        self.validate_selector(patch.capability, patch.selector.as_ref(), true)?;
+        if patch.capability == CapabilityId::MacroOnboard
+            && let Value::OnboardMacro(macro_ir) = &patch.value
         {
             let macro_spec = self
                 .onboard_macro
@@ -646,7 +661,9 @@ impl ExternalManifest {
                 .ok_or(CapabilityError::InvalidDescriptor)?;
             return macro_ir.validate_against(macro_spec);
         }
-        entry.descriptor().value.validate(value)
+        self.descriptor(patch.capability)?
+            .value
+            .validate(&patch.value)
     }
 }
 
@@ -803,7 +820,12 @@ impl ExternalCapability {
         }
     }
 
-    fn validate(&self, is_v4: bool, has_onboard_macro: bool) -> Result<(), CapabilityError> {
+    fn validate(
+        &self,
+        is_v4: bool,
+        onboard_macro: Option<&OnboardMacroSpec>,
+        has_input_surface: bool,
+    ) -> Result<(), CapabilityError> {
         use CapabilityId::*;
         let spec = self.value.view();
         spec.validate_descriptor()?;
@@ -834,15 +856,29 @@ impl ExternalCapability {
             ) => true,
             (KeyboardSocd, ValueSpecView::Choice(_)) => true,
             (MouseLod | MouseSensorMode | LightingEffect, ValueSpecView::Choice(_)) => true,
+            (
+                MousePollingRate | MouseDebounce | MouseBhopDelay | PowerSleepTimeout
+                | DeviceActiveProfile | KeyboardPollingRate,
+                ValueSpecView::Choice(values),
+            ) => {
+                let mut seen = Vec::new();
+                values.items().all(|item| {
+                    parse_physical_choice(self.id, item).is_some_and(|number| {
+                        let unique = !seen.contains(&number);
+                        seen.push(number);
+                        unique
+                    })
+                })
+            }
             (MouseDpiStage, ValueSpecView::Record(fields)) => {
                 fields == DPI_STAGE_FIELDS && self.selector == Some(SelectorKind::Stage)
             }
             (KeyboardRapidTrigger, ValueSpecView::Record(fields)) => fields == RAPID_TRIGGER_FIELDS,
             (MouseRemap | KeyboardRemap, ValueSpecView::TriggerBinding) => {
-                self.selector == Some(SelectorKind::Trigger)
+                has_input_surface && self.selector == Some(SelectorKind::Trigger)
             }
             (MacroOnboard, ValueSpecView::OnboardMacro) => {
-                has_onboard_macro && self.selector == Some(SelectorKind::MacroSlot)
+                onboard_macro.is_some() && self.selector == Some(SelectorKind::MacroSlot)
             }
             (id, ValueSpecView::Integer { unit, min, max, .. }) => id
                 .integer_setting_limits(unit)
@@ -856,7 +892,29 @@ impl ExternalCapability {
             _ => false,
         };
         let valid_readback = if is_v4 {
-            self.access.len() == 1 || self.readback != ReadbackRule::Unavailable
+            match self.id {
+                MacroOnboard => {
+                    self.access.len() == 1 && self.readback == ReadbackRule::Exact
+                        || self.access.len() > 1
+                            && matches!(
+                                self.readback,
+                                ReadbackRule::Exact | ReadbackRule::Normalized
+                            )
+                            && onboard_macro.is_some_and(|spec| spec.readback == self.readback)
+                }
+                MouseRemap | KeyboardRemap => {
+                    self.access.len() == 1 && self.readback == ReadbackRule::Exact
+                        || self.access.len() > 1
+                            && matches!(
+                                self.readback,
+                                ReadbackRule::Exact | ReadbackRule::Normalized
+                            )
+                }
+                _ => {
+                    self.access.len() == 1 && self.readback != ReadbackRule::Normalized
+                        || self.access.len() > 1 && self.readback == ReadbackRule::Exact
+                }
+            }
         } else {
             self.access.len() == 1 || self.readback == ReadbackRule::Exact
         };

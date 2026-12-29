@@ -29,6 +29,7 @@ pub struct ArtifactMetadata {
     pub short_name: String,
     pub category: DeviceCategory,
     pub device_match: ExternalMatch,
+    pub extra_matches: Vec<ExternalMatch>,
     pub format: PackageFormat,
     pub size_bytes: u32,
     pub content_sha256: String,
@@ -51,7 +52,8 @@ pub fn artifact_metadata(path: &Path) -> Result<ArtifactMetadata, SourceError> {
         device: manifest.device.clone(),
         short_name: manifest.short_name.clone(),
         category: manifest.category,
-        device_match: manifest.matches,
+        device_match: manifest.primary_match(),
+        extra_matches: manifest.all_matches()[1..].to_vec(),
         format,
         size_bytes: bytes.len() as u32,
         content_sha256: package.content_sha256().into(),
@@ -104,7 +106,8 @@ fn checked_artifact(entry: &Entry, bytes: Vec<u8>) -> Result<(Vec<u8>, Package),
         || m.device != entry.device
         || m.short_name != entry.short_name
         || m.category != entry.category
-        || m.matches != entry.device_match
+        || m.primary_match() != entry.device_match
+        || &m.all_matches()[1..] != entry.extra_matches.as_slice()
     {
         return Err(SourceError::ArtifactMetadata);
     }

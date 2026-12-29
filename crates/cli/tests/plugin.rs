@@ -157,7 +157,7 @@ fn pureaural_candidate_checks_the_complete_device_and_runs_both_fixtures_offline
     assert_eq!(manifest.version.as_deref(), Some("1.1.0"));
     assert_eq!(manifest.grant_version, 2);
     assert_eq!(manifest.device, "NICEHCK PureAural");
-    let usb = manifest.matches.usb();
+    let usb = manifest.primary_match().usb();
     assert_eq!((usb.vid, usb.pid), (0x3302, 0x4322));
     let mic = manifest.descriptor(CapabilityId::AudioMicGain).unwrap();
     assert!(matches!(

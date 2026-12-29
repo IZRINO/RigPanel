@@ -88,6 +88,11 @@ pub(super) fn direct_preview(row: &ModelRow) -> DirectGrantPreview {
             vendor_id: row.vendor_id,
             product_id: row.product_id,
             connection: row.connection,
+            all_matches: vec![rigpanel_platform::ExternalMatch::new(
+                row.vendor_id,
+                row.product_id,
+                row.connection,
+            )],
             hid: HidCollectionSpec {
                 interface: row.hid_interface.unwrap_or(0),
                 usage_page: 0xff01,

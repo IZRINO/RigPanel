@@ -589,7 +589,7 @@ pub(super) fn scalar_name(id: CapabilityId) -> &'static str {
         CapabilityId::AudioDigitalFilter => "数字滤波器",
         CapabilityId::AudioMicGain => "麦克风增益",
         CapabilityId::AudioChannelBalance => "左右平衡",
-        _ => "设备设置",
+        other => text::capability(other),
     }
 }
 
@@ -729,6 +729,7 @@ fn setting_value(setting: &Setting) -> String {
         Setting::DigitalFilter(DigitalFilter::SlowPc) => "Slow PC",
         Setting::DigitalFilter(DigitalFilter::NonOversampling) => "NOS",
         Setting::Peq(_) => "均衡器",
+        Setting::Canonical { .. } => return text::setting(setting),
     }
     .into()
 }

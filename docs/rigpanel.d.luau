@@ -16,12 +16,76 @@ export type RigPanelBattery = {
     charging: boolean,
 }
 
+export type RigPanelCanonicalInputId = string
+
+export type RigPanelPatchSelector =
+    { kind: "profile", index: number }
+    | { kind: "trigger", input: RigPanelCanonicalInputId, profile: number?, layer: number? }
+    | { kind: "macro_slot", slot: number, profile: number? }
+    | { kind: "band", index: number }
+    | { kind: "stage", index: number }
+    | { kind: "layer", index: number }
+
+export type RigPanelDpiStage = {
+    x: number,
+    y: number,
+}
+
+export type RigPanelRapidTrigger = {
+    enabled: boolean,
+    continuous: boolean,
+    press_um: number,
+    release_um: number,
+}
+
+export type RigPanelTriggerBinding =
+    { kind: "disabled" }
+    | { kind: "passthrough" }
+    | { kind: "input", input: RigPanelCanonicalInputId }
+    | { kind: "macro_slot", slot: number }
+    | { kind: "layer_momentary", layer: number }
+    | { kind: "layer_toggle", layer: number }
+
+export type RigPanelMacroTriggerMode =
+    "once_on_press"
+    | "hold_repeat"
+    | "toggle_repeat"
+    | "toggle_any_key"
+    | "repeat_count"
+    | "while_held"
+    | "on_release"
+
+export type RigPanelMacroHidAction =
+    { op: "key_down", input: RigPanelCanonicalInputId }
+    | { op: "key_up", input: RigPanelCanonicalInputId }
+    | { op: "key_tap", input: RigPanelCanonicalInputId, hold_ms: number? }
+    | { op: "mouse_down", input: RigPanelCanonicalInputId }
+    | { op: "mouse_up", input: RigPanelCanonicalInputId }
+    | { op: "mouse_click", input: RigPanelCanonicalInputId, hold_ms: number? }
+    | { op: "mouse_move_rel", dx: number, dy: number }
+    | { op: "mouse_wheel", delta_x: number?, delta_y: number? }
+    | { op: "delay", ms: number }
+
+export type RigPanelOnboardMacroIr = {
+    ir_version: number,
+    trigger_mode: RigPanelMacroTriggerMode,
+    repeat_interval_ms: number?,
+    repeat_count: number?,
+    events: { RigPanelMacroHidAction },
+}
+
 -- 标准能力使用原键。专属键使用 `setting.<id>`，其中 id 来自本插件清单。
 export type RigPanelSettingKey = string
 -- 专属整数必须是清单约束内的 i32，档位使用稳定 ID。
 export type RigPanelCustomSettingValue = boolean | number | string
 -- 标准 audio.mic.gain 声明 half_decibel 时，读写数值使用整数刻度，每刻度 0.5 dB。
-export type RigPanelSettingValue = RigPanelCustomSettingValue | RigPanelEqCurve
+export type RigPanelSettingValue =
+    RigPanelCustomSettingValue
+    | RigPanelEqCurve
+    | RigPanelDpiStage
+    | RigPanelRapidTrigger
+    | RigPanelTriggerBinding
+    | RigPanelOnboardMacroIr
 export type RigPanelValue = RigPanelSettingValue | RigPanelBattery
 -- Integer 0..2^53-1 or opaque 8-byte little-endian u64.
 export type RigPanelReadContext = number | buffer
@@ -48,7 +112,10 @@ export type HidHandle = {
 }
 
 --- Direct HID only. The host enforces the delay before the next output.
---- Each delay is an integer between 0 and 50 ms, with at most 500 ms per plan.
+--- Standard budget (Manifest v1–v3 and non-macro v4 capabilities): at most 32
+--- frames, `after_ms` integer 0..50 ms, at most 500 ms total wait per plan.
+--- Manifest v4 `macro.onboard` (`onboard` access): at most 64 frames,
+--- `after_ms` integer 0..50 ms, at most 1200 ms total wait per plan.
 export type RigPanelPlannedReport = buffer | { report: buffer, after_ms: number? }
 
 export type RigPanelPlugin = {
@@ -56,11 +123,27 @@ export type RigPanelPlugin = {
     inspect: ((hid: HidHandle) -> string)?,
     --- Requires declared firmware read access. Return a compatible version or nil.
     check_write_support: ((hid: HidHandle) -> string?)?,
-    read: (hid: HidHandle, key: RigPanelSettingKey) -> (RigPanelValue, RigPanelReadContext?),
-    --- v1/v2 必需。v3 有任一可写声明时必需。
-    encode: ((key: RigPanelSettingKey, value: RigPanelSettingValue, context: RigPanelReadContext?) -> { RigPanelPlannedReport })?,
+    --- `selector` is nil for Manifest v1–v3 and non-indexed capabilities.
+    read: (
+        hid: HidHandle,
+        key: RigPanelSettingKey,
+        selector: RigPanelPatchSelector?
+    ) -> (RigPanelValue, RigPanelReadContext?),
+    --- v1/v2 必需。v3/v4 有任一可写声明时必需。`selector` is nil when unindexed.
+    encode: ((
+        key: RigPanelSettingKey,
+        value: RigPanelSettingValue,
+        context: RigPanelReadContext?,
+        selector: RigPanelPatchSelector?
+    ) -> { RigPanelPlannedReport })?,
     --- Optional. The host sends all prechecked reports in order when omitted.
-    write: ((hid: HidHandle, key: RigPanelSettingKey, value: RigPanelSettingValue, frames: { buffer }) -> ())?,
+    write: ((
+        hid: HidHandle,
+        key: RigPanelSettingKey,
+        value: RigPanelSettingValue,
+        frames: { buffer },
+        selector: RigPanelPatchSelector?
+    ) -> ())?,
 }
 
 declare rigpanel: {

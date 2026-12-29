@@ -119,6 +119,7 @@ pub struct Entry {
     pub short_name: String,
     pub category: DeviceCategory,
     pub device_match: ExternalMatch,
+    pub extra_matches: Vec<ExternalMatch>,
     pub format: PackageFormat,
     pub artifact: Artifact,
     pub size_bytes: u32,
@@ -131,6 +132,10 @@ pub struct Entry {
 }
 
 impl Entry {
+    pub fn all_matches(&self) -> impl Iterator<Item = ExternalMatch> + '_ {
+        std::iter::once(self.device_match).chain(self.extra_matches.iter().copied())
+    }
+
     pub fn compatibility(&self, host: Version) -> Result<(), Incompatibility> {
         match self.schema_version {
             1 => Err(Incompatibility::MissingManifestVersion),
@@ -297,6 +302,8 @@ struct WireEntry {
     category: DeviceCategory,
     #[serde(rename = "match")]
     device_match: Object<ExternalMatch>,
+    #[serde(default)]
+    extra_matches: Vec<Object<ExternalMatch>>,
     format: WireFormat,
     download_url: String,
     size_bytes: u32,
@@ -368,6 +375,30 @@ impl WireEntry {
             WireFormat::SingleFile => PackageFormat::SingleFile,
             WireFormat::Zip => PackageFormat::Zip,
         };
+        if !self.extra_matches.is_empty() && self.schema_version < 4 {
+            return Err(ProtocolError::InvalidIndex);
+        }
+        let extra_matches: Vec<ExternalMatch> = self
+            .extra_matches
+            .into_iter()
+            .map(|Object(item)| item)
+            .collect();
+        if extra_matches.len() >= rigpanel_plugin_api::MAX_MATCHES_V4 {
+            return Err(ProtocolError::InvalidIndex);
+        }
+        let mut seen = vec![self.device_match.0];
+        for item in &extra_matches {
+            if item.validate().is_err()
+                || seen.iter().any(|prev| {
+                    prev.vid == item.vid
+                        && prev.pid == item.pid
+                        && prev.connection == item.connection
+                })
+            {
+                return Err(ProtocolError::InvalidIndex);
+            }
+            seen.push(*item);
+        }
         let artifact = Artifact::parse(&self.download_url, index_url, &self.raw_sha256, format)?;
         Ok(Entry {
             plugin_id: self.plugin_id,
@@ -376,6 +407,7 @@ impl WireEntry {
             short_name: self.short_name,
             category: self.category,
             device_match: self.device_match.0,
+            extra_matches,
             format,
             artifact,
             size_bytes: self.size_bytes,

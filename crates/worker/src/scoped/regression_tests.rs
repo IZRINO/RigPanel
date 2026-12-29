@@ -964,7 +964,7 @@ fn pureaural_direct_write_shares_legacy_model_locks_across_plugin_ids() {
         grant_reader::lock_worker_device(
             &root,
             &other.manifest().plugin_id,
-            other.manifest().matches.usb()
+            other.manifest().primary_match().usb()
         )
         .err(),
         Some(CapabilityError::Busy)
@@ -984,7 +984,7 @@ fn pureaural_direct_write_shares_legacy_model_locks_across_plugin_ids() {
     let _held = grant_reader::lock_worker_device(
         &root,
         &other.manifest().plugin_id,
-        other.manifest().matches.usb(),
+        other.manifest().primary_match().usb(),
     )
     .unwrap();
 }

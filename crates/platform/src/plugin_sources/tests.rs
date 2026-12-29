@@ -859,6 +859,63 @@ fn different_local_usb_sets_only_change_local_matches_not_the_requests() {
 }
 
 #[test]
+fn dual_mode_candidate_matches_second_usb_id_and_excludes_ble() {
+    let temp = tempfile::tempdir().unwrap();
+    let https = Arc::new(ScriptedHttps::default());
+    let sources = open_test(&temp, https.clone(), clock());
+    let id = add(
+        &sources,
+        "https://public.example/catalog/index.json?scope=dual",
+    );
+    let source = r#"--[[rigpanel
+schema_version = 4
+version = "0.1.0"
+grant_version = 1
+plugin_id = "atk.f1-extreme-2"
+device = "ATK F1 EXTREME 2.0"
+short_name = "F1 Extreme 2.0"
+category = "mouse"
+power_source = "battery"
+[[matches]]
+vid = 0x373B
+pid = 0x11D8
+connection = "wireless_24g"
+role = "receiver"
+[[matches]]
+vid = 0x373B
+pid = 0x11E3
+connection = "usb"
+[[matches]]
+vid = 0x373B
+pid = 0x11FF
+connection = "ble"
+[[hid_collections]]
+alias = "control"
+role = "control"
+interface = 1
+usage_page = 0xFF02
+usage = 0x0002
+input_bytes = 17
+output_bytes = 17
+input_report_id = 0x08
+output_report_id = 0x08
+[[capabilities]]
+id = "device.firmware_version"
+type = "firmware_version"
+access = "read"
+readback = "exact"
+]]
+return { read = function() return nil end }
+"#;
+    let entry_json = fixture::entry_json(source.as_bytes(), "atk.rgp.luau");
+    serve_index(&sources, &https, id, &[entry_json], None).unwrap();
+    let candidate = select(&sources, id, "0.1.0");
+    assert!(candidate.matches(&[(0x373B, 0x11E3)]));
+    assert!(candidate.matches(&[(0x373B, 0x11D8)]));
+    assert!(!candidate.matches(&[(0x373B, 0x11FF)]));
+}
+
+#[test]
 fn background_refresh_uses_daily_success_and_half_hour_failure_deadlines() {
     let clock = Arc::new(AtomicU64::new(1_000));
     let temp = tempfile::tempdir().unwrap();

@@ -6,8 +6,9 @@
 
 use rigpanel_plugin_api::{
     CapabilityError, CapabilityId, CustomSettingKey, CustomValue, DEVICE_BUDGET, DeviceControl,
-    ExternalManifest, Observation, ObservedState, Operation, Setting, SettingKey, SettingValue,
-    Value, ValueSpecView, diagnostics::LogLevel, fault_report::FaultReport,
+    ExternalManifest, Observation, ObservedState, Operation, ReadbackRule, Setting, SettingKey,
+    SettingValue, Value, ValueSpecView, diagnostics::LogLevel, fault_report::FaultReport,
+    readback_matches,
 };
 use rigpanel_plugin_host::{
     HostError, MAX_REPLY_BYTES,
@@ -208,10 +209,26 @@ fn case_descriptor<'a>(
     key: &SettingKey,
 ) -> Result<(ValueSpecView<'a>, bool), CapabilityError> {
     match key {
-        SettingKey::Standard(id) => Ok((
-            manifest.descriptor(*id)?.value,
-            manifest.required_grant(*id, Operation::Write).is_ok(),
-        )),
+        SettingKey::Standard(id) => {
+            manifest.validate_selector(*id, None, false)?;
+            Ok((
+                manifest.descriptor(*id)?.value,
+                manifest.required_grant(*id, Operation::Write).is_ok(),
+            ))
+        }
+        SettingKey::Indexed {
+            capability,
+            selector,
+        } => {
+            manifest.validate_selector(*capability, Some(selector), false)?;
+            let writable = manifest
+                .required_grant(*capability, Operation::Write)
+                .is_ok()
+                && manifest
+                    .validate_selector(*capability, Some(selector), true)
+                    .is_ok();
+            Ok((manifest.descriptor(*capability)?.value, writable))
+        }
         SettingKey::Custom(key) => {
             let setting = manifest.custom_setting(key)?;
             Ok((setting.value_spec(), setting.write_grant().is_some()))
@@ -222,6 +239,13 @@ fn case_descriptor<'a>(
 fn case_value(key: &SettingKey, value: &Value) -> Result<SettingValue, CapabilityError> {
     match key {
         SettingKey::Standard(id) => Ok(SettingValue::Standard(Setting::from_value(*id, value)?)),
+        SettingKey::Indexed {
+            capability,
+            selector,
+        } => Ok(SettingValue::Indexed {
+            selector: selector.clone(),
+            setting: Setting::from_value(*capability, value)?,
+        }),
         SettingKey::Custom(key) => Ok(SettingValue::Custom {
             key: key.clone(),
             value: CustomValue::try_from(value)?,
@@ -232,15 +256,11 @@ fn case_value(key: &SettingKey, value: &Value) -> Result<SettingValue, Capabilit
 fn run_fixture(
     package: &Package,
     version: u8,
-    mut cases: Vec<ParsedFixtureCase>,
+    cases: Vec<ParsedFixtureCase>,
     deadline: Instant,
     diagnostics: &DiagnosticCollector,
 ) -> Result<Vec<OfflineCaseResult>, OfflineFailure> {
     let manifest = package.manifest();
-    let keys = manifest
-        .descriptors()
-        .map(|descriptor| SettingKey::Standard(descriptor.id))
-        .chain(custom_keys(manifest).map(SettingKey::Custom));
     if cases.iter().enumerate().any(|(i, case)| {
         case_descriptor(manifest, &case.key).is_err()
             || cases[..i].iter().any(|other| other.key == case.key)
@@ -248,60 +268,81 @@ fn run_fixture(
         return Err(OfflineFailure::Fixture);
     }
 
-    Ok(keys
-        .map(|key| {
-            let outcome = cases
-                .iter()
-                .position(|case| case.key == key)
-                .ok_or_else(|| OfflinePhase::Fixture.failure(CapabilityError::InvalidDescriptor))
-                .and_then(|i| {
-                    let case = cases.swap_remove(i);
-                    if version == 2 {
-                        run_case(
-                            package,
-                            case,
-                            diagnostics,
-                            true,
-                            |mock| {
-                                LuauControl::new_direct_offline(
-                                    package,
-                                    mock,
-                                    deadline,
-                                    diagnostics.clone(),
-                                )
-                            },
-                            |transport| transport.into_inner().is_complete(),
-                        )
-                    } else {
-                        run_case(
-                            package,
-                            case,
-                            diagnostics,
-                            false,
-                            |mock| {
-                                LuauControl::new_offline(
-                                    package,
-                                    mock,
-                                    deadline,
-                                    diagnostics.clone(),
-                                )
-                            },
-                            |transport| transport.is_complete(),
-                        )
-                    }
-                });
-            match key {
-                SettingKey::Standard(capability) => OfflineCaseResult::Standard {
-                    capability,
-                    outcome,
-                },
-                SettingKey::Custom(custom_setting) => OfflineCaseResult::Custom {
-                    custom_setting,
-                    outcome,
-                },
+    let mut results = Vec::with_capacity(cases.len());
+    let mut covered_standard = Vec::new();
+    let mut covered_custom = Vec::new();
+    for case in cases {
+        let key = case.key.clone();
+        match &key {
+            SettingKey::Standard(id) | SettingKey::Indexed { capability: id, .. } => {
+                if !covered_standard.contains(id) {
+                    covered_standard.push(*id);
+                }
             }
-        })
-        .collect())
+            SettingKey::Custom(custom) => {
+                if !covered_custom.contains(custom) {
+                    covered_custom.push(custom.clone());
+                }
+            }
+        }
+        let outcome = if version == 2 {
+            run_case(
+                package,
+                case,
+                diagnostics,
+                true,
+                |mock| {
+                    LuauControl::new_direct_offline(package, mock, deadline, diagnostics.clone())
+                },
+                |transport| transport.into_inner().is_complete(),
+            )
+        } else {
+            run_case(
+                package,
+                case,
+                diagnostics,
+                false,
+                |mock| LuauControl::new_offline(package, mock, deadline, diagnostics.clone()),
+                |transport| transport.is_complete(),
+            )
+        };
+        results.push(match key {
+            SettingKey::Indexed {
+                capability,
+                selector,
+            } => OfflineCaseResult::Indexed {
+                capability,
+                selector,
+                outcome,
+            },
+            SettingKey::Standard(capability) => OfflineCaseResult::Standard {
+                capability,
+                outcome,
+            },
+            SettingKey::Custom(custom_setting) => OfflineCaseResult::Custom {
+                custom_setting,
+                outcome,
+            },
+        });
+    }
+
+    for descriptor in manifest.descriptors() {
+        if !covered_standard.contains(&descriptor.id) {
+            results.push(OfflineCaseResult::Standard {
+                capability: descriptor.id,
+                outcome: Err(OfflinePhase::Fixture.failure(CapabilityError::InvalidDescriptor)),
+            });
+        }
+    }
+    for custom in custom_keys(manifest) {
+        if !covered_custom.contains(&custom) {
+            results.push(OfflineCaseResult::Custom {
+                custom_setting: custom,
+                outcome: Err(OfflinePhase::Fixture.failure(CapabilityError::InvalidDescriptor)),
+            });
+        }
+    }
+    Ok(results)
 }
 
 fn mock(exchanges: Vec<MockExchange>) -> MockHidTransport {
@@ -402,7 +443,13 @@ fn run_case<T: HidTransport>(
             let observed = control
                 .read_setting_after_write(key)
                 .map_err(|error| Phase::Readback.failure(error))?;
-            if observed != desired || control.setting_context(key) != context {
+            let rule = key
+                .capability()
+                .and_then(|id| package.manifest().descriptor(id).ok())
+                .map_or(ReadbackRule::Exact, |descriptor| descriptor.readback);
+            if !readback_matches(rule, &desired, &observed)
+                || control.setting_context(key) != context
+            {
                 return Err(Phase::Readback.failure(ReadbackMismatch));
             }
         }

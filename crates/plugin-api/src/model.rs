@@ -19,14 +19,22 @@ const MAX_MODEL_STEM_BYTES: usize = 192;
 /// Validate an embedded `.glb` resource path under `assets/` using POSIX
 /// relative components and no traversal or Windows-unsafe names.
 pub fn valid_model_asset_path(path: &str) -> bool {
+    valid_asset_path_with_extensions(path, &["glb"], MAX_MODEL_STEM_BYTES)
+}
+
+pub(crate) fn valid_asset_path_with_extensions(
+    path: &str,
+    allowed_extensions: &[&str],
+    max_stem_bytes: usize,
+) -> bool {
     let Some(rest) = path.strip_prefix("assets/") else {
         return false;
     };
     let Some((stem, extension)) = rest.rsplit_once('.') else {
         return false;
     };
-    extension == "glb"
-        && stem.len() <= MAX_MODEL_STEM_BYTES
+    allowed_extensions.contains(&extension)
+        && stem.len() <= max_stem_bytes
         && stem.split('/').all(valid_path_component)
 }
 

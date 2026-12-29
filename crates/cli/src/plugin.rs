@@ -193,7 +193,7 @@ fn show_fault_report(
         let _ = writeln!(
             stderr,
             "fault_inject violation: target={} phase={} exchange={} fault={} {}",
-            finding.target.luau_name(),
+            finding.target.display_name(),
             finding.phase,
             index,
             finding.fault.as_str(),
@@ -257,7 +257,7 @@ fn show_report(report: OfflineReport, trace: bool) -> Result<(), String> {
             let mut all_passed = true;
             for case in result.cases {
                 let key = case.key();
-                let id = key.luau_name();
+                let id = key.display_name();
                 match case.outcome() {
                     Ok(()) => writeln!(summary, "{id}：通过").unwrap(),
                     Err(failure) => {

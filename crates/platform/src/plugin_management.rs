@@ -1,7 +1,9 @@
 //! Blocking plugin management APIs. Discovery and import only parse inert data.
 use super::plugin_sources::{SourceIdentity, SourceKind};
 use super::{PlatformError, Registry, controls, external, grant_root, host_error, plugin_dir};
-use rigpanel_plugin_api::{CapabilityError, CapabilityId, Connection, DeviceCategory, PowerSource};
+use rigpanel_plugin_api::{
+    CapabilityError, CapabilityId, Connection, DeviceCategory, ExternalMatch, PowerSource,
+};
 use rigpanel_plugin_host::{self as host, HostError};
 use rigpanel_plugin_package::loader::{self, Package, PackageFormat, Scan};
 use std::{
@@ -160,6 +162,7 @@ pub struct PluginInfo {
     pub vendor_id: u16,
     pub product_id: u16,
     pub connection: Connection,
+    pub all_matches: Vec<ExternalMatch>,
     pub hid: HidCollectionSpec,
     pub capabilities: Vec<CapabilityId>,
     pub custom_setting_labels: Vec<String>,
@@ -168,13 +171,15 @@ pub struct PluginInfo {
 
 impl PluginInfo {
     fn new(manifest: &rigpanel_plugin_api::ExternalManifest, fingerprint: &str) -> Self {
+        let primary = manifest.primary_match();
         Self {
             name: manifest.device.clone(),
             plugin_id: manifest.plugin_id.clone(),
             distribution_version: manifest.version.clone().unwrap_or_else(|| "未声明".into()),
-            vendor_id: manifest.matches.vid,
-            product_id: manifest.matches.pid,
-            connection: manifest.matches.connection,
+            vendor_id: primary.vid,
+            product_id: primary.pid,
+            connection: primary.connection,
+            all_matches: manifest.all_matches().to_vec(),
             hid: manifest.hid,
             capabilities: manifest
                 .descriptors()

@@ -5,7 +5,11 @@ fn an_invalidated_binding_is_unusable_in_all_its_clones() {
     let binding = SessionBinding {
         plugin_id: "nicehck.pureaural".to_owned(),
         content_sha256: Some("0".repeat(64)),
-        target: [1; 8],
+        usb: UsbId {
+            vid: 0x3302,
+            pid: 0x4322,
+        },
+        attachment: AttachmentProof::from_raw([1; 8]),
         contexts: Vec::new(),
         direct: None,
         active: Arc::new(AtomicBool::new(true)),
@@ -42,7 +46,11 @@ fn external_legacy_worker_and_control_apis_reject_without_opening_devices() {
     let unbacked_binding = SessionBinding {
         plugin_id: EXTERNAL_ID.into(),
         content_sha256: Some(hash.clone()),
-        target: [u64::MAX; 8],
+        usb: UsbId {
+            vid: 0x3302,
+            pid: 0x4322,
+        },
+        attachment: AttachmentProof::from_raw([u64::MAX; 8]),
         contexts: Vec::new(),
         direct: None,
         active: Arc::new(AtomicBool::new(true)),
@@ -61,7 +69,11 @@ fn external_legacy_worker_and_control_apis_reject_without_opening_devices() {
     let bundled_binding = SessionBinding {
         plugin_id: "nicehck.pureaural".into(),
         content_sha256: None,
-        target: [1; 8],
+        usb: UsbId {
+            vid: 0x3302,
+            pid: 0x4322,
+        },
+        attachment: AttachmentProof::from_raw([1; 8]),
         contexts: Vec::new(),
         direct: None,
         active: Arc::new(AtomicBool::new(true)),

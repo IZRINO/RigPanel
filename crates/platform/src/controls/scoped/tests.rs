@@ -152,24 +152,31 @@ fn a_custom_snapshot_expires_with_connection_fingerprint_or_consent_metadata() {
     let read = || {
         let (generation, _) = direct_grants::current(&root, package).unwrap();
         let key = Key::Custom("beacon".into());
-        read_direct_with(&root, package, None, None, |_request| {
-            reply_ok(
-                vec![key.clone()],
-                generation,
-                Outcome::Settings(ScopedBatch {
-                    target: BINDING,
-                    readings: vec![(
-                        BatchKey::from(&key),
-                        Ok(ScopedReadback {
-                            value: WireValue::Custom(CustomValue::Bool(true)),
-                            writable: false,
-                            context: Some(0),
-                        }),
-                    )],
-                    firmware: None,
-                }),
-            )
-        })
+        read_direct_with(
+            &root,
+            package,
+            package.manifest().primary_match().usb(),
+            None,
+            None,
+            |_request| {
+                reply_ok(
+                    vec![key.clone()],
+                    generation,
+                    Outcome::Settings(ScopedBatch {
+                        target: BINDING,
+                        readings: vec![(
+                            BatchKey::from(&key),
+                            Ok(ScopedReadback {
+                                value: WireValue::Custom(CustomValue::Bool(true)),
+                                writable: false,
+                                context: Some(0),
+                            }),
+                        )],
+                        firmware: None,
+                    }),
+                )
+            },
+        )
         .unwrap()
         .binding
     };
@@ -239,12 +246,19 @@ fn host_binds_custom_reply_to_ordered_keys_grants_and_manifest_values() {
             power: [20, 30],
             arrivals: vec![(253, 8732)],
         };
-        read_direct_with(&root, package, Some(epoch), None, |request| {
-            let request = decode::<Body<Command>>(request).unwrap().body();
-            assert!(matches!(request.outcome, Command::ReadAll { .. }));
-            assert!(request.keys == keys);
-            encode(reply)
-        })
+        read_direct_with(
+            &root,
+            package,
+            package.manifest().primary_match().usb(),
+            Some(epoch),
+            None,
+            |request| {
+                let request = decode::<Body<Command>>(request).unwrap().body();
+                assert!(matches!(request.outcome, Command::ReadAll { .. }));
+                assert!(request.keys == keys);
+                encode(reply)
+            },
+        )
     };
     let controls = receive(&reply()).unwrap();
     assert!(controls.readings.is_empty() && controls.firmware.is_none());
@@ -371,7 +385,8 @@ fn direct_adjust_and_onboard_grants_do_not_cross_at_the_host() {
         let binding = SessionBinding {
             plugin_id: CUSTOM_PLUGIN_ID.into(),
             content_sha256: Some(package.content_sha256().into()),
-            target: BINDING,
+            usb: package.manifest().primary_match().usb(),
+            attachment: AttachmentProof::from_raw(BINDING),
             contexts: Vec::new(),
             direct: Some(DirectBinding {
                 generation,
@@ -426,7 +441,8 @@ fn custom_commit_compares_context_checks_grant_and_never_replays_after_uncertain
     let make_binding = |generation| SessionBinding {
         plugin_id: CUSTOM_PLUGIN_ID.into(),
         content_sha256: Some(package.content_sha256().into()),
-        target: BINDING,
+        usb: package.manifest().primary_match().usb(),
+        attachment: AttachmentProof::from_raw(BINDING),
         contexts: vec![(SettingKey::Custom(key.clone()), 42)],
         direct: Some(DirectBinding {
             generation,
@@ -572,7 +588,8 @@ fn pureaural_direct_write_shares_legacy_model_locks_across_plugin_ids() {
     let binding = SessionBinding {
         plugin_id: PLUGIN_ID.into(),
         content_sha256: Some(package.content_sha256().into()),
-        target: BINDING,
+        usb: package.manifest().primary_match().usb(),
+        attachment: AttachmentProof::from_raw(BINDING),
         contexts: Vec::new(),
         direct: Some(DirectBinding {
             generation,
@@ -592,7 +609,7 @@ fn pureaural_direct_write_shares_legacy_model_locks_across_plugin_ids() {
             |request| {
                 dispatches.set(dispatches.get() + 1);
                 assert!(matches!(
-                    lock(&root, other, false),
+                    lock(&root, other, other.manifest().primary_match().usb(), false),
                     Err(CapabilityError::Busy)
                 ));
                 let cmd = decode::<Body<Command>>(request).unwrap().body().outcome;
@@ -670,7 +687,8 @@ fn uncertain_snapshot_or_commit_ipc_clears_every_clone_and_does_not_replay() {
         let binding = SessionBinding {
             plugin_id: CUSTOM_PLUGIN_ID.into(),
             content_sha256: Some(package.content_sha256().into()),
-            target: BINDING,
+            usb: package.manifest().primary_match().usb(),
+            attachment: AttachmentProof::from_raw(BINDING),
             contexts: vec![(SettingKey::Custom(key.clone()), 7001)],
             direct: Some(DirectBinding {
                 generation,
@@ -761,6 +779,7 @@ fn issue_23_independent_direct_hid_denial_paths_cover_inspect_read_adjust_and_on
         inspect_direct_rechecked(
             &root,
             package,
+            package.manifest().primary_match().usb(),
             || Ok(()),
             |_| panic!("inspect host open denied")
         ),
@@ -774,9 +793,14 @@ fn issue_23_independent_direct_hid_denial_paths_cover_inspect_read_adjust_and_on
         background_battery: false,
     });
     assert!(matches!(
-        read_direct_with(&root, package, None, None, |_| panic!(
-            "read host open denied"
-        )),
+        read_direct_with(
+            &root,
+            package,
+            package.manifest().primary_match().usb(),
+            None,
+            None,
+            |_| panic!("read host open denied"),
+        ),
         Err(CapabilityError::PermissionDenied)
     ));
 
@@ -856,7 +880,8 @@ fn issue_23_independent_direct_hid_denial_paths_cover_inspect_read_adjust_and_on
         let binding = SessionBinding {
             plugin_id: CUSTOM_PLUGIN_ID.into(),
             content_sha256: Some(hash.into()),
-            target: BINDING,
+            usb: package.manifest().primary_match().usb(),
+            attachment: AttachmentProof::from_raw(BINDING),
             contexts: Vec::new(),
             direct: Some(DirectBinding {
                 generation: write_gen,
@@ -881,4 +906,195 @@ fn issue_23_independent_direct_hid_denial_paths_cover_inspect_read_adjust_and_on
             Err(CapabilityError::PermissionDenied)
         );
     }
+}
+
+#[test]
+fn dual_mode_foreground_read_locks_online_usb_and_rejects_switched_mode() {
+    const DUAL_ID: &str = "atk.f1-extreme-2";
+    const DUAL_SOURCE: &str = r#"--[[rigpanel
+schema_version = 4
+version = "0.1.0"
+grant_version = 1
+plugin_id = "atk.f1-extreme-2"
+device = "ATK F1 EXTREME 2.0"
+short_name = "F1 Extreme 2.0"
+category = "mouse"
+power_source = "battery"
+
+[[matches]]
+vid = 0x373B
+pid = 0x11D8
+connection = "wireless_24g"
+role = "receiver"
+
+[[matches]]
+vid = 0x373B
+pid = 0x11E3
+connection = "usb"
+
+[[hid_collections]]
+alias = "control"
+role = "control"
+interface = 1
+usage_page = 0xFF02
+usage = 0x0002
+input_bytes = 17
+output_bytes = 17
+input_report_id = 0x08
+output_report_id = 0x08
+
+[[capabilities]]
+id = "device.firmware_version"
+type = "firmware_version"
+access = "read"
+readback = "exact"
+
+[[capabilities]]
+id = "mouse.polling_rate"
+type = "choice"
+values = ["125", "250", "500", "1000", "2000", "4000", "8000"]
+access = ["read", "onboard"]
+readback = "exact"
+]]
+return { read = function() return nil end, encode = function() return {} end }
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("grants");
+    let plugins = dir.path().join("plugins");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&plugins).unwrap();
+    fs::write(plugins.join("atk.rgp.luau"), DUAL_SOURCE).unwrap();
+    let registry = Registry::scan(&plugins);
+    let package = registry.find(DUAL_ID).unwrap();
+    let generation = enable_custom(
+        &root,
+        package,
+        ControlPermissions {
+            read: true,
+            adjust: false,
+            onboard: true,
+        },
+    );
+    let wired = UsbId {
+        vid: 0x373B,
+        pid: 0x11E3,
+    };
+    let wired_target = [42_u64, 99, 1, 2, 3, 4, 10, 20];
+    let epoch = DiscoveryEvidence {
+        power: [10, 20],
+        arrivals: vec![(42, 99)],
+    };
+    let mut row = Platform::new(root.clone(), Windows)
+        .dashboard(Discovery {
+            version: DISCOVERY_VERSION,
+            models: Vec::new(),
+            external: vec![
+                (
+                    0x373B,
+                    0x11D8,
+                    ConnectedModel {
+                        count: 0,
+                        epoch: None,
+                    },
+                ),
+                (
+                    0x373B,
+                    0x11E3,
+                    ConnectedModel {
+                        count: 1,
+                        epoch: Some(epoch.clone()),
+                    },
+                ),
+            ],
+            connected_models: vec![(0x373B, 0x11E3)],
+        })
+        .unwrap()
+        .devices
+        .into_iter()
+        .find(|r| r.plugin_id == DUAL_ID)
+        .unwrap();
+    row.hid_topology = Some(HidTopologyEpoch::fixture(wired_target));
+
+    let keys = vec![Key::Standard(CapabilityId::MousePollingRate)];
+    let before = Setting::from_value(
+        CapabilityId::MousePollingRate,
+        &rigpanel_plugin_api::Value::Choice("1000".into()),
+    )
+    .unwrap();
+    let desired = Setting::from_value(
+        CapabilityId::MousePollingRate,
+        &rigpanel_plugin_api::Value::Choice("4000".into()),
+    )
+    .unwrap();
+    let controls = read_foreground_direct_with_registry(&root, &registry, &row, |_, usb, req| {
+        assert_eq!(usb, wired);
+        let parsed = decode::<Body<Command>>(req).unwrap().body();
+        assert_eq!(parsed.usb, Some((0x373B, 0x11E3)));
+        encode(&Body::with_usb(
+            DirectTrust::DirectHid,
+            keys.clone(),
+            Ok::<_, CapabilityError>(Outcome::Settings(ScopedBatch {
+                target: wired_target,
+                readings: vec![(
+                    BatchKey::from(&keys[0]),
+                    Ok(ScopedReadback {
+                        value: WireValue::Standard(before.clone()),
+                        writable: true,
+                        context: None,
+                    }),
+                )],
+                firmware: None,
+            })),
+            Some(Stamp::DirectHid(generation)),
+            Some((0x373B, 0x11E3)),
+        ))
+    })
+    .unwrap();
+    assert_eq!(controls.binding.usb(), wired);
+    assert!(controls.binding.matches_model(&row));
+
+    let mut switched_row = row.clone();
+    switched_row.product_id = 0x11D8;
+    switched_row.connection = Connection::Wireless24g;
+    assert!(!controls.binding.matches_model(&switched_row));
+
+    let mut ambiguous_row = row;
+    ambiguous_row.connected_count = 2;
+    assert_eq!(
+        read_foreground_direct_with_registry(&root, &registry, &ambiguous_row, |_, _, _| {
+            panic!("ambiguous dual-mode target must not dispatch")
+        })
+        .err(),
+        Some(CapabilityError::TargetAmbiguous)
+    );
+
+    let applied = apply_direct_rechecked(
+        &root,
+        package,
+        &controls.binding,
+        SettingValue::Standard(before.clone()),
+        SettingValue::Standard(desired),
+        || Ok(()),
+        |req| {
+            let parsed = decode::<Body<Command>>(req).unwrap().body();
+            assert_eq!(parsed.usb, Some((0x373B, 0x11E3)));
+            let outcome = match parsed.outcome {
+                Command::Snapshot { .. } => Outcome::Snapshot(ScopedReadback {
+                    value: WireValue::Standard(before.clone()),
+                    writable: true,
+                    context: None,
+                }),
+                Command::Commit { .. } => Outcome::Committed(ApplyResult::Applied),
+                _ => panic!("unexpected command"),
+            };
+            encode(&Body::with_usb(
+                DirectTrust::DirectHid,
+                keys.clone(),
+                Ok::<_, CapabilityError>(outcome),
+                Some(Stamp::DirectHid(generation)),
+                Some((0x373B, 0x11E3)),
+            ))
+        },
+    );
+    assert_eq!(applied, Ok(ApplyResult::Applied));
 }

@@ -1,5 +1,8 @@
 //! Canonical settings exchanged between the engine and audio adapters.
-use crate::{CapabilityError, CapabilityId, FirmwareVersion, Unit, Value};
+use crate::{
+    CapabilityError, CapabilityId, DPI_STAGE_FIELDS, FirmwareVersion, RAPID_TRIGGER_FIELDS,
+    ReadbackRule, SettingValue, Unit, Value, ValueSpec,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,6 +205,10 @@ pub enum Setting {
     MicGainHalfDb(i8),
     ChannelBalance(i8),
     Peq(EqCurve),
+    Canonical {
+        capability: CapabilityId,
+        value: Value,
+    },
 }
 
 impl Setting {
@@ -215,6 +222,7 @@ impl Setting {
             Self::MicGain(_) | Self::MicGainHalfDb(_) => CapabilityId::AudioMicGain,
             Self::ChannelBalance(_) => CapabilityId::AudioChannelBalance,
             Self::Peq(_) => CapabilityId::AudioPeq,
+            Self::Canonical { capability, .. } => *capability,
         }
     }
 
@@ -228,6 +236,7 @@ impl Setting {
             }
             Self::MicGainHalfDb(ticks) => return Value::HalfDecibel(*ticks),
             Self::Peq(curve) => return Value::Peq(curve.clone()),
+            Self::Canonical { value, .. } => return value.clone(),
             Self::OutputGain(Low) => "low",
             Self::OutputGain(Medium) => "medium",
             Self::OutputGain(High) => "high",
@@ -296,9 +305,133 @@ impl Setting {
                 curve.validate()?;
                 Ok(Self::Peq(curve.clone()))
             }
+            (cap, value) if cap.is_v4_only() => {
+                validate_v4_canonical_value(cap, value)?;
+                Ok(Self::Canonical {
+                    capability: cap,
+                    value: value.clone(),
+                })
+            }
             _ if !capability.is_device_setting() => Err(CapabilityError::UnsupportedCapability),
             _ => Err(CapabilityError::ConstraintViolation),
         }
+    }
+}
+
+fn parse_canonical_i64(text: &str) -> Option<i64> {
+    if text.is_empty()
+        || !text.bytes().all(|byte| byte.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// Parses a discrete `Choice` value declared for a numeric v4 physical
+/// capability into its canonical numeric value (`Hz`, `ms`, `s`, or profile #).
+pub fn parse_physical_choice(capability: CapabilityId, item: &str) -> Option<i64> {
+    match capability {
+        CapabilityId::MousePollingRate | CapabilityId::KeyboardPollingRate => {
+            let digits = item.strip_suffix("hz").unwrap_or(item);
+            let hz = parse_canonical_i64(digits)?;
+            (125..=8000).contains(&hz).then_some(hz)
+        }
+        CapabilityId::MouseDebounce => {
+            let digits = item.strip_suffix("ms").unwrap_or(item);
+            let ms = parse_canonical_i64(digits)?;
+            (0..=50).contains(&ms).then_some(ms)
+        }
+        CapabilityId::MouseBhopDelay => {
+            let digits = item.strip_suffix("ms").unwrap_or(item);
+            let ms = parse_canonical_i64(digits)?;
+            (0..=1000).contains(&ms).then_some(ms)
+        }
+        CapabilityId::PowerSleepTimeout => {
+            let seconds = if let Some(minutes) = item.strip_suffix('m') {
+                parse_canonical_i64(minutes)?.checked_mul(60)?
+            } else {
+                parse_canonical_i64(item.strip_suffix('s').unwrap_or(item))?
+            };
+            (0..=7200).contains(&seconds).then_some(seconds)
+        }
+        CapabilityId::DeviceActiveProfile => {
+            let digits = item.strip_prefix("profile_").unwrap_or(item);
+            let index = parse_canonical_i64(digits)?;
+            (1..=16).contains(&index).then_some(index)
+        }
+        _ => None,
+    }
+}
+
+fn validate_v4_canonical_value(
+    capability: CapabilityId,
+    value: &Value,
+) -> Result<(), CapabilityError> {
+    use CapabilityId::*;
+    let ok = match (capability, value) {
+        (MouseMotionSync | MouseAngleSnap | MouseRippleControl | KeyboardSocd, Value::Bool(_)) => {
+            true
+        }
+        (MouseLod | MouseSensorMode | LightingEffect | KeyboardSocd, Value::Choice(choice)) => {
+            !choice.is_empty()
+        }
+        (
+            MousePollingRate | MouseDebounce | MouseBhopDelay | PowerSleepTimeout
+            | DeviceActiveProfile | KeyboardPollingRate,
+            Value::Choice(choice),
+        ) => parse_physical_choice(capability, choice).is_some(),
+        (
+            MousePollingRate | MouseDpiActive | MouseDebounce | MouseSensorAngle | MouseBhopDelay
+            | PowerSleepTimeout | DeviceActiveProfile | KeyboardActuation | KeyboardDeadZone
+            | KeyboardPollingRate,
+            Value::Integer(number),
+        ) => capability.any_integer_limit_contains(*number),
+        (MouseDpiStage, Value::Record(_)) => {
+            ValueSpec::Record(DPI_STAGE_FIELDS).validate(value).is_ok()
+        }
+        (KeyboardRapidTrigger, Value::Record(_)) => ValueSpec::Record(RAPID_TRIGGER_FIELDS)
+            .validate(value)
+            .is_ok(),
+        (MouseRemap | KeyboardRemap, Value::TriggerBinding(binding)) => binding.validate().is_ok(),
+        (MacroOnboard, Value::OnboardMacro(macro_ir)) => macro_ir.validate_standalone().is_ok(),
+        _ => false,
+    };
+    ok.then_some(()).ok_or(CapabilityError::ConstraintViolation)
+}
+
+/// Compare a write target against its read-after-write observation under the
+/// manifest's declared `ReadbackRule`.
+pub fn readback_matches(
+    rule: ReadbackRule,
+    desired: &SettingValue,
+    observed: &SettingValue,
+) -> bool {
+    match rule {
+        ReadbackRule::Exact => observed == desired,
+        ReadbackRule::Normalized => {
+            if observed.key() != desired.key() {
+                return false;
+            }
+            match (
+                desired.key().capability(),
+                desired.to_value(),
+                observed.to_value(),
+            ) {
+                (
+                    Some(CapabilityId::MacroOnboard),
+                    Value::OnboardMacro(wanted),
+                    Value::OnboardMacro(actual),
+                ) => wanted.normalize() == actual.normalize(),
+                (
+                    Some(CapabilityId::MouseRemap | CapabilityId::KeyboardRemap),
+                    Value::TriggerBinding(wanted),
+                    Value::TriggerBinding(actual),
+                ) => wanted == actual,
+                _ => false,
+            }
+        }
+        ReadbackRule::Unavailable => false,
     }
 }
 
@@ -314,7 +447,26 @@ impl CapabilityId {
                 | Self::AudioMicGain
                 | Self::AudioChannelBalance
                 | Self::AudioPeq
-        )
+        ) || self.is_v4_only()
+    }
+
+    pub(crate) const fn any_integer_limit_contains(self, value: i64) -> bool {
+        let range = match self {
+            Self::MousePollingRate | Self::KeyboardPollingRate => Some((125, 8000)),
+            Self::MouseDpiActive => Some((1, 8)),
+            Self::MouseDebounce => Some((0, 50)),
+            Self::MouseSensorAngle => Some((-30, 30)),
+            Self::MouseBhopDelay => Some((0, 1000)),
+            Self::PowerSleepTimeout => Some((0, 7200)),
+            Self::DeviceActiveProfile => Some((1, 16)),
+            Self::KeyboardActuation => Some((100, 4000)),
+            Self::KeyboardDeadZone => Some((0, 2000)),
+            _ => None,
+        };
+        match range {
+            Some((min, max)) => value >= min && value <= max,
+            None => false,
+        }
     }
 
     pub(crate) const fn integer_setting_limits(self, unit: Unit) -> Option<(i64, i64)> {

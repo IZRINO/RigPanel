@@ -622,7 +622,7 @@ impl PluginManagement {
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     view.show(
                                         Screen::Permissions(
-                                            revoke_plugin.clone(),
+                                            Box::new(revoke_plugin.clone()),
                                             PermissionChange::RevokeAll,
                                         ),
                                         FocusTarget::RevokeAll(revoke_id.clone()),
@@ -1605,6 +1605,11 @@ mod tests {
                 vendor_id: 0x3302,
                 product_id: 0x4322,
                 connection: Connection::UsbTypeC,
+                all_matches: vec![rigpanel_platform::ExternalMatch::new(
+                    0x3302,
+                    0x4322,
+                    Connection::UsbTypeC,
+                )],
                 hid: HidCollectionSpec {
                     interface: 0,
                     usage_page: 0xff01,

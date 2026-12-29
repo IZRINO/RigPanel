@@ -629,3 +629,54 @@ fn battery_visual_preserves_critical_and_low_warnings_while_charging() {
     assert_eq!(normal_charging.icon, AssetIcon::BatteryCharging);
     assert_eq!(normal_charging.visible_label, Some("充电中"));
 }
+
+#[test]
+fn mouse_telemetry_extracts_active_dpi_polling_rate_and_profile_from_v4_controls() {
+    use rigpanel_platform::{PatchSelector, Value};
+    use std::collections::BTreeMap;
+
+    let mut row = row(DeviceCategory::Mouse, PowerSource::Battery);
+    row.connected = true;
+    row.connected_count = 1;
+    row.connection_epoch = Some(ConnectionEpoch::fixture(1));
+    row.direct_permissions.settings.read = true;
+
+    let mut controls = Controls::fixture(Vec::new(), None);
+    controls.readings.push((
+        CapabilityId::MousePollingRate,
+        Ok(Setting::from_value(
+            CapabilityId::MousePollingRate,
+            &Value::Choice("4000".into()),
+        )
+        .unwrap()),
+    ));
+    controls.readings.push((
+        CapabilityId::MouseDpiActive,
+        Ok(Setting::from_value(CapabilityId::MouseDpiActive, &Value::Integer(2)).unwrap()),
+    ));
+    controls.readings.push((
+        CapabilityId::DeviceActiveProfile,
+        Ok(Setting::from_value(CapabilityId::DeviceActiveProfile, &Value::Integer(3)).unwrap()),
+    ));
+    let mut stage0 = BTreeMap::new();
+    stage0.insert("x".into(), Value::Integer(800));
+    stage0.insert("y".into(), Value::Integer(800));
+    let mut stage1 = BTreeMap::new();
+    stage1.insert("x".into(), Value::Integer(1600));
+    stage1.insert("y".into(), Value::Integer(1600));
+    controls.indexed_readings.push((
+        CapabilityId::MouseDpiStage,
+        PatchSelector::Stage { index: 0 },
+        Ok(Setting::from_value(CapabilityId::MouseDpiStage, &Value::Record(stage0)).unwrap()),
+    ));
+    controls.indexed_readings.push((
+        CapabilityId::MouseDpiStage,
+        PatchSelector::Stage { index: 1 },
+        Ok(Setting::from_value(CapabilityId::MouseDpiStage, &Value::Record(stage1)).unwrap()),
+    ));
+
+    let telemetry = CardTelemetry::from_controls(&row, &controls, None);
+    assert_eq!(telemetry.mouse.dpi, Some(1600));
+    assert_eq!(telemetry.mouse.report_rate_hz, Some(4000));
+    assert_eq!(telemetry.mouse.profile.as_deref(), Some("配置 3"));
+}

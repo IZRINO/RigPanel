@@ -4,8 +4,8 @@
 
 use rigpanel_plugin_api::{
     BatteryReading, CapabilityError, CapabilityId, CustomSettingKey, CustomValue, ExternalManifest,
-    FirmwareVersion, GrantClass, Inspection, Operation, Setting, SettingKey, SettingValue, UsbId,
-    valid_plugin_id,
+    FirmwareVersion, GrantClass, Inspection, Operation, PatchSelector, Setting, SettingKey,
+    SettingValue, UsbId, valid_plugin_id,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -154,6 +154,10 @@ pub mod scoped_wire {
     #[serde(rename_all = "snake_case", deny_unknown_fields)]
     pub enum Key {
         Standard(CapabilityId),
+        Indexed {
+            capability: CapabilityId,
+            selector: PatchSelector,
+        },
         Custom(String),
     }
 
@@ -161,6 +165,13 @@ pub mod scoped_wire {
         pub fn attach(&self, manifest: &ExternalManifest) -> SettingKey {
             match self {
                 Self::Standard(id) => SettingKey::Standard(*id),
+                Self::Indexed {
+                    capability,
+                    selector,
+                } => SettingKey::Indexed {
+                    capability: *capability,
+                    selector: selector.clone(),
+                },
                 Self::Custom(id) => SettingKey::Custom(CustomSettingKey {
                     plugin_id: manifest.plugin_id.clone(),
                     id: id.clone(),
@@ -172,13 +183,29 @@ pub mod scoped_wire {
     #[derive(Deserialize, Serialize)]
     #[serde(untagged, deny_unknown_fields)]
     pub enum BatchKey {
+        Indexed {
+            capability: CapabilityId,
+            selector: PatchSelector,
+        },
         Standard(CapabilityId),
-        Custom { custom: String },
+        Custom {
+            custom: String,
+        },
     }
 
     impl BatchKey {
         pub fn matches(&self, key: &Key) -> bool {
             match (self, key) {
+                (
+                    Self::Indexed {
+                        capability,
+                        selector,
+                    },
+                    Key::Indexed {
+                        capability: expected_cap,
+                        selector: expected_sel,
+                    },
+                ) => capability == expected_cap && selector == expected_sel,
                 (Self::Standard(id), Key::Standard(expected)) => id == expected,
                 (Self::Custom { custom }, Key::Custom(expected)) => custom == expected,
                 _ => false,
@@ -189,6 +216,13 @@ pub mod scoped_wire {
     impl From<&Key> for BatchKey {
         fn from(key: &Key) -> Self {
             match key {
+                Key::Indexed {
+                    capability,
+                    selector,
+                } => Self::Indexed {
+                    capability: *capability,
+                    selector: selector.clone(),
+                },
                 Key::Standard(id) => Self::Standard(*id),
                 Key::Custom(id) => Self::Custom { custom: id.clone() },
             }
@@ -205,7 +239,9 @@ pub mod scoped_wire {
     impl From<SettingValue> for WireValue {
         fn from(value: SettingValue) -> Self {
             match value {
-                SettingValue::Standard(value) => Self::Standard(value),
+                SettingValue::Standard(value) | SettingValue::Indexed { setting: value, .. } => {
+                    Self::Standard(value)
+                }
                 SettingValue::Custom { value, .. } => Self::Custom(value),
             }
         }
@@ -217,6 +253,16 @@ pub mod scoped_wire {
                 (Self::Standard(value), SettingKey::Standard(id)) if value.capability() == *id => {
                     Ok(SettingValue::Standard(value.clone()))
                 }
+                (
+                    Self::Standard(value),
+                    SettingKey::Indexed {
+                        capability,
+                        selector,
+                    },
+                ) if value.capability() == *capability => Ok(SettingValue::Indexed {
+                    selector: selector.clone(),
+                    setting: value.clone(),
+                }),
                 (Self::Custom(value), SettingKey::Custom(key)) => Ok(SettingValue::Custom {
                     key: key.clone(),
                     value: value.clone(),
@@ -248,6 +294,8 @@ pub mod scoped_wire {
         pub trust: DirectTrust,
         pub keys: Vec<Key>,
         pub generation: Option<Stamp>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub usb: Option<(u16, u16)>,
         pub outcome: T,
     }
 
@@ -258,11 +306,22 @@ pub mod scoped_wire {
             outcome: T,
             generation: Option<Stamp>,
         ) -> Self {
+            Self::with_usb(trust, keys, outcome, generation, None)
+        }
+
+        pub fn with_usb(
+            trust: DirectTrust,
+            keys: Vec<Key>,
+            outcome: T,
+            generation: Option<Stamp>,
+            usb: Option<(u16, u16)>,
+        ) -> Self {
             Self::Scoped(Scoped {
                 version: VERSION,
                 trust,
                 keys,
                 generation,
+                usb,
                 outcome,
             })
         }
@@ -383,7 +442,25 @@ pub mod scoped_wire {
     ) -> Result<(), CapabilityError> {
         match value {
             SettingValue::Standard(value) => {
+                manifest.validate_selector(
+                    value.capability(),
+                    None,
+                    operation == Operation::Write,
+                )?;
                 validate_setting(manifest, value.capability(), value, operation)
+            }
+            SettingValue::Indexed { selector, setting } => {
+                if operation == Operation::Write {
+                    manifest.validate_patch(&rigpanel_plugin_api::CanonicalPatch {
+                        capability: setting.capability(),
+                        selector: Some(selector.clone()),
+                        value: setting.to_value(),
+                    })?;
+                    validate_setting(manifest, setting.capability(), setting, operation)
+                } else {
+                    manifest.validate_selector(setting.capability(), Some(selector), false)?;
+                    validate_setting(manifest, setting.capability(), setting, operation)
+                }
             }
             SettingValue::Custom { key, value } => {
                 let descriptor = manifest.custom_setting(key)?;
@@ -426,7 +503,17 @@ pub mod scoped_wire {
         key: &SettingKey,
     ) -> Result<GrantClass, CapabilityError> {
         let class = match key {
-            SettingKey::Standard(id) => standard_write_class(manifest, *id)?,
+            SettingKey::Standard(id) => {
+                manifest.validate_selector(*id, None, true)?;
+                standard_write_class(manifest, *id)?
+            }
+            SettingKey::Indexed {
+                capability,
+                selector,
+            } => {
+                manifest.validate_selector(*capability, Some(selector), true)?;
+                standard_write_class(manifest, *capability)?
+            }
             SettingKey::Custom(key) => manifest.custom_setting(key)?.write_grant(),
         };
         class
@@ -454,9 +541,12 @@ pub mod scoped_wire {
 
     pub fn direct_read_keys(manifest: &ExternalManifest) -> Vec<Key> {
         manifest
-            .descriptors()
-            .filter(|d| standard_write_class(manifest, d.id).is_ok())
-            .map(|d| Key::Standard(d.id))
+            .capabilities
+            .iter()
+            .filter(|entry| {
+                entry.selector.is_none() && standard_write_class(manifest, entry.id).is_ok()
+            })
+            .map(|entry| Key::Standard(entry.id))
             .chain(
                 manifest
                     .settings
@@ -502,7 +592,7 @@ pub mod scoped_wire {
 
 pub mod offline_wire {
     use rigpanel_plugin_api::{
-        CapabilityError, CapabilityId, CustomSettingKey, SettingKey, Value,
+        CapabilityError, CapabilityId, CustomSettingKey, PatchSelector, SettingKey, Value,
         diagnostics::Diagnostics, mock::MockExchange,
     };
     use serde::{Deserialize, Serialize};
@@ -559,6 +649,11 @@ pub mod offline_wire {
     #[derive(Clone, Debug, Deserialize, Serialize)]
     #[serde(untagged, deny_unknown_fields)]
     pub enum OfflineCaseResult {
+        Indexed {
+            capability: CapabilityId,
+            selector: PatchSelector,
+            outcome: Result<(), OfflineCaseFailure>,
+        },
         Standard {
             capability: CapabilityId,
             outcome: Result<(), OfflineCaseFailure>,
@@ -572,6 +667,14 @@ pub mod offline_wire {
     impl OfflineCaseResult {
         pub fn key(&self) -> SettingKey {
             match self {
+                Self::Indexed {
+                    capability,
+                    selector,
+                    ..
+                } => SettingKey::Indexed {
+                    capability: *capability,
+                    selector: selector.clone(),
+                },
                 Self::Standard { capability, .. } => SettingKey::Standard(*capability),
                 Self::Custom { custom_setting, .. } => SettingKey::Custom(custom_setting.clone()),
             }
@@ -579,7 +682,9 @@ pub mod offline_wire {
 
         pub fn outcome(&self) -> Result<(), OfflineCaseFailure> {
             match self {
-                Self::Standard { outcome, .. } | Self::Custom { outcome, .. } => *outcome,
+                Self::Indexed { outcome, .. }
+                | Self::Standard { outcome, .. }
+                | Self::Custom { outcome, .. } => *outcome,
             }
         }
     }
@@ -661,6 +766,8 @@ pub mod offline_wire {
     #[serde(deny_unknown_fields)]
     struct DirectCase {
         target: FixtureTarget,
+        #[serde(default)]
+        selector: Option<PatchSelector>,
         before: Value,
         write: Option<Value>,
         #[serde(default)]
@@ -798,21 +905,33 @@ pub mod offline_wire {
             2 => {
                 let fixture = serde_json::from_slice::<Fixture<DirectCase>>(bytes)
                     .map_err(|_| FixtureParseError)?;
-                let cases = fixture.cases.into_iter().map(|case| ParsedFixtureCase {
-                    key: match case.target {
-                        FixtureTarget::Standard(capability) => SettingKey::Standard(capability),
-                        FixtureTarget::Custom(id) => SettingKey::Custom(CustomSettingKey {
-                            plugin_id: plugin_id.into(),
-                            id,
-                        }),
-                    },
-                    before: case.before,
-                    write: case.write,
-                    reject: case.reject,
-                    exchanges: mock_exchanges(case.exchanges),
-                    inspect_exchanges: case.inspect_exchanges.map(mock_exchanges),
-                });
-                Ok((fixture.version, cases.collect()))
+                let cases = fixture
+                    .cases
+                    .into_iter()
+                    .map(|case| {
+                        let key = match (case.target, case.selector) {
+                            (FixtureTarget::Standard(capability), selector) => {
+                                SettingKey::standard_with_selector(capability, selector)
+                            }
+                            (FixtureTarget::Custom(id), None) => {
+                                SettingKey::Custom(CustomSettingKey {
+                                    plugin_id: plugin_id.into(),
+                                    id,
+                                })
+                            }
+                            (FixtureTarget::Custom(_), Some(_)) => return Err(FixtureParseError),
+                        };
+                        Ok(ParsedFixtureCase {
+                            key,
+                            before: case.before,
+                            write: case.write,
+                            reject: case.reject,
+                            exchanges: mock_exchanges(case.exchanges),
+                            inspect_exchanges: case.inspect_exchanges.map(mock_exchanges),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((fixture.version, cases))
             }
             _ => Err(FixtureParseError),
         }
@@ -1008,7 +1127,7 @@ pub mod grant_reader {
             vid: 0x3302,
             pid: 0x4322,
         };
-        if manifest.matches.usb() != USB
+        if manifest.primary_match().usb() != USB
             || manifest.hid.interface != 0
             || manifest.hid.usage_page != 0x000c
             || manifest.hid.usage != 1

@@ -678,7 +678,7 @@ pub(super) fn exercise_candidate(data: &Path) {
     assert_eq!(original.manifest().schema_version, 3);
     let declared = original.manifest();
     assert_eq!(
-        declared.matches.usb(),
+        declared.primary_match().usb(),
         UsbId {
             vid: 0x3302,
             pid: 0x4322,

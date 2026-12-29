@@ -1930,6 +1930,11 @@ return {{ read = function() return 1 end }}
                 vendor_id: 0xf102,
                 product_id: 0xaa77,
                 connection: Connection::UsbTypeC,
+                all_matches: vec![rigpanel_platform::ExternalMatch::new(
+                    0xf102,
+                    0xaa77,
+                    Connection::UsbTypeC,
+                )],
                 hid: HidCollectionSpec {
                     interface: 0,
                     usage_page: 0xff01,
