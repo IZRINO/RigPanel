@@ -859,6 +859,20 @@ pub fn apply_indexed_setting_with(
 }
 
 /// Production single-transaction `CompareAndCommit` over persistent `RGP3`.
+fn wire_key(key: &SettingKey) -> Key {
+    match key {
+        SettingKey::Standard(id) => Key::Standard(*id),
+        SettingKey::Indexed {
+            capability,
+            selector,
+        } => Key::Indexed {
+            capability: *capability,
+            selector: selector.clone(),
+        },
+        SettingKey::Custom(key) => Key::Custom(key.id.clone()),
+    }
+}
+
 fn apply_direct_single_tx(
     ctx: Option<&PlatformContext>,
     root: &Path,
@@ -869,17 +883,7 @@ fn apply_direct_single_tx(
 ) -> Result<ApplyResult, CapabilityError> {
     let manifest = package.manifest();
     let key = desired.key();
-    let wire_key = match &key {
-        SettingKey::Standard(id) => Key::Standard(*id),
-        SettingKey::Indexed {
-            capability,
-            selector,
-        } => Key::Indexed {
-            capability: *capability,
-            selector: selector.clone(),
-        },
-        SettingKey::Custom(key) => Key::Custom(key.id.clone()),
-    };
+    let wire_key = wire_key(&key);
     if expected.key() != key {
         return Err(CapabilityError::InvalidResponse);
     }
@@ -938,17 +942,7 @@ fn apply_direct_rechecked(
 ) -> Result<ApplyResult, CapabilityError> {
     let manifest = package.manifest();
     let key = desired.key();
-    let wire_key = match &key {
-        SettingKey::Standard(id) => Key::Standard(*id),
-        SettingKey::Indexed {
-            capability,
-            selector,
-        } => Key::Indexed {
-            capability: *capability,
-            selector: selector.clone(),
-        },
-        SettingKey::Custom(key) => Key::Custom(key.id.clone()),
-    };
+    let wire_key = wire_key(&key);
     if expected.key() != key {
         return Err(CapabilityError::InvalidResponse);
     }

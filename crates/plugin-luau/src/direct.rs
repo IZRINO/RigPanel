@@ -443,6 +443,9 @@ impl<B: ScopedBackend> HidTransport for ScopedDirectHidTransport<B> {
     }
 
     fn configure_budget(&mut self, budget: WriteBudget) {
+        // Per-key write-plan limits reset on each call; cumulative session I/O
+        // pool limits widen monotonically so earlier macro writes never underflow
+        // remaining allowance on subsequent reads/writes in the same session.
         if budget.max_inputs > self.budget.max_inputs {
             self.input_remaining += budget.max_inputs - self.budget.max_inputs;
         }

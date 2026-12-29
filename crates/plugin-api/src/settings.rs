@@ -451,19 +451,19 @@ impl CapabilityId {
     }
 
     pub(crate) const fn any_integer_limit_contains(self, value: i64) -> bool {
-        let range = match self {
-            Self::MousePollingRate | Self::KeyboardPollingRate => Some((125, 8000)),
-            Self::MouseDpiActive => Some((1, 8)),
-            Self::MouseDebounce => Some((0, 50)),
-            Self::MouseSensorAngle => Some((-30, 30)),
-            Self::MouseBhopDelay => Some((0, 1000)),
-            Self::PowerSleepTimeout => Some((0, 7200)),
-            Self::DeviceActiveProfile => Some((1, 16)),
-            Self::KeyboardActuation => Some((100, 4000)),
-            Self::KeyboardDeadZone => Some((0, 2000)),
+        let unit = match self {
+            Self::MousePollingRate | Self::KeyboardPollingRate => Some(Unit::Hertz),
+            Self::MouseDpiActive | Self::DeviceActiveProfile => Some(Unit::Count),
+            Self::MouseDebounce | Self::MouseBhopDelay => Some(Unit::Millisecond),
+            Self::MouseSensorAngle => Some(Unit::Degree),
+            Self::PowerSleepTimeout => Some(Unit::Second),
+            Self::KeyboardActuation | Self::KeyboardDeadZone => Some(Unit::Micrometer),
             _ => None,
         };
-        match range {
+        let Some(unit) = unit else {
+            return false;
+        };
+        match self.integer_setting_limits(unit) {
             Some((min, max)) => value >= min && value <= max,
             None => false,
         }

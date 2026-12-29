@@ -168,7 +168,7 @@ pub fn setting(value: &Setting) -> String {
             rigpanel_platform::Value::TriggerBinding(binding) => match binding {
                 rigpanel_platform::TriggerBindingValue::Disabled => "已禁用".into(),
                 rigpanel_platform::TriggerBindingValue::Passthrough => "默认".into(),
-                rigpanel_platform::TriggerBindingValue::Input { input } => input.as_str().into(),
+                rigpanel_platform::TriggerBindingValue::Input { input } => input_label(input),
                 rigpanel_platform::TriggerBindingValue::MacroSlot { slot } => {
                     format!("板载宏槽位 {slot}")
                 }
@@ -204,6 +204,100 @@ pub fn setting(value: &Setting) -> String {
             rigpanel_platform::Value::List(items) => format!("{} 项", items.len()),
         },
     }
+}
+
+fn input_label(input: &rigpanel_platform::CanonicalInputId) -> String {
+    let id = input.as_str();
+    let label = match id {
+        "mouse_left" => "左键",
+        "mouse_right" => "右键",
+        "mouse_middle" => "中键",
+        "mouse_back" => "后退",
+        "mouse_forward" => "前进",
+        "wheel_up" => "滚轮上",
+        "wheel_down" => "滚轮下",
+        "wheel_left" => "滚轮左",
+        "wheel_right" => "滚轮右",
+        "Enter" => "回车",
+        "Escape" => "退出键",
+        "Backspace" => "退格",
+        "Tab" => "制表键",
+        "Space" => "空格",
+        "CapsLock" => "大写锁定",
+        "LeftCtrl" => "左 Ctrl",
+        "RightCtrl" => "右 Ctrl",
+        "LeftShift" => "左 Shift",
+        "RightShift" => "右 Shift",
+        "LeftAlt" => "左 Alt",
+        "RightAlt" => "右 Alt",
+        "LeftMeta" => "左系统键",
+        "RightMeta" => "右系统键",
+        "ArrowUp" => "方向键上",
+        "ArrowDown" => "方向键下",
+        "ArrowLeft" => "方向键左",
+        "ArrowRight" => "方向键右",
+        "Home" => "Home",
+        "End" => "End",
+        "PageUp" => "Page Up",
+        "PageDown" => "Page Down",
+        "Insert" => "Insert",
+        "Delete" => "Delete",
+        "PrintScreen" => "截屏键",
+        "ScrollLock" => "滚动锁定",
+        "Pause" => "暂停键",
+        "Minus" => "-",
+        "Equal" => "=",
+        "BracketLeft" => "[",
+        "BracketRight" => "]",
+        "Backslash" => "\\",
+        "Semicolon" => ";",
+        "Quote" => "'",
+        "Backquote" => "`",
+        "Comma" => ",",
+        "Period" => ".",
+        "Slash" => "/",
+        "NumpadEnter" => "小键盘回车",
+        "NumpadAdd" => "小键盘 +",
+        "NumpadSubtract" => "小键盘 -",
+        "NumpadMultiply" => "小键盘 *",
+        "NumpadDivide" => "小键盘 /",
+        "NumpadDecimal" => "小键盘 .",
+        "MediaPlayPause" => "播放/暂停",
+        "MediaStop" => "停止播放",
+        "MediaNextTrack" => "下一曲",
+        "MediaPrevTrack" => "上一曲",
+        "VolumeUp" => "音量加",
+        "VolumeDown" => "音量减",
+        "VolumeMute" => "静音",
+        _ => {
+            if let Some(rest) = id.strip_prefix("Key") {
+                return rest.into();
+            }
+            if let Some(rest) = id.strip_prefix("Digit") {
+                return rest.into();
+            }
+            if let Some(rest) = id.strip_prefix("Numpad") {
+                return format!("小键盘 {rest}");
+            }
+            if let Some(rest) = id.strip_prefix("mouse_aux:") {
+                return format!("辅助键 {rest}");
+            }
+            if let Some(rest) = id.strip_prefix("device_aux:") {
+                return format!("设备键 {rest}");
+            }
+            if let Some(rest) = id.strip_prefix("encoder_cw:") {
+                return format!("编码器 {rest} 顺时针");
+            }
+            if let Some(rest) = id.strip_prefix("encoder_ccw:") {
+                return format!("编码器 {rest} 逆时针");
+            }
+            if let Some(rest) = id.strip_prefix("encoder_press:") {
+                return format!("编码器 {rest} 按下");
+            }
+            return id.into();
+        }
+    };
+    label.into()
 }
 
 fn half_decibel(ticks: i64) -> String {
@@ -493,5 +587,25 @@ mod tests {
         assert_eq!(connection_label(Connection::UsbTypeC), "USB-C");
         assert_eq!(connection_label(Connection::UsbTypeCAudioBox), "USB 音频盒");
         assert_eq!(connection_label(Connection::Usb), "USB");
+    }
+
+    #[test]
+    fn trigger_binding_input_uses_localized_labels() {
+        let format_input = |id: &str| {
+            let value = rigpanel_platform::Setting::Canonical {
+                capability: CapabilityId::MouseRemap,
+                value: rigpanel_platform::Value::TriggerBinding(
+                    rigpanel_platform::TriggerBindingValue::Input {
+                        input: rigpanel_platform::CanonicalInputId::parse(id).unwrap(),
+                    },
+                ),
+            };
+            setting(&value)
+        };
+        assert_eq!(format_input("mouse_back"), "后退");
+        assert_eq!(format_input("mouse_aux:1"), "辅助键 1");
+        assert_eq!(format_input("LeftCtrl"), "左 Ctrl");
+        assert_eq!(format_input("KeyA"), "A");
+        assert_eq!(format_input("encoder_cw:2"), "编码器 2 顺时针");
     }
 }

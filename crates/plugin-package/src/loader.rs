@@ -1,6 +1,8 @@
 //! Static package discovery. Nothing in this module invokes a Luau VM.
 
-use rigpanel_plugin_api::{DeviceModelSpec, ExternalManifest, valid_model_asset_path};
+use rigpanel_plugin_api::{
+    DeviceModelSpec, ExternalManifest, valid_image_asset_path, valid_model_asset_path,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 #[cfg(any(feature = "image-preflight", feature = "model-preflight"))]
@@ -1254,7 +1256,7 @@ fn safe_entry_name(name: &str) -> bool {
 }
 
 fn safe_image_path(name: &str) -> bool {
-    safe_resource_path(name, "assets/", &["png", "webp"])
+    valid_image_asset_path(name)
 }
 
 fn safe_model_path(name: &str) -> bool {

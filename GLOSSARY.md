@@ -80,7 +80,7 @@
 
 **三摘要分离（`content_sha256` / `code_sha256` / `asset_sha256`）**：`content_sha256` 覆盖规范化清单、脚本、资源与原始分发包字节，永远是完整包身份与授权依据（不可被目录通知或文件元信息缓存绕过）；`code_sha256`（清单 + 脚本）仅作编译字节码缓存键；`asset_sha256`（预览图、3D 模型、预设）仅作 UI 资源懒加载缓存键。
 
-**五维设备身份模型**：严格解耦的五类运行时与持久化标识——`GrantIdentity`（授权记录身份）、`LogicalDeviceId`（多连接模式归并的产品卡片与 Profile 身份）、`PhysicalDeviceKey`（物理设备或 1 拖 N 接收器的写操作串行互斥键）、`SessionBinding`（单次连接拓扑与电源代次证明）与 `WorkerPoolKey`（执行环境复用键）。
+**五维设备身份模型**：严格解耦的五类运行时与持久化标识——`GrantIdentity`（授权记录身份）、`LogicalDeviceId`（多连接模式归并的产品卡片与 Profile 身份）、`PhysicalDeviceKey`（物理设备或 1 拖 N 接收器的写操作串行互斥键）、`SessionBinding`（单次连接拓扑与电源代次证明；底层传输连接代次凭证在协议层以 `AttachmentProof` 表示并由 `SessionBinding` 持有）与 `WorkerPoolKey`（执行环境复用键）。
 
 **任务栏电量组件（Taskbar Battery Widget）**：原生 Win32 分层 Direct2D 顶层浮窗（经 `UpdateLayeredWindow` 提交**预乘 BGRA**），锚定于 Windows 10 / 11 任务栏通知区左侧呈现多台已授权无线外设的图标与实时电量，在全屏游戏期间自动隐藏。
 
