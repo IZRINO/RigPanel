@@ -494,7 +494,7 @@ impl Status {
 /// supporting dual-mode deduplication, 1-to-N receiver sub-devices, and
 /// strict authorization/epoch/topology eviction.
 #[derive(Default)]
-pub(super) struct Monitor {
+pub(crate) struct Monitor {
     samples: BTreeMap<LogicalDeviceId, Sample>,
     status: Status,
     revision: u64,
@@ -957,6 +957,57 @@ impl Monitor {
     }
 
     #[cfg(test)]
+    pub(crate) fn bridge_poll_table(
+        &mut self,
+        dashboard: &Dashboard,
+        read: impl FnMut(&ModelRow) -> Option<BatteryReading>,
+        now_ms: u64,
+    ) -> bool {
+        let (samples, status) =
+            Status::observe_filtered_table(dashboard, |_| false, read, &self.samples, now_ms);
+        self.finish_poll_table(self.revision, samples, status)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bridge_apply_push(
+        &mut self,
+        dashboard: Option<&Dashboard>,
+        event: &PeripheralPushEvent,
+        now_ms: u64,
+    ) -> bool {
+        self.apply_push_event(dashboard, |_| false, event, now_ms)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bridge_apply_sub_devices(
+        &mut self,
+        row: &ModelRow,
+        descriptors: &[SubDeviceDescriptor],
+        grant_epoch: impl FnMut(&LogicalDeviceId) -> Option<DirectAuthorizationEpoch>,
+        read_battery: impl FnMut(&SubDeviceDescriptor) -> Option<BatteryReading>,
+        now_ms: u64,
+    ) -> bool {
+        self.apply_sub_device_probe(row, descriptors, grant_epoch, read_battery, now_ms)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bridge_reconcile(&mut self, dashboard: Option<&Dashboard>) -> bool {
+        self.reconcile(dashboard)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bridge_model(
+        id: &str,
+        name: &str,
+        category: DeviceCategory,
+        power: PowerSource,
+        connected_count: usize,
+        has_config: bool,
+    ) -> ModelRow {
+        super::smoke::model(id, name, category, power, connected_count, has_config)
+    }
+
+    #[cfg(test)]
     fn finish_poll(&mut self, revision: u64, status: Status) -> bool {
         self.revision == revision && self.replace_status(status)
     }
@@ -1178,6 +1229,10 @@ impl Panel {
                 .iter()
                 .any(|row| self.battery_readout_for(row).is_some())
         })
+    }
+
+    pub(super) fn set_system_paused_from_taskbar(&mut self, paused: bool) {
+        self.battery.set_system_paused(paused);
     }
 
     fn publish_battery(&self, cx: &mut Context<Self>) {

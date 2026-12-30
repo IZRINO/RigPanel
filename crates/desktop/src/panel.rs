@@ -168,9 +168,7 @@ fn run(
             let open_executor = cx.foreground_executor().clone();
             let open_handle = window.window_handle();
             let open_app = cx.to_async();
-            let open_lifecycle = hide_lifecycle.clone();
             hide_lifecycle.set_on_open_device(move |plugin_id| {
-                open_lifecycle.show_and_focus_main_window();
                 let weak = open_weak.clone();
                 let mut app = open_app.clone();
                 open_executor
@@ -179,6 +177,20 @@ fn run(
                             let _ = weak.update(cx, |panel, cx| {
                                 panel.open_device_from_taskbar(&plugin_id, window, cx);
                             });
+                        });
+                    })
+                    .detach();
+            });
+            let pause_weak = panel.downgrade();
+            let pause_executor = cx.foreground_executor().clone();
+            let pause_app = cx.to_async();
+            hide_lifecycle.set_on_system_paused(move |paused| {
+                let weak = pause_weak.clone();
+                let mut app = pause_app.clone();
+                pause_executor
+                    .spawn(async move {
+                        let _ = weak.update(&mut app, |panel, _| {
+                            panel.set_system_paused_from_taskbar(paused);
                         });
                     })
                     .detach();

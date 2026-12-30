@@ -7,12 +7,17 @@ pub enum DeviceIconKind {
     Keyboard,
     AudioBox,
     DacAmp,
+    #[allow(dead_code)]
     Headset,
+    #[allow(dead_code)]
     Gamepad,
+    #[allow(dead_code)]
     Receiver,
+    #[allow(dead_code)]
     Generic,
 }
 
+#[cfg(test)]
 impl DeviceIconKind {
     pub const ALL: [Self; 8] = [
         Self::Mouse,
@@ -178,6 +183,7 @@ impl TaskbarEdge {
         matches!(self, Self::Left | Self::Right)
     }
 
+    #[allow(dead_code)]
     pub const fn is_horizontal(self) -> bool {
         !self.is_vertical()
     }
@@ -218,6 +224,7 @@ impl Rect {
         x >= self.left && x < self.right && y >= self.top && y < self.bottom
     }
 
+    #[allow(dead_code)]
     pub const fn intersects(self, other: Self) -> bool {
         self.left < other.right
             && self.right > other.left
@@ -377,6 +384,7 @@ impl WidgetPalette {
 }
 
 /// Relative WCAG luminance of an 8-bit sRGB color.
+#[cfg(test)]
 pub fn srgb_luminance(c: Rgb) -> f32 {
     let linear = |v: u8| {
         let s = f32::from(v) / 255.0;
@@ -390,6 +398,7 @@ pub fn srgb_luminance(c: Rgb) -> f32 {
 }
 
 /// WCAG 2.1 contrast ratio between two opaque sRGB colors.
+#[cfg(test)]
 pub fn contrast_ratio(a: Rgb, b: Rgb) -> f32 {
     let la = srgb_luminance(a);
     let lb = srgb_luminance(b);

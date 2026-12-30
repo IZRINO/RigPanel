@@ -255,6 +255,7 @@ impl FlyoutMachine {
         }
     }
 
+    #[cfg(test)]
     pub const fn mode(&self) -> FlyoutMode {
         self.mode
     }
@@ -328,6 +329,7 @@ impl FlyoutMachine {
     }
 
     /// Pressing `Esc` closes both hover preview and pinned flyout immediately.
+    #[cfg(test)]
     pub fn on_escape(&mut self) -> bool {
         self.close()
     }
@@ -338,6 +340,7 @@ impl FlyoutMachine {
     }
 
     /// Foreground window changing to another app closes immediately.
+    #[cfg(test)]
     pub fn on_foreground_change(&mut self) -> bool {
         self.close()
     }
@@ -384,6 +387,7 @@ pub fn format_voltage(voltage_mv: Option<u16>) -> Option<String> {
 }
 
 /// Returns a compact display label for a device icon when textual fallback is needed.
+#[allow(dead_code)]
 pub const fn icon_accessible_label(icon: DeviceIconKind) -> &'static str {
     match icon {
         DeviceIconKind::Mouse => "鼠标",
@@ -434,6 +438,7 @@ impl TaskbarController {
         &self.projected
     }
 
+    #[allow(dead_code)]
     pub const fn revision(&self) -> u64 {
         self.revision
     }

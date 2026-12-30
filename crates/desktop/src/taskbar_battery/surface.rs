@@ -70,6 +70,7 @@ impl PremultipliedSurface {
     }
 
     /// Returns true iff buffer length matches dimensions and every pixel satisfies `B, G, R <= A`.
+    #[cfg(test)]
     pub fn is_premultiplied(&self) -> bool {
         let expected = (self.width as usize)
             .saturating_mul(self.height as usize)
@@ -539,11 +540,13 @@ impl DWriteEngine {
     }
 
     /// Returns the currently cached glyph mask entry count.
+    #[cfg(test)]
     pub fn cached_mask_count(&self) -> usize {
         self.mask_cache.len()
     }
 
     /// Returns the active resolved telemetry font family name.
+    #[allow(dead_code)]
     pub fn mono_family(&self) -> &str {
         &self.mono_family
     }

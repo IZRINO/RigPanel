@@ -1,7 +1,13 @@
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
     ptr::{null, null_mut, without_provenance},
     rc::Rc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicIsize, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use gpui_kit::{App, Hsla, Window, component::ThemeMode};
@@ -38,10 +44,16 @@ use winreg::{
     enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE},
 };
 
+use rigpanel_platform::{Connection, DeviceCategory};
+
 use crate::{
-    app_settings::{AppSettings, CloseAction},
-    panel::battery::BatteryDeviceSnapshot,
-    theme::{BatteryTone, Palette, battery_tone_with_threshold},
+    app_settings::{AppSettings, CloseAction, TaskbarBatteryMode},
+    panel::battery::{BatteryDeviceSnapshot, BatterySource},
+    taskbar_battery::{
+        ConnectionBadge, DensityPreference, DeviceIconKind, TaskbarBatteryHost, TaskbarDeviceEntry,
+        TaskbarWidgetConfig, TaskbarWidgetEvent, TelemetrySource,
+    },
+    theme::{BatteryTone, Palette, battery_tone_with_threshold, clamp_low_battery_threshold},
 };
 
 use super::{
@@ -52,6 +64,7 @@ use super::{
 
 const TRAY_CALLBACK: u32 = WM_APP + 0x127;
 const HIDE_WINDOW: u32 = WM_APP + 0x129;
+const TASKBAR_WIDGET_EVENT: u32 = WM_APP + 0x12b;
 const ICON_ID: u32 = 1;
 const OPEN_ITEM: usize = 1;
 const EXIT_ITEM: usize = 2;
@@ -107,6 +120,78 @@ impl TrayPresentation {
             tooltip: String::from_utf16_lossy(&tip[..len]),
         }
     }
+}
+
+pub(crate) fn to_widget_config(settings: &AppSettings) -> TaskbarWidgetConfig {
+    let density = match settings.taskbar_battery_mode {
+        TaskbarBatteryMode::Adaptive => DensityPreference::Adaptive,
+        TaskbarBatteryMode::Inline => DensityPreference::Inline,
+        TaskbarBatteryMode::Compact => DensityPreference::Compact,
+    };
+    TaskbarWidgetConfig {
+        enabled: settings.show_battery_in_taskbar,
+        density,
+        low_battery_threshold: clamp_low_battery_threshold(settings.taskbar_low_battery_threshold),
+        hidden_logical_keys: settings.taskbar_battery_hidden_devices.clone(),
+    }
+}
+
+fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis() as u64)
+}
+
+pub(crate) fn to_widget_entries(snapshots: &[BatteryDeviceSnapshot]) -> Vec<TaskbarDeviceEntry> {
+    to_widget_entries_at(snapshots, current_epoch_ms())
+}
+
+fn to_widget_entries_at(
+    snapshots: &[BatteryDeviceSnapshot],
+    now_epoch_ms: u64,
+) -> Vec<TaskbarDeviceEntry> {
+    snapshots
+        .iter()
+        .filter(|snap| snap.percent <= 100)
+        .map(|snap| {
+            let icon = match snap.category {
+                DeviceCategory::Mouse => DeviceIconKind::Mouse,
+                DeviceCategory::Keyboard => DeviceIconKind::Keyboard,
+                DeviceCategory::AudioBox => DeviceIconKind::AudioBox,
+                DeviceCategory::DacAmp => DeviceIconKind::DacAmp,
+            };
+            let connection = match snap.connection {
+                Connection::Usb | Connection::UsbTypeC | Connection::UsbTypeCAudioBox => {
+                    ConnectionBadge::Usb
+                }
+                Connection::Wireless24g => ConnectionBadge::Wireless24g,
+                Connection::Ble => ConnectionBadge::Ble,
+            };
+            let source = match snap.source {
+                BatterySource::Push => TelemetrySource::Push,
+                BatterySource::FallbackPoll => TelemetrySource::FallbackPoll,
+            };
+            let short_name = if snap.short_name.trim().is_empty() {
+                snap.name.clone()
+            } else {
+                snap.short_name.clone()
+            };
+            TaskbarDeviceEntry {
+                logical_key: snap.logical_key(),
+                plugin_id: snap.plugin_id.clone(),
+                name: snap.name.clone(),
+                short_name,
+                icon,
+                connection,
+                percent: snap.percent,
+                charging: snap.charging,
+                power_saving: snap.power_saving,
+                voltage_mv: snap.voltage_mv,
+                source,
+                age_secs: now_epoch_ms.saturating_sub(snap.updated_at_epoch_ms) / 1_000,
+            }
+        })
+        .collect()
 }
 
 #[derive(Clone)]
@@ -173,16 +258,22 @@ impl Lifecycle {
 
     pub(crate) fn set_settings(&self, settings: AppSettings) {
         let state = &self.0.state;
-        let changed = {
+        let (tray_changed, widget_changed) = {
             let previous = state.settings.borrow();
-            previous.show_battery_in_taskbar != settings.show_battery_in_taskbar
+            let tray_changed = previous.show_battery_in_taskbar != settings.show_battery_in_taskbar
                 || previous.taskbar_battery_hidden_devices
                     != settings.taskbar_battery_hidden_devices
-                || previous.taskbar_low_battery_threshold != settings.taskbar_low_battery_threshold
+                || previous.taskbar_low_battery_threshold != settings.taskbar_low_battery_threshold;
+            let widget_changed =
+                tray_changed || previous.taskbar_battery_mode != settings.taskbar_battery_mode;
+            (tray_changed, widget_changed)
         };
         state.settings.replace(settings);
-        if changed {
+        if tray_changed {
             state.update_tray();
+        }
+        if widget_changed {
+            state.sync_taskbar_widget();
         }
     }
 
@@ -204,16 +295,11 @@ impl Lifecycle {
             .replace(Some(Box::new(callback)));
     }
 
-    pub(crate) fn show_and_focus_main_window(&self) {
-        self.0.state.open(true);
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn open_device(&self, plugin_id: String) {
-        self.show_and_focus_main_window();
-        if let Some(callback) = self.0.state.on_open_device.borrow().as_ref() {
-            callback(plugin_id);
-        }
+    pub(crate) fn set_on_system_paused(&self, callback: impl Fn(bool) + 'static) {
+        self.0
+            .state
+            .on_system_paused
+            .replace(Some(Box::new(callback)));
     }
 
     pub(crate) fn set_battery(&self, snapshots: &[BatteryDeviceSnapshot]) {
@@ -224,9 +310,17 @@ impl Lifecycle {
             .cloned()
             .collect();
         if *state.snapshots.borrow() != filtered {
+            let entries = state
+                .settings
+                .borrow()
+                .show_battery_in_taskbar
+                .then(|| to_widget_entries(&filtered));
             state.snapshots.replace(filtered);
-            if state.settings.borrow().show_battery_in_taskbar {
+            if let Some(entries) = entries {
                 state.update_tray();
+                if let Some(host) = state.taskbar_widget.borrow_mut().as_mut() {
+                    host.set_entries(entries);
+                }
             }
         }
     }
@@ -258,6 +352,12 @@ impl Host {
             first_reveal: RefCell::new(None),
             on_hide: RefCell::new(None),
             on_open_device: RefCell::new(None),
+            on_system_paused: RefCell::new(None),
+            widget_events: Arc::new(Mutex::new(VecDeque::new())),
+            widget_notify_hwnd: Arc::new(AtomicIsize::new(0)),
+            taskbar_widget: RefCell::new(None),
+            // Never attach to the real Explorer taskbar inside unit/smoke test binaries.
+            allow_taskbar_widget: !cfg!(test),
         });
         let mut host = Self {
             module,
@@ -293,11 +393,22 @@ impl Host {
             )
         };
         host.state.hwnd.set(hwnd);
+        if !hwnd.is_null() {
+            host.state
+                .widget_notify_hwnd
+                .store(hwnd as isize, Ordering::Release);
+        }
         host.state.register_tray();
+        if !hwnd.is_null() {
+            host.state.sync_taskbar_widget();
+        }
         host
     }
 
     fn destroy_window(&self) {
+        // Tear down the taskbar widget worker before destroying the tray HWND so no
+        // background callbacks can fire into a dead window.
+        self.state.shutdown_taskbar_widget();
         let hwnd = self.state.hwnd.get();
         if !hwnd.is_null() {
             self.state.remove_tray();
@@ -320,6 +431,7 @@ impl Drop for Host {
 }
 
 type OpenDeviceCallback = RefCell<Option<Box<dyn Fn(String)>>>;
+type SystemPausedCallback = RefCell<Option<Box<dyn Fn(bool)>>>;
 
 struct State {
     hwnd: Cell<HWND>,
@@ -338,9 +450,92 @@ struct State {
     first_reveal: RefCell<Option<Box<dyn FnOnce()>>>,
     on_hide: RefCell<Option<Box<dyn Fn()>>>,
     on_open_device: OpenDeviceCallback,
+    on_system_paused: SystemPausedCallback,
+    widget_events: Arc<Mutex<VecDeque<TaskbarWidgetEvent>>>,
+    widget_notify_hwnd: Arc<AtomicIsize>,
+    taskbar_widget: RefCell<Option<TaskbarBatteryHost>>,
+    allow_taskbar_widget: bool,
 }
 
 impl State {
+    fn sync_taskbar_widget(&self) {
+        let config = to_widget_config(&self.settings.borrow());
+        if !config.enabled {
+            if let Ok(mut queue) = self.widget_events.lock() {
+                queue.clear();
+            }
+            let dropped = self.taskbar_widget.take();
+            drop(dropped);
+            return;
+        }
+        if !self.allow_taskbar_widget || self.exiting.get() || self.hwnd.get().is_null() {
+            return;
+        }
+        if let Some(host) = self.taskbar_widget.borrow_mut().as_mut() {
+            host.set_config(config);
+            return;
+        }
+        let entries = to_widget_entries(&self.snapshots.borrow());
+        let events = Arc::clone(&self.widget_events);
+        let notify_hwnd = Arc::clone(&self.widget_notify_hwnd);
+        let mut host = TaskbarBatteryHost::new(config, move |event| {
+            if let Ok(mut queue) = events.lock() {
+                queue.push_back(event);
+            }
+            let raw = notify_hwnd.load(Ordering::Acquire);
+            if raw != 0 {
+                unsafe {
+                    PostMessageW(raw as HWND, TASKBAR_WIDGET_EVENT, 0, 0);
+                }
+            }
+        });
+        host.set_entries(entries);
+        self.taskbar_widget.replace(Some(host));
+    }
+
+    fn shutdown_taskbar_widget(&self) {
+        self.widget_notify_hwnd.store(0, Ordering::Release);
+        if let Ok(mut queue) = self.widget_events.lock() {
+            queue.clear();
+        }
+        let dropped = self.taskbar_widget.take();
+        drop(dropped);
+    }
+
+    fn open_device(&self, plugin_id: String) {
+        self.open(true);
+        if let Some(callback) = self.on_open_device.borrow().as_ref() {
+            callback(plugin_id);
+        }
+    }
+
+    fn drain_widget_events(&self) {
+        let events: Vec<TaskbarWidgetEvent> = {
+            let Ok(mut queue) = self.widget_events.lock() else {
+                return;
+            };
+            queue.drain(..).collect()
+        };
+        if self.exiting.get()
+            || self.hwnd.get().is_null()
+            || self.widget_notify_hwnd.load(Ordering::Acquire) == 0
+        {
+            return;
+        }
+        for event in events {
+            match event {
+                TaskbarWidgetEvent::OpenDevice { plugin_id } => {
+                    self.open_device(plugin_id);
+                }
+                TaskbarWidgetEvent::SystemPausedChanged(paused) => {
+                    if let Some(callback) = self.on_system_paused.borrow().as_ref() {
+                        callback(paused);
+                    }
+                }
+            }
+        }
+    }
+
     fn notify_data(&self) -> NOTIFYICONDATAW {
         NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -619,6 +814,10 @@ unsafe extern "system" fn window_proc(
         }
         (HIDE_WINDOW, Some(state)) => {
             state.hide();
+            return 0;
+        }
+        (TASKBAR_WIDGET_EVENT, Some(state)) => {
+            state.drain_widget_events();
             return 0;
         }
         (TRAY_CALLBACK, Some(state)) => {
@@ -1155,5 +1354,535 @@ mod tests {
         let res = TrayPresentation::resolve_multi(true, &long, &[], 20);
         assert!(res.tooltip.ends_with(" · 12% · 未充电 等 2 台"));
         assert!(res.tooltip.encode_utf16().count() < 128);
+    }
+
+    #[test]
+    fn to_widget_helpers_map_all_variants_and_clamp_age_and_invalid_percent() {
+        use rigpanel_platform::LogicalDeviceId;
+
+        let settings = AppSettings {
+            show_battery_in_taskbar: true,
+            taskbar_battery_mode: TaskbarBatteryMode::Compact,
+            taskbar_low_battery_threshold: 5,
+            taskbar_battery_hidden_devices: vec!["hid.mouse".into()],
+            ..AppSettings::default()
+        };
+        let cfg = to_widget_config(&settings);
+        assert!(cfg.enabled);
+        assert_eq!(cfg.density, DensityPreference::Compact);
+        assert_eq!(cfg.low_battery_threshold, 10);
+        assert_eq!(cfg.hidden_logical_keys, vec!["hid.mouse".to_string()]);
+
+        let make = |id: &str,
+                    short_name: &str,
+                    category: DeviceCategory,
+                    connection: Connection,
+                    source: BatterySource,
+                    percent: u8,
+                    updated_at_epoch_ms: u64| BatteryDeviceSnapshot {
+            logical_device: LogicalDeviceId::new(id),
+            plugin_id: id.into(),
+            subdevice_slot: None,
+            name: format!("Name {id}"),
+            short_name: short_name.into(),
+            category,
+            connection,
+            percent,
+            charging: true,
+            power_saving: true,
+            voltage_mv: Some(3920),
+            source,
+            updated_at_epoch_ms,
+        };
+        let snaps = vec![
+            make(
+                "m",
+                "",
+                DeviceCategory::Mouse,
+                Connection::Usb,
+                BatterySource::Push,
+                80,
+                10_000,
+            ),
+            make(
+                "k",
+                "KB",
+                DeviceCategory::Keyboard,
+                Connection::UsbTypeC,
+                BatterySource::FallbackPoll,
+                60,
+                19_500,
+            ),
+            make(
+                "a",
+                "Box",
+                DeviceCategory::AudioBox,
+                Connection::UsbTypeCAudioBox,
+                BatterySource::Push,
+                40,
+                20_000,
+            ),
+            make(
+                "d",
+                "DAC",
+                DeviceCategory::DacAmp,
+                Connection::Ble,
+                BatterySource::FallbackPoll,
+                20,
+                25_000,
+            ),
+            make(
+                "w",
+                "24G",
+                DeviceCategory::Mouse,
+                Connection::Wireless24g,
+                BatterySource::Push,
+                55,
+                15_000,
+            ),
+            make(
+                "bad",
+                "Bad",
+                DeviceCategory::Mouse,
+                Connection::Ble,
+                BatterySource::Push,
+                101,
+                15_000,
+            ),
+        ];
+
+        let entries = to_widget_entries_at(&snaps, 22_000);
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries[0].short_name, "Name m");
+        assert_eq!(entries[0].icon, DeviceIconKind::Mouse);
+        assert_eq!(entries[0].connection, ConnectionBadge::Usb);
+        assert_eq!(entries[0].source, TelemetrySource::Push);
+        assert_eq!(entries[0].age_secs, 12);
+        assert!(entries[0].power_saving);
+        assert_eq!(entries[0].voltage_mv, Some(3920));
+
+        assert_eq!(entries[1].icon, DeviceIconKind::Keyboard);
+        assert_eq!(entries[1].connection, ConnectionBadge::Usb);
+        assert_eq!(entries[1].source, TelemetrySource::FallbackPoll);
+        assert_eq!(entries[1].age_secs, 2);
+
+        assert_eq!(entries[2].icon, DeviceIconKind::AudioBox);
+        assert_eq!(entries[2].connection, ConnectionBadge::Usb);
+        assert_eq!(entries[2].age_secs, 2);
+
+        assert_eq!(entries[3].icon, DeviceIconKind::DacAmp);
+        assert_eq!(entries[3].connection, ConnectionBadge::Ble);
+        assert_eq!(entries[3].age_secs, 0);
+
+        assert_eq!(entries[4].connection, ConnectionBadge::Wireless24g);
+        assert_eq!(entries[4].age_secs, 7);
+    }
+
+    #[test]
+    fn end_to_end_settings_monitor_controller_surface_bridge() {
+        use std::time::Instant;
+
+        use rigpanel_platform::{
+            BatteryReading, ConnectionEpoch, Dashboard, DirectAuthorizationEpoch, HidTopologyEpoch,
+            LogicalDeviceId, MatchRole, ModelRow, PeripheralPushEvent, PeripheralPushPayload,
+            PowerSource, SubDeviceDescriptor, TelemetryEvent, UsbId,
+        };
+
+        use crate::panel::battery::Monitor;
+        use crate::taskbar_battery::controller::{
+            TaskbarController, WidgetVisibility, WidthHysteresis, build_strip_projection,
+        };
+        use crate::taskbar_battery::layout::{
+            ClassicEnv, Fonts, LabeledRect, ShellEnv, ShellKind, solve_layout,
+        };
+        use crate::taskbar_battery::model::{
+            BatterySeverity, FrameInsets, Rect, TaskbarEdge, WidgetPalette, scale_px,
+        };
+        use crate::taskbar_battery::surface::{HIT_TEST_ALPHA_FLOOR, RenderOutcome, StripRenderer};
+
+        struct FixedFonts;
+        impl Fonts for FixedFonts {
+            fn measure_text(&self, text: &str, _dpi: u32, px_size: f32) -> (u32, u32) {
+                (
+                    (text.chars().count() as u32) * (px_size * 0.62).ceil() as u32,
+                    px_size.ceil() as u32,
+                )
+            }
+        }
+
+        fn make_row(
+            plugin_id: &str,
+            name: &str,
+            category: DeviceCategory,
+            conn: Connection,
+        ) -> ModelRow {
+            let mut row =
+                Monitor::bridge_model(plugin_id, name, category, PowerSource::Battery, 1, false);
+            row.short_name = name.into();
+            row.connection = conn;
+            row.content_sha256 = Some("b".repeat(64));
+            row.hid_interface = Some(0);
+            row.hid_topology = Some(HidTopologyEpoch::fixture([1, 2, 3, 4, 5, 6, 7, 8]));
+            row.direct_available.settings.read = true;
+            row.direct_available.background_battery = true;
+            row.direct_permissions.settings.read = true;
+            row.direct_permissions.background_battery = true;
+            row.direct_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+            row
+        }
+
+        fn assert_premultiplied_and_painted(renderer: &StripRenderer, label: &str) {
+            for (idx, px) in renderer
+                .surface
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
+                assert!(
+                    b <= a && g <= a && r <= a,
+                    "{label}: pixel {idx} violates premultiplied BGRA ({b}, {g}, {r}, {a})"
+                );
+            }
+            let painted = renderer
+                .surface
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[3] > HIT_TEST_ALPHA_FLOOR)
+                .count();
+            assert!(
+                painted > 20,
+                "{label}: expected rendered pixels, got {painted}"
+            );
+        }
+
+        let win10_env = |light_taskbar: bool| ShellEnv {
+            os_build: 19_045,
+            taskbar_edge: TaskbarEdge::Bottom,
+            taskbar_rect: Rect::new(0, 1040, 1920, 1080),
+            monitor_rect: Rect::new(0, 0, 1920, 1080),
+            work_area: Rect::new(0, 0, 1920, 1040),
+            dpi: 96,
+            light_taskbar,
+            auto_hide_tucked: false,
+            fullscreen_active: false,
+            system_paused: false,
+            explorer_generation: 1,
+            shell_kind: ShellKind::Classic(ClassicEnv {
+                child_rects: vec![
+                    LabeledRect::new("MSTaskListWClass", Rect::new(160, 1040, 800, 1080)),
+                    LabeledRect::new("TrayNotifyWnd", Rect::new(1680, 1040, 1920, 1080)),
+                ],
+            }),
+        };
+
+        // 1. Default-off AppSettings spawns zero threads and projects empty/disabled state.
+        let default_settings = AppSettings::default();
+        assert!(!default_settings.show_battery_in_taskbar);
+        let off_cfg = to_widget_config(&default_settings);
+        assert!(!off_cfg.enabled);
+        let lazy_host = TaskbarBatteryHost::new(off_cfg.clone(), |_| {});
+        assert!(!lazy_host.is_running());
+        assert!(lazy_host.last_error().is_none());
+
+        // 2. Build multi-device Monitor: 1-to-N receiver + dual-mode dedup + push update.
+        let mut receiver = make_row(
+            "example.receiver",
+            "Receiver",
+            DeviceCategory::Mouse,
+            Connection::Wireless24g,
+        );
+        receiver.telemetry.match_role = MatchRole::Receiver;
+        receiver.telemetry.sub_device_probe = true;
+        receiver.direct_permissions.background_battery = false;
+
+        let shared_dual = LogicalDeviceId::new("example.dual");
+        let mut dual_usb = make_row(
+            "example.dual.usb",
+            "Dual Mouse",
+            DeviceCategory::Mouse,
+            Connection::Usb,
+        );
+        dual_usb.telemetry.logical_device = Some(shared_dual.clone());
+        dual_usb.connection_epoch = Some(ConnectionEpoch::fixture(2));
+
+        let mut dual_wireless = make_row(
+            "example.dual.rf",
+            "Dual Mouse",
+            DeviceCategory::Mouse,
+            Connection::Wireless24g,
+        );
+        dual_wireless.vendor_id = 0x2002;
+        dual_wireless.hid_topology = Some(HidTopologyEpoch::fixture([2, 2, 3, 4, 5, 6, 7, 8]));
+        dual_wireless.telemetry.logical_device = Some(shared_dual);
+        dual_wireless.telemetry.push_report_aliases = vec!["events".into()];
+        dual_wireless.connection_epoch = Some(ConnectionEpoch::fixture(3));
+
+        let dashboard = Dashboard {
+            connected_models: Vec::new(),
+            devices: vec![receiver.clone(), dual_usb, dual_wireless.clone()],
+        };
+
+        let mut monitor = Monitor::default();
+        assert!(monitor.bridge_poll_table(
+            &dashboard,
+            |row| match row.connection {
+                Connection::Usb | Connection::Wireless24g => BatteryReading::new(50, false).ok(),
+                _ => None,
+            },
+            10_000,
+        ));
+        // Push updates dual-mode winner to 9% charging (must stay Critical, never green!).
+        let push_update = PeripheralPushEvent {
+            plugin_id: dual_wireless.plugin_id.clone(),
+            collection_alias: "events".into(),
+            usb: UsbId {
+                vid: dual_wireless.vendor_id,
+                pid: dual_wireless.product_id,
+            },
+            subdevice_slot: 0,
+            attachment: [2, 2, 3, 4, 5, 6, 7, 8],
+            payload: PeripheralPushPayload::Telemetry(TelemetryEvent::Battery(
+                BatteryReading::new(9, true).unwrap(),
+            )),
+        };
+        assert!(monitor.bridge_apply_push(Some(&dashboard), &push_update, 15_000));
+
+        // 1-to-N receiver sub-devices: mouse-a (25% charging under 30% => Low),
+        // hidden-kb (5% => filtered out), headset-c (70% discharging => Normal).
+        let sub_mouse = SubDeviceDescriptor {
+            slot: 1,
+            logical_device: LogicalDeviceId::with_discriminator("example.receiver", "mouse-a"),
+            display_name: "Mouse A".into(),
+            online: true,
+        };
+        let sub_hidden = SubDeviceDescriptor {
+            slot: 2,
+            logical_device: LogicalDeviceId::with_discriminator("example.receiver", "hidden-kb"),
+            display_name: "Hidden KB".into(),
+            online: true,
+        };
+        let sub_normal = SubDeviceDescriptor {
+            slot: 3,
+            logical_device: LogicalDeviceId::with_discriminator("example.receiver", "headset-c"),
+            display_name: "Headset C".into(),
+            online: true,
+        };
+        assert!(monitor.bridge_apply_sub_devices(
+            &receiver,
+            &[sub_mouse.clone(), sub_hidden.clone(), sub_normal.clone()],
+            |_| Some(DirectAuthorizationEpoch::fixture(1)),
+            |desc| match desc.slot {
+                1 => BatteryReading::new(25, true).ok(),
+                2 => BatteryReading::new(5, false).ok(),
+                3 => BatteryReading::new(70, false).ok(),
+                _ => None,
+            },
+            12_000,
+        ));
+
+        let snapshots = monitor.taskbar_snapshots();
+        assert_eq!(snapshots.len(), 4);
+
+        // Disabled config on populated entries produces empty layout & hidden state.
+        let mut controller = TaskbarController::new(off_cfg.clone());
+        let initial_entries = to_widget_entries_at(&snapshots, 20_000);
+        assert_eq!(to_widget_entries(&snapshots).len(), initial_entries.len());
+        controller.set_entries(initial_entries.clone());
+        let mut hysteresis = WidthHysteresis::default();
+        let off_layout = solve_layout(
+            &initial_entries,
+            controller.config(),
+            &win10_env(false),
+            &FixedFonts,
+            &mut hysteresis,
+            1,
+            None,
+            FrameInsets::default(),
+            Instant::now(),
+        );
+        assert_eq!(off_layout.visibility, WidgetVisibility::HiddenNoEntries);
+        assert!(off_layout.strip_rect.is_none());
+
+        // 3. Enabled custom AppSettings -> controller -> render model -> premultiplied BGRA surface.
+        let enabled_settings = AppSettings {
+            show_battery_in_taskbar: true,
+            taskbar_battery_mode: TaskbarBatteryMode::Inline,
+            taskbar_low_battery_threshold: 30,
+            taskbar_battery_hidden_devices: vec!["example.receiver/hidden-kb".into()],
+            ..AppSettings::default()
+        };
+        let cfg = to_widget_config(&enabled_settings);
+        controller.set_config(cfg.clone());
+        let projected = controller.projected();
+        let keys: Vec<&str> = projected
+            .iter()
+            .map(|p| p.entry.logical_key.as_str())
+            .collect();
+        // Hidden device excluded; dual-mode deduplicated to one entry; sorted Critical > Low > Normal.
+        assert_eq!(
+            keys,
+            vec![
+                "example.dual",
+                "example.receiver/mouse-a",
+                "example.receiver/headset-c",
+            ]
+        );
+        assert_eq!(projected[0].entry.connection, ConnectionBadge::Wireless24g);
+        assert_eq!(projected[0].entry.source, TelemetrySource::Push);
+        assert_eq!(projected[0].entry.age_secs, 5);
+        assert_eq!(projected[1].entry.age_secs, 8);
+        assert_eq!(projected[2].entry.age_secs, 8);
+
+        // Severity parity with theme::battery_tone_with_threshold (charging <= threshold is NEVER green).
+        for item in projected {
+            let tone = battery_tone_with_threshold(
+                item.entry.percent,
+                item.entry.charging,
+                cfg.low_battery_threshold,
+            )
+            .expect("valid percent");
+            let expected = match tone {
+                BatteryTone::Critical => BatterySeverity::Critical,
+                BatteryTone::Low => BatterySeverity::Low,
+                BatteryTone::Charging => BatterySeverity::Charging,
+                BatteryTone::Normal => BatterySeverity::Normal,
+            };
+            assert_eq!(item.severity, expected);
+            assert_ne!(
+                expected,
+                BatterySeverity::Charging,
+                "device {} charging at {}% under {}% threshold must not be green",
+                item.entry.logical_key,
+                item.entry.percent,
+                cfg.low_battery_threshold
+            );
+        }
+        assert_eq!(projected[0].severity, BatterySeverity::Critical);
+        assert_eq!(projected[1].severity, BatterySeverity::Low);
+        assert_eq!(projected[2].severity, BatterySeverity::Normal);
+
+        let mut renderer = StripRenderer::new();
+        let mut active_rect = None;
+        for light in [false, true] {
+            let palette = WidgetPalette::for_taskbar(light);
+            assert_eq!(
+                palette.severity_mark(BatterySeverity::Critical),
+                palette.danger
+            );
+            assert_eq!(palette.severity_mark(BatterySeverity::Low), palette.warning);
+
+            let layout = solve_layout(
+                &initial_entries,
+                controller.config(),
+                &win10_env(light),
+                &FixedFonts,
+                &mut hysteresis,
+                1,
+                None,
+                FrameInsets::default(),
+                Instant::now(),
+            );
+            assert_eq!(layout.visibility, WidgetVisibility::Visible);
+            let rect = layout.strip_rect.expect("visible strip rect");
+            active_rect = Some(rect);
+            let out = renderer.render(
+                rect.width() as u32,
+                rect.height() as u32,
+                96,
+                light,
+                layout.vertical,
+                &layout.projection,
+            );
+            assert_eq!(out, RenderOutcome::Rendered);
+            assert_premultiplied_and_painted(&renderer, if light { "light" } else { "dark" });
+        }
+
+        // 4. Revoke sub-device + disconnect wireless dual-mode -> evicted immediately from rendered surface.
+        let prev_pixels = renderer.surface.pixels.clone();
+        let disconnect = PeripheralPushEvent {
+            plugin_id: dual_wireless.plugin_id.clone(),
+            collection_alias: "events".into(),
+            usb: UsbId {
+                vid: dual_wireless.vendor_id,
+                pid: dual_wireless.product_id,
+            },
+            subdevice_slot: 0,
+            attachment: [2, 2, 3, 4, 5, 6, 7, 8],
+            payload: PeripheralPushPayload::Telemetry(TelemetryEvent::WirelessConnected {
+                connected: false,
+                mode: None,
+            }),
+        };
+        assert!(monitor.bridge_apply_push(Some(&dashboard), &disconnect, 21_000));
+        assert!(monitor.bridge_apply_sub_devices(
+            &receiver,
+            &[sub_mouse.clone(), sub_hidden.clone(), sub_normal.clone()],
+            |id| {
+                (id.discriminator.as_deref() != Some("mouse-a"))
+                    .then(|| DirectAuthorizationEpoch::fixture(1))
+            },
+            |desc| match desc.slot {
+                2 => BatteryReading::new(5, false).ok(),
+                3 => BatteryReading::new(70, false).ok(),
+                _ => panic!("revoked sub-device must not be read"),
+            },
+            21_000,
+        ));
+        let evicted_entries = to_widget_entries_at(&monitor.taskbar_snapshots(), 22_000);
+        controller.set_entries(evicted_entries.clone());
+        assert_eq!(controller.projected().len(), 1);
+        assert_eq!(
+            controller.projected()[0].entry.logical_key,
+            "example.receiver/headset-c"
+        );
+        let evicted_projection = build_strip_projection(
+            controller.projected(),
+            crate::taskbar_battery::controller::CollapseMode::Inline,
+        );
+        let rect = active_rect.expect("rect from previous render");
+        assert_eq!(
+            renderer.render(
+                scale_px(rect.width(), 96) as u32,
+                scale_px(rect.height(), 96) as u32,
+                96,
+                true,
+                false,
+                &evicted_projection,
+            ),
+            RenderOutcome::Rendered
+        );
+        assert_premultiplied_and_painted(&renderer, "evicted");
+        assert_ne!(
+            renderer.surface.pixels, prev_pixels,
+            "evicting devices must update rendered surface pixels"
+        );
+
+        // 5. Reconcile empty dashboard + disable setting -> empty projection and hidden widget.
+        assert!(monitor.bridge_reconcile(Some(&Dashboard {
+            connected_models: Vec::new(),
+            devices: Vec::new(),
+        })));
+        let empty_entries = to_widget_entries_at(&monitor.taskbar_snapshots(), 23_000);
+        controller.set_entries(empty_entries.clone());
+        controller.set_config(off_cfg);
+        assert!(controller.projected().is_empty());
+        let final_layout = solve_layout(
+            &empty_entries,
+            controller.config(),
+            &win10_env(false),
+            &FixedFonts,
+            &mut hysteresis,
+            1,
+            None,
+            FrameInsets::default(),
+            Instant::now(),
+        );
+        assert_eq!(final_layout.visibility, WidgetVisibility::HiddenNoEntries);
+        assert!(final_layout.strip_rect.is_none());
     }
 }

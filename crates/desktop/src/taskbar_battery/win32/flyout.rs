@@ -34,6 +34,7 @@ use crate::taskbar_battery::model::{FrameInsets, Rect, TaskbarEdge};
 use crate::taskbar_battery::surface::{DWriteEngine, PremultipliedSurface, render_flyout_card};
 
 const TIMER_HOVER_DISMISS: usize = 2;
+#[allow(dead_code)]
 const HOVER_DISMISS_MS: u32 = 350;
 pub const WM_FLYOUT_FOREGROUND_CHANGED: u32 = WM_APP + 0x31;
 
@@ -121,6 +122,7 @@ impl FlyoutWindow {
         Ok(Self { hwnd, state })
     }
 
+    #[allow(dead_code)]
     pub fn hwnd(&self) -> HWND {
         self.hwnd
     }
@@ -207,12 +209,14 @@ impl FlyoutWindow {
         state.dib.release();
     }
 
+    #[allow(dead_code)]
     pub fn arm_hover_dismiss(&mut self) {
         unsafe {
             let _ = SetTimer(Some(self.hwnd), TIMER_HOVER_DISMISS, HOVER_DISMISS_MS, None);
         }
     }
 
+    #[allow(dead_code)]
     pub fn cancel_hover_dismiss(&mut self) {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_HOVER_DISMISS);
