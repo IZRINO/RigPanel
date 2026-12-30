@@ -2,8 +2,8 @@
 use rigpanel_platform::{
     AmplifierMode, CapabilityError as Error, CapabilityId, Connection, CustomValue, DigitalFilter,
     EndpointCounts, ExtendedInputKind, ExternalMatch, ExternalSetting, FirmwareVersion, Inspection,
-    ModelRow, MouseProfile, Observation, OutputGain, PatchSelector, PresetSource, Reason, Setting,
-    Unit, ValueSpecView,
+    MacroOpKind, MacroTriggerMode, ModelRow, MouseProfile, Observation, OutputGain, PatchSelector,
+    PresetSource, Reason, Setting, TriggerSource, Unit, ValueSpecView,
 };
 
 mod offline_trace;
@@ -52,6 +52,107 @@ pub fn external_match_targets(
             })
             .collect::<Vec<_>>()
             .join(" / ")
+    }
+}
+
+pub fn trigger_source_label(source: TriggerSource) -> &'static str {
+    match source {
+        TriggerSource::StandardHid => "标准按键",
+        TriggerSource::VendorReport => "扩展上报",
+    }
+}
+
+pub fn surface_view_label(view_id: &str) -> String {
+    match view_id {
+        "top" => "俯视图".into(),
+        "side" => "侧视图".into(),
+        "front" => "正视图".into(),
+        "bottom" => "底视图".into(),
+        "left" => "左侧视图".into(),
+        "right" => "右侧视图".into(),
+        "rear" | "back" => "后视图".into(),
+        other => other.into(),
+    }
+}
+
+pub fn macro_trigger_mode_label(mode: MacroTriggerMode) -> &'static str {
+    match mode {
+        MacroTriggerMode::OnceOnPress => "按下触发一次",
+        MacroTriggerMode::HoldRepeat => "按住循环重复",
+        MacroTriggerMode::ToggleRepeat => "点击切换重复",
+        MacroTriggerMode::ToggleAnyKey => "任意键停止重复",
+        MacroTriggerMode::RepeatCount => "指定次数重复",
+        MacroTriggerMode::WhileHeld => "按住持续生效",
+        MacroTriggerMode::OnRelease => "松开时触发",
+    }
+}
+
+pub fn macro_op_label(op: MacroOpKind) -> &'static str {
+    match op {
+        MacroOpKind::KeyDown => "按键按下",
+        MacroOpKind::KeyUp => "按键抬起",
+        MacroOpKind::KeyTap => "轻按按键",
+        MacroOpKind::MouseDown => "鼠标按下",
+        MacroOpKind::MouseUp => "鼠标抬起",
+        MacroOpKind::MouseClick => "鼠标点击",
+        MacroOpKind::MouseMoveRel => "相对移动",
+        MacroOpKind::MouseWheel => "滚轮滚动",
+        MacroOpKind::Delay => "延时",
+    }
+}
+
+pub fn format_micrometer_mm(um: i64) -> String {
+    let sign = if um < 0 { "-" } else { "" };
+    let abs = um.unsigned_abs();
+    let whole = abs / 1000;
+    let hundredths = (abs % 1000) / 10;
+    format!("{sign}{whole}.{hundredths:02} mm")
+}
+
+pub fn choice_display_label(capability: CapabilityId, raw: &str) -> String {
+    match capability {
+        CapabilityId::MousePollingRate | CapabilityId::KeyboardPollingRate => {
+            if let Some(hz) = rigpanel_platform::parse_physical_choice(capability, raw) {
+                format!("{hz} Hz")
+            } else {
+                raw.into()
+            }
+        }
+        CapabilityId::MouseDebounce | CapabilityId::MouseBhopDelay => {
+            if let Some(ms) = rigpanel_platform::parse_physical_choice(capability, raw) {
+                format!("{ms} ms")
+            } else {
+                raw.into()
+            }
+        }
+        CapabilityId::PowerSleepTimeout => {
+            if let Some(secs) = rigpanel_platform::parse_physical_choice(capability, raw) {
+                if secs == 0 {
+                    "永不休眠".into()
+                } else if secs >= 60 && secs % 60 == 0 {
+                    format!("{} 分钟", secs / 60)
+                } else {
+                    format!("{secs} 秒")
+                }
+            } else {
+                raw.into()
+            }
+        }
+        CapabilityId::MouseLod => {
+            if let Some(mm) = raw.strip_suffix("mm") {
+                format!("{mm} mm")
+            } else {
+                raw.into()
+            }
+        }
+        CapabilityId::DeviceActiveProfile => {
+            if let Some(idx) = rigpanel_platform::parse_physical_choice(capability, raw) {
+                format!("配置 {idx}")
+            } else {
+                raw.into()
+            }
+        }
+        _ => raw.into(),
     }
 }
 

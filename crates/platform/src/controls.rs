@@ -399,6 +399,45 @@ impl Controls {
         self.binding.direct = Some(scoped::DirectBinding::fixture(capabilities));
         self
     }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn fixture_workbench(
+        plugin_id: &str,
+        permissions: ControlPermissions,
+        descriptors: Vec<OwnedCapabilityDescriptor>,
+        readings: Vec<(CapabilityId, Result<Setting, CapabilityError>)>,
+        writable: Vec<CapabilityId>,
+        indexed_readings: Vec<(
+            CapabilityId,
+            PatchSelector,
+            Result<Setting, CapabilityError>,
+        )>,
+        indexed_writable: Vec<(CapabilityId, PatchSelector)>,
+    ) -> Self {
+        Self {
+            binding: SessionBinding {
+                plugin_id: plugin_id.to_owned(),
+                content_sha256: Some("0".repeat(64)),
+                usb: UsbId { vid: 0, pid: 0 },
+                attachment: AttachmentProof::from_raw([0; 8]),
+                contexts: Vec::new(),
+                direct: Some(scoped::DirectBinding::fixture(&[])),
+                active: Arc::new(AtomicBool::new(false)),
+            },
+            readings,
+            indexed_readings,
+            firmware: None,
+            direct_permissions: permissions,
+            descriptors,
+            writable,
+            indexed_writable,
+            custom_descriptors: Vec::new(),
+            custom_readings: Vec::new(),
+            custom_writable: Vec::new(),
+            eq_sample_rate_hz: None,
+        }
+    }
 }
 
 fn decode<T: DeserializeOwned + Serialize>(text: &str) -> Result<T, CapabilityError> {

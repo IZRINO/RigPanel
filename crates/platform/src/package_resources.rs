@@ -6,7 +6,9 @@ use super::{
     CapabilityError, CapabilityId, EqCurve, EqPreset, PresetGroup, PresetSource, Registry,
     ValueSpecView, grant_root, host, plugin_dir, presets,
 };
-use rigpanel_plugin_api::{DeviceModelSpec, ExternalManifest, ModelHotspot, Value};
+use rigpanel_plugin_api::{
+    DeviceModelSpec, ExternalManifest, InputSurfaceSpec, ModelHotspot, OnboardMacroSpec, Value,
+};
 use rigpanel_plugin_package::loader::{BundledPresetGroupKind, ImageFormat as PackageImageFormat};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -58,10 +60,86 @@ pub fn load_plugin_device_model_with(
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PluginImageFormat {
     Png,
     Webp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginSurfaceViewImage {
+    pub view_id: String,
+    pub format: PluginImageFormat,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginInputSurface {
+    pub plugin_id: String,
+    pub content_sha256: String,
+    pub surface: InputSurfaceSpec,
+    pub onboard_macro: Option<OnboardMacroSpec>,
+    pub view_images: Vec<PluginSurfaceViewImage>,
+}
+
+/// Load declared `[input_surface]`, optional `[onboard_macro]`, and view image
+/// payloads on demand for the requested exact package fingerprint. Never called
+/// during home scans. Missing, changed, conflicting, or invalid packages return
+/// `None`. Individual view images failing header checks are omitted so the UI
+/// can fall back to category line art while keeping triggers accessible.
+pub fn load_plugin_input_surface(
+    plugin_id: &str,
+    expected_sha256: &str,
+) -> Option<PluginInputSurface> {
+    let ctx = super::PlatformContext::from_env().ok()?;
+    load_plugin_input_surface_with(&ctx, plugin_id, expected_sha256)
+}
+
+pub fn load_plugin_input_surface_with(
+    ctx: &super::PlatformContext,
+    plugin_id: &str,
+    expected_sha256: &str,
+) -> Option<PluginInputSurface> {
+    let registry = ctx.plugin_cache().for_id_verified(plugin_id);
+    let target = host::ExternalTarget::new(plugin_id, expected_sha256).ok()?;
+    let cached = registry.verify(target).ok()?;
+    cached.manifest().input_surface.as_ref()?;
+    let path = cached.path()?;
+    // Control-plane cache omits asset payloads; load the full package on
+    // demand and re-verify exact `content_sha256`.
+    let full = rigpanel_plugin_package::loader::load_installed_with_assets(path).ok()?;
+    if full.manifest().plugin_id != plugin_id || full.content_sha256() != expected_sha256 {
+        return None;
+    }
+    let surface = full.manifest().input_surface.clone()?;
+    surface.validate().ok()?;
+    let onboard_macro = full.manifest().onboard_macro.clone();
+    let view_images = surface
+        .views
+        .iter()
+        .filter_map(|view| {
+            let image = full.input_surface_image(&view.image)?;
+            Some(PluginSurfaceViewImage {
+                view_id: view.id.clone(),
+                format: match image.format {
+                    PackageImageFormat::Png => PluginImageFormat::Png,
+                    PackageImageFormat::Webp => PluginImageFormat::Webp,
+                },
+                width: image.width,
+                height: image.height,
+                bytes: image.bytes.into_owned(),
+            })
+        })
+        .collect();
+    Some(PluginInputSurface {
+        plugin_id: plugin_id.to_owned(),
+        content_sha256: expected_sha256.to_owned(),
+        surface,
+        onboard_macro,
+        view_images,
+    })
 }
 
 pub struct PluginDeviceImage {
@@ -1098,5 +1176,85 @@ mod tests {
             .to_owned();
         fs::write(plugins.join("model.rgp"), &bad_zip).unwrap();
         assert!(load_plugin_device_model_with(&ctx, id, &bad_hash).is_none());
+    }
+
+    #[test]
+    fn loads_input_surface_from_real_v4_demo_packages_and_enforces_fingerprint() {
+        let scratch = tempfile::tempdir().unwrap();
+        let ctx = crate::PlatformContext::new(crate::DataDir::from_root(scratch.path()).unwrap());
+        let plugins = ctx.data_dir().plugins();
+        fs::create_dir_all(&plugins).unwrap();
+
+        let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/examples");
+        let atk_bytes = fs::read(examples.join("atk-f1-extreme-demo.rgp")).unwrap();
+        let asus_bytes = fs::read(examples.join("asus-tx75-analog-demo.rgp")).unwrap();
+
+        let atk_parsed = loader::parse_control_plane(PackageFormat::Zip, &atk_bytes).unwrap();
+        let atk_id = atk_parsed.manifest().plugin_id.clone();
+        let atk_hash = atk_parsed.content_sha256().to_owned();
+        let asus_parsed = loader::parse_control_plane(PackageFormat::Zip, &asus_bytes).unwrap();
+        let asus_id = asus_parsed.manifest().plugin_id.clone();
+        let asus_hash = asus_parsed.content_sha256().to_owned();
+
+        fs::write(plugins.join("atk-f1-extreme-demo.rgp"), &atk_bytes).unwrap();
+        fs::write(plugins.join("asus-tx75-analog-demo.rgp"), &asus_bytes).unwrap();
+
+        let atk_surface = load_plugin_input_surface_with(&ctx, &atk_id, &atk_hash).unwrap();
+        assert_eq!(atk_surface.plugin_id, "example.atk-f1-extreme-demo");
+        assert_eq!(atk_surface.content_sha256, atk_hash);
+        assert_eq!(atk_surface.surface.views.len(), 2);
+        assert_eq!(atk_surface.surface.triggers.len(), 5);
+        assert_eq!(atk_surface.view_images.len(), 2);
+        assert!(
+            atk_surface
+                .view_images
+                .iter()
+                .all(|img| img.format == PluginImageFormat::Png && img.width > 0 && img.height > 0)
+        );
+        let atk_macro = atk_surface.onboard_macro.unwrap();
+        assert_eq!(atk_macro.max_slots, 12);
+        assert_eq!(atk_macro.max_events_per_slot, 70);
+        assert_eq!(
+            atk_macro.readback,
+            rigpanel_plugin_api::ReadbackRule::Normalized
+        );
+
+        let asus_surface = load_plugin_input_surface_with(&ctx, &asus_id, &asus_hash).unwrap();
+        assert_eq!(asus_surface.plugin_id, "example.asus-tx75-analog-demo");
+        assert_eq!(asus_surface.content_sha256, asus_hash);
+        assert_eq!(asus_surface.surface.views.len(), 2);
+        assert_eq!(asus_surface.surface.triggers.len(), 6);
+        assert_eq!(asus_surface.view_images.len(), 2);
+        assert!(asus_surface.onboard_macro.is_none());
+
+        // Wrong fingerprint is rejected.
+        let wrong_hash = "0".repeat(64);
+        assert!(load_plugin_input_surface_with(&ctx, &atk_id, &wrong_hash).is_none());
+
+        // Package without [input_surface] returns None.
+        let (no_surface, no_surface_hash) =
+            build_package_bytes("example.no-surface", "1.0.0", None, None);
+        fs::write(plugins.join("no-surface.rgp"), &no_surface).unwrap();
+        assert!(
+            load_plugin_input_surface_with(&ctx, "example.no-surface", &no_surface_hash).is_none()
+        );
+
+        // Package with corrupt view image header keeps triggers/surface and omits broken view image.
+        let manifest = "schema_version = 4\nversion = \"1.0.0\"\ngrant_version = 1\nplugin_id = \"example.bad-view-img\"\ndevice = \"Bad View\"\nshort_name = \"Bad\"\ncategory = \"mouse\"\npower_source = \"wired_only\"\n[[matches]]\nvid = 0x1234\npid = 0x9999\nconnection = \"usb\"\n[[hid_collections]]\nalias = \"control\"\nrole = \"control\"\ninterface = 0\nusage_page = 0xff01\nusage = 1\ninput_bytes = 64\noutput_bytes = 64\n[input_surface]\nviews = [{ id = \"top\", image = \"assets/top.png\" }]\ntriggers = [{ input = \"mouse_left\", label = \"左键\", remappable = true, source = \"standard_hid\", view = \"top\", hotspot_polygon = [[0.1, 0.1], [0.5, 0.1], [0.5, 0.5], [0.1, 0.5]] }]\n[[capabilities]]\nid = \"mouse.motion_sync\"\ntype = \"bool\"\naccess = \"onboard\"\nreadback = \"exact\"\n";
+        let source = "return { read = function() rigpanel.err(\"unsupported_capability\") end, encode = function() rigpanel.err(\"unsupported_capability\") end }\n";
+        let bad_img_zip = stored_zip(&[
+            ("manifest.toml", manifest.as_bytes()),
+            ("plugin.luau", source.as_bytes()),
+            ("assets/top.png", b"not-a-png"),
+        ]);
+        let bad_img_hash = loader::parse_control_plane(PackageFormat::Zip, &bad_img_zip)
+            .unwrap()
+            .content_sha256()
+            .to_owned();
+        fs::write(plugins.join("bad-view-img.rgp"), &bad_img_zip).unwrap();
+        let degraded = load_plugin_input_surface_with(&ctx, "example.bad-view-img", &bad_img_hash)
+            .expect("triggers stay available when view image header is invalid");
+        assert_eq!(degraded.surface.triggers.len(), 1);
+        assert!(degraded.view_images.is_empty());
     }
 }
