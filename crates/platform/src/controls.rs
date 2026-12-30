@@ -12,10 +12,12 @@ pub use scoped::PureAuralCandidateFixture;
 #[cfg(all(windows, feature = "test-fixtures"))]
 pub use scoped::set_test_worker_executable;
 pub use scoped::{
-    apply_custom_setting, apply_custom_setting_with, apply_indexed_setting_with, controls_direct,
-    controls_direct_with, controls_for_settings, controls_for_settings_with, inspect_direct,
-    inspect_direct_for_model, inspect_direct_for_model_with, inspect_direct_with_context,
-    read_indexed_settings_with,
+    SubDeviceGrantState, apply_custom_setting, apply_custom_setting_with,
+    apply_indexed_setting_with, controls_direct, controls_direct_with, controls_for_settings,
+    controls_for_settings_with, inspect_direct, inspect_direct_for_model,
+    inspect_direct_for_model_with, inspect_direct_with_context, probe_sub_devices_with,
+    read_indexed_settings_with, revoke_sub_device_grant_with, save_sub_device_grant_with,
+    sub_device_grant_state_with, subscribe_reports_with, unsubscribe_reports_with,
 };
 
 pub use rigpanel_plugin_host::protocol::ControlPermissions;
@@ -47,14 +49,58 @@ impl SessionBinding {
         self.usb
     }
 
+    /// Derive an isolated sub-device binding bound to the same physical receiver
+    /// attachment proof and one validated `LogicalDeviceId` discriminator.
+    pub fn with_sub_device(
+        &self,
+        logical_device: &LogicalDeviceId,
+        sub_generation: DirectAuthorizationEpoch,
+    ) -> Result<Self, CapabilityError> {
+        logical_device
+            .validate()
+            .map_err(|_| CapabilityError::ConstraintViolation)?;
+        if logical_device.plugin_id != self.plugin_id {
+            return Err(CapabilityError::PermissionDenied);
+        }
+        let Some(discriminator) = logical_device.discriminator.as_deref() else {
+            return Err(CapabilityError::ConstraintViolation);
+        };
+        let mut cloned = self.clone();
+        cloned.attachment =
+            AttachmentProof::with_sub_device(self.attachment.as_raw(), discriminator);
+        if let Some(direct) = cloned.direct.as_mut() {
+            direct.generation = sub_generation.0;
+        }
+        Ok(cloned)
+    }
+
     /// Reconcile an open device page with current discovery and consent metadata.
     pub fn matches_model(&self, row: &ModelRow) -> bool {
-        self.matches_physical_model(row)
+        self.attachment.sub_device().is_none()
+            && self.matches_physical_model(row)
             && self.content_sha256.is_some()
             && self.direct.as_ref().is_some_and(|direct| {
                 row.direct_permissions.settings.read
                     && row.direct_authorization == Some(DirectAuthorizationEpoch(direct.generation))
             })
+    }
+
+    /// Reconcile a sub-device binding against its own independent `LogicalDeviceId`
+    /// and authorization generation so siblings can never bleed into each other.
+    pub fn matches_sub_device(
+        &self,
+        row: &ModelRow,
+        logical_device: &LogicalDeviceId,
+        sub_generation: DirectAuthorizationEpoch,
+    ) -> bool {
+        self.matches_physical_model(row)
+            && logical_device.plugin_id == self.plugin_id
+            && logical_device.discriminator.is_some()
+            && self.attachment.sub_device() == logical_device.discriminator.as_deref()
+            && self
+                .direct
+                .as_ref()
+                .is_some_and(|direct| direct.generation == sub_generation.0)
     }
 
     fn matches_physical_model(&self, row: &ModelRow) -> bool {

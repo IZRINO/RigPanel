@@ -3,12 +3,16 @@
 //! per-`PhysicalDeviceKey` write serialization, idle reclamation, and pre-dispatch
 //! `WorkerFence` persistence (0 extra `FlushFileBuffers` in steady state).
 
-use super::{pipe::OverlappedPipe, single_worker_job, worker_fence::WorkerFence};
+use super::{
+    pipe::{ManualEvent, OverlappedPipe},
+    single_worker_job,
+    worker_fence::WorkerFence,
+};
 use crate::{
     DeviceWorkerKey, ExternalTarget, HostError, MAX_REPLY_BYTES,
     rgp3::{
         RGP3_ERR_INVALID_REQUEST, RGP3_ERR_OPERATION_FAILED, RGP3_ERR_RESPONSE_TOO_LARGE,
-        Rgp3MsgType, WORKER_PIPE_ARG,
+        ReportPushFrame, Rgp3Header, Rgp3MsgType, WORKER_PIPE_ARG,
     },
 };
 use rigpanel_plugin_api::{PhysicalDeviceKey, WorkerPoolKey};
@@ -20,7 +24,10 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -31,6 +38,10 @@ use windows_sys::Win32::{
         Threading::{CREATE_NO_WINDOW, WaitForSingleObject},
     },
 };
+
+/// Non-blocking callback invoked on the pipe reader thread when an unsolicited
+/// `Rgp3MsgType::ReportPush` frame arrives from a live persistent worker.
+pub type ReportPushHandler = Arc<dyn Fn(ReportPushFrame) + Send + Sync>;
 
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(150);
@@ -89,13 +100,151 @@ impl Drop for DeviceGateGuard<'_> {
     }
 }
 
+struct ReplyInbox {
+    replies: BTreeMap<u32, Result<(Rgp3Header, Vec<u8>), HostError>>,
+    closed: Option<HostError>,
+}
+
+struct WorkerReader {
+    stop: Arc<ManualEvent>,
+    alive: Arc<AtomicBool>,
+    inbox: Arc<(Mutex<ReplyInbox>, Condvar)>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl WorkerReader {
+    fn start(
+        pipe: Arc<OverlappedPipe>,
+        child_raw: usize,
+        push_handler: Option<ReportPushHandler>,
+    ) -> Result<Self, HostError> {
+        let stop = Arc::new(ManualEvent::new()?);
+        let alive = Arc::new(AtomicBool::new(true));
+        let inbox = Arc::new((
+            Mutex::new(ReplyInbox {
+                replies: BTreeMap::new(),
+                closed: None,
+            }),
+            Condvar::new(),
+        ));
+        let stop_bg = Arc::clone(&stop);
+        let alive_bg = Arc::clone(&alive);
+        let inbox_bg = Arc::clone(&inbox);
+        let thread = thread::Builder::new()
+            .name("rigpanel-rgp3-reader".into())
+            .spawn(move || {
+                let child_handle = child_raw as windows_sys::Win32::Foundation::HANDLE;
+                loop {
+                    let frame = pipe.recv_frame_cancellable(
+                        MAX_REPLY_BYTES,
+                        HostError::ResponseTooLarge,
+                        Some(child_handle),
+                        Some(stop_bg.raw()),
+                        None,
+                    );
+                    let (hdr, payload) = match frame {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            let (lock, cv) = &*inbox_bg;
+                            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            state.closed = Some(err);
+                            cv.notify_all();
+                            break;
+                        }
+                    };
+                    if hdr.msg_type == Rgp3MsgType::ReportPush {
+                        if alive_bg.load(Ordering::Acquire)
+                            && let Some(handler) = &push_handler
+                            && let Ok(push) = serde_json::from_slice::<ReportPushFrame>(&payload)
+                        {
+                            handler(push);
+                        }
+                        continue;
+                    }
+                    let (lock, cv) = &*inbox_bg;
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    state.replies.insert(hdr.seq_id, Ok((hdr, payload)));
+                    cv.notify_all();
+                }
+            })
+            .map_err(HostError::Io)?;
+        Ok(Self {
+            stop,
+            alive,
+            inbox,
+            thread: Some(thread),
+        })
+    }
+
+    fn wait_reply(
+        &self,
+        seq_id: u32,
+        deadline: Instant,
+    ) -> Result<(Rgp3Header, Vec<u8>), HostError> {
+        let (lock, cv) = &*self.inbox;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(reply) = state.replies.remove(&seq_id) {
+                return reply;
+            }
+            if let Some(err) = &state.closed {
+                return Err(clone_host_error(err));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(HostError::TimedOut);
+            }
+            let (guard, wait) = cv
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+            if wait.timed_out() && !state.replies.contains_key(&seq_id) && state.closed.is_none() {
+                return Err(HostError::TimedOut);
+            }
+        }
+    }
+
+    fn stop_and_join(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        self.stop.signal();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for WorkerReader {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+fn clone_host_error(err: &HostError) -> HostError {
+    match err {
+        HostError::UnsupportedPlatform => HostError::UnsupportedPlatform,
+        HostError::Io(e) => HostError::Io(std::io::Error::new(e.kind(), e.to_string())),
+        HostError::Exited(code) => HostError::Exited(*code),
+        HostError::TimedOut => HostError::TimedOut,
+        HostError::Cancelled => HostError::Cancelled,
+        HostError::InvalidResponse => HostError::InvalidResponse,
+        HostError::RequestTooLarge => HostError::RequestTooLarge,
+        HostError::ResponseTooLarge => HostError::ResponseTooLarge,
+        HostError::OperationFailed => HostError::OperationFailed,
+        HostError::CleanupPending => HostError::CleanupPending,
+        HostError::BeforeDispatch(inner) => {
+            HostError::BeforeDispatch(Box::new(clone_host_error(inner)))
+        }
+    }
+}
+
 struct PersistentWorker {
     pool_key: WorkerPoolKey,
     locks_directory: PathBuf,
     job: OwnedHandle,
     child: Child,
     fence: WorkerFence,
-    pipe: OverlappedPipe,
+    pipe: Arc<OverlappedPipe>,
+    reader: Option<WorkerReader>,
     next_seq: u32,
     last_used: Instant,
 }
@@ -105,13 +254,14 @@ impl PersistentWorker {
         pool_key: WorkerPoolKey,
         locks_directory: PathBuf,
         executable: &Path,
+        push_handler: Option<ReportPushHandler>,
         deadline: Instant,
     ) -> Result<Self, HostError> {
         let device_key =
             DeviceWorkerKey::new(pool_key.device.vid, pool_key.device.pid, &locks_directory);
         let fence = WorkerFence::acquire(device_key)?;
         let job = single_worker_job(Some(device_key))?;
-        let pipe = OverlappedPipe::create_server()?;
+        let pipe = Arc::new(OverlappedPipe::create_server()?);
 
         let mut child = Command::new(executable)
             .arg(WORKER_PIPE_ARG)
@@ -139,6 +289,11 @@ impl PersistentWorker {
             fence.remember(&child)?;
             recorded = true;
             pipe.connect_with_child(child.as_raw_handle(), child.id(), deadline)?;
+            let reader = WorkerReader::start(
+                Arc::clone(&pipe),
+                child.as_raw_handle() as usize,
+                push_handler,
+            )?;
             // Handshake verifies worker Job limits before sending any plugin request.
             pipe.send_request(
                 Rgp3MsgType::Hello,
@@ -147,24 +302,27 @@ impl PersistentWorker {
                 Some(child.as_raw_handle()),
                 deadline,
             )?;
-            let (hdr, payload) = pipe.recv_reply(1, Some(child.as_raw_handle()), deadline)?;
+            let (hdr, payload) = reader.wait_reply(1, deadline)?;
             if hdr.msg_type != Rgp3MsgType::Hello || !payload.is_empty() {
                 return Err(HostError::InvalidResponse);
             }
-            Ok(())
+            Ok(reader)
         })();
 
-        if let Err(err) = setup {
-            terminate_and_wait(&job, &mut child);
-            let wait = unsafe { WaitForSingleObject(child.as_raw_handle(), 0) };
-            if wait != WAIT_OBJECT_0 {
-                return Err(HostError::CleanupPending);
+        let reader = match setup {
+            Ok(reader) => reader,
+            Err(err) => {
+                terminate_and_wait(&job, &mut child);
+                let wait = unsafe { WaitForSingleObject(child.as_raw_handle(), 0) };
+                if wait != WAIT_OBJECT_0 {
+                    return Err(HostError::CleanupPending);
+                }
+                if recorded {
+                    fence.clear_after_exit();
+                }
+                return Err(err);
             }
-            if recorded {
-                fence.clear_after_exit();
-            }
-            return Err(err);
-        }
+        };
 
         Ok(Self {
             pool_key,
@@ -173,6 +331,7 @@ impl PersistentWorker {
             child,
             fence,
             pipe,
+            reader: Some(reader),
             next_seq: 2,
             last_used: Instant::now(),
         })
@@ -189,7 +348,8 @@ impl PersistentWorker {
         let child_handle = Some(self.child.as_raw_handle());
         self.pipe
             .send_request(msg_type, seq_id, payload, child_handle, deadline)?;
-        let (hdr, reply) = self.pipe.recv_reply(seq_id, child_handle, deadline)?;
+        let reader = self.reader.as_ref().ok_or(HostError::Exited(None))?;
+        let (hdr, reply) = reader.wait_reply(seq_id, deadline)?;
         self.last_used = Instant::now();
         match hdr.msg_type {
             t if t == msg_type => {
@@ -209,6 +369,10 @@ impl PersistentWorker {
     }
 
     fn shutdown(mut self, graceful: bool) -> Result<(), HostError> {
+        // Immediately stop forwarding unsolicited ReportPush frames once eviction starts.
+        if let Some(reader) = &self.reader {
+            reader.alive.store(false, Ordering::Release);
+        }
         if graceful {
             let deadline = Instant::now() + GRACEFUL_SHUTDOWN_TIMEOUT;
             let seq = self.next_seq;
@@ -223,12 +387,18 @@ impl PersistentWorker {
             // SAFETY: child handle is valid for the lifetime of `self.child`.
             let exited = unsafe { WaitForSingleObject(self.child.as_raw_handle(), wait_ms) };
             if exited == WAIT_OBJECT_0 {
+                if let Some(mut reader) = self.reader.take() {
+                    reader.stop_and_join();
+                }
                 self.fence.clear_after_exit();
                 return Ok(());
             }
         }
         // SAFETY: host exclusively owns this Job Object and child.
         terminate_and_wait(&self.job, &mut self.child);
+        if let Some(mut reader) = self.reader.take() {
+            reader.stop_and_join();
+        }
         let wait = unsafe { WaitForSingleObject(self.child.as_raw_handle(), 0) };
         if wait == WAIT_OBJECT_0 {
             self.fence.clear_after_exit();
@@ -259,6 +429,7 @@ fn terminate_and_wait(job: &OwnedHandle, child: &mut Child) {
 struct PoolInner {
     idle_timeout: Duration,
     executable: Option<PathBuf>,
+    push_handler: Option<ReportPushHandler>,
     gates: Mutex<BTreeMap<PhysicalDeviceKey, Arc<DeviceGate>>>,
     workers: Mutex<BTreeMap<PhysicalDeviceKey, PersistentWorker>>,
     reaper_running: Mutex<bool>,
@@ -431,12 +602,21 @@ impl WorkerSupervisor {
             inner: Arc::new(PoolInner {
                 idle_timeout,
                 executable: None,
+                push_handler: None,
                 gates: Mutex::new(BTreeMap::new()),
                 workers: Mutex::new(BTreeMap::new()),
                 reaper_running: Mutex::new(false),
                 reaper_wake: Arc::new((Mutex::new(false), Condvar::new())),
             }),
         }
+    }
+
+    /// Register a non-blocking handler for unsolicited `ReportPush` frames.
+    pub fn with_report_push_handler(mut self, handler: ReportPushHandler) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.push_handler = Some(handler);
+        }
+        self
     }
 
     /// Explicit worker binary override for integration tests and benchmarks.
@@ -518,6 +698,127 @@ impl WorkerSupervisor {
         )
     }
 
+    /// Execute one read-only `ProbeSubDevices` transaction on the persistent `RGP3` worker.
+    pub fn probe_sub_devices_rgp3(
+        &self,
+        pool_key: WorkerPoolKey,
+        locks_directory: &Path,
+        body: &str,
+        timeout: Duration,
+    ) -> Result<String, HostError> {
+        let target = ExternalTarget::new(&pool_key.plugin_id, &pool_key.content_sha256)?;
+        let payload = target.encode(body)?;
+        self.exchange_rgp3(
+            pool_key,
+            locks_directory,
+            Rgp3MsgType::ProbeSubDevices,
+            &payload,
+            timeout,
+        )
+    }
+
+    /// Subscribe the persistent `RGP3` worker's Overlapped Interrupt-IN pump
+    /// to one declared `event_push` collection alias.
+    pub fn subscribe_reports_rgp3(
+        &self,
+        pool_key: WorkerPoolKey,
+        locks_directory: &Path,
+        body: &str,
+        timeout: Duration,
+    ) -> Result<String, HostError> {
+        let target = ExternalTarget::new(&pool_key.plugin_id, &pool_key.content_sha256)?;
+        let payload = target.encode(body)?;
+        self.exchange_rgp3(
+            pool_key,
+            locks_directory,
+            Rgp3MsgType::SubscribeReports,
+            &payload,
+            timeout,
+        )
+    }
+
+    /// Return the active `PhysicalDeviceKey` currently hosting a persistent worker
+    /// for `(plugin_id, content_sha256)`, if any.
+    pub fn active_worker_device_for(
+        &self,
+        plugin_id: &str,
+        content_sha256: &str,
+    ) -> Option<PhysicalDeviceKey> {
+        let workers = self.inner.workers.lock().unwrap_or_else(|e| e.into_inner());
+        workers
+            .iter()
+            .find(|(_, w)| {
+                w.pool_key.plugin_id == plugin_id && w.pool_key.content_sha256 == content_sha256
+            })
+            .map(|(k, _)| *k)
+    }
+
+    /// Stop and join the persistent `RGP3` worker's Interrupt-IN pump for `alias`.
+    /// Non-spawning fast path: returns `Ok` immediately if no live matching worker exists.
+    pub fn unsubscribe_reports_rgp3(
+        &self,
+        pool_key: WorkerPoolKey,
+        locks_directory: &Path,
+        body: &str,
+        timeout: Duration,
+    ) -> Result<String, HostError> {
+        let deadline = Instant::now() + timeout;
+        let has_live = {
+            let workers = self.inner.workers.lock().unwrap_or_else(|e| e.into_inner());
+            workers
+                .get(&pool_key.device)
+                .is_some_and(|w| w.pool_key == pool_key && w.locks_directory == locks_directory)
+        };
+        if !has_live {
+            return Ok(r#"{"unsubscribed":true}"#.to_owned());
+        }
+        let gate = self.gate_for(pool_key.device);
+        let _guard = gate
+            .lock_until(deadline)
+            .map_err(|e| HostError::BeforeDispatch(Box::new(e)))?;
+        let existing = self
+            .inner
+            .workers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pool_key.device);
+        let Some(mut worker) = existing else {
+            return Ok(r#"{"unsubscribed":true}"#.to_owned());
+        };
+        if worker.pool_key != pool_key || worker.locks_directory != locks_directory {
+            self.inner
+                .workers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(pool_key.device, worker);
+            return Ok(r#"{"unsubscribed":true}"#.to_owned());
+        }
+        if !worker.is_alive() {
+            let _ = worker.shutdown(false);
+            return Ok(r#"{"unsubscribed":true}"#.to_owned());
+        }
+        let target = ExternalTarget::new(&pool_key.plugin_id, &pool_key.content_sha256)?;
+        let payload = target.encode(body)?;
+        match worker.exchange(Rgp3MsgType::UnsubscribeReports, &payload, deadline) {
+            Ok(reply) => {
+                self.inner
+                    .workers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(pool_key.device, worker);
+                Ok(reply)
+            }
+            Err(err) => {
+                let cleanup = worker.shutdown(false);
+                if matches!(cleanup, Err(HostError::CleanupPending)) {
+                    Err(HostError::CleanupPending)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
     fn exchange_rgp3(
         &self,
         pool_key: WorkerPoolKey,
@@ -561,6 +862,7 @@ impl WorkerSupervisor {
                         pool_key.clone(),
                         locks_directory.to_path_buf(),
                         &executable,
+                        self.inner.push_handler.clone(),
                         deadline,
                     )
                     .map_err(|e| {
@@ -587,6 +889,7 @@ impl WorkerSupervisor {
                     pool_key.clone(),
                     locks_directory.to_path_buf(),
                     &executable,
+                    self.inner.push_handler.clone(),
                     deadline,
                 )
                 .map_err(|e| {
@@ -609,6 +912,7 @@ impl WorkerSupervisor {
                     pool_key.clone(),
                     locks_directory.to_path_buf(),
                     &executable,
+                    self.inner.push_handler.clone(),
                     deadline,
                 )
                 .map_err(|e| {

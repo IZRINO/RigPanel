@@ -13,10 +13,12 @@ use std::{
 
 use super::{
     ConnectionEpoch, Dashboard, PlatformError,
-    event_bus::{EventBus, LazyEventBus},
+    event_bus::{
+        EventBus, LazyEventBus, PeripheralPushEvent, PeripheralPushHub, PeripheralPushSubscription,
+    },
     registry::PluginIndexCache,
 };
-use rigpanel_plugin_api::PhysicalDeviceKey;
+use rigpanel_plugin_api::{PhysicalDeviceKey, UsbId};
 #[cfg(windows)]
 use rigpanel_plugin_host as host;
 
@@ -97,6 +99,7 @@ pub struct PlatformContext {
     data_dir: DataDir,
     plugin_cache: Arc<PluginIndexCache>,
     event_bus: Arc<LazyEventBus>,
+    push_hub: Arc<PeripheralPushHub>,
     #[cfg(windows)]
     supervisor: Arc<host::WorkerSupervisor>,
     #[cfg(windows)]
@@ -120,14 +123,42 @@ impl PartialEq for PlatformContext {
 impl Eq for PlatformContext {}
 
 impl PlatformContext {
+    #[cfg(windows)]
+    fn make_push_handler(push_hub: &Arc<PeripheralPushHub>) -> host::ReportPushHandler {
+        let hub = Arc::clone(push_hub);
+        Arc::new(move |frame: host::rgp3::ReportPushFrame| {
+            let usb = UsbId {
+                vid: frame.usb.0,
+                pid: frame.usb.1,
+            };
+            for payload in frame.events {
+                hub.publish(PeripheralPushEvent {
+                    plugin_id: frame.plugin_id.clone(),
+                    collection_alias: frame.alias.clone(),
+                    usb,
+                    subdevice_slot: frame.subdevice_slot,
+                    attachment: frame.attachment,
+                    payload,
+                });
+            }
+        })
+    }
+
     pub fn new(data_dir: DataDir) -> Self {
         let plugin_cache = Arc::new(PluginIndexCache::new(data_dir.plugins()));
+        let push_hub = Arc::new(PeripheralPushHub::default());
+        #[cfg(windows)]
+        let supervisor = Arc::new(
+            host::WorkerSupervisor::default()
+                .with_report_push_handler(Self::make_push_handler(&push_hub)),
+        );
         Self {
             data_dir,
             plugin_cache,
             event_bus: Arc::new(LazyEventBus::default()),
+            push_hub,
             #[cfg(windows)]
-            supervisor: Arc::new(host::WorkerSupervisor::default()),
+            supervisor,
             #[cfg(windows)]
             last_epochs: Arc::new(Mutex::new(BTreeMap::new())),
         }
@@ -136,7 +167,11 @@ impl PlatformContext {
     #[cfg(all(windows, feature = "test-fixtures"))]
     #[doc(hidden)]
     pub fn with_worker_executable(mut self, executable: PathBuf) -> Self {
-        self.supervisor = Arc::new(host::WorkerSupervisor::default().with_executable(executable));
+        self.supervisor = Arc::new(
+            host::WorkerSupervisor::default()
+                .with_executable(executable)
+                .with_report_push_handler(Self::make_push_handler(&self.push_hub)),
+        );
         self
     }
 
@@ -220,7 +255,13 @@ impl PlatformContext {
 
     /// Lazily start and return the OS kernel event bus scoped to this context.
     pub fn event_bus(&self) -> io::Result<Arc<EventBus>> {
-        self.event_bus.get_or_start(&self.data_dir)
+        self.event_bus.get_or_start(&self.data_dir, &self.push_hub)
+    }
+
+    /// Subscribe to zero-polling unsolicited `RGP3` peripheral push events
+    /// without starting OS PnP/directory watcher threads.
+    pub fn subscribe_peripheral_push(&self) -> PeripheralPushSubscription {
+        self.push_hub.subscribe()
     }
 }
 

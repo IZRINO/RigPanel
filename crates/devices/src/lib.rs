@@ -8,8 +8,12 @@ pub use events::{
 
 mod hid;
 pub use hid::{
-    DirectHidError, DirectHidQuery, DirectHidSession, DirectHidTarget, HidCollection,
-    HidQueryError, HidQueryResults, HidSession, open_direct_hid, open_hid, query_hid,
+    DirectHidCollectionSet, DirectHidError, DirectHidEventReader, DirectHidQuery, DirectHidSession,
+    DirectHidTarget, EventReadOutcome, HidCollection, HidCollectionMatcher, HidCollectionRole,
+    HidEventStopHandle, HidQueryError, HidQueryResults, HidQueueBudget, HidSession,
+    MAX_HID_COLLECTIONS_V4, MAX_HID_REPORT_BYTES_V4, MAX_HID_REPORT_IDS_V4, open_direct_hid,
+    open_direct_hid_event_reader, open_direct_hid_matcher, open_direct_hid_set, open_hid,
+    query_hid,
 };
 
 mod hid_metadata;

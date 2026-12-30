@@ -7,6 +7,7 @@ mod direct;
 pub mod fault_inject;
 mod runtime;
 pub mod transport;
+pub mod v4_hooks;
 mod vm_diagnostics;
 
 #[cfg(test)]
@@ -17,3 +18,4 @@ pub use bytecode::BytecodeCache;
 pub use direct::{ScopedDirectHidTransport, direct_hid_error};
 pub use rigpanel_plugin_api::DEVICE_BUDGET;
 pub use transport::{HidTransport, MockExchange, MockHidTransport, MockVerification, hid_error};
+pub use v4_hooks::{ReportContext, invoke_on_report, invoke_sub_device_probe};

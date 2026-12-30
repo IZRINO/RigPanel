@@ -1090,6 +1090,228 @@ fn exchange_apply(
     Ok(result)
 }
 
+/// Independent per-`LogicalDeviceId` grant state for a 1-to-N receiver sub-device.
+#[derive(Clone, Eq, PartialEq)]
+pub struct SubDeviceGrantState {
+    pub identity: GrantIdentity,
+    pub authorization: DirectAuthorizationEpoch,
+    pub permissions: plugin_management::PluginPermissions,
+}
+
+impl std::fmt::Debug for SubDeviceGrantState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubDeviceGrantState")
+            .field("identity", &self.identity)
+            .field("permissions", &self.permissions)
+            .finish_non_exhaustive()
+    }
+}
+
+pub fn sub_device_grant_state_with(
+    ctx: &PlatformContext,
+    package_id: &str,
+    content_sha256: &str,
+    logical_device: &LogicalDeviceId,
+) -> Result<SubDeviceGrantState, CapabilityError> {
+    let root = ctx.data_dir().grants();
+    let registry = ctx.plugin_cache().for_id_verified(package_id);
+    let package = direct_package(&root, &registry, package_id, content_sha256)?;
+    let _lock = lock_external_grants(&root, package_id, false)?;
+    let auth = direct_grants::authorization_for_sub(&root, package, logical_device)
+        .map_err(|_| CapabilityError::GrantUnavailable)?;
+    Ok(SubDeviceGrantState {
+        identity: GrantIdentity::for_logical_device(
+            package.manifest().plugin_id.clone(),
+            package.content_sha256(),
+            package.manifest().grant_version,
+            logical_device.clone(),
+        ),
+        authorization: DirectAuthorizationEpoch(auth.generation),
+        permissions: auth.permissions,
+    })
+}
+
+pub fn save_sub_device_grant_with(
+    ctx: &PlatformContext,
+    package_id: &str,
+    content_sha256: &str,
+    logical_device: &LogicalDeviceId,
+    previous: DirectAuthorizationEpoch,
+    permissions: plugin_management::PluginPermissions,
+) -> Result<GrantIdentity, CapabilityError> {
+    let root = ctx.data_dir().grants();
+    let _dir = lock_plugin_management(&root)?;
+    let _id = lock_external_grants(&root, package_id, false)?;
+    let _worker = lock_external_grants(&root, package_id, true)?;
+    let registry = ctx.plugin_cache().for_id_verified(package_id);
+    let package = direct_package(&root, &registry, package_id, content_sha256)?;
+    external::recheck(&root, package)?;
+    direct_grants::save_for_sub(&root, package, logical_device, previous.0, permissions)
+        .map_err(|_| CapabilityError::GrantUnavailable)
+}
+
+pub fn revoke_sub_device_grant_with(
+    ctx: &PlatformContext,
+    package_id: &str,
+    content_sha256: &str,
+    logical_device: &LogicalDeviceId,
+) -> Result<(), CapabilityError> {
+    let root = ctx.data_dir().grants();
+    let _dir = lock_plugin_management(&root)?;
+    let _id = lock_external_grants(&root, package_id, false)?;
+    let _worker = lock_external_grants(&root, package_id, true)?;
+    let registry = ctx.plugin_cache().for_id_verified(package_id);
+    let package = direct_package(&root, &registry, package_id, content_sha256)?;
+    direct_grants::revoke_for_sub(&root, package, logical_device)
+        .map_err(|_| CapabilityError::GrantUnavailable)
+}
+
+/// Subscribe the persistent `RGP3` worker's Interrupt-IN pump to `alias`
+/// (zero polling; pushed frames arrive via `ctx.subscribe_peripheral_push()`).
+pub fn subscribe_reports_with(
+    ctx: &PlatformContext,
+    row: &ModelRow,
+    alias: &str,
+) -> Result<(), CapabilityError> {
+    #[cfg(not(windows))]
+    {
+        let _ = (ctx, row, alias);
+        Err(CapabilityError::UnsupportedPlatform)
+    }
+    #[cfg(windows)]
+    {
+        if row.content_sha256.is_none() || !row.direct_permissions.settings.read {
+            return Err(CapabilityError::PermissionDenied);
+        }
+        let root = ctx.data_dir().grants();
+        let registry = ctx.plugin_cache().for_id_verified(&row.plugin_id);
+        let (package, target_usb, _) = resolve_foreground_direct_target(&root, &registry, row)?;
+        let manifest = package.manifest();
+        if manifest.schema_version < 4 || manifest.hid_collection(alias).is_none() {
+            return Err(CapabilityError::UnsupportedOperation);
+        }
+        let _lock = lock_authorized_direct_read(&root, package, target_usb, row)?;
+        let (generation, grants) = direct_details(&root, package)?;
+        if !grants.settings.read {
+            return Err(CapabilityError::PermissionDenied);
+        }
+        let req = host::rgp3::SubscribeReportsRequest {
+            alias: alias.to_owned(),
+            usb: (target_usb.vid, target_usb.pid),
+            generation,
+            target: None,
+            subdevice_slot: 0,
+        };
+        let body = serde_json::to_string(&req).map_err(|_| CapabilityError::InvalidResponse)?;
+        let pool_key = WorkerPoolKey::new(
+            manifest.plugin_id.clone(),
+            package.content_sha256(),
+            PhysicalDeviceKey::from_usb(target_usb),
+        );
+        let locks_dir = lock_directory(&root)?;
+        ctx.supervisor()
+            .subscribe_reports_rgp3(pool_key, &locks_dir, &body, TIMEOUT)
+            .map_err(direct_host_error)?;
+        Ok(())
+    }
+}
+
+/// Stop and join the persistent `RGP3` worker's Interrupt-IN pump for `alias`.
+pub fn unsubscribe_reports_with(
+    ctx: &PlatformContext,
+    row: &ModelRow,
+    alias: &str,
+) -> Result<(), CapabilityError> {
+    #[cfg(not(windows))]
+    {
+        let _ = (ctx, row, alias);
+        Err(CapabilityError::UnsupportedPlatform)
+    }
+    #[cfg(windows)]
+    {
+        let sha = row
+            .content_sha256
+            .as_deref()
+            .ok_or(CapabilityError::PermissionDenied)?;
+        let Some(active_device) = ctx
+            .supervisor()
+            .active_worker_device_for(&row.plugin_id, sha)
+        else {
+            // Fast path: no live persistent worker for this plugin/digest; never spawn one.
+            return Ok(());
+        };
+        let root = ctx.data_dir().grants();
+        let req = host::rgp3::UnsubscribeReportsRequest {
+            alias: alias.to_owned(),
+        };
+        let body = serde_json::to_string(&req).map_err(|_| CapabilityError::InvalidResponse)?;
+        let pool_key = WorkerPoolKey::new(row.plugin_id.clone(), sha, active_device);
+        let locks_dir = lock_directory(&root)?;
+        ctx.supervisor()
+            .unsubscribe_reports_rgp3(pool_key, &locks_dir, &body, TIMEOUT)
+            .map_err(direct_host_error)?;
+        Ok(())
+    }
+}
+
+/// Invoke read-only `sub_device_probe` on a `MatchRole::Receiver` match with
+/// `sub_device_probe = true`, returning validated [`SubDeviceDescriptor`] entries.
+pub fn probe_sub_devices_with(
+    ctx: &PlatformContext,
+    row: &ModelRow,
+) -> Result<Vec<SubDeviceDescriptor>, CapabilityError> {
+    #[cfg(not(windows))]
+    {
+        let _ = (ctx, row);
+        Err(CapabilityError::UnsupportedPlatform)
+    }
+    #[cfg(windows)]
+    {
+        if row.content_sha256.is_none() || !row.direct_permissions.settings.read {
+            return Err(CapabilityError::PermissionDenied);
+        }
+        let root = ctx.data_dir().grants();
+        let registry = ctx.plugin_cache().for_id_verified(&row.plugin_id);
+        let (package, target_usb, _) = resolve_foreground_direct_target(&root, &registry, row)?;
+        let manifest = package.manifest();
+        let Some(matched) = manifest.find_usb_match(target_usb) else {
+            return Err(CapabilityError::TargetInvalid);
+        };
+        if manifest.schema_version < 4 || !matched.sub_device_probe {
+            return Err(CapabilityError::UnsupportedOperation);
+        }
+        let _lock = lock_authorized_direct_read(&root, package, target_usb, row)?;
+        let (generation, grants) = direct_details(&root, package)?;
+        if !grants.settings.read {
+            return Err(CapabilityError::PermissionDenied);
+        }
+        let req = host::rgp3::ProbeSubDevicesRequest {
+            usb: (target_usb.vid, target_usb.pid),
+            generation,
+            target: None,
+        };
+        let body = serde_json::to_string(&req).map_err(|_| CapabilityError::InvalidResponse)?;
+        let pool_key = WorkerPoolKey::new(
+            manifest.plugin_id.clone(),
+            package.content_sha256(),
+            PhysicalDeviceKey::from_usb(target_usb),
+        );
+        let locks_dir = lock_directory(&root)?;
+        let reply = ctx
+            .supervisor()
+            .probe_sub_devices_rgp3(pool_key, &locks_dir, &body, TIMEOUT)
+            .map_err(direct_host_error)?;
+        let decoded: host::rgp3::ProbeSubDevicesResponse =
+            serde_json::from_str(&reply).map_err(|_| CapabilityError::Unconfirmed)?;
+        if decoded.usb != (target_usb.vid, target_usb.pid) {
+            return Err(CapabilityError::Unconfirmed);
+        }
+        rigpanel_plugin_api::validate_sub_device_list(&decoded.sub_devices, &manifest.plugin_id)
+            .map_err(|_| CapabilityError::Unconfirmed)?;
+        Ok(decoded.sub_devices)
+    }
+}
+
 #[cfg(all(windows, feature = "test-fixtures"))]
 mod worker_fixture;
 #[cfg(all(windows, feature = "test-fixtures"))]

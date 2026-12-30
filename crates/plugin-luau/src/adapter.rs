@@ -56,16 +56,25 @@ impl<T: HidTransport> LuauControl<T> {
         transport: T,
         deadline: Instant,
     ) -> Result<Self, CapabilityError> {
-        package.manifest().validate()?;
+        let manifest = package.manifest();
+        manifest.validate()?;
+        let v4_collections = if manifest.schema_version >= 4 {
+            manifest.hid_collections.clone()
+        } else {
+            Vec::new()
+        };
         Ok(Self {
-            manifest: package.manifest().clone(),
-            runtime: Runtime::new_with_bytecode(
-                bytecode,
+            manifest: manifest.clone(),
+            runtime: Runtime::new_with_collections(
+                None,
+                Some(bytecode),
                 package.source_layout(),
                 deadline,
                 None,
                 transport.is_direct(),
-                package.manifest().requires_encode(),
+                manifest.requires_encode(),
+                true,
+                v4_collections,
             )?,
             binding: transport.binding(),
             transport,
@@ -82,16 +91,25 @@ impl<T: HidTransport> LuauControl<T> {
         deadline: Instant,
         diagnostics: Option<DiagnosticCollector>,
     ) -> Result<Self, CapabilityError> {
-        package.manifest().validate()?;
+        let manifest = package.manifest();
+        manifest.validate()?;
+        let v4_collections = if manifest.schema_version >= 4 {
+            manifest.hid_collections.clone()
+        } else {
+            Vec::new()
+        };
         Ok(Self {
-            manifest: package.manifest().clone(),
-            runtime: Runtime::new(
-                package.source(),
+            manifest: manifest.clone(),
+            runtime: Runtime::new_with_collections(
+                Some(package.source()),
+                None,
                 package.source_layout(),
                 deadline,
                 diagnostics,
                 transport.is_direct(),
-                package.manifest().requires_encode(),
+                manifest.requires_encode(),
+                true,
+                v4_collections,
             )?,
             binding: transport.binding(),
             transport,
@@ -313,6 +331,7 @@ impl<T: HidTransport> LuauControl<T> {
             frames: None,
             preflight: None,
             error: CapabilityError::InvalidResponse,
+            read_only: false,
         }
     }
 
@@ -652,6 +671,7 @@ impl<T: HidTransport> LuauControl<T> {
                     frames: Some(&prepared.frames),
                     preflight,
                     error: CapabilityError::UnsafeWrite,
+                    read_only: false,
                 },
                 write,
                 |hid| (hid, name.as_ref(), value, frames, selector),

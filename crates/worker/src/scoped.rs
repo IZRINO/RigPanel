@@ -61,14 +61,66 @@ pub(crate) fn worker_external(
         bytecode_cache,
         |package, usb, bytecode, binding, deadline| {
             let m = package.manifest();
-            let session = rigpanel_devices::open_direct_hid(usb, m.hid.into(), binding, deadline)
-                .map_err(direct_hid_error)?;
-            LuauControl::new_with_bytecode(
-                package,
-                bytecode,
-                ScopedDirectHidTransport::new(session, m.hid, deadline),
-                deadline,
-            )
+            if m.schema_version >= 4 && !m.hid_collections.is_empty() {
+                let control = m
+                    .hid_collections
+                    .iter()
+                    .find(|c| c.role == rigpanel_plugin_api::HidCollectionRole::Control)
+                    .ok_or(CapabilityError::InvalidDescriptor)?;
+                let aux: Vec<_> = m
+                    .hid_collections
+                    .iter()
+                    .filter(|c| c.role == rigpanel_plugin_api::HidCollectionRole::Auxiliary)
+                    .collect();
+                if aux.is_empty() {
+                    let matcher = control.to_hid_collection_matcher();
+                    let session =
+                        rigpanel_devices::open_direct_hid_matcher(usb, &matcher, binding, deadline)
+                            .map_err(direct_hid_error)?;
+                    LuauControl::new_with_bytecode(
+                        package,
+                        bytecode,
+                        ScopedDirectHidTransport::new(session, m.hid, deadline),
+                        deadline,
+                    )
+                } else {
+                    let mut matchers =
+                        vec![(control.alias.clone(), control.to_hid_collection_matcher())];
+                    for col in &aux {
+                        matchers.push((col.alias.clone(), col.to_hid_collection_matcher()));
+                    }
+                    let mut set =
+                        rigpanel_devices::open_direct_hid_set(usb, &matchers, binding, deadline)
+                            .map_err(direct_hid_error)?;
+                    let control_session = set
+                        .take_session(&control.alias)
+                        .ok_or(CapabilityError::TargetInvalid)?;
+                    let mut extras = Vec::with_capacity(aux.len());
+                    for col in aux {
+                        let extra = set
+                            .take_session(&col.alias)
+                            .ok_or(CapabilityError::TargetInvalid)?;
+                        extras.push((col.alias.clone(), extra, col.to_hid_collection_matcher()));
+                    }
+                    let transport = ScopedDirectHidTransport::with_collections(
+                        control_session,
+                        control.to_hid_collection_matcher(),
+                        extras,
+                        deadline,
+                    )?;
+                    LuauControl::new_with_bytecode(package, bytecode, transport, deadline)
+                }
+            } else {
+                let session =
+                    rigpanel_devices::open_direct_hid(usb, m.hid.into(), binding, deadline)
+                        .map_err(direct_hid_error)?;
+                LuauControl::new_with_bytecode(
+                    package,
+                    bytecode,
+                    ScopedDirectHidTransport::new(session, m.hid, deadline),
+                    deadline,
+                )
+            }
         },
     )
 }

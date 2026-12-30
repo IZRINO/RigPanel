@@ -3,7 +3,9 @@
 //! 4-byte-aligned 20-byte header:
 //! `magic[4] + version[1] + msg_type[1] + flags[2] + seq_id[4] + subdevice_slot[2] + reserved[2] + payload_len[4]`
 
-use crate::{HostError, MAX_REPLY_BYTES, MAX_REQUEST_BYTES};
+use crate::{HostError, MAX_REPLY_BYTES, MAX_REQUEST_BYTES, protocol::Generation};
+use rigpanel_plugin_api::{PeripheralPushPayload, SubDeviceDescriptor};
+use serde::{Deserialize, Serialize};
 
 pub const RGP3_MAGIC: [u8; 4] = *b"RGP3";
 pub const RGP3_VERSION: u8 = 1;
@@ -26,6 +28,10 @@ pub enum Rgp3MsgType {
     InspectExternal = 3,
     Shutdown = 4,
     Error = 5,
+    SubscribeReports = 6,
+    UnsubscribeReports = 7,
+    ReportPush = 8,
+    ProbeSubDevices = 9,
 }
 
 impl Rgp3MsgType {
@@ -36,9 +42,64 @@ impl Rgp3MsgType {
             3 => Some(Self::InspectExternal),
             4 => Some(Self::Shutdown),
             5 => Some(Self::Error),
+            6 => Some(Self::SubscribeReports),
+            7 => Some(Self::UnsubscribeReports),
+            8 => Some(Self::ReportPush),
+            9 => Some(Self::ProbeSubDevices),
             _ => None,
         }
     }
+}
+
+/// Wire payload for `Rgp3MsgType::SubscribeReports`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubscribeReportsRequest {
+    pub alias: String,
+    pub usb: (u16, u16),
+    pub generation: Generation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<[u64; 8]>,
+    #[serde(default)]
+    pub subdevice_slot: u16,
+}
+
+/// Wire payload for `Rgp3MsgType::UnsubscribeReports`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnsubscribeReportsRequest {
+    pub alias: String,
+}
+
+/// Wire payload for `Rgp3MsgType::ProbeSubDevices`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeSubDevicesRequest {
+    pub usb: (u16, u16),
+    pub generation: Generation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<[u64; 8]>,
+}
+
+/// Wire reply for `Rgp3MsgType::ProbeSubDevices`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeSubDevicesResponse {
+    pub usb: (u16, u16),
+    pub target: [u64; 8],
+    pub sub_devices: Vec<SubDeviceDescriptor>,
+}
+
+/// Unsolicited worker-to-host frame for `Rgp3MsgType::ReportPush`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReportPushFrame {
+    pub plugin_id: String,
+    pub alias: String,
+    pub usb: (u16, u16),
+    pub subdevice_slot: u16,
+    pub attachment: [u64; 8],
+    pub events: Vec<PeripheralPushPayload>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,5 +239,29 @@ mod tests {
             Rgp3Header::decode(&too_big, MAX_REPLY_BYTES, HostError::ResponseTooLarge),
             Err(HostError::ResponseTooLarge)
         ));
+
+        for msg_type in [
+            Rgp3MsgType::SubscribeReports,
+            Rgp3MsgType::UnsubscribeReports,
+            Rgp3MsgType::ReportPush,
+            Rgp3MsgType::ProbeSubDevices,
+        ] {
+            let encoded = Rgp3Header {
+                msg_type,
+                flags: 0,
+                seq_id: 42,
+                subdevice_slot: 3,
+                payload_len: 128,
+            }
+            .encode();
+            assert_eq!(encoded.len(), RGP3_HEADER_BYTES);
+            let decoded =
+                Rgp3Header::decode(&encoded, MAX_REQUEST_BYTES, HostError::RequestTooLarge)
+                    .unwrap();
+            assert_eq!(decoded.msg_type, msg_type);
+            assert_eq!(decoded.seq_id, 42);
+            assert_eq!(decoded.subdevice_slot, 3);
+            assert_eq!(decoded.payload_len, 128);
+        }
     }
 }

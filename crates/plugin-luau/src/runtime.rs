@@ -9,9 +9,9 @@ use mlua::{
     Value as LuaValue, VmState,
 };
 use rigpanel_plugin_api::{
-    CanonicalInputId, CapabilityError, EqBand, EqCurve, HidCollectionSpec, MacroHidAction,
-    MacroTriggerMode, OnboardMacroIr, PatchSelector, SettingKey, TriggerBindingValue, Value,
-    ValueSpecView,
+    CanonicalInputId, CapabilityError, EqBand, EqCurve, HidCollectionRole, HidCollectionSpec,
+    MacroHidAction, MacroTriggerMode, NamedHidCollection, OnboardMacroIr, PatchSelector,
+    SettingKey, TriggerBindingValue, Value, ValueSpecView,
 };
 use std::cell::{Cell, RefCell};
 use std::io::Read as _;
@@ -33,6 +33,9 @@ pub(crate) struct Runtime {
     pub(crate) read: Function,
     pub(crate) encode: Option<Function>,
     pub(crate) write: Option<Function>,
+    pub(crate) on_report: Option<Function>,
+    pub(crate) sub_device_probe: Option<Function>,
+    pub(crate) v4_collections: Vec<NamedHidCollection>,
     pub(crate) lua: Lua,
     pub(crate) deadline: Instant,
     diagnostics: Option<DiagnosticCollector>,
@@ -40,6 +43,7 @@ pub(crate) struct Runtime {
 }
 
 impl Runtime {
+    #[allow(dead_code)]
     pub(crate) fn new(
         source: &str,
         layout: (&'static str, u32),
@@ -55,11 +59,14 @@ impl Runtime {
             diagnostics,
             direct,
             requires_encode,
+            true,
+            Vec::new(),
         )
     }
 
     /// Construct a brand-new sandboxed VM from cached precompiled bytecode so
     /// every transaction starts with completely reset globals and upvalues.
+    #[allow(dead_code)]
     pub(crate) fn new_with_bytecode(
         bytecode: &[u8],
         layout: (&'static str, u32),
@@ -75,9 +82,41 @@ impl Runtime {
             diagnostics,
             direct,
             requires_encode,
+            true,
+            Vec::new(),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_collections(
+        source: Option<&str>,
+        bytecode: Option<&[u8]>,
+        layout: (&'static str, u32),
+        deadline: Instant,
+        diagnostics: Option<DiagnosticCollector>,
+        direct: bool,
+        requires_encode: bool,
+        require_read: bool,
+        v4_collections: Vec<NamedHidCollection>,
+    ) -> Result<Self, CapabilityError> {
+        let chunk = match (bytecode, source) {
+            (Some(bytes), _) => SourceChunk::Binary(bytes),
+            (None, Some(text)) => SourceChunk::Text(text),
+            (None, None) => return Err(CapabilityError::InvalidDescriptor),
+        };
+        Self::new_inner(
+            chunk,
+            layout,
+            deadline,
+            diagnostics,
+            direct,
+            requires_encode,
+            require_read,
+            v4_collections,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn new_inner(
         chunk: SourceChunk<'_>,
         layout: (&'static str, u32),
@@ -85,6 +124,8 @@ impl Runtime {
         diagnostics: Option<DiagnosticCollector>,
         direct: bool,
         requires_encode: bool,
+        require_read: bool,
+        v4_collections: Vec<NamedHidCollection>,
     ) -> Result<Self, CapabilityError> {
         let deadline = deadline.min(Instant::now() + DEVICE_BUDGET);
         within_budget(deadline)?;
@@ -95,11 +136,14 @@ impl Runtime {
             diagnostics,
             direct,
             requires_encode,
+            require_read,
+            v4_collections,
         );
         within_budget(deadline)?;
         result.map_err(|error| map_error(&error, CapabilityError::InvalidDescriptor))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn initialize(
         chunk: SourceChunk<'_>,
         layout: (&'static str, u32),
@@ -107,6 +151,8 @@ impl Runtime {
         diagnostics: Option<DiagnosticCollector>,
         direct: bool,
         requires_encode: bool,
+        require_read: bool,
+        v4_collections: Vec<NamedHidCollection>,
     ) -> mlua::Result<Self> {
         let lua = Lua::new_with(
             StdLib::BIT
@@ -126,7 +172,12 @@ impl Runtime {
         keep_safe_globals(&globals)?;
         globals.raw_set(
             "rigpanel",
-            rigpanel_table(&lua, diagnostics.as_ref(), direct)?,
+            rigpanel_table(
+                &lua,
+                diagnostics.as_ref(),
+                direct,
+                !v4_collections.is_empty(),
+            )?,
         )?;
         let vm_diagnostics = diagnostics
             .as_ref()
@@ -163,15 +214,21 @@ impl Runtime {
         let module = plain_table(module).map_err(Error::external)?;
         let inspect = export(&module, "inspect", false)?;
         let write_support = export(&module, "check_write_support", false)?;
-        let read = export(&module, "read", true)?.expect("required export");
+        let read = export(&module, "read", require_read)?
+            .unwrap_or_else(|| lua.load("return function() end").eval().unwrap());
         let encode = export(&module, "encode", requires_encode)?;
         let write = export(&module, "write", false)?;
+        let on_report = export(&module, "on_report", false)?;
+        let sub_device_probe = export(&module, "sub_device_probe", false)?;
         Ok(Self {
             inspect,
             write_support,
             read,
             encode,
             write,
+            on_report,
+            sub_device_probe,
+            v4_collections,
             lua,
             deadline,
             diagnostics,
@@ -230,8 +287,9 @@ impl Runtime {
             next_frame: Cell::new(0),
             vm_diagnostics: self.vm_diagnostics.as_ref(),
         };
+        let has_v4_collections = !self.v4_collections.is_empty();
         let result = self.lua.scope(|scope| {
-            let hid = self.lua.create_table_with_capacity(0, 4)?;
+            let hid = self.lua.create_table_with_capacity(0, 5)?;
             hid.raw_set(
                 "query",
                 scope.create_function(|lua, args| access.query(lua, args, false))?,
@@ -248,7 +306,39 @@ impl Runtime {
                     _ => {}
                 }
             }
-            hid.raw_set("send", scope.create_function(|_, req| access.send(req))?)?;
+            if policy.read_only {
+                hid.raw_set(
+                    "send",
+                    scope.create_function(|_, _: mlua::MultiValue| -> mlua::Result<()> {
+                        Err(Error::external(CapabilityError::PermissionDenied))
+                    })?,
+                )?;
+            } else {
+                hid.raw_set("send", scope.create_function(|_, req| access.send(req))?)?;
+            }
+            if has_v4_collections {
+                // Pre-build at most MAX_HID_COLLECTIONS_V4 (4) scoped handles inside
+                // this single `lua.scope` so every handle is strictly lifetime-bounded
+                // and invalidated when the callback exits (zero unsafe).
+                let handles = self
+                    .lua
+                    .create_table_with_capacity(0, self.v4_collections.len())?;
+                for col in &self.v4_collections {
+                    let handle = access.build_collection_handle(&self.lua, scope, col)?;
+                    handles.raw_set(col.alias.as_str(), handle)?;
+                }
+                handles.set_readonly(true);
+                hid.raw_set(
+                    "open",
+                    scope.create_function(move |_, alias: LuaValue| {
+                        let alias_str = required_string(alias, 64).map_err(Error::external)?;
+                        match handles.raw_get::<LuaValue>(alias_str.as_str())? {
+                            LuaValue::Table(handle) => Ok(handle),
+                            _ => Err(Error::external(CapabilityError::PermissionDenied)),
+                        }
+                    })?,
+                )?;
+            }
             hid.set_readonly(true);
             self.lua.set_named_registry_value(ACTIVE_HID, hid.clone())?;
             let result = self.call(function, args(hid));
@@ -355,6 +445,7 @@ fn rigpanel_table(
     lua: &Lua,
     diagnostics: Option<&DiagnosticCollector>,
     direct: bool,
+    enable_v4_open: bool,
 ) -> mlua::Result<Table> {
     let rigpanel = lua.create_table_with_capacity(0, 4)?;
     let offline = diagnostics.is_some();
@@ -453,6 +544,15 @@ fn rigpanel_table(
             }
         })?,
     )?;
+    if enable_v4_open {
+        hid.raw_set(
+            "open",
+            lua.create_function(move |lua, alias: LuaValue| {
+                let open = active_hid(lua, "open")?;
+                open.call::<Table>(alias)
+            })?,
+        )?;
+    }
     hid.set_readonly(true);
     rigpanel.raw_set("hid", hid)?;
     rigpanel.set_readonly(true);
@@ -475,6 +575,7 @@ pub(crate) struct HidCall<'a> {
     pub(crate) frames: Option<&'a [PlannedReport]>,
     pub(crate) preflight: Option<&'a dyn Fn() -> Result<(), CapabilityError>>,
     pub(crate) error: CapabilityError,
+    pub(crate) read_only: bool,
 }
 
 struct HidAccess<'a, T> {
@@ -487,7 +588,231 @@ struct HidAccess<'a, T> {
     vm_diagnostics: Option<&'a VmDiagnostics>,
 }
 
-impl<T: HidTransport> HidAccess<'_, T> {
+impl<'a, T: HidTransport> HidAccess<'a, T> {
+    fn build_collection_handle<'lua, 'scope>(
+        &'scope self,
+        lua: &'lua Lua,
+        scope: &'lua mlua::Scope<'lua, 'scope>,
+        col: &NamedHidCollection,
+    ) -> mlua::Result<Table> {
+        let is_read_only = self.policy.read_only
+            || col.role == HidCollectionRole::EventPush
+            || col.output_bytes == 0;
+        let role_name = match col.role {
+            HidCollectionRole::Control => "control",
+            HidCollectionRole::EventPush => "event_push",
+            HidCollectionRole::Auxiliary => "auxiliary",
+        };
+        let handle = lua.create_table_with_capacity(0, 6)?;
+        handle.raw_set("alias", col.alias.as_str())?;
+        handle.raw_set("role", role_name)?;
+        handle.raw_set("read_only", is_read_only)?;
+        let col_clone = col.clone();
+        let col_is_control = col.role == HidCollectionRole::Control;
+        let col_forbid_io = col.role == HidCollectionRole::EventPush || col.output_bytes == 0;
+        if col_forbid_io {
+            let deny_q = scope.create_function(|_, _: mlua::MultiValue| -> mlua::Result<()> {
+                Err(Error::external(CapabilityError::PermissionDenied))
+            })?;
+            handle.raw_set("query", deny_q.clone())?;
+            handle.raw_set("try_query", deny_q.clone())?;
+            handle.raw_set("send", deny_q)?;
+        } else {
+            let q_col = col_clone.clone();
+            handle.raw_set(
+                "query",
+                scope.create_function(move |lua, args| {
+                    if col_is_control {
+                        self.query(lua, args, false)
+                    } else {
+                        self.query_named(lua, &q_col, args, false)
+                    }
+                })?,
+            )?;
+            if self.transport.borrow().is_direct() {
+                let tq_col = col_clone.clone();
+                handle.raw_set(
+                    "try_query",
+                    scope.create_function(move |lua, args| {
+                        if col_is_control {
+                            self.query(lua, args, true)
+                        } else {
+                            self.query_named(lua, &tq_col, args, true)
+                        }
+                    })?,
+                )?;
+            }
+            if is_read_only {
+                handle.raw_set(
+                    "send",
+                    scope.create_function(|_, _: mlua::MultiValue| -> mlua::Result<()> {
+                        Err(Error::external(CapabilityError::PermissionDenied))
+                    })?,
+                )?;
+            } else {
+                let s_col = col_clone;
+                handle.raw_set(
+                    "send",
+                    scope.create_function(move |_, req: LuaValue| {
+                        if col_is_control {
+                            self.send(req)
+                        } else {
+                            self.send_named(&s_col, req)
+                        }
+                    })?,
+                )?;
+            }
+        }
+        handle.set_readonly(true);
+        Ok(handle)
+    }
+
+    fn query_named(
+        &self,
+        lua: &Lua,
+        col: &NamedHidCollection,
+        (request, predicate): (LuaValue, LuaValue),
+        try_query: bool,
+    ) -> mlua::Result<Option<Buffer>> {
+        let result = self.query_named_inner(lua, col, (request, predicate), try_query);
+        if let Err(error) = &result {
+            self.stop(error);
+        }
+        result
+    }
+
+    fn query_named_inner(
+        &self,
+        lua: &Lua,
+        col: &NamedHidCollection,
+        (request, predicate): (LuaValue, LuaValue),
+        try_query: bool,
+    ) -> mlua::Result<Option<Buffer>> {
+        let invalid = || Error::external(CapabilityError::InvalidResponse);
+        let (LuaValue::Buffer(request), LuaValue::Function(predicate)) = (request, predicate)
+        else {
+            return Err(invalid());
+        };
+        let allowed_out = col.effective_output_report_ids();
+        let allowed_in = col.effective_input_report_ids();
+        if request.is_empty()
+            || request.len() > usize::from(col.output_bytes)
+            || !allowed_out.contains(&request.read_bytes::<1>(0)[0])
+        {
+            return Err(invalid());
+        }
+        let req_bytes = request.to_vec();
+        let mut transport = self
+            .transport
+            .try_borrow_mut()
+            .map_err(|_| Error::external(CapabilityError::PermissionDenied))?;
+        self.check_active(&**transport)?;
+        if !transport.has_collection(&col.alias) {
+            return Err(Error::external(CapabilityError::PermissionDenied));
+        }
+        let failure = RefCell::new(None);
+        let matches = |reply: &[u8]| {
+            if !reply.first().is_some_and(|id| allowed_in.contains(id)) {
+                return MatchOutcome::Skipped;
+            }
+            let result = (|| {
+                self.check_time()?;
+                if reply.len() != usize::from(col.input_bytes) {
+                    return Err(invalid());
+                }
+                match vm_diagnostics::call::<LuaValue>(
+                    lua,
+                    self.vm_diagnostics,
+                    &predicate,
+                    lua.create_buffer(reply)?,
+                )? {
+                    LuaValue::Boolean(m) => Ok(m),
+                    _ => Err(invalid()),
+                }
+            })();
+            match result {
+                Ok(true) => MatchOutcome::Hit,
+                Ok(false) => MatchOutcome::Rejected,
+                Err(error) => {
+                    *failure.borrow_mut() = Some(error);
+                    MatchOutcome::Error
+                }
+            }
+        };
+        let reply = transport.query_collection(&col.alias, &req_bytes, &matches, try_query);
+        if matches!(reply, Err(CapabilityError::CleanupPending)) {
+            return Err(Error::external(CapabilityError::CleanupPending));
+        }
+        self.check_active(&**transport)?;
+        if let Some(error) = failure.into_inner() {
+            return Err(error);
+        }
+        let Some(reply) = reply.map_err(Error::external)? else {
+            return Ok(None);
+        };
+        if reply.bytes.len() != usize::from(col.input_bytes)
+            || !reply
+                .bytes
+                .first()
+                .is_some_and(|id| allowed_in.contains(id))
+        {
+            return Err(invalid());
+        }
+        lua.create_buffer(reply.bytes).map(Some)
+    }
+
+    fn send_named(&self, col: &NamedHidCollection, request: LuaValue) -> mlua::Result<()> {
+        if self.policy.read_only {
+            return Err(Error::external(CapabilityError::PermissionDenied));
+        }
+        let result = self.send_named_checked(col, &request);
+        if let Err(error) = &result {
+            self.stop(error);
+        }
+        result
+    }
+
+    fn send_named_checked(&self, col: &NamedHidCollection, request: &LuaValue) -> mlua::Result<()> {
+        let mut transport = self
+            .transport
+            .try_borrow_mut()
+            .map_err(|_| Error::external(CapabilityError::PermissionDenied))?;
+        let next = self.next_frame.get();
+        let expected = self
+            .policy
+            .frames
+            .ok_or_else(|| Error::external(CapabilityError::PermissionDenied))?
+            .get(next)
+            .ok_or_else(|| Error::external(CapabilityError::UnsafeWrite))?;
+        let LuaValue::Buffer(request) = request else {
+            return Err(Error::external(CapabilityError::UnsafeWrite));
+        };
+        let allowed_out = col.effective_output_report_ids();
+        if request.is_empty()
+            || request.len() > usize::from(col.output_bytes)
+            || !allowed_out.contains(&request.read_bytes::<1>(0)[0])
+        {
+            return Err(Error::external(CapabilityError::UnsafeWrite));
+        }
+        let req_bytes = request.to_vec();
+        if req_bytes != expected.bytes {
+            return Err(Error::external(CapabilityError::UnsafeWrite));
+        }
+        self.check_active(&**transport)?;
+        if !transport.has_collection(&col.alias) {
+            return Err(Error::external(CapabilityError::PermissionDenied));
+        }
+        if next == 0
+            && let Some(preflight) = self.policy.preflight
+        {
+            preflight().map_err(Error::external)?;
+        }
+        transport
+            .send_collection(&col.alias, expected)
+            .map_err(Error::external)?;
+        self.next_frame.set(next + 1);
+        self.check_active(&**transport)
+    }
     fn query(
         &self,
         lua: &Lua,
@@ -603,6 +928,9 @@ impl<T: HidTransport> HidAccess<'_, T> {
     }
 
     fn send(&self, request: LuaValue) -> mlua::Result<()> {
+        if self.policy.read_only {
+            return Err(Error::external(CapabilityError::PermissionDenied));
+        }
         record_lua_attempt(
             self.diagnostics,
             Some(self.policy.phase),

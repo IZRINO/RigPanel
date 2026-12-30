@@ -138,12 +138,15 @@ impl WorkerPoolKey {
 }
 
 /// Authorization identity binding consent records to a specific plugin package
-/// digest and grant schema version.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+/// digest, grant schema version, and optional receiver sub-device logical ID.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GrantIdentity {
     pub plugin_id: String,
     pub content_sha256: String,
     pub grant_version: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_device: Option<LogicalDeviceId>,
 }
 
 impl GrantIdentity {
@@ -156,6 +159,21 @@ impl GrantIdentity {
             plugin_id: plugin_id.into(),
             content_sha256: content_sha256.into(),
             grant_version,
+            logical_device: None,
+        }
+    }
+
+    pub fn for_logical_device(
+        plugin_id: impl Into<String>,
+        content_sha256: impl Into<String>,
+        grant_version: u16,
+        logical_device: LogicalDeviceId,
+    ) -> Self {
+        Self {
+            plugin_id: plugin_id.into(),
+            content_sha256: content_sha256.into(),
+            grant_version,
+            logical_device: Some(logical_device),
         }
     }
 }

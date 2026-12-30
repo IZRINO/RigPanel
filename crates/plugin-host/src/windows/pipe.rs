@@ -1,11 +1,10 @@
-//! Overlapped async Named Pipe transport with current-user SID restricted DACL.
-//!
-//! Eliminates 10 ms `WaitForSingleObject` polling by waiting on a manual-reset
-//! kernel event paired with the worker process handle via `WaitForMultipleObjects`.
+//! Overlapped async Named Pipe transport with current-user SID restricted DACL
+//! and independent read/write event handles so full-duplex `ReportPush` streaming
+//! never races or deadlocks with RPC request/reply frames.
 
 use crate::{
     HostError, MAX_REPLY_BYTES, MAX_REQUEST_BYTES,
-    rgp3::{RGP3_HEADER_BYTES, Rgp3Header, Rgp3MsgType, WORKER_PIPE_PREFIX},
+    rgp3::{RGP3_HEADER_BYTES, ReportPushFrame, Rgp3Header, Rgp3MsgType, WORKER_PIPE_PREFIX},
 };
 use std::{
     ffi::OsStr,
@@ -15,8 +14,11 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     ptr,
-    sync::atomic::{AtomicU64, Ordering},
-    time::Instant,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -43,8 +45,8 @@ use windows_sys::Win32::{
             PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
         },
         Threading::{
-            CreateEventW, GetCurrentProcess, OpenProcessToken, WaitForMultipleObjects,
-            WaitForSingleObject,
+            CreateEventW, GetCurrentProcess, INFINITE, OpenProcessToken, SetEvent,
+            WaitForMultipleObjects, WaitForSingleObject,
         },
     },
 };
@@ -52,7 +54,6 @@ use windows_sys::Win32::{
 const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
 static PIPE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Owned Windows security descriptor restricting pipe access to the current user SID.
 struct CurrentUserSecurityDescriptor {
     raw: PSECURITY_DESCRIPTOR,
 }
@@ -152,14 +153,39 @@ fn current_user_sid_string() -> Result<String, HostError> {
     }
 }
 
+pub(super) struct ManualEvent(OwnedHandle);
+
+// Win32 manual-reset event handles are safe to signal from any thread.
+unsafe impl Send for ManualEvent {}
+unsafe impl Sync for ManualEvent {}
+
+impl ManualEvent {
+    pub(super) fn new() -> Result<Self, HostError> {
+        Ok(Self(create_manual_event()?))
+    }
+
+    pub(super) fn signal(&self) {
+        // SAFETY: self owns a valid manual-reset event handle.
+        unsafe { SetEvent(self.0.as_raw_handle()) };
+    }
+
+    pub(super) fn raw(&self) -> HANDLE {
+        self.0.as_raw_handle()
+    }
+}
+
 pub(super) struct OverlappedPipe {
     handle: OwnedHandle,
-    event: OwnedHandle,
+    read_event: OwnedHandle,
+    write_event: OwnedHandle,
+    write_lock: Mutex<()>,
     name: String,
 }
 
-// OverlappedPipe owns exclusive Win32 handles and is never shared concurrently across threads.
+// OverlappedPipe uses separate read/write manual-reset events and serializes
+// writes with `write_lock`. Only a single reader thread reads at a time.
 unsafe impl Send for OverlappedPipe {}
+unsafe impl Sync for OverlappedPipe {}
 
 impl OverlappedPipe {
     pub(super) fn create_server() -> Result<Self, HostError> {
@@ -191,10 +217,11 @@ impl OverlappedPipe {
             return Err(io::Error::last_os_error().into());
         }
         let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
-        let event = create_manual_event()?;
         Ok(Self {
             handle,
-            event,
+            read_event: create_manual_event()?,
+            write_event: create_manual_event()?,
+            write_lock: Mutex::new(()),
             name,
         })
     }
@@ -210,10 +237,10 @@ impl OverlappedPipe {
         deadline: Instant,
     ) -> Result<(), HostError> {
         let mut overlapped = OVERLAPPED {
-            hEvent: self.event.as_raw_handle(),
+            hEvent: self.read_event.as_raw_handle(),
             ..Default::default()
         };
-        // SAFETY: `event` is a valid manual-reset event handle; overlapped stays
+        // SAFETY: `read_event` is a valid manual-reset event handle; overlapped stays
         // pinned on this stack frame until completion or cancelled drain.
         let ok = unsafe { ConnectNamedPipe(self.handle.as_raw_handle(), &mut overlapped) };
         if ok == 0 {
@@ -221,7 +248,13 @@ impl OverlappedPipe {
             match err {
                 ERROR_PIPE_CONNECTED => {}
                 ERROR_IO_PENDING => {
-                    self.wait_overlapped(&mut overlapped, Some(child_handle), deadline)?;
+                    self.wait_overlapped(
+                        self.read_event.as_raw_handle(),
+                        &mut overlapped,
+                        Some(child_handle),
+                        None,
+                        Some(deadline),
+                    )?;
                 }
                 code => return Err(io::Error::from_raw_os_error(code as i32).into()),
             }
@@ -259,10 +292,11 @@ impl OverlappedPipe {
             return Err(io::Error::last_os_error().into());
         }
         let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
-        let event = create_manual_event()?;
         Ok(Self {
             handle,
-            event,
+            read_event: create_manual_event()?,
+            write_event: create_manual_event()?,
+            write_lock: Mutex::new(()),
             name: name.to_owned(),
         })
     }
@@ -273,9 +307,10 @@ impl OverlappedPipe {
         child_handle: Option<HANDLE>,
         deadline: Instant,
     ) -> Result<(), HostError> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         while !buf.is_empty() {
             let mut overlapped = OVERLAPPED {
-                hEvent: self.event.as_raw_handle(),
+                hEvent: self.write_event.as_raw_handle(),
                 ..Default::default()
             };
             let chunk = buf.len().min(u32::MAX as usize) as u32;
@@ -294,7 +329,13 @@ impl OverlappedPipe {
             if ok == 0 {
                 let err = unsafe { GetLastError() };
                 if err == ERROR_IO_PENDING {
-                    written = self.wait_overlapped(&mut overlapped, child_handle, deadline)?;
+                    written = self.wait_overlapped(
+                        self.write_event.as_raw_handle(),
+                        &mut overlapped,
+                        child_handle,
+                        None,
+                        Some(deadline),
+                    )?;
                 } else {
                     return Err(map_pipe_error(err));
                 }
@@ -314,11 +355,12 @@ impl OverlappedPipe {
         &self,
         mut buf: &mut [u8],
         child_handle: Option<HANDLE>,
-        deadline: Instant,
+        stop_event: Option<HANDLE>,
+        deadline: Option<Instant>,
     ) -> Result<(), HostError> {
         while !buf.is_empty() {
             let mut overlapped = OVERLAPPED {
-                hEvent: self.event.as_raw_handle(),
+                hEvent: self.read_event.as_raw_handle(),
                 ..Default::default()
             };
             let chunk = buf.len().min(u32::MAX as usize) as u32;
@@ -338,7 +380,13 @@ impl OverlappedPipe {
                 let err = unsafe { GetLastError() };
                 match err {
                     ERROR_IO_PENDING => {
-                        read = self.wait_overlapped(&mut overlapped, child_handle, deadline)?;
+                        read = self.wait_overlapped(
+                            self.read_event.as_raw_handle(),
+                            &mut overlapped,
+                            child_handle,
+                            stop_event,
+                            deadline,
+                        )?;
                     }
                     ERROR_MORE_DATA => {
                         read = chunk;
@@ -359,23 +407,47 @@ impl OverlappedPipe {
 
     fn wait_overlapped(
         &self,
+        io_event: HANDLE,
         overlapped: &mut OVERLAPPED,
         child_handle: Option<HANDLE>,
-        deadline: Instant,
+        stop_event: Option<HANDLE>,
+        deadline: Option<Instant>,
     ) -> Result<u32, HostError> {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            self.cancel_and_drain(overlapped);
-            return Err(HostError::TimedOut);
-        }
-        let wait_ms = remaining.as_millis().min(u32::MAX as u128 - 1) as u32;
-        let wait_result = if let Some(child) = child_handle {
-            let handles = [self.event.as_raw_handle(), child];
-            // SAFETY: both handles remain valid for the duration of the wait.
-            unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, wait_ms) }
+        let wait_ms = match deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    self.cancel_and_drain(overlapped);
+                    return Err(HostError::TimedOut);
+                }
+                remaining.as_millis().min(u32::MAX as u128 - 1) as u32
+            }
+            None => INFINITE,
+        };
+        let mut handles = [ptr::null_mut(); 3];
+        let mut count = 1usize;
+        handles[0] = io_event;
+        let stop_idx = if let Some(stop) = stop_event {
+            let idx = count;
+            handles[idx] = stop;
+            count += 1;
+            Some(idx)
         } else {
-            // SAFETY: `event` remains valid for the duration of the wait.
-            unsafe { WaitForSingleObject(self.event.as_raw_handle(), wait_ms) }
+            None
+        };
+        let child_idx = if let Some(child) = child_handle {
+            let idx = count;
+            handles[idx] = child;
+            count += 1;
+            Some(idx)
+        } else {
+            None
+        };
+        // SAFETY: all handles in `handles[..count]` remain valid during the wait.
+        let wait_result = if count == 1 {
+            unsafe { WaitForSingleObject(io_event, wait_ms) }
+        } else {
+            unsafe { WaitForMultipleObjects(count as u32, handles.as_ptr(), 0, wait_ms) }
         };
         if wait_result == WAIT_OBJECT_0 {
             let mut transferred = 0u32;
@@ -388,7 +460,9 @@ impl OverlappedPipe {
             }
             return Ok(transferred);
         }
-        let err = if wait_result == WAIT_OBJECT_0 + 1 {
+        let err = if stop_idx.is_some_and(|i| wait_result == WAIT_OBJECT_0 + i as u32) {
+            HostError::Cancelled
+        } else if child_idx.is_some_and(|i| wait_result == WAIT_OBJECT_0 + i as u32) {
             HostError::Exited(None)
         } else if wait_result == WAIT_TIMEOUT {
             HostError::TimedOut
@@ -400,8 +474,8 @@ impl OverlappedPipe {
     }
 
     fn cancel_and_drain(&self, overlapped: &mut OVERLAPPED) {
-        // SAFETY: must wait for the kernel to finish referencing `overlapped`
-        // and the caller's stack buffer before returning.
+        // SAFETY: cancel targets only this OVERLAPPED; wait ensures kernel no
+        // longer references stack buffers before returning.
         unsafe {
             CancelIoEx(self.handle.as_raw_handle(), overlapped);
             let mut transferred = 0u32;
@@ -426,19 +500,20 @@ impl OverlappedPipe {
         self.write_all(&combined, child_handle, deadline)
     }
 
-    pub(crate) fn recv_frame(
+    pub(crate) fn recv_frame_cancellable(
         &self,
         max_payload: usize,
         too_large: HostError,
         child_handle: Option<HANDLE>,
-        deadline: Instant,
+        stop_event: Option<HANDLE>,
+        deadline: Option<Instant>,
     ) -> Result<(Rgp3Header, Vec<u8>), HostError> {
         let mut raw_header = [0u8; RGP3_HEADER_BYTES];
-        self.read_exact(&mut raw_header, child_handle, deadline)?;
+        self.read_exact(&mut raw_header, child_handle, stop_event, deadline)?;
         let header = Rgp3Header::decode(&raw_header, max_payload, too_large)?;
         let mut payload = vec![0u8; header.payload_len as usize];
         if !payload.is_empty() {
-            self.read_exact(&mut payload, child_handle, deadline)?;
+            self.read_exact(&mut payload, child_handle, stop_event, deadline)?;
         }
         Ok((header, payload))
     }
@@ -455,33 +530,16 @@ impl OverlappedPipe {
         self.send_frame(header, payload, child_handle, deadline)
     }
 
-    pub(crate) fn recv_reply(
-        &self,
-        expected_seq_id: u32,
-        child_handle: Option<HANDLE>,
-        deadline: Instant,
-    ) -> Result<(Rgp3Header, Vec<u8>), HostError> {
-        let (header, payload) = self.recv_frame(
-            MAX_REPLY_BYTES,
-            HostError::ResponseTooLarge,
-            child_handle,
-            deadline,
-        )?;
-        if header.seq_id != expected_seq_id {
-            return Err(HostError::InvalidResponse);
-        }
-        Ok((header, payload))
-    }
-
     pub(crate) fn recv_request(
         &self,
         deadline: Instant,
     ) -> Result<(Rgp3Header, Vec<u8>), HostError> {
-        self.recv_frame(
+        self.recv_frame_cancellable(
             MAX_REQUEST_BYTES,
             HostError::RequestTooLarge,
             None,
-            deadline,
+            None,
+            Some(deadline),
         )
     }
 }
@@ -502,12 +560,39 @@ fn map_pipe_error(code: u32) -> HostError {
     }
 }
 
+/// Thread-safe handle allowing worker background Interrupt-IN pump threads to
+/// emit unsolicited `Rgp3MsgType::ReportPush` frames without racing RPC replies.
+#[derive(Clone)]
+pub struct ReportPushSender(Arc<OverlappedPipe>);
+
+impl ReportPushSender {
+    pub fn send_push(&self, frame: &ReportPushFrame, timeout: Duration) -> Result<(), HostError> {
+        let payload = serde_json::to_vec(frame).map_err(|_| HostError::InvalidResponse)?;
+        if payload.len() > MAX_REPLY_BYTES {
+            return Err(HostError::ResponseTooLarge);
+        }
+        let header = Rgp3Header {
+            msg_type: Rgp3MsgType::ReportPush,
+            flags: 0,
+            seq_id: 0,
+            subdevice_slot: frame.subdevice_slot,
+            payload_len: payload.len() as u32,
+        };
+        self.0
+            .send_frame(header, &payload, None, Instant::now() + timeout)
+    }
+}
+
 /// Public client wrapper used by `rigpanel-worker.exe` to serve an `RGP3` loop.
-pub struct WorkerPipeClient(OverlappedPipe);
+pub struct WorkerPipeClient(Arc<OverlappedPipe>);
 
 impl WorkerPipeClient {
     pub fn connect(pipe_name: &str) -> Result<Self, HostError> {
-        Ok(Self(OverlappedPipe::connect_client(pipe_name)?))
+        Ok(Self(Arc::new(OverlappedPipe::connect_client(pipe_name)?)))
+    }
+
+    pub fn push_sender(&self) -> ReportPushSender {
+        ReportPushSender(Arc::clone(&self.0))
     }
 
     pub fn recv_request(&self, deadline: Instant) -> Result<(Rgp3Header, Vec<u8>), HostError> {

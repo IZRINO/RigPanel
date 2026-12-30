@@ -18,9 +18,9 @@ pub mod rgp3;
 mod windows;
 
 #[cfg(windows)]
-pub use windows::pipe::WorkerPipeClient;
+pub use windows::pipe::{ReportPushSender, WorkerPipeClient};
 #[cfg(windows)]
-pub use windows::supervisor::{DEFAULT_IDLE_TIMEOUT, WorkerSupervisor};
+pub use windows::supervisor::{DEFAULT_IDLE_TIMEOUT, ReportPushHandler, WorkerSupervisor};
 #[cfg(windows)]
 pub use windows::worker_fence::worker_fence_flush_count;
 
@@ -855,8 +855,39 @@ pub fn verify_worker_job() -> bool {
 /// `(plugin_id, expected_sha256)` so one worker process never serves two plugins.
 #[cfg(windows)]
 pub fn worker_entry_rgp3(
+    inspect_external: impl FnMut(ExternalTarget<'_>) -> Result<String, String>,
+    control_external: impl FnMut(ExternalTarget<'_>, &str) -> Result<String, String>,
+) -> Option<ExitCode> {
+    worker_entry_rgp3_v4(
+        inspect_external,
+        control_external,
+        |_, _, _| Err(HostError::InvalidResponse),
+        |_, _, _| Err(HostError::InvalidResponse),
+        |_, _| Err(HostError::InvalidResponse),
+        || {},
+    )
+}
+
+/// Serve persistent `RGP3` requests including Manifest v4 async `ReportPush`
+/// streaming (`SubscribeReports` / `UnsubscribeReports`) and `ProbeSubDevices`.
+/// Invokes `on_exit` on every exit path so background Interrupt-IN pump threads
+/// stop and join before process exit.
+#[cfg(windows)]
+pub fn worker_entry_rgp3_v4(
     mut inspect_external: impl FnMut(ExternalTarget<'_>) -> Result<String, String>,
     mut control_external: impl FnMut(ExternalTarget<'_>, &str) -> Result<String, String>,
+    mut probe_sub_devices: impl FnMut(
+        ExternalTarget<'_>,
+        &str,
+        &ReportPushSender,
+    ) -> Result<String, HostError>,
+    mut subscribe_reports: impl FnMut(
+        ExternalTarget<'_>,
+        &str,
+        &ReportPushSender,
+    ) -> Result<String, HostError>,
+    mut unsubscribe_reports: impl FnMut(ExternalTarget<'_>, &str) -> Result<String, HostError>,
+    mut on_exit: impl FnMut(),
 ) -> Option<ExitCode> {
     use rgp3::{
         RGP3_ERR_INVALID_REQUEST, RGP3_ERR_OPERATION_FAILED, RGP3_ERR_RESPONSE_TOO_LARGE,
@@ -875,11 +906,12 @@ pub fn worker_entry_rgp3(
     let Ok(client) = WorkerPipeClient::connect(&pipe_name) else {
         return Some(ExitCode::FAILURE);
     };
+    let push_sender = client.push_sender();
     let mut pinned: Option<(String, String)> = None;
-    loop {
+    let code = loop {
         let idle_deadline = std::time::Instant::now() + Duration::from_secs(300);
         let Ok((hdr, payload)) = client.recv_request(idle_deadline) else {
-            return Some(ExitCode::FAILURE);
+            break ExitCode::FAILURE;
         };
         let reply_deadline = std::time::Instant::now() + Duration::from_secs(4);
         match hdr.msg_type {
@@ -893,7 +925,7 @@ pub fn worker_entry_rgp3(
                         &[],
                         reply_deadline,
                     );
-                    return Some(ExitCode::FAILURE);
+                    break ExitCode::FAILURE;
                 }
                 if client
                     .send_reply(
@@ -906,13 +938,17 @@ pub fn worker_entry_rgp3(
                     )
                     .is_err()
                 {
-                    return Some(ExitCode::FAILURE);
+                    break ExitCode::FAILURE;
                 }
             }
             Rgp3MsgType::Shutdown => {
-                return Some(ExitCode::SUCCESS);
+                break ExitCode::SUCCESS;
             }
-            Rgp3MsgType::InspectExternal | Rgp3MsgType::ControlExternal => {
+            Rgp3MsgType::InspectExternal
+            | Rgp3MsgType::ControlExternal
+            | Rgp3MsgType::ProbeSubDevices
+            | Rgp3MsgType::SubscribeReports
+            | Rgp3MsgType::UnsubscribeReports => {
                 let Some((target, text)) = ExternalTarget::decode(&payload) else {
                     let _ = client.send_reply(
                         Rgp3MsgType::Error,
@@ -922,7 +958,7 @@ pub fn worker_entry_rgp3(
                         &[],
                         reply_deadline,
                     );
-                    return Some(ExitCode::FAILURE);
+                    break ExitCode::FAILURE;
                 };
                 if let Some((ref pid, ref sha)) = pinned {
                     if target.plugin_id() != pid || target.expected_sha256() != sha {
@@ -934,7 +970,7 @@ pub fn worker_entry_rgp3(
                             &[],
                             reply_deadline,
                         );
-                        return Some(ExitCode::FAILURE);
+                        break ExitCode::FAILURE;
                     }
                 } else {
                     pinned = Some((
@@ -942,14 +978,21 @@ pub fn worker_entry_rgp3(
                         target.expected_sha256().to_owned(),
                     ));
                 }
-                let result = if hdr.msg_type == Rgp3MsgType::InspectExternal {
-                    if !text.is_empty() {
-                        Err(HostError::InvalidResponse)
-                    } else {
-                        inspect_external(target).map_err(|_| HostError::OperationFailed)
+                let result = match hdr.msg_type {
+                    Rgp3MsgType::InspectExternal => {
+                        if !text.is_empty() {
+                            Err(HostError::InvalidResponse)
+                        } else {
+                            inspect_external(target).map_err(|_| HostError::OperationFailed)
+                        }
                     }
-                } else {
-                    control_external(target, text).map_err(|_| HostError::OperationFailed)
+                    Rgp3MsgType::ControlExternal => {
+                        control_external(target, text).map_err(|_| HostError::OperationFailed)
+                    }
+                    Rgp3MsgType::ProbeSubDevices => probe_sub_devices(target, text, &push_sender),
+                    Rgp3MsgType::SubscribeReports => subscribe_reports(target, text, &push_sender),
+                    Rgp3MsgType::UnsubscribeReports => unsubscribe_reports(target, text),
+                    _ => unreachable!(),
                 };
                 let sent = match result {
                     Ok(reply) if reply.len() <= MAX_REPLY_BYTES => client.send_reply(
@@ -986,14 +1029,16 @@ pub fn worker_entry_rgp3(
                     ),
                 };
                 if sent.is_err() {
-                    return Some(ExitCode::FAILURE);
+                    break ExitCode::FAILURE;
                 }
             }
-            Rgp3MsgType::Error => {
-                return Some(ExitCode::FAILURE);
+            Rgp3MsgType::Error | Rgp3MsgType::ReportPush => {
+                break ExitCode::FAILURE;
             }
         }
-    }
+    };
+    on_exit();
+    Some(code)
 }
 
 #[cfg(not(windows))]
