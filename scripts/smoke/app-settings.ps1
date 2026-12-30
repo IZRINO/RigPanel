@@ -411,7 +411,7 @@ return {
         # 1. Global taskbar battery switch OFF -> normal RigPanel tray icon.
         Wait-TrayState $trayStateFile $false 'RigPanel'
         Click-Element (Wait-SmokeId 'nav-app-settings' -Enabled)
-        Wait-BatteryHelp '启用后可在托盘查看支持设备的电量和充电状态。'
+        Wait-BatteryHelp '启用后可在任务栏和托盘查看已授权无线设备的电量和充电状态。'
 
         # 2. Switch ON without grants -> NeedsAuthorization, normal tray icon.
         Click-Element (Wait-SmokeId 'show-battery-in-taskbar' -Enabled)
@@ -535,7 +535,7 @@ return {
         Wait-TrayState $trayStateFile $true '合成无线鼠标 · 55% · 充电中'
         Click-Element (Wait-SmokeId 'show-battery-in-taskbar' -Enabled)
         Wait-TrayState $trayStateFile $false 'RigPanel'
-        Wait-BatteryHelp '启用后可在托盘查看支持设备的电量和充电状态。'
+        Wait-BatteryHelp '启用后可在任务栏和托盘查看已授权无线设备的电量和充电状态。'
 
         [RigPanelWindow]::CloseOwnedWindow($handle, $subProcess.Id)
         Assert-SmokeExit $subProcess 'external battery tray gate sub-launch exit'
