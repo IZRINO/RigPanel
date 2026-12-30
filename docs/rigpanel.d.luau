@@ -105,6 +105,57 @@ export type RigPanelErrorCode =
     | "unsupported_operation"
     | "unsafe_write"
 
+export type RigPanelHidCollectionRole = "control" | "event_push" | "auxiliary"
+
+export type RigPanelNamedHidHandle = {
+    alias: string,
+    role: RigPanelHidCollectionRole,
+    read_only: boolean,
+    query: (request: buffer, matches: (buffer) -> boolean) -> buffer,
+    try_query: ((request: buffer, matches: (buffer) -> boolean) -> buffer?)?,
+    send: (request: buffer) -> (),
+}
+
+export type RigPanelReportContext = {
+    alias: string,
+    role: "event_push",
+    subdevice_slot: number,
+    usb_vid: number,
+    usb_pid: number,
+    report_id: number,
+}
+
+export type RigPanelPushEvent =
+    { type: "telemetry", kind: "battery", percent: number, charging: boolean }
+    | { type: "telemetry", kind: "battery_percent", percent: number }
+    | { type: "telemetry", kind: "charging", charging: boolean }
+    | { type: "telemetry", kind: "power_saving", enabled: boolean }
+    | { type: "telemetry", kind: "wireless_connected", connected: boolean, mode: string? }
+    | { type: "telemetry", kind: "dpi_active", stage: number }
+    | { type: "telemetry", kind: "polling_rate", hz: number }
+    | { type: "telemetry", kind: "active_profile", index: number }
+    | { type: "telemetry", kind: "socd", enabled: boolean }
+    | { type: "vendor_input", input: RigPanelCanonicalInputId, pressed: boolean }
+
+export type RigPanelProbeContext = {
+    plugin_id: string,
+    usb_vid: number,
+    usb_pid: number,
+    connection: string,
+}
+
+export type RigPanelLogicalDeviceId = {
+    plugin_id: string,
+    discriminator: string?,
+}
+
+export type RigPanelSubDeviceDescriptor = {
+    slot: number,
+    logical_device: RigPanelLogicalDeviceId,
+    display_name: string,
+    online: boolean?,
+}
+
 export type HidHandle = {
     --- The report ID is the first byte. `matches` only examines the input report.
     --- Queries send one output report.
@@ -116,6 +167,9 @@ export type HidHandle = {
     read_phase: ("batch" | "readback")?,
     --- During `write`, sends the next prechecked report in order.
     send: (request: buffer) -> (),
+    --- Manifest v4 only. Opens a declared `[[hid_collections]]` alias with role enforcement.
+    --- `event_push` handles are strictly read-only (`send`/`query` rejected).
+    open: ((alias: string) -> RigPanelNamedHidHandle)?,
 }
 
 --- Direct HID only. The host enforces the delay before the next output.
@@ -151,6 +205,18 @@ export type RigPanelPlugin = {
         frames: { buffer },
         selector: RigPanelPatchSelector?
     ) -> ())?,
+    --- Manifest v4 optional. Pure single-transaction decoder invoked per `event_push` report.
+    --- Runs with a fresh Luau state reset (no globals/upvalues survive across reports) and no HID I/O.
+    on_report: ((
+        ctx: RigPanelReportContext,
+        report: buffer
+    ) -> { RigPanelPushEvent }?)?,
+    --- Manifest v4 optional. Read-only sub-device discovery for `MatchRole::Receiver`
+    --- matches declaring `sub_device_probe = true`.
+    sub_device_probe: ((
+        hid: HidHandle,
+        ctx: RigPanelProbeContext
+    ) -> { RigPanelSubDeviceDescriptor })?,
 }
 
 declare rigpanel: {

@@ -49,7 +49,10 @@ mod metadata;
 pub(crate) use metadata::list_hid_collections;
 
 mod direct;
-pub(crate) use direct::{DirectHidSession, open_direct_hid};
+pub(crate) use direct::{
+    DirectHidCollectionSet, DirectHidEventReader, DirectHidSession, HidEventStopHandle,
+    open_direct_hid, open_direct_hid_event_reader, open_direct_hid_matcher, open_direct_hid_set,
+};
 
 mod topology;
 pub(crate) use topology::hid_collection_topologies;
@@ -586,6 +589,36 @@ impl CollectionPath {
         check_deadline(deadline)?;
         Ok(opened)
     }
+
+    fn open_with_matcher(
+        self,
+        model: UsbId,
+        matcher: &crate::HidCollectionMatcher,
+        binding: [u64; 8],
+        deadline: Instant,
+        matches: impl FnOnce(
+            &Handle,
+            UsbId,
+            &crate::HidCollectionMatcher,
+        ) -> Result<bool, HidQueryError>,
+    ) -> Result<(CollectionPath, Handle), HidQueryError> {
+        check_deadline(deadline)?;
+        let desired_access = if matcher.role == crate::HidCollectionRole::EventPush
+            || matcher.output_report_bytes == 0
+        {
+            GENERIC_READ
+        } else {
+            GENERIC_READ | GENERIC_WRITE
+        };
+        let handle = Handle::open(&self.path, desired_access, FILE_FLAG_OVERLAPPED)?;
+        if !matches(&handle, model, matcher)? {
+            return Err(HidQueryError::NoMatchingCollection);
+        }
+        self.verify_attachment()?;
+        let _ = binding;
+        check_deadline(deadline)?;
+        Ok((self, handle))
+    }
 }
 
 pub(crate) struct HidSession {
@@ -865,13 +898,13 @@ fn matches_descriptor_with(
 struct PreparsedData(PHIDP_PREPARSED_DATA);
 
 impl PreparsedData {
-    fn supports_report(
+    fn report_ids(
         &self,
         kind: HIDP_REPORT_TYPE,
-        id: u8,
         button_count: u16,
         value_count: u16,
-    ) -> Result<bool, HidQueryError> {
+    ) -> Result<Vec<u8>, HidQueryError> {
+        let mut ids = Vec::new();
         if button_count != 0 {
             let mut n = button_count;
             let mut caps = vec![HIDP_BUTTON_CAPS::default(); usize::from(n)];
@@ -883,8 +916,10 @@ impl PreparsedData {
             let caps = caps
                 .get(..usize::from(n))
                 .ok_or(HidQueryError::NoMatchingCollection)?;
-            if caps.iter().any(|cap| cap.ReportID == id) {
-                return Ok(true);
+            for cap in caps {
+                if !ids.contains(&cap.ReportID) {
+                    ids.push(cap.ReportID);
+                }
             }
         }
         if value_count != 0 {
@@ -898,9 +933,25 @@ impl PreparsedData {
             let caps = caps
                 .get(..usize::from(n))
                 .ok_or(HidQueryError::NoMatchingCollection)?;
-            return Ok(caps.iter().any(|cap| cap.ReportID == id));
+            for cap in caps {
+                if !ids.contains(&cap.ReportID) {
+                    ids.push(cap.ReportID);
+                }
+            }
         }
-        Ok(false)
+        Ok(ids)
+    }
+
+    fn supports_report(
+        &self,
+        kind: HIDP_REPORT_TYPE,
+        id: u8,
+        button_count: u16,
+        value_count: u16,
+    ) -> Result<bool, HidQueryError> {
+        Ok(self
+            .report_ids(kind, button_count, value_count)?
+            .contains(&id))
     }
 }
 

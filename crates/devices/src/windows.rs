@@ -23,8 +23,9 @@ pub(super) use events::{DirectoryWatcher, KernelEventBus};
 
 mod hid;
 pub(super) use hid::{
-    DirectHidSession, HidSession, hid_collection_topologies, list_hid_collections, open_direct_hid,
-    open_hid, query_hid,
+    DirectHidCollectionSet, DirectHidEventReader, DirectHidSession, HidEventStopHandle, HidSession,
+    hid_collection_topologies, list_hid_collections, open_direct_hid, open_direct_hid_event_reader,
+    open_direct_hid_matcher, open_direct_hid_set, open_hid, query_hid,
 };
 
 pub(super) fn connected_usb(models: &[UsbId]) -> Result<Vec<UsbId>, DiscoveryError> {

@@ -214,6 +214,31 @@ pub trait HidTransport {
     fn verify_direct_target(&self) -> Result<(), CapabilityError> {
         Err(CapabilityError::UnsupportedOperation)
     }
+
+    #[doc(hidden)]
+    fn has_collection(&self, _alias: &str) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    fn query_collection(
+        &mut self,
+        _alias: &str,
+        _request: &[u8],
+        _matches: &dyn Fn(&[u8]) -> MatchOutcome,
+        _try_query: bool,
+    ) -> Result<Option<LuauHidReply>, CapabilityError> {
+        Err(CapabilityError::PermissionDenied)
+    }
+
+    #[doc(hidden)]
+    fn send_collection(
+        &mut self,
+        _alias: &str,
+        _report: &PlannedReport,
+    ) -> Result<(), CapabilityError> {
+        Err(CapabilityError::PermissionDenied)
+    }
 }
 
 // The raw device implements the primitive transport. Only a host policy

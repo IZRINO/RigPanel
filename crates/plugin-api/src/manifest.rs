@@ -353,6 +353,28 @@ impl NamedHidCollection {
     pub fn to_hid_collection(&self) -> Option<HidCollection> {
         self.to_hid_collection_spec().map(Into::into)
     }
+
+    pub fn to_hid_collection_matcher(&self) -> rigpanel_devices::HidCollectionMatcher {
+        rigpanel_devices::HidCollectionMatcher {
+            interface_number: self.interface,
+            usage_page: self.usage_page,
+            usage: self.usage,
+            input_report_bytes: self.input_bytes,
+            output_report_bytes: self.output_bytes,
+            feature_report_bytes: self.feature_bytes,
+            input_report_id: self.input_report_id,
+            output_report_id: self.output_report_id,
+            feature_report_id: self.feature_report_id,
+            input_report_ids: self.input_report_ids.clone(),
+            output_report_ids: self.output_report_ids.clone(),
+            feature_report_ids: self.feature_report_ids.clone(),
+            role: match self.role {
+                HidCollectionRole::Control => rigpanel_devices::HidCollectionRole::Control,
+                HidCollectionRole::EventPush => rigpanel_devices::HidCollectionRole::EventPush,
+                HidCollectionRole::Auxiliary => rigpanel_devices::HidCollectionRole::Auxiliary,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]

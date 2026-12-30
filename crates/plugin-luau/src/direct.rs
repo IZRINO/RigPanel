@@ -8,10 +8,14 @@ use crate::{
         hid_error,
     },
 };
-use rigpanel_devices::{DirectHidError, DirectHidQuery, DirectHidSession, HidQueryError};
+use rigpanel_devices::{
+    DirectHidError, DirectHidQuery, DirectHidSession, HidCollectionMatcher, HidCollectionRole,
+    HidQueryError,
+};
 use rigpanel_plugin_api::{
     CapabilityError, CapabilityId, HidCollectionSpec, SettingKey, SettingValue, Value,
 };
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 const QUERY_LIMIT: usize = 64;
@@ -61,6 +65,9 @@ impl WriteBudget {
 pub struct ScopedDirectHidTransport<B = DirectHidSession> {
     backend: B,
     report: HidCollectionSpec,
+    primary_input_ids: Vec<u8>,
+    primary_output_ids: Vec<u8>,
+    extra_collections: BTreeMap<String, ExtraCollection<B>>,
     binding: [u64; 8],
     deadline: Instant,
     budget: WriteBudget,
@@ -77,6 +84,13 @@ pub struct ScopedDirectHidTransport<B = DirectHidSession> {
     timed_out: Option<Vec<u8>>,
     retry_phases: Vec<(SettingKey, HidPhase)>,
     plan: Option<WritePlan>,
+}
+
+struct ExtraCollection<B> {
+    backend: B,
+    matcher: HidCollectionMatcher,
+    input_ids: Vec<u8>,
+    output_ids: Vec<u8>,
 }
 
 struct WritePlan {
@@ -138,6 +152,9 @@ impl<B: ScopedBackend> ScopedDirectHidTransport<B> {
             binding: backend.binding(),
             backend,
             report,
+            primary_input_ids: vec![report.input_report_id],
+            primary_output_ids: vec![report.output_report_id],
+            extra_collections: BTreeMap::new(),
             budget: WriteBudget::STANDARD,
             phase: None,
             stopped: None,
@@ -153,6 +170,54 @@ impl<B: ScopedBackend> ScopedDirectHidTransport<B> {
             retry_phases: Vec::new(),
             plan: None,
         }
+    }
+
+    /// Construct a Manifest v4 multi-collection transport bound to one physical
+    /// USB attachment owner and power generation.
+    pub fn with_collections(
+        control_backend: B,
+        control_matcher: HidCollectionMatcher,
+        extras: Vec<(String, B, HidCollectionMatcher)>,
+        deadline: Instant,
+    ) -> Result<Self, CapabilityError> {
+        let control_spec = control_matcher
+            .to_primary_collection()
+            .ok_or(CapabilityError::InvalidDescriptor)?;
+        let report = HidCollectionSpec {
+            interface: control_spec.interface_number,
+            usage_page: control_spec.usage_page,
+            usage: control_spec.usage,
+            input_bytes: control_spec.input_report_bytes,
+            output_bytes: control_spec.output_report_bytes,
+            input_report_id: control_spec.input_report_id,
+            output_report_id: control_spec.output_report_id,
+        };
+        let mut transport = Self::initialize(control_backend, report, deadline);
+        transport.primary_input_ids = control_matcher.effective_input_report_ids();
+        transport.primary_output_ids = control_matcher.effective_output_report_ids();
+        let owner = [transport.binding[0], transport.binding[1]];
+        let power = [transport.binding[6], transport.binding[7]];
+        for (alias, extra_backend, matcher) in extras {
+            if matcher.role == HidCollectionRole::EventPush {
+                return Err(CapabilityError::PermissionDenied);
+            }
+            let extra_binding = extra_backend.binding();
+            if extra_binding[0..2] != owner || extra_binding[6..8] != power {
+                return Err(CapabilityError::TargetInvalid);
+            }
+            let input_ids = matcher.effective_input_report_ids();
+            let output_ids = matcher.effective_output_report_ids();
+            transport.extra_collections.insert(
+                alias,
+                ExtraCollection {
+                    backend: extra_backend,
+                    matcher,
+                    input_ids,
+                    output_ids,
+                },
+            );
+        }
+        Ok(transport)
     }
 
     fn verify_current(&self) -> Result<(), CapabilityError> {
@@ -187,7 +252,10 @@ impl<B: ScopedBackend> ScopedDirectHidTransport<B> {
     }
 
     fn verify_output(&self, bytes: &[u8]) -> Result<(), CapabilityError> {
-        if bytes.first() != Some(&self.report.output_report_id)
+        let Some(&first) = bytes.first() else {
+            return Err(CapabilityError::UnsafeWrite);
+        };
+        if !self.primary_output_ids.contains(&first)
             || bytes.len() > usize::from(self.report.output_bytes)
         {
             return Err(CapabilityError::UnsafeWrite);
@@ -510,6 +578,111 @@ impl<B: ScopedBackend> HidTransport for ScopedDirectHidTransport<B> {
     fn verify_direct_target(&self) -> Result<(), CapabilityError> {
         self.verify_current()?;
         self.backend.verify_unique()?;
+        for extra in self.extra_collections.values() {
+            extra.backend.verify_current()?;
+        }
+        self.verify_current()
+    }
+
+    fn has_collection(&self, alias: &str) -> bool {
+        self.extra_collections.contains_key(alias)
+    }
+
+    fn query_collection(
+        &mut self,
+        alias: &str,
+        request: &[u8],
+        matches: &dyn Fn(&[u8]) -> MatchOutcome,
+        try_query: bool,
+    ) -> Result<Option<LuauHidReply>, CapabilityError> {
+        if self.phase.is_none() {
+            return Err(CapabilityError::PermissionDenied);
+        }
+        self.check_query_budget()?;
+        let deadline = self.before_output()?;
+        let Some(extra) = self.extra_collections.get_mut(alias) else {
+            return Err(CapabilityError::PermissionDenied);
+        };
+        if extra.matcher.role == HidCollectionRole::EventPush
+            || extra.output_ids.is_empty()
+            || extra.input_ids.is_empty()
+            || extra.matcher.output_report_bytes == 0
+            || extra.matcher.input_report_bytes == 0
+        {
+            return Err(CapabilityError::PermissionDenied);
+        }
+        let Some(&first) = request.first() else {
+            return Err(CapabilityError::InvalidResponse);
+        };
+        if !extra.output_ids.contains(&first)
+            || request.len() > usize::from(extra.matcher.output_report_bytes)
+        {
+            return Err(CapabilityError::InvalidResponse);
+        }
+        let expected_input_bytes = usize::from(extra.matcher.input_report_bytes);
+        let allowed_input_ids = extra.input_ids.clone();
+        self.queries += 1;
+        let result = extra.backend.query(
+            request,
+            deadline,
+            &mut self.input_remaining,
+            &mut self.output_may_have_submitted,
+            &|reply| {
+                if reply
+                    .first()
+                    .is_some_and(|id| allowed_input_ids.contains(id))
+                    && reply.len() == expected_input_bytes
+                {
+                    matches(reply)
+                } else {
+                    MatchOutcome::Skipped
+                }
+            },
+        )?;
+        self.verify_current()?;
+        match result {
+            Some(reply) => {
+                self.matched_in_phase = true;
+                Ok(Some(reply))
+            }
+            None if try_query => Ok(None),
+            None => Err(CapabilityError::TimedOut),
+        }
+    }
+
+    fn send_collection(
+        &mut self,
+        alias: &str,
+        report: &PlannedReport,
+    ) -> Result<(), CapabilityError> {
+        if !matches!(self.phase, Some((_, HidPhase::Write))) {
+            return Err(CapabilityError::PermissionDenied);
+        }
+        self.check_query_budget()?;
+        let deadline = self.before_output()?;
+        let Some(extra) = self.extra_collections.get_mut(alias) else {
+            return Err(CapabilityError::PermissionDenied);
+        };
+        if extra.matcher.role == HidCollectionRole::EventPush
+            || extra.output_ids.is_empty()
+            || extra.matcher.output_report_bytes == 0
+        {
+            return Err(CapabilityError::PermissionDenied);
+        }
+        let Some(&first) = report.bytes.first() else {
+            return Err(CapabilityError::UnsafeWrite);
+        };
+        if !extra.output_ids.contains(&first)
+            || report.bytes.len() > usize::from(extra.matcher.output_report_bytes)
+        {
+            return Err(CapabilityError::UnsafeWrite);
+        }
+        self.sends += 1;
+        let mut submitted = false;
+        let result = extra.backend.send(report, deadline, &mut submitted);
+        self.output_may_have_submitted |= submitted;
+        self.setting_may_have_submitted |= submitted;
+        result?;
         self.verify_current()
     }
 }
