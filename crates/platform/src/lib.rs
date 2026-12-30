@@ -24,15 +24,19 @@ pub use controls::PureAuralCandidateFixture;
 pub use controls::set_test_worker_executable;
 pub use controls::{
     ApplyResult, ControlPermissions, Controls, MouseProfile, MouseSummary, SessionBinding,
-    apply_custom_setting, apply_custom_setting_with, apply_indexed_setting_with, apply_setting,
-    apply_setting_with, check_eq_band_encoding, controls_direct, controls_direct_with,
-    controls_for_settings, controls_for_settings_with, inspect_direct, inspect_direct_for_model,
-    inspect_direct_for_model_with, inspect_direct_with_context, read_device_battery,
-    read_device_battery_with, read_indexed_settings_with,
+    SubDeviceGrantState, apply_custom_setting, apply_custom_setting_with,
+    apply_indexed_setting_with, apply_setting, apply_setting_with, check_eq_band_encoding,
+    controls_direct, controls_direct_with, controls_for_settings, controls_for_settings_with,
+    inspect_direct, inspect_direct_for_model, inspect_direct_for_model_with,
+    inspect_direct_with_context, probe_sub_devices_with, read_device_battery,
+    read_device_battery_with, read_indexed_settings_with, revoke_sub_device_grant_with,
+    save_sub_device_grant_with, sub_device_grant_state_with, subscribe_reports_with,
+    unsubscribe_reports_with,
 };
 pub use direct_grants::{DirectCustomSetting, DirectSetting};
 pub use event_bus::{
     EventBus, EventSubscription, GenerationSnapshot, KernelEvent, KernelEventKind, NextEvent,
+    NextPushEvent, PeripheralPushEvent, PeripheralPushSubscription,
 };
 pub use package_resources::{
     LoadedPluginPresets, PluginDeviceImage, PluginDeviceModel, PluginImageFormat,
@@ -54,10 +58,10 @@ pub use rigpanel_plugin_api::{
     ExtendedInputKind, ExternalMatch, ExternalSetting, FirmwareVersion, GrantClass, GrantIdentity,
     HidCollectionSpec, InputSurfaceSpec, Inspection, LogicalDeviceId, ModelCameraPreset,
     ModelHotspot, Observation, ObservedState, OnboardMacroIr, OnboardMacroSpec, Operation,
-    OutputGain, OwnedCapabilityDescriptor, OwnedValueSpec, PatchSelector, PhysicalDeviceKey,
-    PowerSource, ReadbackRule, Reason, Setting, SettingKey, SettingValue, TargetRole,
-    TriggerBindingValue, Unit, Value, ValueSpec, ValueSpecView, WorkerPoolKey,
-    parse_physical_choice,
+    OutputGain, OwnedCapabilityDescriptor, OwnedValueSpec, PatchSelector, PeripheralPushPayload,
+    PhysicalDeviceKey, PowerSource, ReadbackRule, Reason, Setting, SettingKey, SettingValue,
+    SubDeviceDescriptor, TargetRole, TelemetryEvent, TriggerBindingValue, Unit, Value, ValueSpec,
+    ValueSpecView, WorkerPoolKey, parse_physical_choice,
 };
 pub use rigpanel_plugin_host::worker_fence_flush_count;
 use rigpanel_plugin_host::{self as host, HostError};

@@ -673,3 +673,82 @@ fn issue_23_legacy_direct_hid_migration_checks_identity_generation_and_non_expan
 
     let _ = demo_id;
 }
+
+#[test]
+fn per_logical_device_grants_and_session_bindings_are_strictly_isolated() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path();
+    let package = loader::parse(PackageFormat::Zip, PILOT).unwrap();
+    let id = &package.manifest().plugin_id;
+    let sub_a = LogicalDeviceId::with_discriminator(id, "MouseA");
+    let sub_a_lower = LogicalDeviceId::with_discriminator(id, "mousea");
+    let sub_b = LogicalDeviceId::with_discriminator(id, "2,134");
+
+    // Backward-compatible GrantIdentity serde without `logical_device`.
+    let legacy_json = json!({
+        "plugin_id": id,
+        "content_sha256": package.content_sha256(),
+        "grant_version": package.manifest().grant_version,
+    });
+    let parsed: GrantIdentity = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(parsed.logical_device, None);
+    assert!(
+        !serde_json::to_string(&parsed)
+            .unwrap()
+            .contains("logical_device")
+    );
+
+    // Case-distinct discriminators map to distinct hex keys (safe on NTFS).
+    assert_ne!(
+        sub_device_hex_key(&package, &sub_a).unwrap(),
+        sub_device_hex_key(&package, &sub_a_lower).unwrap()
+    );
+
+    let read_only = PluginPermissions {
+        settings: ControlPermissions {
+            read: true,
+            ..ControlPermissions::default()
+        },
+        ..PluginPermissions::default()
+    };
+    let read_onboard = PluginPermissions {
+        settings: ControlPermissions {
+            read: true,
+            onboard: true,
+            ..ControlPermissions::default()
+        },
+        ..PluginPermissions::default()
+    };
+
+    // Initially unavailable independently of top-level record.
+    let top_init = authorization(root, &package).unwrap();
+    save(root, &package, top_init.generation, read_only).unwrap();
+    let a_init = authorization_for_sub(root, &package, &sub_a).unwrap();
+    let b_init = authorization_for_sub(root, &package, &sub_b).unwrap();
+    assert_eq!(a_init.permissions, PluginPermissions::default());
+    assert_eq!(b_init.permissions, PluginPermissions::default());
+
+    let id_a = save_for_sub(root, &package, &sub_a, a_init.generation, read_onboard).unwrap();
+    assert_eq!(id_a.logical_device.as_ref(), Some(&sub_a));
+    let id_b = save_for_sub(root, &package, &sub_b, b_init.generation, read_only).unwrap();
+    assert_eq!(id_b.logical_device.as_ref(), Some(&sub_b));
+
+    let a_before = authorization_for_sub(root, &package, &sub_a).unwrap();
+    let b_before = authorization_for_sub(root, &package, &sub_b).unwrap();
+    assert_eq!(a_before.permissions, read_onboard);
+    assert_eq!(b_before.permissions, read_only);
+
+    // Revoking sub_a MUST NOT alter sub_b's generation or observation epochs.
+    revoke_for_sub(root, &package, &sub_a).unwrap();
+    let a_revoked = authorization_for_sub(root, &package, &sub_a).unwrap();
+    let b_after = authorization_for_sub(root, &package, &sub_b).unwrap();
+    assert_eq!(a_revoked.permissions, PluginPermissions::default());
+    assert_eq!(b_after.generation, b_before.generation);
+    assert_eq!(b_after.permissions, read_only);
+    assert!(b_after.read_epoch() == b_before.read_epoch());
+
+    // Revoking the parent plugin revokes ALL sub-device records.
+    external::revoke(root, id).unwrap();
+    let b_parent_revoked = authorization_for_sub(root, &package, &sub_b).unwrap();
+    assert_eq!(b_parent_revoked.permissions, PluginPermissions::default());
+}

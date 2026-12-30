@@ -11,6 +11,7 @@ use std::{path::PathBuf, process::ExitCode};
 mod discovery;
 mod offline;
 mod scoped;
+mod v4_runtime;
 
 fn data_dirs() -> Option<(PathBuf, PathBuf)> {
     let base = std::env::var_os("LOCALAPPDATA")?;
@@ -19,19 +20,47 @@ fn data_dirs() -> Option<(PathBuf, PathBuf)> {
 }
 
 fn main() -> ExitCode {
-    let mut cache = BytecodeCache::new();
+    let cache = std::cell::RefCell::new(BytecodeCache::new());
+    let v4_state = std::cell::RefCell::new(v4_runtime::WorkerV4State::default());
     let dirs = data_dirs();
     // Persistent RGP3 named-pipe mode (single plugin pinned per process).
-    if let Some(code) = host::worker_entry_rgp3(
+    if let Some(code) = host::worker_entry_rgp3_v4(
         |_| scoped::reject_inspect_wire(),
         |target, body| {
             let Some((grants, plugins)) = dirs.as_ref() else {
                 return serde_json::to_string(&Err::<(), _>(CapabilityError::PermissionDenied))
                     .map_err(|_| String::new());
             };
-            scoped::worker_external(grants, plugins, target, body, &mut cache)
+            scoped::worker_external(grants, plugins, target, body, &mut cache.borrow_mut())
                 .map_err(|_| String::new())
         },
+        |target, body, _| {
+            let Some((grants, plugins)) = dirs.as_ref() else {
+                return Err(host::HostError::OperationFailed);
+            };
+            v4_state.borrow_mut().handle_probe_sub_devices(
+                grants,
+                plugins,
+                target,
+                body,
+                &mut cache.borrow_mut(),
+            )
+        },
+        |target, body, sender| {
+            let Some((grants, plugins)) = dirs.as_ref() else {
+                return Err(host::HostError::OperationFailed);
+            };
+            v4_state.borrow_mut().handle_subscribe(
+                grants,
+                plugins,
+                target,
+                body,
+                &mut cache.borrow_mut(),
+                sender,
+            )
+        },
+        |_, body| v4_state.borrow_mut().handle_unsubscribe(body),
+        || v4_state.borrow_mut().shutdown_all(),
     ) {
         return code;
     }
@@ -49,7 +78,7 @@ fn main() -> ExitCode {
                 return serde_json::to_string(&Err::<(), _>(CapabilityError::PermissionDenied))
                     .map_err(|_| String::new());
             };
-            scoped::worker_external(grants, plugins, target, body, &mut cache)
+            scoped::worker_external(grants, plugins, target, body, &mut cache.borrow_mut())
                 .map_err(|_| String::new())
         },
         offline::offline_worker,

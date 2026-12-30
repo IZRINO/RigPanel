@@ -146,7 +146,83 @@ pub(super) fn revoke(root: &Path, id: &str) -> Result<(), PlatformError> {
         }
     }
     let direct = direct_grants::remove_after_package_revoked(root, id);
-    legacy.and(direct)
+    let subs = remove_sub_device_files(root, id);
+    legacy.and(direct).and(subs)
+}
+
+fn sub_revision_path(root: &Path, id: &str, sub_hex: &str) -> Result<PathBuf, PlatformError> {
+    if !valid_plugin_id(id) || sub_hex.is_empty() || !sub_hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(PlatformError::UnknownPlugin);
+    }
+    Ok(root.join(format!("{id}.sub.{sub_hex}.external-revision.json")))
+}
+
+pub(super) fn revision_for_sub(
+    root: &Path,
+    id: &str,
+    sub_hex: &str,
+) -> Result<Revision, PlatformError> {
+    let package_rev = revision(root, id)?.package;
+    let Some(bytes) = read_small_grant(&sub_revision_path(root, id, sub_hex)?, 512)? else {
+        return Ok(Revision {
+            package: package_rev,
+            ..Revision::default()
+        });
+    };
+    let mut record: Revision =
+        serde_json::from_slice(&bytes).map_err(|_| PlatformError::InvalidGrant)?;
+    record.package = package_rev;
+    Ok(record)
+}
+
+pub(super) fn reserve_direct_grant_for_sub(
+    root: &Path,
+    id: &str,
+    sub_hex: &str,
+) -> Result<u64, PlatformError> {
+    let mut record = revision_for_sub(root, id, sub_hex)?;
+    record.direct_sequence = record
+        .direct_sequence
+        .checked_add(1)
+        .ok_or(PlatformError::InvalidGrant)?;
+    restore_revision_for_sub(root, id, sub_hex, record)?;
+    Ok(record.direct_sequence)
+}
+
+pub(super) fn restore_revision_for_sub(
+    root: &Path,
+    id: &str,
+    sub_hex: &str,
+    prior: Revision,
+) -> Result<(), PlatformError> {
+    let bytes = serde_json::to_vec(&prior).map_err(|_| PlatformError::SaveGrant)?;
+    persist_small_grant(root, sub_revision_path(root, id, sub_hex)?, &bytes)
+}
+
+fn remove_sub_device_files(root: &Path, id: &str) -> Result<(), PlatformError> {
+    if !valid_plugin_id(id) {
+        return Err(PlatformError::UnknownPlugin);
+    }
+    let prefix = format!("{id}.sub.");
+    let Ok(entries) = fs::read_dir(root) else {
+        return Ok(());
+    };
+    let mut status = Ok(());
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with(&prefix)
+            && (name.ends_with(".external.direct-hid.v2.json")
+                || name.ends_with(".external-revision.json"))
+            && let Err(err) = remove_grant(entry.path())
+        {
+            status = Err(err);
+        }
+    }
+    status
 }
 
 pub(super) fn has_grant_record(root: &Path, id: &str) -> bool {

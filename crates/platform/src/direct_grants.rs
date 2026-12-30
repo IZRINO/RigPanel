@@ -4,7 +4,7 @@ use rigpanel_devices::{HidCollection, UsbId};
 use rigpanel_plugin_api::valid_plugin_id;
 use rigpanel_plugin_package::loader::Package;
 
-const MAX_BYTES: usize = 768;
+const MAX_BYTES: usize = 1024;
 
 #[derive(Clone, Copy)]
 enum Format {
@@ -93,6 +93,8 @@ struct Record {
     plugin_id: String,
     grant_version: u16,
     content_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    logical_device: Option<LogicalDeviceId>,
     trust: DirectTrust,
     generation: RecordGeneration,
     permissions: PluginPermissions,
@@ -104,6 +106,69 @@ impl Record {
             && self.generation.grant > 0
             && self.generation.grant == revision.direct_sequence
     }
+
+    #[allow(dead_code)]
+    fn grant_identity(&self) -> GrantIdentity {
+        match &self.logical_device {
+            Some(logical) => GrantIdentity::for_logical_device(
+                &self.plugin_id,
+                &self.content_sha256,
+                self.grant_version,
+                logical.clone(),
+            ),
+            None => GrantIdentity::new(&self.plugin_id, &self.content_sha256, self.grant_version),
+        }
+    }
+}
+
+pub(super) fn sub_device_hex_key(
+    package: &Package,
+    logical_device: &LogicalDeviceId,
+) -> Result<String, PlatformError> {
+    logical_device
+        .validate()
+        .map_err(|_| PlatformError::InvalidGrant)?;
+    if logical_device.plugin_id != package.manifest().plugin_id {
+        return Err(PlatformError::UnknownPlugin);
+    }
+    let Some(discriminator) = logical_device.discriminator.as_deref() else {
+        return Err(PlatformError::InvalidGrant);
+    };
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(discriminator.len() * 2);
+    for &byte in discriminator.as_bytes() {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    Ok(out)
+}
+
+fn sub_path(root: &Path, id: &str, sub_hex: &str) -> Result<PathBuf, PlatformError> {
+    if !valid_plugin_id(id) || sub_hex.is_empty() || !sub_hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(PlatformError::UnknownPlugin);
+    }
+    Ok(root.join(format!("{id}.sub.{sub_hex}.external.direct-hid.v2.json")))
+}
+
+fn load_sub(
+    root: &Path,
+    id: &str,
+    sub_hex: &str,
+    expected_logical: &LogicalDeviceId,
+) -> Result<Option<Record>, PlatformError> {
+    let Some(bytes) = read_small_grant(&sub_path(root, id, sub_hex)?, MAX_BYTES)? else {
+        return Ok(None);
+    };
+    let record: Record = serde_json::from_slice(&bytes).map_err(|_| PlatformError::InvalidGrant)?;
+    if record.version != Format::Scoped as u8
+        || record.plugin_id != id
+        || record.trust != DirectTrust::DirectHid
+        || record.logical_device.as_ref() != Some(expected_logical)
+    {
+        return Err(PlatformError::InvalidGrant);
+    }
+    Ok(Some(record))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -203,6 +268,7 @@ fn load(root: &Path, id: &str, format: Format) -> Result<Option<Record>, Platfor
     if record.version != format as u8
         || record.plugin_id != id
         || record.trust != DirectTrust::DirectHid
+        || record.logical_device.is_some()
         || (matches!(format, Format::Legacy)
             && (record.generation.observations.is_some() || record.permissions.background_battery))
     {
@@ -360,6 +426,7 @@ pub(super) fn save(
         plugin_id: m.plugin_id.clone(),
         grant_version: m.grant_version,
         content_sha256: package.content_sha256().into(),
+        logical_device: None,
         trust: DirectTrust::DirectHid,
         generation: RecordGeneration {
             package: current.generation.package(),
@@ -377,6 +444,111 @@ pub(super) fn save(
         external::restore_revision(root, &m.plugin_id, prior_revision)?;
     }
     published
+}
+
+/// Independent per-`LogicalDeviceId` authorization lookup for 1-to-N receiver
+/// sub-devices. Never falls back to the top-level plugin record or another sub-device.
+pub(super) fn authorization_for_sub(
+    root: &Path,
+    package: &Package,
+    logical_device: &LogicalDeviceId,
+) -> Result<Authorization, PlatformError> {
+    let sub_hex = sub_device_hex_key(package, logical_device)?;
+    let m = package.manifest();
+    let revision = external::revision_for_sub(root, &m.plugin_id, &sub_hex)?;
+    let unavailable = Authorization {
+        generation: Generation::unavailable(revision.package, revision.direct_sequence),
+        permissions: PluginPermissions::default(),
+        observations: ObservationGenerations::default(),
+    };
+    let Some(record) = load_sub(root, &m.plugin_id, &sub_hex, logical_device)? else {
+        return Ok(unavailable);
+    };
+    if !record.is_current(revision)
+        || record.grant_version != m.grant_version
+        || record.content_sha256 != package.content_sha256()
+    {
+        return Ok(unavailable);
+    }
+    let support = support(package);
+    if !valid_selection(record.permissions, support.operations) {
+        return Ok(unavailable);
+    }
+    let grant = record.generation.grant;
+    let observations = record
+        .generation
+        .observations
+        .unwrap_or_else(|| ObservationGenerations::inherited(record.permissions, grant));
+    if !observations.valid(record.permissions, grant) {
+        return Err(PlatformError::InvalidGrant);
+    }
+    Ok(Authorization {
+        generation: Generation::active(record.generation.package, grant),
+        permissions: record.permissions,
+        observations,
+    })
+}
+
+/// Save an independent authorization record for one 1-to-N receiver sub-device.
+/// Does not bump or alter any sibling sub-device's `Generation` or observation epochs.
+pub(super) fn save_for_sub(
+    root: &Path,
+    package: &Package,
+    logical_device: &LogicalDeviceId,
+    previous: Generation,
+    permissions: PluginPermissions,
+) -> Result<GrantIdentity, PlatformError> {
+    let sub_hex = sub_device_hex_key(package, logical_device)?;
+    let m = package.manifest();
+    let current = authorization_for_sub(root, package, logical_device)?;
+    if current.generation != previous {
+        return Err(PlatformError::Worker(CapabilityError::PermissionDenied));
+    }
+    if !valid_selection(permissions, support(package).operations) {
+        return Err(PlatformError::Worker(CapabilityError::UnsupportedOperation));
+    }
+    let active_path = sub_path(root, &m.plugin_id, &sub_hex)?;
+    let prior_revision = external::revision_for_sub(root, &m.plugin_id, &sub_hex)?;
+    let grant = external::reserve_direct_grant_for_sub(root, &m.plugin_id, &sub_hex)?;
+    let record = Record {
+        version: Format::Scoped as u8,
+        plugin_id: m.plugin_id.clone(),
+        grant_version: m.grant_version,
+        content_sha256: package.content_sha256().into(),
+        logical_device: Some(logical_device.clone()),
+        trust: DirectTrust::DirectHid,
+        generation: RecordGeneration {
+            package: current.generation.package(),
+            grant,
+            observations: Some(ObservationGenerations::advance(current, permissions, grant)),
+        },
+        permissions,
+    };
+    let identity = record.grant_identity();
+    let published = serde_json::to_vec(&record)
+        .map_err(|_| PlatformError::SaveGrant)
+        .and_then(|bytes| persist_small_grant(root, active_path, &bytes));
+    if published.is_err() {
+        external::restore_revision_for_sub(root, &m.plugin_id, &sub_hex, prior_revision)?;
+    }
+    published?;
+    Ok(identity)
+}
+
+/// Revoke one receiver sub-device's authorization without disturbing siblings.
+pub(super) fn revoke_for_sub(
+    root: &Path,
+    package: &Package,
+    logical_device: &LogicalDeviceId,
+) -> Result<(), PlatformError> {
+    let sub_hex = sub_device_hex_key(package, logical_device)?;
+    let m = package.manifest();
+    let _ = external::reserve_direct_grant_for_sub(root, &m.plugin_id, &sub_hex)?;
+    match fs::remove_file(sub_path(root, &m.plugin_id, &sub_hex)?) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(PlatformError::RemoveGrant),
+    }
 }
 
 #[cfg(test)]
