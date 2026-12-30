@@ -24,6 +24,10 @@ pub struct GenerationSnapshot {
 pub enum KernelEventKind {
     UsbOrHidTopology,
     PowerState,
+    PowerSuspend,
+    PowerResume,
+    SessionLock,
+    SessionUnlock,
     PluginsDirectory,
     GrantsDirectory,
     /// `ReadDirectoryChangesW` returned zero bytes; consumers MUST full-rescan.

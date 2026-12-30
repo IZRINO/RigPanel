@@ -12,7 +12,7 @@ use gpui_kit::{
 use crate::{
     app_settings::{
         AppSettings, AppSettingsStore, Change, CloseAction, LoadedSettings, StartupStatus,
-        ThemePreference,
+        TaskbarBatteryMode, ThemePreference,
     },
     theme::{
         self, BODY, CAPTION, LH_BODY, LH_CAPTION, Palette, RADIUS_CHAMFER, RADIUS_CONTROL,
@@ -35,6 +35,25 @@ const THEME_CHOICES: [(ThemePreference, &str, &str); 3] = [
     (ThemePreference::System, "app-theme-system", "跟随系统"),
     (ThemePreference::Light, "app-theme-light", "浅色"),
     (ThemePreference::Dark, "app-theme-dark", "深色"),
+];
+const TASKBAR_MODE_CHOICES: [(TaskbarBatteryMode, &str, &str); 3] = [
+    (
+        TaskbarBatteryMode::Adaptive,
+        "taskbar-mode-adaptive",
+        "自适应",
+    ),
+    (TaskbarBatteryMode::Inline, "taskbar-mode-inline", "并排"),
+    (
+        TaskbarBatteryMode::Compact,
+        "taskbar-mode-compact",
+        "紧凑摘要",
+    ),
+];
+const LOW_BATTERY_THRESHOLD_CHOICES: [(u8, &str, &str); 4] = [
+    (15, "taskbar-threshold-15", "15%"),
+    (20, "taskbar-threshold-20", "20%"),
+    (25, "taskbar-threshold-25", "25%"),
+    (30, "taskbar-threshold-30", "30%"),
 ];
 
 actions!(rigpanel, [BackFromAppSettings]);
@@ -67,7 +86,7 @@ impl Preferences {
     }
 
     pub(super) fn settings(&self) -> AppSettings {
-        self.loaded.settings
+        self.loaded.settings.clone()
     }
 }
 
@@ -99,7 +118,7 @@ impl Panel {
         let Some(preferences) = &mut self.preferences else {
             return;
         };
-        if !should_persist_change(&preferences.loaded, change) {
+        if !should_persist_change(&preferences.loaded, &change) {
             return;
         }
         let store = preferences.store.clone();
@@ -117,7 +136,7 @@ impl Panel {
                 if result.error.is_some() {
                     result.loaded.settings.theme = before.theme;
                 }
-                let confirmed = result.loaded.settings;
+                let confirmed = result.loaded.settings.clone();
                 let preferences = view.preferences.as_mut().expect("preferences installed");
                 preferences.saving = false;
                 preferences.loaded = result.loaded;
@@ -125,8 +144,14 @@ impl Panel {
                     Some(error) => Notice::error("未能保存应用设置", error.into()),
                     None => Notice::info("应用设置已保存", String::new()),
                 });
-                view.set_lifecycle_settings(confirmed);
-                if before.show_battery_in_taskbar != confirmed.show_battery_in_taskbar {
+                theme::set_low_battery_threshold(confirmed.taskbar_low_battery_threshold);
+                view.set_lifecycle_settings(confirmed.clone());
+                if before.show_battery_in_taskbar != confirmed.show_battery_in_taskbar
+                    || before.taskbar_low_battery_threshold
+                        != confirmed.taskbar_low_battery_threshold
+                    || before.taskbar_battery_hidden_devices
+                        != confirmed.taskbar_battery_hidden_devices
+                {
                     view.sync_tray_battery(cx);
                 }
                 if before.theme != confirmed.theme {
@@ -327,11 +352,17 @@ impl Panel {
         let preferences = self.preferences.as_ref().expect("preferences installed");
         let settings = self.app_settings();
         let system_switches =
-            system_switch_presentation(settings, preferences.loaded.startup, preferences.saving);
+            system_switch_presentation(&settings, preferences.loaded.startup, preferences.saving);
         let battery_status = self.battery_status();
-        let battery_help = battery_help_text(settings.show_battery_in_taskbar, battery_status);
+        let battery_snapshots = self.battery_snapshots();
+        let battery_help = battery_help_text_for_snapshots(
+            settings.show_battery_in_taskbar,
+            battery_status,
+            &battery_snapshots,
+        );
         let battery_mono = settings.show_battery_in_taskbar
-            && matches!(battery_status, battery::Status::Available(_));
+            && (!battery_snapshots.is_empty()
+                || matches!(battery_status, battery::Status::Available(_)));
         div()
             .flex()
             .flex_col()
@@ -421,6 +452,207 @@ impl Panel {
                         p,
                         cx,
                     ))
+                    .when(settings.show_battery_in_taskbar, |section| {
+                        let mode_value = settings.taskbar_battery_mode;
+                        let threshold_value = settings.taskbar_low_battery_threshold;
+                        let hidden_devices = settings.taskbar_battery_hidden_devices.clone();
+                        section
+                            .child(
+                                div()
+                                    .id("taskbar-battery-mode-row")
+                                    .px_4()
+                                    .py_3()
+                                    .border_b_1()
+                                    .border_color(p.border)
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_4()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_w(px(200.))
+                                            .gap_1()
+                                            .child(
+                                                Label::new("任务栏电量显示模式")
+                                                    .id("taskbar-battery-mode-label")
+                                                    .font_weight(FontWeight::SEMIBOLD),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("taskbar-battery-mode-help")
+                                                    .max_w(px(580.))
+                                                    .text_color(p.secondary)
+                                                    .text_size(CAPTION)
+                                                    .line_height(LH_CAPTION)
+                                                    .whitespace_normal()
+                                                    .child("自适应在 1–3 台时并排、4 台及以上或空间受限时折叠；也可固定显示形态。"),
+                                            ),
+                                    )
+                                    .child(div().flex_shrink_0().children(
+                                        ChoiceGroup::new(
+                                            "taskbar-battery-mode",
+                                            "任务栏电量显示模式",
+                                            TASKBAR_MODE_CHOICES.map(|(value, id, label)| {
+                                                Choice::new(id, label, value)
+                                            }),
+                                            mode_value,
+                                        )
+                                        .disabled(preferences.saving)
+                                        .radio(
+                                            Arrows::Select,
+                                            cx.listener(|view, &mode, window, cx| {
+                                                view.change_app_setting(
+                                                    Change::TaskbarBatteryMode(mode),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("taskbar-low-battery-threshold-row")
+                                    .px_4()
+                                    .py_3()
+                                    .border_b_1()
+                                    .border_color(p.border)
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_4()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_w(px(200.))
+                                            .gap_1()
+                                            .child(
+                                                Label::new("低电告警阈值")
+                                                    .id("taskbar-low-battery-threshold-label")
+                                                    .font_weight(FontWeight::SEMIBOLD),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("taskbar-low-battery-threshold-help")
+                                                    .max_w(px(580.))
+                                                    .text_color(p.secondary)
+                                                    .text_size(CAPTION)
+                                                    .line_height(LH_CAPTION)
+                                                    .whitespace_normal()
+                                                    .child("同步应用于首页设备卡片、系统托盘与任务栏电量组件；充电时低于阈值仍保持告警色。"),
+                                            ),
+                                    )
+                                    .child(div().flex_shrink_0().children(
+                                        ChoiceGroup::new(
+                                            "taskbar-low-battery-threshold",
+                                            "低电告警阈值",
+                                            LOW_BATTERY_THRESHOLD_CHOICES.map(
+                                                |(value, id, label)| Choice::new(id, label, value),
+                                            ),
+                                            threshold_value,
+                                        )
+                                        .disabled(preferences.saving)
+                                        .radio(
+                                            Arrows::Select,
+                                            cx.listener(|view, &threshold, window, cx| {
+                                                view.change_app_setting(
+                                                    Change::TaskbarLowBatteryThreshold(threshold),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )),
+                            )
+                            .children(battery_snapshots.into_iter().map(|snapshot| {
+                                let key = snapshot.logical_key();
+                                let visible = !hidden_devices.iter().any(|item| item == &key);
+                                let row_id = format!("taskbar-device-row:{key}");
+                                let label_id = format!("taskbar-device-label:{key}");
+                                let help_id = format!("taskbar-device-help:{key}");
+                                let switch_id = format!("taskbar-device-toggle:{key}");
+                                let key_for_change = key.clone();
+                                let help_text = format!(
+                                    "{} · {}% · {}",
+                                    snapshot.short_name,
+                                    snapshot.percent,
+                                    snapshot.charging_label()
+                                );
+                                let aria_label = format!("在任务栏显示 {}", snapshot.name);
+                                div()
+                                    .id(row_id)
+                                    .min_h(px(56.))
+                                    .px_4()
+                                    .py_2()
+                                    .border_b_1()
+                                    .border_color(p.border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_4()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_1()
+                                            .child(
+                                                Label::new(format!("显示 {}", snapshot.name))
+                                                    .id(label_id)
+                                                    .text_color(if preferences.saving {
+                                                        p.muted
+                                                    } else {
+                                                        p.ink
+                                                    })
+                                                    .font_weight(FontWeight::MEDIUM),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(help_id.clone())
+                                                    .accessibility_id(help_id)
+                                                    .role(Role::Label)
+                                                    .aria_label(help_text.clone())
+                                                    .text_size(CAPTION)
+                                                    .line_height(LH_CAPTION)
+                                                    .text_color(p.muted)
+                                                    .child(mixed_telemetry_text(
+                                                        help_text.clone(),
+                                                        p.muted,
+                                                        cx,
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        Switch::new(switch_id.clone())
+                                            .accessibility_id(switch_id)
+                                            .accessibility_label(aria_label)
+                                            .aria_description(help_text)
+                                            .checked(visible)
+                                            .disabled(preferences.saving)
+                                            .on_change(cx.listener(
+                                                move |view, &show, window, cx| {
+                                                    view.change_app_setting(
+                                                        Change::SetTaskbarDeviceHidden {
+                                                            key: key_for_change.clone(),
+                                                            hidden: !show,
+                                                        },
+                                                        window,
+                                                        cx,
+                                                    );
+                                                },
+                                            ))
+                                            .flex_shrink_0(),
+                                    )
+                            }))
+                    })
                     .child(setting_row(
                         SettingRowCopy {
                             label: "开发者模式",
@@ -689,8 +921,17 @@ fn section_surface(p: Palette) -> Div {
     ))
 }
 
-fn should_persist_change(loaded: &LoadedSettings, change: Change) -> bool {
-    loaded.file_error || !matches!(change, Change::Theme(theme) if theme == loaded.settings.theme)
+fn should_persist_change(loaded: &LoadedSettings, change: &Change) -> bool {
+    loaded.file_error
+        || !match change {
+            Change::Theme(theme) => *theme == loaded.settings.theme,
+            Change::TaskbarBatteryMode(mode) => *mode == loaded.settings.taskbar_battery_mode,
+            Change::TaskbarLowBatteryThreshold(threshold) => {
+                crate::theme::clamp_low_battery_threshold(*threshold)
+                    == loaded.settings.taskbar_low_battery_threshold
+            }
+            _ => false,
+        }
 }
 
 struct SystemSwitchPresentation {
@@ -704,7 +945,7 @@ struct SystemSwitchPresentation {
 }
 
 fn system_switch_presentation(
-    settings: AppSettings,
+    settings: &AppSettings,
     status: StartupStatus,
     saving: bool,
 ) -> SystemSwitchPresentation {
@@ -737,9 +978,30 @@ fn system_switch_presentation(
     }
 }
 
+#[cfg(test)]
 pub(super) fn battery_help_text(enabled: bool, status: &battery::Status) -> SharedString {
+    battery_help_text_for_snapshots(enabled, status, &[])
+}
+
+pub(super) fn battery_help_text_for_snapshots(
+    enabled: bool,
+    status: &battery::Status,
+    snapshots: &[battery::BatteryDeviceSnapshot],
+) -> SharedString {
     if !enabled {
-        return "启用后可在托盘查看支持设备的电量和充电状态。".into();
+        return "启用后可在任务栏和托盘查看已授权无线设备的电量和充电状态。".into();
+    }
+    if snapshots.len() > 1 {
+        let first = &snapshots[0];
+        return format!(
+            "托盘与任务栏显示 {} 台已授权无线设备（含 {}）",
+            snapshots.len(),
+            first.summary()
+        )
+        .into();
+    }
+    if let Some(snapshot) = snapshots.first() {
+        return format!("托盘显示 {}", snapshot.summary()).into();
     }
     match status {
         battery::Status::NoSupportedDevice => {
@@ -910,25 +1172,25 @@ mod tests {
         };
         assert!(!should_persist_change(
             &loaded,
-            Change::Theme(ThemePreference::Dark)
+            &Change::Theme(ThemePreference::Dark)
         ));
         assert!(should_persist_change(
             &loaded,
-            Change::Theme(ThemePreference::Light)
+            &Change::Theme(ThemePreference::Light)
         ));
         assert!(should_persist_change(
             &loaded,
-            Change::Theme(ThemePreference::System)
+            &Change::Theme(ThemePreference::System)
         ));
         assert!(should_persist_change(
             &loaded,
-            Change::ShowBatteryInTaskbar(true)
+            &Change::ShowBatteryInTaskbar(true)
         ));
 
         loaded.file_error = true;
         assert!(should_persist_change(
             &loaded,
-            Change::Theme(ThemePreference::Dark)
+            &Change::Theme(ThemePreference::Dark)
         ));
     }
 
@@ -940,7 +1202,7 @@ mod tests {
             ..AppSettings::default()
         };
         let different =
-            system_switch_presentation(settings, StartupStatus::DifferentCommand, false);
+            system_switch_presentation(&settings, StartupStatus::DifferentCommand, false);
         assert!(different.launch_on_startup_checked);
         assert!(!different.launch_on_startup_disabled);
         assert!(different.start_minimized_disabled);
@@ -954,7 +1216,7 @@ mod tests {
             StartupStatus::Normal,
             StartupStatus::Minimized,
         ] {
-            let normal = system_switch_presentation(settings, status, false);
+            let normal = system_switch_presentation(&settings, status, false);
             assert!(!normal.start_minimized_disabled);
             assert_eq!(
                 normal.minimized_help,
@@ -964,7 +1226,7 @@ mod tests {
             assert!(!normal.show_battery_disabled);
         }
 
-        let saving = system_switch_presentation(settings, StartupStatus::Normal, true);
+        let saving = system_switch_presentation(&settings, StartupStatus::Normal, true);
         assert!(saving.launch_on_startup_disabled);
         assert!(saving.start_minimized_disabled);
         assert!(saving.show_battery_disabled);
@@ -974,7 +1236,7 @@ mod tests {
     fn battery_help_matches_tray_presentation_and_distinguishes_missing_auth_and_awaiting() {
         assert_eq!(
             battery_help_text(false, &battery::Status::NoSupportedDevice),
-            "启用后可在托盘查看支持设备的电量和充电状态。"
+            "启用后可在任务栏和托盘查看已授权无线设备的电量和充电状态。"
         );
         assert_eq!(
             battery_help_text(true, &battery::Status::NoSupportedDevice),

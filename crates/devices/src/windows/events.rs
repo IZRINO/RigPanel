@@ -20,7 +20,7 @@ use std::{
     slice,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -37,7 +37,10 @@ use windows_sys::{
             HumanInterfaceDevice::HidD_GetHidGuid,
             Usb::GUID_DEVINTERFACE_USB_DEVICE,
         },
-        Foundation::{ERROR_IO_INCOMPLETE, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Foundation::{
+            ERROR_IO_INCOMPLETE, ERROR_SUCCESS, HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0,
+            WAIT_TIMEOUT, WPARAM,
+        },
         Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
             FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
@@ -47,17 +50,25 @@ use windows_sys::{
         },
         System::{
             IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
+            LibraryLoader::GetModuleHandleW,
             Power::{
                 DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, HPOWERNOTIFY,
                 PowerRegisterSuspendResumeNotification, PowerUnregisterSuspendResumeNotification,
             },
-            Threading::{
-                CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+            RemoteDesktop::{
+                NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
+                WTSUnRegisterSessionNotification,
             },
+            Threading::{CreateEventW, ResetEvent, SetEvent, WaitForSingleObject},
         },
         UI::WindowsAndMessaging::{
-            DEVICE_NOTIFY_CALLBACK, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL,
-            PBT_APMRESUMESTANDBY, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
+            CREATESTRUCTW, CreateWindowExW, DEVICE_NOTIFY_CALLBACK, DefWindowProcW, DestroyWindow,
+            DispatchMessageW, GWLP_USERDATA, GetWindowLongPtrW, HWND_MESSAGE, MSG,
+            MsgWaitForMultipleObjects, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL,
+            PBT_APMRESUMESTANDBY, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PM_REMOVE, PeekMessageW,
+            QS_POSTMESSAGE, QS_SENDMESSAGE, RegisterClassW, SetWindowLongPtrW, TranslateMessage,
+            UnregisterClassW, WM_DESTROY, WM_NCCREATE, WM_NCDESTROY, WM_WTSSESSION_CHANGE,
+            WNDCLASSW, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
         },
     },
     core::GUID,
@@ -306,8 +317,18 @@ impl Drop for DirectoryWatcher {
 struct OsCallbackState {
     topology_gen: AtomicU64,
     power_gen: AtomicU64,
+    suspend_gen: AtomicU64,
+    resume_gen: AtomicU64,
+    last_power_kind: AtomicU8,
+    session_lock_gen: AtomicU64,
+    session_unlock_gen: AtomicU64,
+    last_session_kind: AtomicU8,
     os_event: OwnedHandle,
 }
+
+const KIND_NONE: u8 = 0;
+const KIND_FIRST: u8 = 1;
+const KIND_SECOND: u8 = 2;
 
 impl OsCallbackState {
     fn signal(&self) {
@@ -457,15 +478,27 @@ fn release_callback_state(ptr: *const c_void) {
     drop(unsafe { Arc::from_raw(ptr.cast::<OsCallbackState>()) });
 }
 
+fn power_event_kind(kind: u32) -> Option<KernelEventKind> {
+    match kind {
+        PBT_APMSUSPEND => Some(KernelEventKind::PowerSuspend),
+        PBT_APMRESUMEAUTOMATIC
+        | PBT_APMRESUMESUSPEND
+        | PBT_APMRESUMECRITICAL
+        | PBT_APMRESUMESTANDBY => Some(KernelEventKind::PowerResume),
+        _ => None,
+    }
+}
+
+fn session_change_event_kind(reason: usize) -> Option<KernelEventKind> {
+    match reason as u32 {
+        WTS_SESSION_LOCK => Some(KernelEventKind::SessionLock),
+        WTS_SESSION_UNLOCK => Some(KernelEventKind::SessionUnlock),
+        _ => None,
+    }
+}
+
 fn is_suspend_resume_event(kind: u32) -> bool {
-    matches!(
-        kind,
-        PBT_APMSUSPEND
-            | PBT_APMRESUMEAUTOMATIC
-            | PBT_APMRESUMESUSPEND
-            | PBT_APMRESUMECRITICAL
-            | PBT_APMRESUMESTANDBY
-    )
+    power_event_kind(kind).is_some()
 }
 
 unsafe extern "system" fn power_counter_callback(
@@ -485,9 +518,20 @@ unsafe extern "system" fn power_bus_callback(
     r#type: u32,
     _setting: *const c_void,
 ) -> u32 {
-    if is_suspend_resume_event(r#type) {
+    if let Some(kind) = power_event_kind(r#type) {
         // SAFETY: registration retains Arc ref until unregister returns.
         let state = unsafe { &*context.cast::<OsCallbackState>() };
+        match kind {
+            KernelEventKind::PowerSuspend => {
+                state.last_power_kind.store(KIND_FIRST, Ordering::Release);
+                state.suspend_gen.fetch_add(1, Ordering::Release);
+            }
+            KernelEventKind::PowerResume => {
+                state.last_power_kind.store(KIND_SECOND, Ordering::Release);
+                state.resume_gen.fetch_add(1, Ordering::Release);
+            }
+            _ => {}
+        }
         state.power_gen.fetch_add(1, Ordering::Release);
         state.signal();
     }
@@ -568,6 +612,12 @@ impl KernelEventBus {
         let callback_state = Arc::new(OsCallbackState {
             topology_gen: AtomicU64::new(0),
             power_gen: AtomicU64::new(0),
+            suspend_gen: AtomicU64::new(0),
+            resume_gen: AtomicU64::new(0),
+            last_power_kind: AtomicU8::new(KIND_NONE),
+            session_lock_gen: AtomicU64::new(0),
+            session_unlock_gen: AtomicU64::new(0),
+            last_session_kind: AtomicU8::new(KIND_NONE),
             os_event,
         });
         let mut hid_guid = GUID::default();
@@ -737,19 +787,214 @@ impl DirSlot {
     }
 }
 
+struct SessionWindow {
+    hwnd: HWND,
+    class: Vec<u16>,
+    module: *mut c_void,
+    state: Box<SessionWindowState>,
+}
+
+struct SessionWindowState {
+    callback_state: Arc<OsCallbackState>,
+    wts_registered: bool,
+}
+
+impl SessionWindow {
+    fn create(callback_state: Arc<OsCallbackState>) -> Option<Self> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let name = format!("RigPanelEventBusSession_{}_{}\0", std::process::id(), id);
+        let class: Vec<u16> = name.encode_utf16().collect();
+        // SAFETY: null requests the current executable module handle.
+        let module = unsafe { GetModuleHandleW(ptr::null()) };
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(session_window_proc),
+            hInstance: module,
+            lpszClassName: class.as_ptr(),
+            ..Default::default()
+        };
+        // SAFETY: class name is NUL-terminated and lives for this call.
+        if unsafe { RegisterClassW(&wc) } == 0 {
+            return None;
+        }
+        let mut state = Box::new(SessionWindowState {
+            callback_state,
+            wts_registered: false,
+        });
+        // SAFETY: message-only hidden window owned strictly by the event-bus thread;
+        // `state` stays boxed at a stable address until DestroyWindow finishes.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                ptr::null_mut(),
+                module,
+                (&raw const *state).cast(),
+            )
+        };
+        if hwnd.is_null() {
+            unsafe { UnregisterClassW(class.as_ptr(), module) };
+            return None;
+        }
+        // SAFETY: hwnd is a valid window owned by this thread.
+        state.wts_registered =
+            unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) } != 0;
+        Some(Self {
+            hwnd,
+            class,
+            module,
+            state,
+        })
+    }
+}
+
+impl Drop for SessionWindow {
+    fn drop(&mut self) {
+        if !self.hwnd.is_null() {
+            // SAFETY: DestroyWindow runs WM_DESTROY on this thread, where WTS is unregistered
+            // before GWLP_USERDATA is cleared and `self.state` is dropped.
+            unsafe {
+                if self.state.wts_registered {
+                    let _ = WTSUnRegisterSessionNotification(self.hwnd);
+                    self.state.wts_registered = false;
+                }
+                DestroyWindow(self.hwnd);
+            }
+            self.hwnd = ptr::null_mut();
+        }
+        if !self.class.is_empty() {
+            unsafe { UnregisterClassW(self.class.as_ptr(), self.module) };
+            self.class.clear();
+        }
+    }
+}
+
+unsafe extern "system" fn session_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == WM_NCCREATE {
+        let creation = unsafe { &*(lparam as *const CREATESTRUCTW) };
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, creation.lpCreateParams as isize) };
+    }
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SessionWindowState };
+    match (message, unsafe { ptr.as_mut() }) {
+        (WM_WTSSESSION_CHANGE, Some(state)) => {
+            if let Some(kind) = session_change_event_kind(wparam) {
+                match kind {
+                    KernelEventKind::SessionLock => {
+                        state
+                            .callback_state
+                            .last_session_kind
+                            .store(KIND_FIRST, Ordering::Release);
+                        state
+                            .callback_state
+                            .session_lock_gen
+                            .fetch_add(1, Ordering::Release);
+                    }
+                    KernelEventKind::SessionUnlock => {
+                        state
+                            .callback_state
+                            .last_session_kind
+                            .store(KIND_SECOND, Ordering::Release);
+                        state
+                            .callback_state
+                            .session_unlock_gen
+                            .fetch_add(1, Ordering::Release);
+                    }
+                    _ => {}
+                }
+                state.callback_state.signal();
+            }
+            return 0;
+        }
+        (WM_DESTROY, Some(state)) => {
+            if state.wts_registered {
+                unsafe {
+                    let _ = WTSUnRegisterSessionNotification(hwnd);
+                }
+                state.wts_registered = false;
+            }
+        }
+        (WM_NCDESTROY, _) => {
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+        }
+        _ => {}
+    }
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+struct PairTracker {
+    first_kind: KernelEventKind,
+    second_kind: KernelEventKind,
+    last_first: u64,
+    last_second: u64,
+}
+
+impl PairTracker {
+    fn emit(&mut self, shared: &BusShared, first_gen: u64, second_gen: u64, last_seen_kind: u8) {
+        let first_changed = first_gen != self.last_first;
+        let second_changed = second_gen != self.last_second;
+        self.last_first = first_gen;
+        self.last_second = second_gen;
+        match (first_changed, second_changed) {
+            (true, false) => shared.broadcast(self.first_kind),
+            (false, true) => shared.broadcast(self.second_kind),
+            (true, true) => {
+                if last_seen_kind == KIND_FIRST {
+                    shared.broadcast(self.second_kind);
+                    shared.broadcast(self.first_kind);
+                } else {
+                    shared.broadcast(self.first_kind);
+                    shared.broadcast(self.second_kind);
+                }
+            }
+            (false, false) => {}
+        }
+    }
+}
+
 fn run_bus_loop(
     shared: Arc<BusShared>,
     plugins_dir: Option<PathBuf>,
     grants_dir: Option<PathBuf>,
     ready: std::sync::mpsc::SyncSender<()>,
 ) {
-    // Open and arm overlapped ReadDirectoryChangesW on this long-lived worker
-    // thread so caller-thread exit cannot cancel the pending IRPs via ETHREAD.IrpList.
+    // Open and arm overlapped ReadDirectoryChangesW and the WTS message window
+    // on this long-lived worker thread so caller-thread exit cannot cancel IRPs
+    // or orphan the session notification HWND.
     let mut plugins = DirSlot::new(plugins_dir, true);
     let mut grants = DirSlot::new(grants_dir, false);
+    let _session_window = SessionWindow::create(Arc::clone(&shared.callback_state));
     let _ = ready.send(());
     let mut last_topology = shared.callback_state.topology_gen.load(Ordering::Acquire);
-    let mut last_power = shared.callback_state.power_gen.load(Ordering::Acquire);
+    let mut power_tracker = PairTracker {
+        first_kind: KernelEventKind::PowerSuspend,
+        second_kind: KernelEventKind::PowerResume,
+        last_first: shared.callback_state.suspend_gen.load(Ordering::Acquire),
+        last_second: shared.callback_state.resume_gen.load(Ordering::Acquire),
+    };
+    let mut session_tracker = PairTracker {
+        first_kind: KernelEventKind::SessionLock,
+        second_kind: KernelEventKind::SessionUnlock,
+        last_first: shared
+            .callback_state
+            .session_lock_gen
+            .load(Ordering::Acquire),
+        last_second: shared
+            .callback_state
+            .session_unlock_gen
+            .load(Ordering::Acquire),
+    };
     let mut next_parent_check = Instant::now() + PARENT_CHECK_INTERVAL;
 
     while !shared.stop.load(Ordering::Acquire) {
@@ -771,11 +1016,30 @@ fn run_bus_loop(
             .as_millis()
             .min(PARENT_CHECK_INTERVAL.as_millis()) as u32;
         // SAFETY: `count` initialized handles remain open for the duration of the wait.
-        let result = unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, wait_ms) };
+        let result = unsafe {
+            MsgWaitForMultipleObjects(
+                count,
+                handles.as_ptr(),
+                0,
+                wait_ms,
+                QS_POSTMESSAGE | QS_SENDMESSAGE,
+            )
+        };
         if shared.stop.load(Ordering::Acquire) || result == WAIT_OBJECT_0 {
             break;
         }
-        if result != WAIT_TIMEOUT && !(WAIT_OBJECT_0..WAIT_OBJECT_0 + count).contains(&result) {
+        if result == WAIT_OBJECT_0 + count {
+            let mut msg = MSG::default();
+            // SAFETY: drains queued messages for the hidden session-notification window.
+            unsafe {
+                while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        } else if result != WAIT_TIMEOUT
+            && !(WAIT_OBJECT_0..WAIT_OBJECT_0 + count).contains(&result)
+        {
             break;
         }
 
@@ -784,11 +1048,30 @@ fn run_bus_loop(
             last_topology = topology;
             shared.broadcast(KernelEventKind::UsbOrHidTopology);
         }
-        let power = shared.callback_state.power_gen.load(Ordering::Acquire);
-        if power != last_power {
-            last_power = power;
-            shared.broadcast(KernelEventKind::PowerState);
-        }
+        power_tracker.emit(
+            &shared,
+            shared.callback_state.suspend_gen.load(Ordering::Acquire),
+            shared.callback_state.resume_gen.load(Ordering::Acquire),
+            shared
+                .callback_state
+                .last_power_kind
+                .load(Ordering::Acquire),
+        );
+        session_tracker.emit(
+            &shared,
+            shared
+                .callback_state
+                .session_lock_gen
+                .load(Ordering::Acquire),
+            shared
+                .callback_state
+                .session_unlock_gen
+                .load(Ordering::Acquire),
+            shared
+                .callback_state
+                .last_session_kind
+                .load(Ordering::Acquire),
+        );
         plugins.poll(&shared);
         grants.poll(&shared);
 
@@ -858,6 +1141,36 @@ mod tests {
         drop(sub);
         drop(bus);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn power_and_session_event_mapping_covers_suspend_resume_and_lock_unlock() {
+        assert_eq!(
+            power_event_kind(PBT_APMSUSPEND),
+            Some(KernelEventKind::PowerSuspend)
+        );
+        for resume in [
+            PBT_APMRESUMEAUTOMATIC,
+            PBT_APMRESUMESUSPEND,
+            PBT_APMRESUMECRITICAL,
+            PBT_APMRESUMESTANDBY,
+        ] {
+            assert_eq!(power_event_kind(resume), Some(KernelEventKind::PowerResume));
+            assert!(is_suspend_resume_event(resume));
+        }
+        assert!(is_suspend_resume_event(PBT_APMSUSPEND));
+        assert_eq!(power_event_kind(0xFFFF), None);
+        assert!(!is_suspend_resume_event(0xFFFF));
+
+        assert_eq!(
+            session_change_event_kind(WTS_SESSION_LOCK as usize),
+            Some(KernelEventKind::SessionLock)
+        );
+        assert_eq!(
+            session_change_event_kind(WTS_SESSION_UNLOCK as usize),
+            Some(KernelEventKind::SessionUnlock)
+        );
+        assert_eq!(session_change_event_kind(0xFFFF), None);
     }
 
     fn tempfile_dir(label: &str) -> PathBuf {

@@ -76,6 +76,10 @@ pub(super) fn model(
         direct_available: Default::default(),
         direct_settings: Vec::new(),
         eq_sample_rate_hz: dac.then_some(96_000),
+        telemetry: rigpanel_platform::ModelTelemetryInfo {
+            logical_device: Some(rigpanel_platform::LogicalDeviceId::new(id)),
+            ..rigpanel_platform::ModelTelemetryInfo::default()
+        },
     }
 }
 
@@ -807,7 +811,7 @@ fn native_desktop_smoke() {
     let store = AppSettingsStore::for_smoke(data_dir.as_ref())
         .expect("isolated native smoke settings and Run key");
     let loaded = store.load();
-    let settings = loaded.settings;
+    let settings = loaded.settings.clone();
     assert_eq!(
         run(
             move |window, cx| {

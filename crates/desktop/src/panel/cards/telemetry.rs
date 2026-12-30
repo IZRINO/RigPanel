@@ -378,8 +378,12 @@ pub(super) struct BatteryReadout {
 }
 
 impl BatteryReadout {
-    fn new(battery: BatteryTelemetry) -> Option<Self> {
-        let tone = crate::theme::battery_tone(battery.percent, battery.charging)?;
+    fn new_with_threshold(battery: BatteryTelemetry, low_threshold: u8) -> Option<Self> {
+        let tone = crate::theme::battery_tone_with_threshold(
+            battery.percent,
+            battery.charging,
+            low_threshold,
+        )?;
         Some(Self {
             percent: battery.percent,
             charging: battery.charging,
@@ -443,6 +447,20 @@ pub(in crate::panel) fn summary(
     telemetry: Option<&CardTelemetry>,
     shared_battery: Option<&crate::panel::battery::Readout>,
 ) -> Option<CardSummary> {
+    summary_with_threshold(
+        row,
+        telemetry,
+        shared_battery,
+        crate::theme::low_battery_threshold(),
+    )
+}
+
+pub(in crate::panel) fn summary_with_threshold(
+    row: &ModelRow,
+    telemetry: Option<&CardTelemetry>,
+    shared_battery: Option<&crate::panel::battery::Readout>,
+    low_threshold: u8,
+) -> Option<CardSummary> {
     if !row.connected {
         return None;
     }
@@ -450,14 +468,17 @@ pub(in crate::panel) fn summary(
     let single_readable = single && row.direct_permissions.settings.read;
     let battery = if let Some(readout) = shared_battery.filter(|_| single && row.supports_battery())
     {
-        BatteryReadout::new(BatteryTelemetry {
-            percent: readout.percent,
-            charging: readout.charging,
-        })
+        BatteryReadout::new_with_threshold(
+            BatteryTelemetry {
+                percent: readout.percent,
+                charging: readout.charging,
+            },
+            low_threshold,
+        )
     } else if row.power_source == PowerSource::Battery && single_readable {
         telemetry
             .and_then(|telemetry| telemetry.battery)
-            .and_then(BatteryReadout::new)
+            .and_then(|battery| BatteryReadout::new_with_threshold(battery, low_threshold))
     } else {
         None
     };

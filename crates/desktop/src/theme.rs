@@ -37,8 +37,37 @@ pub(crate) const LH_CAPTION: Pixels = px(18.);
 pub(crate) const LH_TELEMETRY_HERO: Pixels = px(24.);
 pub(crate) const LH_TELEMETRY_READOUT: Pixels = px(18.);
 
+pub(crate) const CRITICAL_BATTERY_THRESHOLD: u8 = 10;
+pub(crate) const DEFAULT_LOW_BATTERY_THRESHOLD: u8 = 20;
+pub(crate) const MIN_LOW_BATTERY_THRESHOLD: u8 = 10;
+pub(crate) const MAX_LOW_BATTERY_THRESHOLD: u8 = 50;
+
+static LOW_BATTERY_THRESHOLD: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(DEFAULT_LOW_BATTERY_THRESHOLD);
+
+pub(crate) const fn clamp_low_battery_threshold(low_threshold: u8) -> u8 {
+    if low_threshold < MIN_LOW_BATTERY_THRESHOLD {
+        MIN_LOW_BATTERY_THRESHOLD
+    } else if low_threshold > MAX_LOW_BATTERY_THRESHOLD {
+        MAX_LOW_BATTERY_THRESHOLD
+    } else {
+        low_threshold
+    }
+}
+
+pub(crate) fn low_battery_threshold() -> u8 {
+    clamp_low_battery_threshold(LOW_BATTERY_THRESHOLD.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+pub(crate) fn set_low_battery_threshold(threshold: u8) {
+    LOW_BATTERY_THRESHOLD.store(
+        clamp_low_battery_threshold(threshold),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
 /// Unified battery severity priority across main cards and taskbar tray surfaces:
-/// Critical (0–10%) > Low (11–20%) > Charging (21–100%) > Normal (21–100%).
+/// Critical (0..=critical) > Low (critical+1..=low) > Charging (>low) > Normal (>low).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BatteryTone {
     Critical,
@@ -47,14 +76,34 @@ pub(crate) enum BatteryTone {
     Normal,
 }
 
-pub(crate) const fn battery_tone(percent: u8, charging: bool) -> Option<BatteryTone> {
-    match percent {
-        0..=10 => Some(BatteryTone::Critical),
-        11..=20 => Some(BatteryTone::Low),
-        21..=100 if charging => Some(BatteryTone::Charging),
-        21..=100 => Some(BatteryTone::Normal),
-        _ => None,
+pub(crate) const fn battery_tone_with_threshold(
+    percent: u8,
+    charging: bool,
+    low_threshold: u8,
+) -> Option<BatteryTone> {
+    if percent > 100 {
+        return None;
     }
+    let low = clamp_low_battery_threshold(low_threshold);
+    let critical = if low < CRITICAL_BATTERY_THRESHOLD {
+        low
+    } else {
+        CRITICAL_BATTERY_THRESHOLD
+    };
+    if percent <= critical {
+        Some(BatteryTone::Critical)
+    } else if percent <= low {
+        Some(BatteryTone::Low)
+    } else if charging {
+        Some(BatteryTone::Charging)
+    } else {
+        Some(BatteryTone::Normal)
+    }
+}
+
+#[cfg(test)]
+pub(crate) const fn battery_tone(percent: u8, charging: bool) -> Option<BatteryTone> {
+    battery_tone_with_threshold(percent, charging, DEFAULT_LOW_BATTERY_THRESHOLD)
 }
 
 #[derive(Clone, Copy)]

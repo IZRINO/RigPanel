@@ -17,7 +17,20 @@ use winreg::{
 #[cfg(test)]
 mod tests;
 
+const fn default_low_battery_threshold() -> u8 {
+    crate::theme::DEFAULT_LOW_BATTERY_THRESHOLD
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TaskbarBatteryMode {
+    #[default]
+    Adaptive,
+    Inline,
+    Compact,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct AppSettings {
     pub(crate) launch_on_startup: bool,
     pub(crate) start_minimized_to_tray: bool,
@@ -27,6 +40,39 @@ pub(crate) struct AppSettings {
     pub(crate) theme: ThemePreference,
     #[serde(default)]
     pub(crate) developer_mode: bool,
+    #[serde(default)]
+    pub(crate) taskbar_battery_mode: TaskbarBatteryMode,
+    #[serde(default)]
+    pub(crate) taskbar_battery_hidden_devices: Vec<String>,
+    #[serde(default = "default_low_battery_threshold")]
+    pub(crate) taskbar_low_battery_threshold: u8,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            launch_on_startup: false,
+            start_minimized_to_tray: false,
+            show_battery_in_taskbar: false,
+            close_action: CloseAction::default(),
+            theme: ThemePreference::default(),
+            developer_mode: false,
+            taskbar_battery_mode: TaskbarBatteryMode::default(),
+            taskbar_battery_hidden_devices: Vec::new(),
+            taskbar_low_battery_threshold: default_low_battery_threshold(),
+        }
+    }
+}
+
+fn normalize_settings(mut settings: AppSettings) -> AppSettings {
+    settings.taskbar_low_battery_threshold =
+        crate::theme::clamp_low_battery_threshold(settings.taskbar_low_battery_threshold);
+    settings
+        .taskbar_battery_hidden_devices
+        .retain(|key| !key.trim().is_empty());
+    settings.taskbar_battery_hidden_devices.sort();
+    settings.taskbar_battery_hidden_devices.dedup();
+    settings
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -71,7 +117,7 @@ fn read_settings(path: &Path) -> io::Result<AppSettings> {
             "不支持的设置版本",
         ));
     }
-    Ok(file.settings)
+    Ok(normalize_settings(file.settings))
 }
 
 fn prepare_settings(path: &Path, settings: AppSettings) -> io::Result<tempfile::NamedTempFile> {
@@ -82,7 +128,7 @@ fn prepare_settings(path: &Path, settings: AppSettings) -> io::Result<tempfile::
     let mut pending = tempfile::NamedTempFile::new_in(parent)?;
     let file = SettingsFile {
         version: VERSION,
-        settings,
+        settings: normalize_settings(settings),
     };
     serde_json::to_writer_pretty(pending.as_file_mut(), &file)?;
     pending.write_all(b"\n")?;
@@ -168,14 +214,14 @@ impl StartupStatus {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct LoadedSettings {
     pub(crate) settings: AppSettings,
     pub(crate) startup: StartupStatus,
     pub(crate) file_error: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Change {
     LaunchOnStartup(bool),
     StartMinimizedToTray(bool),
@@ -183,6 +229,9 @@ pub(crate) enum Change {
     CloseAction(CloseAction),
     Theme(ThemePreference),
     DeveloperMode(bool),
+    TaskbarBatteryMode(TaskbarBatteryMode),
+    SetTaskbarDeviceHidden { key: String, hidden: bool },
+    TaskbarLowBatteryThreshold(u8),
 }
 
 pub(crate) struct SaveResult {
@@ -263,10 +312,17 @@ impl AppSettingsStore {
     }
 
     pub(crate) fn apply(&self, change: Change, current_startup: StartupStatus) -> SaveResult {
+        // Non-startup preferences never consult the Run key, even when reloading the saved file.
+        let known_startup = matches!(
+            &change,
+            Change::Theme(_)
+                | Change::DeveloperMode(_)
+                | Change::TaskbarBatteryMode(_)
+                | Change::SetTaskbarDeviceHidden { .. }
+                | Change::TaskbarLowBatteryThreshold(_)
+        )
+        .then_some(current_startup);
         let error = self.commit(change).err();
-        // Theme and developer-mode changes never consult the Run key, even when reloading the saved file.
-        let known_startup = matches!(change, Change::Theme(_) | Change::DeveloperMode(_))
-            .then_some(current_startup);
         SaveResult {
             loaded: self.load_with_startup(known_startup),
             error,
@@ -322,6 +378,23 @@ impl AppSettingsStore {
             Change::CloseAction(action) => settings.close_action = action,
             Change::Theme(theme) => settings.theme = theme,
             Change::DeveloperMode(on) => settings.developer_mode = on,
+            Change::TaskbarBatteryMode(mode) => settings.taskbar_battery_mode = mode,
+            Change::SetTaskbarDeviceHidden { key, hidden } => {
+                let key = key.trim();
+                if !key.is_empty() {
+                    if hidden {
+                        settings.taskbar_battery_hidden_devices.push(key.to_owned());
+                    } else {
+                        settings
+                            .taskbar_battery_hidden_devices
+                            .retain(|entry| entry != key);
+                    }
+                }
+            }
+            Change::TaskbarLowBatteryThreshold(threshold) => {
+                settings.taskbar_low_battery_threshold =
+                    crate::theme::clamp_low_battery_threshold(threshold);
+            }
         }
 
         let pending = prepare_settings(path, settings)

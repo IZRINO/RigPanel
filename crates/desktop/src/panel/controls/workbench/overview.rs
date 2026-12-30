@@ -30,7 +30,8 @@ use crate::panel::selection::{Choice, ChoiceGroup};
 use crate::theme::controls::{Button, chamfer_backdrop, section_heading, status_pill};
 use crate::theme::{
     BODY, CAPTION, LH_BODY, LH_CAPTION, LH_TELEMETRY_READOUT, Palette, RADIUS_CHAMFER,
-    RADIUS_CONTROL, RADIUS_SHARP, battery_tone, focus_outline, mono_font, ui_font,
+    RADIUS_CONTROL, RADIUS_SHARP, battery_tone_with_threshold, focus_outline,
+    low_battery_threshold, mono_font, ui_font,
 };
 
 const STAGE_HEIGHT: Pixels = px(280.);
@@ -116,7 +117,11 @@ impl SettingsPanel {
                             _ => return None,
                         };
                         let charging = matches!(fields.get("charging"), Some(Value::Bool(true)));
-                        let tone = battery_tone(percent, charging)?;
+                        let tone = battery_tone_with_threshold(
+                            percent,
+                            charging,
+                            low_battery_threshold(),
+                        )?;
                         Some((percent, charging, tone))
                     })
             })

@@ -52,6 +52,7 @@ fn row(category: DeviceCategory, power_source: PowerSource) -> ModelRow {
         },
         direct_settings: Vec::new(),
         eq_sample_rate_hz: None,
+        telemetry: rigpanel_platform::ModelTelemetryInfo::default(),
     }
 }
 
@@ -785,4 +786,32 @@ fn mouse_telemetry_enforces_read_evidence_shows_asymmetric_xy_and_never_fabricat
     );
     let mismatch_summary = summary(&base_row, Some(&mismatch_active), None).unwrap();
     assert!(mismatch_summary.metrics.iter().all(|m| m.label != "DPI"));
+}
+
+#[test]
+fn card_battery_summary_applies_configured_low_threshold() {
+    let device = row(DeviceCategory::Mouse, PowerSource::Battery);
+    let telemetry = CardTelemetry {
+        battery: Some(BatteryTelemetry {
+            percent: 25,
+            charging: true,
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        summary_with_threshold(&device, Some(&telemetry), None, 30)
+            .unwrap()
+            .battery
+            .unwrap()
+            .tone,
+        BatteryTone::Low
+    );
+    assert_eq!(
+        summary_with_threshold(&device, Some(&telemetry), None, 20)
+            .unwrap()
+            .battery
+            .unwrap()
+            .tone,
+        BatteryTone::Charging
+    );
 }

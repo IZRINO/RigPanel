@@ -52,14 +52,15 @@ pub use presets::{
     load_presets_with, save_user_preset, save_user_preset_with, unique_matching_preset,
 };
 use registry::{DirectTrust, Registry};
-use rigpanel_devices::{DiscoveryError, HidTopologyRequest, UsbId, UsbPresence};
+pub use rigpanel_devices::UsbId;
+use rigpanel_devices::{DiscoveryError, HidTopologyRequest, UsbPresence};
 pub use rigpanel_plugin_api::{
     AmplifierMode, AtomicUnit, AttachmentProof, BatteryReading, CanonicalInputId,
     CapabilityDescriptor, CapabilityError, CapabilityId, Connection, CustomSettingKey, CustomValue,
     DeviceCategory, DeviceModelSpec, DigitalFilter, EndpointCounts, EqBand, EqCurve,
     ExtendedInputKind, ExternalMatch, ExternalSetting, FirmwareVersion, GrantClass, GrantIdentity,
     HidCollectionSpec, InputSurfaceSpec, InputSurfaceView, InputTriggerSpec, Inspection,
-    LogicalDeviceId, MACRO_IR_VERSION, MacroHidAction, MacroOpKind, MacroTriggerMode,
+    LogicalDeviceId, MACRO_IR_VERSION, MacroHidAction, MacroOpKind, MacroTriggerMode, MatchRole,
     ModelCameraPreset, ModelHotspot, Observation, ObservedState, OnboardMacroIr, OnboardMacroSpec,
     Operation, OutputGain, OwnedCapabilityDescriptor, OwnedValueSpec, PatchSelector,
     PeripheralPushPayload, PhysicalDeviceKey, PowerSource, ReadbackRule, Reason, Setting,
@@ -73,6 +74,7 @@ use serde::{Deserialize, Serialize};
 const TIMEOUT: Duration = Duration::from_secs(4);
 const DISCOVERY_VERSION: u8 = 1;
 
+#[derive(Clone)]
 pub struct Dashboard {
     pub devices: Vec<ModelRow>,
     /// Only physical model IDs; used locally for uninstalled source candidates.
@@ -92,6 +94,31 @@ impl Dashboard {
             })
             .map(|row| row.connected_count)
             .sum()
+    }
+}
+
+/// Optional multi-device telemetry, receiver role, and event-push metadata
+/// derived from the package manifest and matched USB entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelTelemetryInfo {
+    pub logical_device: Option<LogicalDeviceId>,
+    pub subdevice_slot: Option<u16>,
+    pub match_role: MatchRole,
+    pub sub_device_probe: bool,
+    pub push_report_aliases: Vec<String>,
+    pub wireless_online: Option<bool>,
+}
+
+impl Default for ModelTelemetryInfo {
+    fn default() -> Self {
+        Self {
+            logical_device: None,
+            subdevice_slot: None,
+            match_role: MatchRole::Direct,
+            sub_device_probe: false,
+            push_report_aliases: Vec::new(),
+            wireless_online: None,
+        }
     }
 }
 
@@ -130,6 +157,7 @@ pub struct ModelRow {
     pub direct_available: plugin_management::PluginPermissions,
     pub direct_settings: Vec<DirectSetting>,
     pub eq_sample_rate_hz: Option<u32>,
+    pub telemetry: ModelTelemetryInfo,
 }
 
 impl ModelRow {
@@ -177,6 +205,10 @@ impl HidTopologyEpoch {
 
     pub(crate) fn contains_target(&self, target: [u64; 8]) -> bool {
         self.0.binary_search(&target).is_ok()
+    }
+
+    pub fn matches_attachment(&self, target: [u64; 8]) -> bool {
+        self.contains_target(target)
     }
 }
 
@@ -659,6 +691,14 @@ impl<B: Backend> Platform<B> {
             } else {
                 None
             };
+            let push_report_aliases = m
+                .hid_collections
+                .iter()
+                .filter(|collection| {
+                    collection.role == rigpanel_plugin_api::HidCollectionRole::EventPush
+                })
+                .map(|collection| collection.alias.clone())
+                .collect();
             devices.push(ModelRow {
                 name: m.device.clone(),
                 vendor_id: usb.vid,
@@ -691,6 +731,14 @@ impl<B: Backend> Platform<B> {
                 direct_available: direct.operations,
                 direct_settings: direct.settings,
                 eq_sample_rate_hz: m.eq_sample_rate_hz,
+                telemetry: ModelTelemetryInfo {
+                    logical_device: Some(LogicalDeviceId::new(m.plugin_id.clone())),
+                    subdevice_slot: None,
+                    match_role: selected.role,
+                    sub_device_probe: selected.sub_device_probe,
+                    push_report_aliases,
+                    wireless_online: None,
+                },
             });
         }
         let mut connected_models = connected.connected_models;
