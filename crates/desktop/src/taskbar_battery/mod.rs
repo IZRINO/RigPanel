@@ -17,21 +17,15 @@
 //! [`TaskbarBatteryHost`] is strictly lazy: when `config.enabled == false`, zero threads,
 //! zero windows, and zero pixel buffers are created.
 
-#[allow(dead_code)]
 pub mod controller;
-#[allow(dead_code)]
 pub mod layout;
-#[allow(dead_code)]
 pub mod model;
-#[allow(dead_code)]
 pub mod surface;
-#[allow(dead_code)]
 mod win32;
 
 #[cfg(test)]
 mod tests;
 
-#[allow(unused_imports)]
 pub use model::{
     ConnectionBadge, DensityPreference, DeviceIconKind, TaskbarDeviceEntry, TaskbarWidgetConfig,
     TaskbarWidgetEvent, TelemetrySource,
@@ -44,7 +38,6 @@ use std::sync::{Arc, Mutex};
 /// When `config.enabled == false`, constructing the host spawns **zero** Win32/UIA threads,
 /// creates **zero** HWNDs, and allocates **zero** pixel buffers. Enabling spawns the host
 /// lazily; disabling or dropping tears down all resources cleanly.
-#[allow(dead_code)]
 pub struct TaskbarBatteryHost {
     config: TaskbarWidgetConfig,
     entries: Vec<TaskbarDeviceEntry>,
@@ -53,7 +46,6 @@ pub struct TaskbarBatteryHost {
     last_error: Arc<Mutex<Option<String>>>,
 }
 
-#[allow(dead_code)]
 impl TaskbarBatteryHost {
     /// Creates a lazy host. No threads, windows, or buffers are created while `enabled` is false.
     pub fn new(
@@ -74,6 +66,7 @@ impl TaskbarBatteryHost {
     }
 
     /// Returns true if the native Win32 worker thread is currently active.
+    #[cfg(test)]
     pub fn is_running(&self) -> bool {
         self.runtime.is_some()
     }
@@ -107,6 +100,7 @@ impl TaskbarBatteryHost {
     }
 
     /// Returns the most recent runtime startup/Win32 error, if any.
+    #[cfg(test)]
     pub fn last_error(&self) -> Option<String> {
         self.last_error.lock().ok().and_then(|err| err.clone())
     }
