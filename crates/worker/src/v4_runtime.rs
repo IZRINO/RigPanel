@@ -25,13 +25,14 @@ use rigpanel_plugin_luau::{
 use rigpanel_plugin_package::loader::{self, Package};
 use std::{
     collections::BTreeMap,
+    fs,
     path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 const PUSH_SEND_TIMEOUT: Duration = Duration::from_secs(2);
@@ -132,12 +133,15 @@ impl WorkerV4State {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop_flag);
         let grants_bg: PathBuf = grants_root.to_path_buf();
-        let plugins_bg: PathBuf = plugins_dir.to_path_buf();
         let plugin_id = target.plugin_id().to_owned();
         let expected_sha = target.expected_sha256().to_owned();
         let alias = req.alias.clone();
         let sender = push_sender.clone();
         let expected_gen = req.generation;
+        let subdevice_slot = req.subdevice_slot;
+        let pkg_path = package.path().ok_or(HostError::OperationFailed)?;
+        let mut pinned_stamp =
+            PinnedPackageStamp::capture(pkg_path).map_err(|_| HostError::OperationFailed)?;
 
         let join = thread::Builder::new()
             .name("rigpanel-worker-hid-pump".into())
@@ -152,10 +156,11 @@ impl WorkerV4State {
                         EventReadOutcome::Timeout => {
                             if !grant_still_valid(
                                 &grants_bg,
-                                &plugins_bg,
-                                &plugin_id,
+                                &package,
                                 &expected_sha,
                                 expected_gen,
+                                &mut pinned_stamp,
+                                true,
                             ) {
                                 break;
                             }
@@ -163,17 +168,18 @@ impl WorkerV4State {
                         EventReadOutcome::Report(bytes) => {
                             if !grant_still_valid(
                                 &grants_bg,
-                                &plugins_bg,
-                                &plugin_id,
+                                &package,
                                 &expected_sha,
                                 expected_gen,
+                                &mut pinned_stamp,
+                                false,
                             ) {
                                 break;
                             }
                             let ctx = ReportContext {
                                 alias: alias.clone(),
                                 usb,
-                                subdevice_slot: 0,
+                                subdevice_slot,
                             };
                             let events = match invoke_on_report(
                                 &package,
@@ -192,7 +198,7 @@ impl WorkerV4State {
                                 plugin_id: plugin_id.clone(),
                                 alias: alias.clone(),
                                 usb: (usb.vid, usb.pid),
-                                subdevice_slot: 0,
+                                subdevice_slot,
                                 attachment: binding,
                                 events,
                             };
@@ -408,24 +414,70 @@ fn load_authorized_v4(
     Ok((package, bytecode))
 }
 
+struct PinnedPackageStamp {
+    path: PathBuf,
+    format: loader::PackageFormat,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl PinnedPackageStamp {
+    fn capture(path: &Path) -> Result<Self, ()> {
+        let meta = fs::symlink_metadata(path).map_err(|_| ())?;
+        if !meta.is_file() {
+            return Err(());
+        }
+        let format = loader::PackageFormat::from_path(path).map_err(|_| ())?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            format,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+
+    /// Validates only the single pinned package file — zero full `plugins/` directory scan.
+    /// Re-reads and re-hashes only when file metadata changes or `force_rehash` is true.
+    fn verify_unchanged(&mut self, expected_sha: &str, force_rehash: bool) -> bool {
+        let Ok(meta) = fs::symlink_metadata(&self.path) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        let len = meta.len();
+        if len > loader::MAX_PACKAGE_BYTES as u64 {
+            return false;
+        }
+        let modified = meta.modified().ok();
+        let meta_changed = len != self.len || modified != self.modified;
+        if !meta_changed && !force_rehash {
+            return true;
+        }
+        let Ok(bytes) = fs::read(&self.path) else {
+            return false;
+        };
+        let Ok(parsed) = loader::parse(self.format, &bytes) else {
+            return false;
+        };
+        if parsed.content_sha256() != expected_sha {
+            return false;
+        }
+        self.len = len;
+        self.modified = modified;
+        true
+    }
+}
+
 fn grant_still_valid(
     grants_root: &Path,
-    plugins_dir: &Path,
-    plugin_id: &str,
+    package: &Package,
     expected_sha: &str,
     expected_gen: rigpanel_plugin_host::protocol::Generation,
+    stamp: &mut PinnedPackageStamp,
+    force_rehash: bool,
 ) -> bool {
-    let Ok(scan) = loader::scan_control_plane(plugins_dir) else {
-        return false;
-    };
-    let Some(package) = scan
-        .packages
-        .iter()
-        .find(|pkg| pkg.manifest().plugin_id == plugin_id)
-    else {
-        return false;
-    };
-    if package.content_sha256() != expected_sha {
+    if !stamp.verify_unchanged(expected_sha, force_rehash) {
         return false;
     }
     let Ok((generation, grants)) =
@@ -504,5 +556,68 @@ mod tests {
         LogicalDeviceId::with_discriminator(&am.plugin_id, "1,7")
             .validate()
             .unwrap();
+    }
+
+    #[test]
+    fn pinned_package_stamp_detects_tamper_and_deletion_without_dir_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_path = dir.path().join("stamp.rgp.luau");
+        let original = r#"--[[rigpanel
+schema_version = 4
+version = "0.1.0"
+grant_version = 1
+plugin_id = "test.stamp"
+device = "Stamp Test"
+short_name = "Stamp"
+category = "mouse"
+power_source = "battery"
+
+[[matches]]
+vid = 0x1234
+pid = 0x5678
+connection = "usb"
+role = "direct"
+
+[[hid_collections]]
+alias = "control"
+role = "control"
+interface = 0
+usage_page = 0xFF00
+usage = 0x0001
+input_bytes = 17
+output_bytes = 17
+input_report_id = 0x08
+output_report_id = 0x08
+
+[[capabilities]]
+id = "device.firmware_version"
+type = "firmware_version"
+access = "read"
+readback = "exact"
+]]
+return { read = function() return "1.0", nil end }
+"#;
+        std::fs::write(&pkg_path, original.as_bytes()).unwrap();
+        let parsed = loader::parse(PackageFormat::SingleFile, original.as_bytes()).unwrap();
+        let expected_sha = parsed.content_sha256().to_owned();
+        let mut stamp = super::PinnedPackageStamp::capture(&pkg_path).unwrap();
+
+        assert!(stamp.verify_unchanged(&expected_sha, false));
+        assert!(stamp.verify_unchanged(&expected_sha, true));
+
+        // Same-length in-place modification is caught on forced rehash (timeout slice).
+        let tampered_same_len = original.replace("\"1.0\"", "\"2.0\"");
+        assert_eq!(tampered_same_len.len(), original.len());
+        std::fs::write(&pkg_path, tampered_same_len.as_bytes()).unwrap();
+        assert!(!stamp.verify_unchanged(&expected_sha, true));
+
+        // Size change is caught immediately even when force_rehash is false.
+        let tampered_diff_len = format!("{original}\n-- extra\n");
+        std::fs::write(&pkg_path, tampered_diff_len.as_bytes()).unwrap();
+        assert!(!stamp.verify_unchanged(&expected_sha, false));
+
+        // Deletion is caught immediately.
+        std::fs::remove_file(&pkg_path).unwrap();
+        assert!(!stamp.verify_unchanged(&expected_sha, false));
     }
 }

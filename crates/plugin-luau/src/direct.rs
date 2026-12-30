@@ -371,6 +371,158 @@ impl<B: ScopedBackend> ScopedDirectHidTransport<B> {
         self.verify_current()
     }
 
+    fn query_collection_once(
+        &mut self,
+        alias: &str,
+        request: &[u8],
+        matches: &dyn Fn(&[u8]) -> MatchOutcome,
+        try_query: bool,
+    ) -> Result<Option<LuauHidReply>, CapabilityError> {
+        if self.phase.is_none() {
+            return Err(CapabilityError::PermissionDenied);
+        }
+        if self.timed_out.is_some() {
+            return Err(CapabilityError::TimedOut);
+        }
+        {
+            let Some(extra) = self.extra_collections.get(alias) else {
+                return Err(CapabilityError::PermissionDenied);
+            };
+            if extra.matcher.role == HidCollectionRole::EventPush
+                || extra.output_ids.is_empty()
+                || extra.input_ids.is_empty()
+                || extra.matcher.output_report_bytes == 0
+                || extra.matcher.input_report_bytes == 0
+            {
+                return Err(CapabilityError::PermissionDenied);
+            }
+            let Some(&first) = request.first() else {
+                return Err(CapabilityError::InvalidResponse);
+            };
+            if !extra.output_ids.contains(&first)
+                || request.len() > usize::from(extra.matcher.output_report_bytes)
+            {
+                return Err(CapabilityError::InvalidResponse);
+            }
+        }
+        self.check_query_budget()?;
+        if self.plan.as_ref().is_some_and(|plan| {
+            plan.reports
+                .iter()
+                .any(|report| zero_padded(&report.bytes) == zero_padded(request))
+        }) {
+            return Err(CapabilityError::UnsafeWrite);
+        }
+        let deadline = self.before_output()?;
+        self.verify_direct_target()?;
+        let Some(extra) = self.extra_collections.get_mut(alias) else {
+            return Err(CapabilityError::PermissionDenied);
+        };
+        extra.backend.verify_unique()?;
+        let expected_input_bytes = usize::from(extra.matcher.input_report_bytes);
+        let allowed_input_ids = extra.input_ids.clone();
+        self.queries += 1;
+        let result = extra.backend.query(
+            request,
+            deadline,
+            &mut self.input_remaining,
+            &mut self.output_may_have_submitted,
+            &|reply| {
+                if reply
+                    .first()
+                    .is_some_and(|id| allowed_input_ids.contains(id))
+                    && reply.len() == expected_input_bytes
+                {
+                    matches(reply)
+                } else {
+                    MatchOutcome::Skipped
+                }
+            },
+        )?;
+        self.verify_current()?;
+        if let Some(extra) = self.extra_collections.get(alias) {
+            extra.backend.verify_current()?;
+        }
+        match result {
+            Some(reply) => {
+                self.matched_in_phase = true;
+                Ok(Some(reply))
+            }
+            None if try_query => Ok(None),
+            None => Err(CapabilityError::TimedOut),
+        }
+    }
+
+    fn send_collection_once(
+        &mut self,
+        alias: &str,
+        report: &PlannedReport,
+    ) -> Result<(), CapabilityError> {
+        if !matches!(self.phase, Some((_, HidPhase::Write))) {
+            return Err(CapabilityError::PermissionDenied);
+        }
+        if self.timed_out.is_some() {
+            return Err(CapabilityError::TimedOut);
+        }
+        let (max_frames, plan_wait) = {
+            let plan = self.plan.as_ref().ok_or(CapabilityError::UnsafeWrite)?;
+            let planned = plan
+                .reports
+                .get(self.sends)
+                .ok_or(CapabilityError::UnsafeWrite)?;
+            if planned.bytes != report.bytes || planned.after_ms != report.after_ms {
+                return Err(CapabilityError::UnsafeWrite);
+            }
+            (plan.max_frames, plan.wait)
+        };
+        {
+            let Some(extra) = self.extra_collections.get(alias) else {
+                return Err(CapabilityError::PermissionDenied);
+            };
+            if extra.matcher.role == HidCollectionRole::EventPush
+                || extra.output_ids.is_empty()
+                || extra.matcher.output_report_bytes == 0
+            {
+                return Err(CapabilityError::PermissionDenied);
+            }
+            let Some(&first) = report.bytes.first() else {
+                return Err(CapabilityError::UnsafeWrite);
+            };
+            if !extra.output_ids.contains(&first)
+                || report.bytes.len() > usize::from(extra.matcher.output_report_bytes)
+            {
+                return Err(CapabilityError::UnsafeWrite);
+            }
+        }
+        if self.sends == 0 {
+            self.verify_direct_target()?;
+            if let Some(extra) = self.extra_collections.get(alias) {
+                extra.backend.verify_unique()?;
+            }
+            self.reserve_wait(plan_wait)?;
+        }
+        self.check_query_budget()?;
+        if self.sends >= max_frames || self.queries + self.sends >= self.budget.max_outputs {
+            return Err(CapabilityError::UnsafeWrite);
+        }
+        let deadline = self.before_output()?;
+        let Some(extra) = self.extra_collections.get_mut(alias) else {
+            return Err(CapabilityError::PermissionDenied);
+        };
+        self.sends += 1;
+        let mut submitted = false;
+        let result = extra.backend.send(report, deadline, &mut submitted);
+        self.output_may_have_submitted |= submitted;
+        self.setting_may_have_submitted |= submitted;
+        result?;
+        self.next_output = Some(self.backend.now() + Duration::from_millis(report.after_ms.into()));
+        self.verify_current()?;
+        if let Some(extra) = self.extra_collections.get(alias) {
+            extra.backend.verify_current()?;
+        }
+        Ok(())
+    }
+
     fn check_query_budget(&self) -> Result<(), CapabilityError> {
         if self.queries >= self.budget.max_queries
             || self.queries + self.sends >= self.budget.max_outputs
@@ -595,59 +747,11 @@ impl<B: ScopedBackend> HidTransport for ScopedDirectHidTransport<B> {
         matches: &dyn Fn(&[u8]) -> MatchOutcome,
         try_query: bool,
     ) -> Result<Option<LuauHidReply>, CapabilityError> {
-        if self.phase.is_none() {
-            return Err(CapabilityError::PermissionDenied);
+        let result = self.query_collection_once(alias, request, matches, try_query);
+        if let Err(error) = result {
+            self.halt_hid(error);
         }
-        self.check_query_budget()?;
-        let deadline = self.before_output()?;
-        let Some(extra) = self.extra_collections.get_mut(alias) else {
-            return Err(CapabilityError::PermissionDenied);
-        };
-        if extra.matcher.role == HidCollectionRole::EventPush
-            || extra.output_ids.is_empty()
-            || extra.input_ids.is_empty()
-            || extra.matcher.output_report_bytes == 0
-            || extra.matcher.input_report_bytes == 0
-        {
-            return Err(CapabilityError::PermissionDenied);
-        }
-        let Some(&first) = request.first() else {
-            return Err(CapabilityError::InvalidResponse);
-        };
-        if !extra.output_ids.contains(&first)
-            || request.len() > usize::from(extra.matcher.output_report_bytes)
-        {
-            return Err(CapabilityError::InvalidResponse);
-        }
-        let expected_input_bytes = usize::from(extra.matcher.input_report_bytes);
-        let allowed_input_ids = extra.input_ids.clone();
-        self.queries += 1;
-        let result = extra.backend.query(
-            request,
-            deadline,
-            &mut self.input_remaining,
-            &mut self.output_may_have_submitted,
-            &|reply| {
-                if reply
-                    .first()
-                    .is_some_and(|id| allowed_input_ids.contains(id))
-                    && reply.len() == expected_input_bytes
-                {
-                    matches(reply)
-                } else {
-                    MatchOutcome::Skipped
-                }
-            },
-        )?;
-        self.verify_current()?;
-        match result {
-            Some(reply) => {
-                self.matched_in_phase = true;
-                Ok(Some(reply))
-            }
-            None if try_query => Ok(None),
-            None => Err(CapabilityError::TimedOut),
-        }
+        result
     }
 
     fn send_collection(
@@ -655,35 +759,11 @@ impl<B: ScopedBackend> HidTransport for ScopedDirectHidTransport<B> {
         alias: &str,
         report: &PlannedReport,
     ) -> Result<(), CapabilityError> {
-        if !matches!(self.phase, Some((_, HidPhase::Write))) {
-            return Err(CapabilityError::PermissionDenied);
+        let result = self.send_collection_once(alias, report);
+        if let Err(error) = result {
+            self.halt_hid(error);
         }
-        self.check_query_budget()?;
-        let deadline = self.before_output()?;
-        let Some(extra) = self.extra_collections.get_mut(alias) else {
-            return Err(CapabilityError::PermissionDenied);
-        };
-        if extra.matcher.role == HidCollectionRole::EventPush
-            || extra.output_ids.is_empty()
-            || extra.matcher.output_report_bytes == 0
-        {
-            return Err(CapabilityError::PermissionDenied);
-        }
-        let Some(&first) = report.bytes.first() else {
-            return Err(CapabilityError::UnsafeWrite);
-        };
-        if !extra.output_ids.contains(&first)
-            || report.bytes.len() > usize::from(extra.matcher.output_report_bytes)
-        {
-            return Err(CapabilityError::UnsafeWrite);
-        }
-        self.sends += 1;
-        let mut submitted = false;
-        let result = extra.backend.send(report, deadline, &mut submitted);
-        self.output_may_have_submitted |= submitted;
-        self.setting_may_have_submitted |= submitted;
-        result?;
-        self.verify_current()
+        result
     }
 }
 
@@ -902,5 +982,279 @@ mod tests {
         }
         transport.complete_hid_phase().unwrap();
         assert!(transport.into_inner().is_complete());
+    }
+
+    fn aux_pair_matchers() -> (
+        HidCollectionMatcher,
+        HidCollectionMatcher,
+        HidCollectionSpec,
+    ) {
+        let ctrl = HidCollectionMatcher {
+            interface_number: 1,
+            usage_page: 0xff02,
+            usage: 2,
+            input_report_bytes: 17,
+            output_report_bytes: 17,
+            input_report_id: 0x08,
+            output_report_id: 0x08,
+            feature_report_bytes: 0,
+            feature_report_id: 0,
+            input_report_ids: vec![],
+            output_report_ids: vec![],
+            feature_report_ids: vec![],
+            role: HidCollectionRole::Control,
+        };
+        let aux = HidCollectionMatcher {
+            role: HidCollectionRole::Auxiliary,
+            ..ctrl.clone()
+        };
+        let spec = HidCollectionSpec {
+            interface: 1,
+            usage_page: 0xff02,
+            usage: 2,
+            input_bytes: 17,
+            output_bytes: 17,
+            input_report_id: 0x08,
+            output_report_id: 0x08,
+        };
+        (ctrl, aux, spec)
+    }
+
+    #[test]
+    fn aux_send_rejects_unplanned_mismatched_and_over_budget_and_halts() {
+        let binding = [1, 2, 3, 4, 5, 6, 7, 8];
+        let (ctrl, aux, _) = aux_pair_matchers();
+        let mut frame1 = vec![0u8; 17];
+        frame1[0..3].copy_from_slice(&[0x08, 0x11, 0x01]);
+        let mut frame2 = vec![0u8; 17];
+        frame2[0..3].copy_from_slice(&[0x08, 0x11, 0x02]);
+
+        // 1. Unplanned aux send is rejected and halts the transport.
+        let mut tx = ScopedDirectHidTransport::with_collections(
+            MockHidTransport::new(binding, vec![]),
+            ctrl.clone(),
+            vec![(
+                "aux".into(),
+                MockHidTransport::new(binding, vec![]),
+                aux.clone(),
+            )],
+            Instant::now() + DEVICE_BUDGET,
+        )
+        .unwrap();
+        tx.begin_hid_phase(
+            &SettingKey::Standard(CapabilityId::MouseMotionSync),
+            HidPhase::Write,
+        )
+        .unwrap();
+        assert_eq!(
+            tx.send_collection(
+                "aux",
+                &PlannedReport {
+                    bytes: frame1.clone(),
+                    after_ms: 0,
+                },
+            ),
+            Err(CapabilityError::UnsafeWrite)
+        );
+        assert_eq!(tx.hid_failure(), Some(CapabilityError::UnsafeWrite));
+
+        // 2. Frozen plan mismatch on `after_ms` is rejected and halts.
+        let mut tx = ScopedDirectHidTransport::with_collections(
+            MockHidTransport::new(binding, vec![]),
+            ctrl.clone(),
+            vec![(
+                "aux".into(),
+                MockHidTransport::new(binding, vec![]),
+                aux.clone(),
+            )],
+            Instant::now() + DEVICE_BUDGET,
+        )
+        .unwrap();
+        tx.freeze_write_plan(&[PlannedReport {
+            bytes: frame1.clone(),
+            after_ms: 20,
+        }])
+        .unwrap();
+        tx.begin_hid_phase(
+            &SettingKey::Standard(CapabilityId::MouseMotionSync),
+            HidPhase::Write,
+        )
+        .unwrap();
+        assert_eq!(
+            tx.send_collection(
+                "aux",
+                &PlannedReport {
+                    bytes: frame1.clone(),
+                    after_ms: 0,
+                },
+            ),
+            Err(CapabilityError::UnsafeWrite)
+        );
+        assert_eq!(tx.hid_failure(), Some(CapabilityError::UnsafeWrite));
+
+        // 3. Matching planned frame succeeds once; second frame exceeds write-frame budget and halts.
+        let mut tx = ScopedDirectHidTransport::with_collections(
+            MockHidTransport::new(binding, vec![]),
+            ctrl,
+            vec![(
+                "aux".into(),
+                MockHidTransport::new(
+                    binding,
+                    vec![MockExchange::TimedSend {
+                        request: frame1.clone(),
+                        after_ms: 20,
+                    }],
+                ),
+                aux,
+            )],
+            Instant::now() + DEVICE_BUDGET,
+        )
+        .unwrap();
+        tx.configure_budget(WriteBudget {
+            max_write_frames: 1,
+            ..WriteBudget::STANDARD
+        });
+        assert_eq!(
+            tx.freeze_write_plan(&[
+                PlannedReport {
+                    bytes: frame1.clone(),
+                    after_ms: 20,
+                },
+                PlannedReport {
+                    bytes: frame2.clone(),
+                    after_ms: 0,
+                },
+            ]),
+            Err(CapabilityError::UnsafeWrite)
+        );
+        tx.freeze_write_plan(&[PlannedReport {
+            bytes: frame1.clone(),
+            after_ms: 20,
+        }])
+        .unwrap();
+        tx.begin_hid_phase(
+            &SettingKey::Standard(CapabilityId::MouseMotionSync),
+            HidPhase::Write,
+        )
+        .unwrap();
+        tx.send_collection(
+            "aux",
+            &PlannedReport {
+                bytes: frame1,
+                after_ms: 20,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            tx.send_collection(
+                "aux",
+                &PlannedReport {
+                    bytes: frame2,
+                    after_ms: 0,
+                },
+            ),
+            Err(CapabilityError::UnsafeWrite)
+        );
+        assert_eq!(tx.hid_failure(), Some(CapabilityError::UnsafeWrite));
+    }
+
+    #[test]
+    fn aux_query_rejects_plan_replay_checks_uniqueness_and_halts_on_error() {
+        let binding = [1, 2, 3, 4, 5, 6, 7, 8];
+        let (ctrl, aux, _) = aux_pair_matchers();
+        let mut req = vec![0u8; 17];
+        req[0..2].copy_from_slice(&[0x08, 0x21]);
+
+        // 1. Replaying a frozen write-plan frame through query_collection is rejected and halts.
+        let mut tx = ScopedDirectHidTransport::with_collections(
+            MockHidTransport::new(binding, vec![]),
+            ctrl.clone(),
+            vec![(
+                "aux".into(),
+                MockHidTransport::new(binding, vec![]),
+                aux.clone(),
+            )],
+            Instant::now() + DEVICE_BUDGET,
+        )
+        .unwrap();
+        tx.freeze_write_plan(&[PlannedReport {
+            bytes: req.clone(),
+            after_ms: 0,
+        }])
+        .unwrap();
+        tx.begin_hid_phase(
+            &SettingKey::Standard(CapabilityId::MouseMotionSync),
+            HidPhase::Read,
+        )
+        .unwrap();
+        assert_eq!(
+            tx.query_collection("aux", &req, &|_| MatchOutcome::Hit, false)
+                .err(),
+            Some(CapabilityError::UnsafeWrite)
+        );
+        assert_eq!(tx.hid_failure(), Some(CapabilityError::UnsafeWrite));
+
+        // 2. Non-unique extra handle fails before output and halts.
+        let mut tx = ScopedDirectHidTransport::with_collections(
+            MockHidTransport::new(binding, vec![]),
+            ctrl.clone(),
+            vec![(
+                "aux".into(),
+                MockHidTransport::new(binding, vec![]).with_verification_error(
+                    rigpanel_plugin_api::mock::MockVerification::Unique,
+                    CapabilityError::TargetAmbiguous,
+                ),
+                aux.clone(),
+            )],
+            Instant::now() + DEVICE_BUDGET,
+        )
+        .unwrap();
+        tx.begin_hid_phase(
+            &SettingKey::Standard(CapabilityId::MouseMotionSync),
+            HidPhase::Read,
+        )
+        .unwrap();
+        assert_eq!(
+            tx.query_collection("aux", &req, &|_| MatchOutcome::Hit, false)
+                .err(),
+            Some(CapabilityError::TargetAmbiguous)
+        );
+        assert_eq!(tx.hid_failure(), Some(CapabilityError::TargetAmbiguous));
+
+        // 3. Query error latches into hid_failure so subsequent operations fail immediately.
+        let mut tx = ScopedDirectHidTransport::with_collections(
+            MockHidTransport::new(binding, vec![]),
+            ctrl,
+            vec![(
+                "aux".into(),
+                MockHidTransport::new(
+                    binding,
+                    vec![MockExchange::FailedQuery {
+                        request: req.clone(),
+                        error: CapabilityError::WorkerIo,
+                        submitted: true,
+                    }],
+                ),
+                aux,
+            )],
+            Instant::now() + DEVICE_BUDGET,
+        )
+        .unwrap();
+        tx.begin_hid_phase(
+            &SettingKey::Standard(CapabilityId::MouseMotionSync),
+            HidPhase::Read,
+        )
+        .unwrap();
+        assert_eq!(
+            tx.query_collection("aux", &req, &|_| MatchOutcome::Hit, false)
+                .err(),
+            Some(CapabilityError::WorkerIo)
+        );
+        assert_eq!(tx.hid_failure(), Some(CapabilityError::WorkerIo));
+        assert_eq!(
+            tx.query_collection("aux", &req, &|_| MatchOutcome::Hit, false)
+                .err(),
+            Some(CapabilityError::WorkerIo)
+        );
     }
 }

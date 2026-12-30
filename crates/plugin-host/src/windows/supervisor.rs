@@ -737,7 +737,24 @@ impl WorkerSupervisor {
         )
     }
 
+    /// Return the active `PhysicalDeviceKey` currently hosting a persistent worker
+    /// for `(plugin_id, content_sha256)`, if any.
+    pub fn active_worker_device_for(
+        &self,
+        plugin_id: &str,
+        content_sha256: &str,
+    ) -> Option<PhysicalDeviceKey> {
+        let workers = self.inner.workers.lock().unwrap_or_else(|e| e.into_inner());
+        workers
+            .iter()
+            .find(|(_, w)| {
+                w.pool_key.plugin_id == plugin_id && w.pool_key.content_sha256 == content_sha256
+            })
+            .map(|(k, _)| *k)
+    }
+
     /// Stop and join the persistent `RGP3` worker's Interrupt-IN pump for `alias`.
+    /// Non-spawning fast path: returns `Ok` immediately if no live matching worker exists.
     pub fn unsubscribe_reports_rgp3(
         &self,
         pool_key: WorkerPoolKey,
@@ -745,15 +762,61 @@ impl WorkerSupervisor {
         body: &str,
         timeout: Duration,
     ) -> Result<String, HostError> {
+        let deadline = Instant::now() + timeout;
+        let has_live = {
+            let workers = self.inner.workers.lock().unwrap_or_else(|e| e.into_inner());
+            workers
+                .get(&pool_key.device)
+                .is_some_and(|w| w.pool_key == pool_key && w.locks_directory == locks_directory)
+        };
+        if !has_live {
+            return Ok(r#"{"unsubscribed":true}"#.to_owned());
+        }
+        let gate = self.gate_for(pool_key.device);
+        let _guard = gate
+            .lock_until(deadline)
+            .map_err(|e| HostError::BeforeDispatch(Box::new(e)))?;
+        let existing = self
+            .inner
+            .workers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pool_key.device);
+        let Some(mut worker) = existing else {
+            return Ok(r#"{"unsubscribed":true}"#.to_owned());
+        };
+        if worker.pool_key != pool_key || worker.locks_directory != locks_directory {
+            self.inner
+                .workers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(pool_key.device, worker);
+            return Ok(r#"{"unsubscribed":true}"#.to_owned());
+        }
+        if !worker.is_alive() {
+            let _ = worker.shutdown(false);
+            return Ok(r#"{"unsubscribed":true}"#.to_owned());
+        }
         let target = ExternalTarget::new(&pool_key.plugin_id, &pool_key.content_sha256)?;
         let payload = target.encode(body)?;
-        self.exchange_rgp3(
-            pool_key,
-            locks_directory,
-            Rgp3MsgType::UnsubscribeReports,
-            &payload,
-            timeout,
-        )
+        match worker.exchange(Rgp3MsgType::UnsubscribeReports, &payload, deadline) {
+            Ok(reply) => {
+                self.inner
+                    .workers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(pool_key.device, worker);
+                Ok(reply)
+            }
+            Err(err) => {
+                let cleanup = worker.shutdown(false);
+                if matches!(cleanup, Err(HostError::CleanupPending)) {
+                    Err(HostError::CleanupPending)
+                } else {
+                    Err(err)
+                }
+            }
+        }
     }
 
     fn exchange_rgp3(

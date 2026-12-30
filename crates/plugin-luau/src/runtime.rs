@@ -674,6 +674,20 @@ impl<'a, T: HidTransport> HidAccess<'a, T> {
         (request, predicate): (LuaValue, LuaValue),
         try_query: bool,
     ) -> mlua::Result<Option<Buffer>> {
+        let result = self.query_named_inner(lua, col, (request, predicate), try_query);
+        if let Err(error) = &result {
+            self.stop(error);
+        }
+        result
+    }
+
+    fn query_named_inner(
+        &self,
+        lua: &Lua,
+        col: &NamedHidCollection,
+        (request, predicate): (LuaValue, LuaValue),
+        try_query: bool,
+    ) -> mlua::Result<Option<Buffer>> {
         let invalid = || Error::external(CapabilityError::InvalidResponse);
         let (LuaValue::Buffer(request), LuaValue::Function(predicate)) = (request, predicate)
         else {
@@ -726,6 +740,9 @@ impl<'a, T: HidTransport> HidAccess<'a, T> {
             }
         };
         let reply = transport.query_collection(&col.alias, &req_bytes, &matches, try_query);
+        if matches!(reply, Err(CapabilityError::CleanupPending)) {
+            return Err(Error::external(CapabilityError::CleanupPending));
+        }
         self.check_active(&**transport)?;
         if let Some(error) = failure.into_inner() {
             return Err(error);
@@ -748,6 +765,25 @@ impl<'a, T: HidTransport> HidAccess<'a, T> {
         if self.policy.read_only {
             return Err(Error::external(CapabilityError::PermissionDenied));
         }
+        let result = self.send_named_checked(col, &request);
+        if let Err(error) = &result {
+            self.stop(error);
+        }
+        result
+    }
+
+    fn send_named_checked(&self, col: &NamedHidCollection, request: &LuaValue) -> mlua::Result<()> {
+        let mut transport = self
+            .transport
+            .try_borrow_mut()
+            .map_err(|_| Error::external(CapabilityError::PermissionDenied))?;
+        let next = self.next_frame.get();
+        let expected = self
+            .policy
+            .frames
+            .ok_or_else(|| Error::external(CapabilityError::PermissionDenied))?
+            .get(next)
+            .ok_or_else(|| Error::external(CapabilityError::UnsafeWrite))?;
         let LuaValue::Buffer(request) = request else {
             return Err(Error::external(CapabilityError::UnsafeWrite));
         };
@@ -758,18 +794,23 @@ impl<'a, T: HidTransport> HidAccess<'a, T> {
         {
             return Err(Error::external(CapabilityError::UnsafeWrite));
         }
-        let mut transport = self
-            .transport
-            .try_borrow_mut()
-            .map_err(|_| Error::external(CapabilityError::PermissionDenied))?;
+        let req_bytes = request.to_vec();
+        if req_bytes != expected.bytes {
+            return Err(Error::external(CapabilityError::UnsafeWrite));
+        }
         self.check_active(&**transport)?;
-        let planned = PlannedReport {
-            bytes: request.to_vec(),
-            after_ms: 0,
-        };
+        if !transport.has_collection(&col.alias) {
+            return Err(Error::external(CapabilityError::PermissionDenied));
+        }
+        if next == 0
+            && let Some(preflight) = self.policy.preflight
+        {
+            preflight().map_err(Error::external)?;
+        }
         transport
-            .send_collection(&col.alias, &planned)
+            .send_collection(&col.alias, expected)
             .map_err(Error::external)?;
+        self.next_frame.set(next + 1);
         self.check_active(&**transport)
     }
     fn query(

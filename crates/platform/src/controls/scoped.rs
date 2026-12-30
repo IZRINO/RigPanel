@@ -1200,6 +1200,7 @@ pub fn subscribe_reports_with(
             usb: (target_usb.vid, target_usb.pid),
             generation,
             target: None,
+            subdevice_slot: 0,
         };
         let body = serde_json::to_string(&req).map_err(|_| CapabilityError::InvalidResponse)?;
         let pool_key = WorkerPoolKey::new(
@@ -1232,16 +1233,19 @@ pub fn unsubscribe_reports_with(
             .content_sha256
             .as_deref()
             .ok_or(CapabilityError::PermissionDenied)?;
+        let Some(active_device) = ctx
+            .supervisor()
+            .active_worker_device_for(&row.plugin_id, sha)
+        else {
+            // Fast path: no live persistent worker for this plugin/digest; never spawn one.
+            return Ok(());
+        };
         let root = ctx.data_dir().grants();
         let req = host::rgp3::UnsubscribeReportsRequest {
             alias: alias.to_owned(),
         };
         let body = serde_json::to_string(&req).map_err(|_| CapabilityError::InvalidResponse)?;
-        let pool_key = WorkerPoolKey::new(
-            row.plugin_id.clone(),
-            sha,
-            PhysicalDeviceKey::new(row.vendor_id, row.product_id),
-        );
+        let pool_key = WorkerPoolKey::new(row.plugin_id.clone(), sha, active_device);
         let locks_dir = lock_directory(&root)?;
         ctx.supervisor()
             .unsubscribe_reports_rgp3(pool_key, &locks_dir, &body, TIMEOUT)

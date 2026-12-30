@@ -384,6 +384,11 @@ fn rgp3_tx75_report_push_demuxes_with_rpc_zero_polling_and_zero_steady_flushes()
             .unwrap();
 
             let sub = ctx.subscribe_peripheral_push();
+            let flushes_before = worker_fence_flush_count();
+            // Non-spawning fast path: unsubscribing with no live worker never spawns or fences.
+            unsubscribe_reports_with(&ctx, &row, "event").unwrap();
+            assert_eq!(worker_fence_flush_count(), flushes_before);
+
             subscribe_reports_with(&ctx, &row, "event").unwrap();
             let flushes_after_spawn = worker_fence_flush_count();
 
@@ -456,6 +461,9 @@ fn rgp3_tx75_report_push_demuxes_with_rpc_zero_polling_and_zero_steady_flushes()
             unsubscribe_reports_with(&ctx, &row, "event").unwrap();
             assert_eq!(worker_fence_flush_count(), flushes_after_spawn);
             ctx.evict_device_worker(rigpanel_plugin_api::PhysicalDeviceKey::new(0x0B05, 0x1D6A));
+            // Evicted worker -> non-spawning fast path again (zero extra fence flushes).
+            unsubscribe_reports_with(&ctx, &row, "event").unwrap();
+            assert_eq!(worker_fence_flush_count(), flushes_after_spawn);
             ctx.shutdown_workers();
         },
     );

@@ -214,9 +214,20 @@ fn remove_sub_device_files(root: &Path, id: &str) -> Result<(), PlatformError> {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if name.starts_with(&prefix)
-            && (name.ends_with(".external.direct-hid.v2.json")
-                || name.ends_with(".external-revision.json"))
+        let Some(rest) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let middle = rest
+            .strip_suffix(".external.direct-hid.v2.json")
+            .or_else(|| rest.strip_suffix(".external-revision.json"));
+        let Some(hex_key) = middle else {
+            continue;
+        };
+        // Reject dotted sibling plugin IDs (e.g. `vendor.mouse.sub.a` when revoking `vendor.mouse`).
+        if !hex_key.is_empty()
+            && hex_key
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             && let Err(err) = remove_grant(entry.path())
         {
             status = Err(err);

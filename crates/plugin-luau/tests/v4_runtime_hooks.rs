@@ -521,3 +521,103 @@ fn on_report_enforces_sandbox_memory_and_deadline() {
         CapabilityError::ResponseTooLarge | CapabilityError::TimedOut
     ));
 }
+
+#[test]
+fn hid_open_aux_rejects_unplanned_send_and_halts_on_query_error() {
+    // 1. Attempting lcd.send inside a write callback when no matching plan covers it fails and halts.
+    let write_src = ATK_PROBE_PLUGIN
+        .replace(
+            "[[capabilities]]",
+            "[[capabilities]]\nid = \"mouse.motion_sync\"\ntype = \"bool\"\naccess = [\"read\", \"onboard\"]\nreadback = \"exact\"\n\n[[capabilities]]",
+        )
+        .replace(
+            "        rigpanel.err(\"unsupported_capability\")",
+            "        if key == \"mouse.motion_sync\" then\n            local req = buffer.create(17)\n            buffer.writeu8(req, 0, 0x08)\n            buffer.writeu8(req, 1, 0x20)\n            local r = hid.query(req, function(buf)\n                return buffer.readu8(buf, 0) == 0x08 and buffer.readu8(buf, 1) == 0x20\n            end)\n            return buffer.readu8(r, 2) == 1, nil\n        end\n        rigpanel.err(\"unsupported_capability\")",
+        )
+        .replace(
+            "    sub_device_probe =",
+            "    encode = function()\n        local f = buffer.create(17)\n        buffer.writeu8(f, 0, 0x08)\n        buffer.writeu8(f, 1, 0x20)\n        return { f }\n    end,\n    write = function(hid)\n        local lcd = hid.open(\"lcd\")\n        local req = buffer.create(42)\n        buffer.writeu8(req, 0, 0x0D)\n        buffer.writeu8(req, 1, 0x0E)\n        lcd.send(req)\n    end,\n    sub_device_probe =",
+        );
+    let pkg = loader::parse(PackageFormat::SingleFile, write_src.as_bytes()).unwrap();
+    let mut cache = BytecodeCache::new();
+    let bc = cache
+        .get_or_compile(pkg.code_sha256(), pkg.source())
+        .unwrap();
+    let binding = [10, 20, 30, 40, 50, 60, 70, 80];
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut read_req = vec![0u8; 17];
+    read_req[0..2].copy_from_slice(&[0x08, 0x20]);
+    let mut read_reply = vec![0u8; 17];
+    read_reply[0..3].copy_from_slice(&[0x08, 0x20, 0]);
+    let transport = ScopedDirectHidTransport::with_collections(
+        MockHidTransport::new(
+            binding,
+            vec![MockExchange::Query {
+                request: read_req,
+                replies: vec![read_reply],
+            }],
+        ),
+        pkg.manifest().hid_collections[0].to_hid_collection_matcher(),
+        vec![(
+            "lcd".into(),
+            MockHidTransport::new(binding, vec![]),
+            pkg.manifest().hid_collections[1].to_hid_collection_matcher(),
+        )],
+        deadline,
+    )
+    .unwrap();
+    let mut ctrl = LuauControl::new_with_bytecode(&pkg, &bc, transport, deadline).unwrap();
+    let before = rigpanel_plugin_api::Setting::from_value(
+        rigpanel_plugin_api::CapabilityId::MouseMotionSync,
+        &rigpanel_plugin_api::Value::Bool(false),
+    )
+    .unwrap();
+    let desired = rigpanel_plugin_api::Setting::from_value(
+        rigpanel_plugin_api::CapabilityId::MouseMotionSync,
+        &rigpanel_plugin_api::Value::Bool(true),
+    )
+    .unwrap();
+    assert_eq!(
+        ctrl.read_value(rigpanel_plugin_api::CapabilityId::MouseMotionSync),
+        Ok(rigpanel_plugin_api::Value::Bool(false))
+    );
+    ctrl.prepare_direct_write(&before, &desired).unwrap();
+    let err = ctrl.write_with_preflight(&desired, &|| Ok(())).unwrap_err();
+    assert_eq!(err, CapabilityError::UnsafeWrite);
+
+    // 2. Aux query error halts transport so a follow-up read cannot issue more I/O.
+    let pkg = loader::parse(PackageFormat::SingleFile, ATK_PROBE_PLUGIN.as_bytes()).unwrap();
+    let bc = cache
+        .get_or_compile(pkg.code_sha256(), pkg.source())
+        .unwrap();
+    let mut lcd_req = vec![0u8; 42];
+    lcd_req[0] = 0x0D;
+    lcd_req[1] = 0x0E;
+    let transport = ScopedDirectHidTransport::with_collections(
+        MockHidTransport::new(binding, vec![]),
+        pkg.manifest().hid_collections[0].to_hid_collection_matcher(),
+        vec![(
+            "lcd".into(),
+            MockHidTransport::new(
+                binding,
+                vec![MockExchange::FailedQuery {
+                    request: lcd_req,
+                    error: CapabilityError::WorkerIo,
+                    submitted: true,
+                }],
+            ),
+            pkg.manifest().hid_collections[1].to_hid_collection_matcher(),
+        )],
+        deadline,
+    )
+    .unwrap();
+    let mut ctrl = LuauControl::new_with_bytecode(&pkg, &bc, transport, deadline).unwrap();
+    assert_eq!(
+        ctrl.read_value(rigpanel_plugin_api::CapabilityId::DeviceFirmwareVersion),
+        Err(CapabilityError::WorkerIo)
+    );
+    assert_eq!(
+        ctrl.read_value(rigpanel_plugin_api::CapabilityId::DeviceFirmwareVersion),
+        Err(CapabilityError::WorkerIo)
+    );
+}

@@ -752,3 +752,32 @@ fn per_logical_device_grants_and_session_bindings_are_strictly_isolated() {
     let b_parent_revoked = authorization_for_sub(root, &package, &sub_b).unwrap();
     assert_eq!(b_parent_revoked.permissions, PluginPermissions::default());
 }
+
+#[test]
+fn revoking_parent_plugin_preserves_dotted_sibling_sub_device_grants() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path();
+    let parent_grant = root.join("vendor.mouse.sub.deadbeef.external.direct-hid.v2.json");
+    let parent_rev = root.join("vendor.mouse.sub.deadbeef.external-revision.json");
+    let sibling_grant = root.join("vendor.mouse.sub.a.sub.cafebabe.external.direct-hid.v2.json");
+    let sibling_rev = root.join("vendor.mouse.sub.a.sub.cafebabe.external-revision.json");
+    let upper_hex = root.join("vendor.mouse.sub.CAFE0001.external.direct-hid.v2.json");
+
+    for path in [
+        &parent_grant,
+        &parent_rev,
+        &sibling_grant,
+        &sibling_rev,
+        &upper_hex,
+    ] {
+        fs::write(path, b"{}").unwrap();
+    }
+
+    external::revoke(root, "vendor.mouse").unwrap();
+
+    assert!(!parent_grant.exists());
+    assert!(!parent_rev.exists());
+    assert!(sibling_grant.exists());
+    assert!(sibling_rev.exists());
+    assert!(upper_hex.exists());
+}

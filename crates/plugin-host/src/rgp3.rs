@@ -60,6 +60,8 @@ pub struct SubscribeReportsRequest {
     pub generation: Generation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<[u64; 8]>,
+    #[serde(default)]
+    pub subdevice_slot: u16,
 }
 
 /// Wire payload for `Rgp3MsgType::UnsubscribeReports`.

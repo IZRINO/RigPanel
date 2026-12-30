@@ -1672,10 +1672,9 @@ impl DirectHidEventReader {
         let current = self.topology.generation();
         self.generation_guard.check(current, force_full, || {
             self.target.verify_attachment()?;
-            self.target
-                .attachment
-                .verify_binding(power_generation()?, self.binding)?;
-            if power_generation()? != self.power {
+            let power = power_generation()?;
+            self.target.attachment.verify_binding(power, self.binding)?;
+            if power != self.power {
                 return Err(HidQueryError::Disconnected.into());
             }
             Ok(())
