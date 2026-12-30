@@ -64,7 +64,7 @@ use super::layout::{
 use super::model::{
     FrameInsets, Rect, TaskbarDeviceEntry, TaskbarEdge, TaskbarWidgetConfig, TaskbarWidgetEvent,
 };
-use super::surface::{DWriteEngine, PremultipliedSurface, RenderOutcome, StripRenderer};
+use super::surface::{PremultipliedSurface, RenderOutcome, StripRenderer};
 
 const TIMER_ZORDER: usize = 1;
 const ZORDER_CHECK_MS: u32 = 500;
@@ -642,19 +642,6 @@ impl WorkerState {
         if self.should_quit {
             return;
         }
-        if self
-            .host_hwnd
-            .is_none_or(|h| !unsafe { IsWindow(Some(h)).as_bool() })
-        {
-            self.attach_strip();
-        }
-        let Some(host) = self.host_hwnd else {
-            self.kill_zorder_timer();
-            return;
-        };
-        let env = self.build_shell_env(host);
-        let fonts = RefCell::new(DWriteEngine::new());
-        let now = Instant::now();
         let entries: Vec<TaskbarDeviceEntry> = self
             .controller
             .projected()
@@ -662,141 +649,168 @@ impl WorkerState {
             .map(|p| p.entry.clone())
             .collect();
         let cfg = self.controller.config().clone();
-        let layout = solve_layout(
-            &entries,
-            &cfg,
-            &env,
-            &fonts,
-            &mut self.controller.hysteresis,
-            self.last_explorer_generation,
-            None,
-            FrameInsets::default(),
-            now,
-        );
-        self.last_explorer_generation = env.explorer_generation;
+        for attempt in 0..2 {
+            if self
+                .host_hwnd
+                .is_none_or(|h| !unsafe { IsWindow(Some(h)).as_bool() })
+            {
+                self.attach_strip();
+            }
+            let Some(host) = self.host_hwnd else {
+                self.kill_zorder_timer();
+                return;
+            };
+            let env = self.build_shell_env(host);
+            let now = Instant::now();
+            let layout = {
+                let fonts = RefCell::new(&mut self.renderer.engine);
+                solve_layout(
+                    &entries,
+                    &cfg,
+                    &env,
+                    &fonts,
+                    &mut self.controller.hysteresis,
+                    self.last_explorer_generation,
+                    None,
+                    FrameInsets::default(),
+                    now,
+                )
+            };
+            self.last_explorer_generation = env.explorer_generation;
 
-        for directive in &layout.directives {
-            match directive {
-                HostDirective::DetachAndReattach => {
-                    self.attach_strip();
-                }
-                HostDirective::PauseBackground(p) => {
-                    if let Some(uia) = &self.uia {
-                        uia.set_paused(*p);
+            let mut reattached = false;
+            for directive in &layout.directives {
+                match directive {
+                    HostDirective::DetachAndReattach => {
+                        self.attach_strip();
+                        reattached = true;
                     }
-                    if *p {
-                        self.kill_zorder_timer();
-                    }
-                }
-                HostDirective::CloseFlyout => {
-                    self.controller.flyout.close();
-                    if let Some(flyout) = &mut self.flyout {
-                        flyout.hide();
-                    }
-                }
-                HostDirective::ReleaseBuffers => {
-                    self.dib.release();
-                    self.renderer.release();
-                    if let Some(flyout) = &mut self.flyout {
-                        flyout.release_buffers();
-                    }
-                }
-                HostDirective::ClickThrough(ct) => {
-                    self.set_click_through(*ct);
-                }
-                HostDirective::Hide => {
-                    self.kill_zorder_timer();
-                    if let Some(strip) = self.strip_hwnd {
-                        unsafe {
-                            let _ = ShowWindow(strip, SW_HIDE);
+                    HostDirective::PauseBackground(p) => {
+                        if let Some(uia) = &self.uia {
+                            uia.set_paused(*p);
+                        }
+                        if *p {
+                            self.kill_zorder_timer();
                         }
                     }
-                    self.strip_visible = false;
+                    HostDirective::CloseFlyout => {
+                        self.controller.flyout.close();
+                        if let Some(flyout) = &mut self.flyout {
+                            flyout.hide();
+                        }
+                    }
+                    HostDirective::ReleaseBuffers => {
+                        self.dib.release();
+                        self.renderer.release();
+                        if let Some(flyout) = &mut self.flyout {
+                            flyout.release_buffers();
+                        }
+                    }
+                    HostDirective::ClickThrough(ct) => {
+                        self.set_click_through(*ct);
+                    }
+                    HostDirective::Hide => {
+                        self.kill_zorder_timer();
+                        if let Some(strip) = self.strip_hwnd {
+                            unsafe {
+                                let _ = ShowWindow(strip, SW_HIDE);
+                            }
+                        }
+                        self.strip_visible = false;
+                    }
+                    HostDirective::Show | HostDirective::EnsureTopZOrder => {}
                 }
-                HostDirective::Show | HostDirective::EnsureTopZOrder => {}
             }
-        }
 
-        if layout.visibility != WidgetVisibility::Visible {
-            return;
-        }
-        let (Some(strip), Some(screen_rect)) = (self.strip_hwnd, layout.strip_rect) else {
-            return;
-        };
-        let w = screen_rect.width().max(1) as u32;
-        let h = screen_rect.height().max(1) as u32;
-        let outcome = self.renderer.render(
-            w,
-            h,
-            env.dpi,
-            env.light_taskbar,
-            layout.vertical,
-            &layout.projection,
-        );
-        let client_x = screen_rect.left - env.taskbar_rect.left;
-        let client_y = screen_rect.top - env.taskbar_rect.top;
-        if outcome == RenderOutcome::Rendered
-            || self.strip_rect != Some(screen_rect)
-            || !self.strip_visible
-        {
-            if let Some(hdc_src) = self.dib.upload(&self.renderer.surface) {
-                let pt_dst = POINT {
-                    x: client_x,
-                    y: client_y,
-                };
-                let size = SIZE {
-                    cx: w as i32,
-                    cy: h as i32,
-                };
-                let pt_src = POINT { x: 0, y: 0 };
-                let blend = BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: 255,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                };
+            if reattached {
+                if attempt == 0 {
+                    continue;
+                }
+                return;
+            }
+
+            if layout.visibility != WidgetVisibility::Visible {
+                return;
+            }
+            let (Some(strip), Some(screen_rect)) = (self.strip_hwnd, layout.strip_rect) else {
+                return;
+            };
+            let w = screen_rect.width().max(1) as u32;
+            let h = screen_rect.height().max(1) as u32;
+            let outcome = self.renderer.render(
+                w,
+                h,
+                env.dpi,
+                env.light_taskbar,
+                layout.vertical,
+                &layout.projection,
+            );
+            let client_x = screen_rect.left - env.taskbar_rect.left;
+            let client_y = screen_rect.top - env.taskbar_rect.top;
+            if outcome == RenderOutcome::Rendered
+                || self.strip_rect != Some(screen_rect)
+                || !self.strip_visible
+            {
+                if let Some(hdc_src) = self.dib.upload(&self.renderer.surface) {
+                    let pt_dst = POINT {
+                        x: client_x,
+                        y: client_y,
+                    };
+                    let size = SIZE {
+                        cx: w as i32,
+                        cy: h as i32,
+                    };
+                    let pt_src = POINT { x: 0, y: 0 };
+                    let blend = BLENDFUNCTION {
+                        BlendOp: AC_SRC_OVER as u8,
+                        BlendFlags: 0,
+                        SourceConstantAlpha: 255,
+                        AlphaFormat: AC_SRC_ALPHA as u8,
+                    };
+                    unsafe {
+                        let _ = UpdateLayeredWindow(
+                            strip,
+                            None,
+                            Some(&pt_dst),
+                            Some(&size),
+                            Some(hdc_src),
+                            Some(&pt_src),
+                            COLORREF(0),
+                            Some(&blend),
+                            ULW_ALPHA,
+                        );
+                    }
+                }
                 unsafe {
-                    let _ = UpdateLayeredWindow(
-                        strip,
-                        None,
-                        Some(&pt_dst),
-                        Some(&size),
-                        Some(hdc_src),
-                        Some(&pt_src),
-                        COLORREF(0),
-                        Some(&blend),
-                        ULW_ALPHA,
+                    let _ = ShowWindow(strip, SW_SHOWNOACTIVATE);
+                }
+            }
+            self.strip_rect = Some(screen_rect);
+            self.strip_visible = true;
+            self.set_zorder_timer(true);
+            self.check_zorder();
+
+            if self.controller.flyout.is_open() {
+                if let Some(flyout) = &mut self.flyout {
+                    flyout.show(
+                        &mut self.renderer.engine,
+                        self.controller.projected(),
+                        screen_rect,
+                        env.taskbar_edge,
+                        env.work_area,
+                        env.light_taskbar,
+                        env.dpi,
+                        self.controller.flyout.hovered_row(),
                     );
                 }
+            } else if let Some(flyout) = &mut self.flyout
+                && flyout.is_visible()
+            {
+                flyout.hide();
             }
-            unsafe {
-                let _ = ShowWindow(strip, SW_SHOWNOACTIVATE);
-            }
+            self.sync_hover_timer();
+            return;
         }
-        self.strip_rect = Some(screen_rect);
-        self.strip_visible = true;
-        self.set_zorder_timer(true);
-        self.check_zorder();
-
-        if self.controller.flyout.is_open() {
-            if let Some(flyout) = &mut self.flyout {
-                flyout.show(
-                    &mut self.renderer.engine,
-                    self.controller.projected(),
-                    screen_rect,
-                    env.taskbar_edge,
-                    env.work_area,
-                    env.light_taskbar,
-                    env.dpi,
-                    self.controller.flyout.hovered_row(),
-                );
-            }
-        } else if let Some(flyout) = &mut self.flyout
-            && flyout.is_visible()
-        {
-            flyout.hide();
-        }
-        self.sync_hover_timer();
     }
 
     fn set_system_paused(&mut self, paused: bool) {
@@ -1120,7 +1134,7 @@ unsafe extern "system" fn ctrl_wnd_proc(
     }
     let state = unsafe { &mut *ptr };
 
-    if msg == state.taskbar_created_msg {
+    if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
         state.explorer_generation = state.explorer_generation.wrapping_add(1);
         state.reconcile();
         return LRESULT(0);

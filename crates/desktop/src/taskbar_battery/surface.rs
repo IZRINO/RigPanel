@@ -750,6 +750,12 @@ impl Fonts for RefCell<DWriteEngine> {
     }
 }
 
+impl Fonts for RefCell<&mut DWriteEngine> {
+    fn measure_text(&self, text: &str, _dpi: u32, px_size: f32) -> (u32, u32) {
+        self.borrow_mut().measure_text_px(text, px_size, true)
+    }
+}
+
 fn pick_font_family(col: &IDWriteFontCollection, candidates: &[&str], fallback: &str) -> String {
     for candidate in candidates {
         let name = HSTRING::from(*candidate);

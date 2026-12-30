@@ -15,7 +15,8 @@ use std::{
     collections::BTreeMap,
     future::Future,
     pin::Pin,
-    task::{Context as TaskContext, Poll},
+    sync::{Arc, Mutex},
+    task::{Context as TaskContext, Poll, Waker},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -490,6 +491,65 @@ impl Status {
     }
 }
 
+#[derive(Default)]
+struct PauseWakeState {
+    notified: bool,
+    waker: Option<Waker>,
+}
+
+#[derive(Default)]
+struct PauseWake {
+    state: Mutex<PauseWakeState>,
+}
+
+impl PauseWake {
+    fn notify(&self) {
+        let waker = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.notified = true;
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn clear(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.notified = false;
+    }
+
+    fn wait(&self) -> PauseWakeFuture<'_> {
+        PauseWakeFuture { wake: self }
+    }
+}
+
+struct PauseWakeFuture<'a> {
+    wake: &'a PauseWake,
+}
+
+impl Future for PauseWakeFuture<'_> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
+        let mut state = self.wake.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.notified {
+            state.notified = false;
+            Poll::Ready(())
+        } else {
+            state.waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+}
+
+impl Drop for PauseWakeFuture<'_> {
+    fn drop(&mut self) {
+        let mut state = self.wake.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.waker = None;
+    }
+}
+
 /// Multi-device push-first battery snapshot table keyed by [`LogicalDeviceId`],
 /// supporting dual-mode deduplication, 1-to-N receiver sub-devices, and
 /// strict authorization/epoch/topology eviction.
@@ -499,6 +559,7 @@ pub(crate) struct Monitor {
     status: Status,
     revision: u64,
     system_paused: bool,
+    pause_wake: Arc<PauseWake>,
     task: Option<Task<()>>,
 }
 
@@ -1155,43 +1216,52 @@ fn sync_push_subscriptions(
     *active = desired;
 }
 
-enum Selected3<A, B, C> {
+enum Selected4<A, B, C, D> {
     First(A),
     Second(B),
     Third(C),
+    Fourth(D),
 }
 
-struct Select3<A, B, C> {
+struct Select4<A, B, C, D> {
     first: Option<Pin<Box<A>>>,
     second: Option<Pin<Box<B>>>,
     third: Option<Pin<Box<C>>>,
+    fourth: Option<Pin<Box<D>>>,
 }
 
-impl<A, B, C> Future for Select3<A, B, C>
+impl<A, B, C, D> Future for Select4<A, B, C, D>
 where
     A: Future,
     B: Future,
     C: Future,
+    D: Future,
 {
-    type Output = Option<Selected3<A::Output, B::Output, C::Output>>;
+    type Output = Option<Selected4<A::Output, B::Output, C::Output, D::Output>>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
         let mut any_pending = false;
         if let Some(fut) = self.first.as_mut() {
             match fut.as_mut().poll(cx) {
-                Poll::Ready(val) => return Poll::Ready(Some(Selected3::First(val))),
+                Poll::Ready(val) => return Poll::Ready(Some(Selected4::First(val))),
                 Poll::Pending => any_pending = true,
             }
         }
         if let Some(fut) = self.second.as_mut() {
             match fut.as_mut().poll(cx) {
-                Poll::Ready(val) => return Poll::Ready(Some(Selected3::Second(val))),
+                Poll::Ready(val) => return Poll::Ready(Some(Selected4::Second(val))),
                 Poll::Pending => any_pending = true,
             }
         }
         if let Some(fut) = self.third.as_mut() {
             match fut.as_mut().poll(cx) {
-                Poll::Ready(val) => return Poll::Ready(Some(Selected3::Third(val))),
+                Poll::Ready(val) => return Poll::Ready(Some(Selected4::Third(val))),
+                Poll::Pending => any_pending = true,
+            }
+        }
+        if let Some(fut) = self.fourth.as_mut() {
+            match fut.as_mut().poll(cx) {
+                Poll::Ready(val) => return Poll::Ready(Some(Selected4::Fourth(val))),
                 Poll::Pending => any_pending = true,
             }
         }
@@ -1232,7 +1302,9 @@ impl Panel {
     }
 
     pub(super) fn set_system_paused_from_taskbar(&mut self, paused: bool) {
-        self.battery.set_system_paused(paused);
+        if self.battery.set_system_paused(paused) {
+            self.battery.pause_wake.notify();
+        }
     }
 
     fn publish_battery(&self, cx: &mut Context<Self>) {
@@ -1374,6 +1446,8 @@ impl Panel {
             let bus = platform_ctx.event_bus().ok();
             let kernel_sub = bus.as_ref().map(|bus| bus.subscribe());
             let push_sub = bus.as_ref().map(|bus| bus.subscribe_push());
+            let pause_wake = Arc::clone(&self.battery.pause_wake);
+            pause_wake.clear();
             let executor = cx.background_executor().clone();
             self.battery.task = Some(cx.spawn(async move |view, cx| {
                 let mut active_subscriptions: BTreeMap<String, (ModelRow, Vec<String>)> =
@@ -1535,14 +1609,15 @@ impl Panel {
                         | PollSchedule::PausedLockOrSleep
                         | PollSchedule::IdleNoEligible => None,
                     };
-                    let raced = Select3 {
+                    let raced = Select4 {
                         first: kernel_sub.as_ref().map(|sub| Box::pin(sub.next_event())),
                         second: push_sub.as_ref().map(|sub| Box::pin(sub.next_event())),
                         third: timer.map(Box::pin),
+                        fourth: Some(Box::pin(pause_wake.wait())),
                     }
                     .await;
                     match raced {
-                        Some(Selected3::First(Some(event))) => {
+                        Some(Selected4::First(Some(event))) => {
                             if is_plugins_invalidation(event.kind) {
                                 platform_ctx.invalidate_plugin_cache();
                             }
@@ -1572,8 +1647,8 @@ impl Panel {
                                 }
                             }
                         }
-                        Some(Selected3::First(None)) => break,
-                        Some(Selected3::Second(Some(push_event))) => {
+                        Some(Selected4::First(None)) => break,
+                        Some(Selected4::Second(Some(push_event))) => {
                             let _ = view.update(cx, |view, cx| {
                                 if view.battery.apply_push_event(
                                     view.dashboard.as_ref(),
@@ -1586,9 +1661,16 @@ impl Panel {
                             });
                             needs_refresh_and_poll = false;
                         }
-                        Some(Selected3::Second(None)) => break,
-                        Some(Selected3::Third(())) => {
+                        Some(Selected4::Second(None)) => break,
+                        Some(Selected4::Third(())) => {
                             needs_refresh_and_poll = true;
+                        }
+                        Some(Selected4::Fourth(())) => {
+                            let Ok(paused) = view.update(cx, |view, _| view.battery.system_paused)
+                            else {
+                                break;
+                            };
+                            needs_refresh_and_poll = !paused;
                         }
                         None => break,
                     }
@@ -2664,5 +2746,43 @@ mod tests {
             6_000,
         ));
         assert_eq!(monitor.snapshot_count(), 1);
+    }
+
+    #[test]
+    fn pause_wake_notifies_parked_and_pre_poll_waiters() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Wake;
+
+        struct CountWaker(AtomicUsize);
+        impl Wake for CountWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let counter = Arc::new(CountWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = TaskContext::from_waker(&waker);
+
+        let wake_signal = PauseWake::default();
+        {
+            let mut fut = std::pin::pin!(wake_signal.wait());
+            assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+            wake_signal.notify();
+            assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+            assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(()));
+        }
+
+        // Pre-poll notification is retained until consumed or cleared.
+        wake_signal.notify();
+        {
+            let mut fut2 = std::pin::pin!(wake_signal.wait());
+            assert_eq!(fut2.as_mut().poll(&mut cx), Poll::Ready(()));
+        }
+
+        wake_signal.notify();
+        wake_signal.clear();
+        let mut fut3 = std::pin::pin!(wake_signal.wait());
+        assert_eq!(fut3.as_mut().poll(&mut cx), Poll::Pending);
     }
 }
