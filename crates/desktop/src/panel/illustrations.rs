@@ -111,7 +111,7 @@ fn asset(assets: &[(&str, &'static [u8])], path: &str) -> Option<&'static [u8]> 
         .map(|(_, data)| *data)
 }
 
-fn line_art(category: DeviceCategory, ink: Hsla) -> AnyElement {
+pub(super) fn line_art(category: DeviceCategory, ink: Hsla) -> AnyElement {
     let name = match category {
         DeviceCategory::DacAmp => DAC,
         DeviceCategory::AudioBox => BOX,
@@ -126,19 +126,19 @@ fn line_art(category: DeviceCategory, ink: Hsla) -> AnyElement {
         .into_any_element()
 }
 
-const MAX_CACHED_IMAGES: usize = 16;
-const MAX_CACHED_DECODED_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_CACHED_IMAGES: usize = 16;
+pub(super) const MAX_CACHED_DECODED_BYTES: usize = 16 * 1024 * 1024;
 
-type ImageKey = (String, String);
+pub(super) type ImageKey = (String, String);
 
 struct CachedImage<V> {
     value: V,
     bytes: usize,
 }
 
-struct ImageCache<V> {
-    revision: u64,
-    in_flight: bool,
+pub(super) struct ImageCache<V> {
+    pub(super) revision: u64,
+    pub(super) in_flight: bool,
     ready: HashMap<ImageKey, CachedImage<V>>,
     order: VecDeque<ImageKey>,
     total_bytes: usize,
@@ -157,7 +157,7 @@ impl<V> Default for ImageCache<V> {
 }
 
 impl<V> ImageCache<V> {
-    fn get(&self, key: &ImageKey) -> Option<&V> {
+    pub(super) fn get(&self, key: &ImageKey) -> Option<&V> {
         self.ready.get(key).map(|entry| &entry.value)
     }
 
@@ -174,7 +174,13 @@ impl<V> ImageCache<V> {
         Some(entry.value)
     }
 
-    fn insert(&mut self, key: ImageKey, value: V, bytes: usize, mut on_drop: impl FnMut(V)) {
+    pub(super) fn insert(
+        &mut self,
+        key: ImageKey,
+        value: V,
+        bytes: usize,
+        mut on_drop: impl FnMut(V),
+    ) {
         if bytes > MAX_CACHED_DECODED_BYTES {
             on_drop(value);
             return;
@@ -215,7 +221,7 @@ impl<V> ImageCache<V> {
         }
     }
 
-    fn release_all(&mut self, mut on_drop: impl FnMut(V)) -> bool {
+    pub(super) fn release_all(&mut self, mut on_drop: impl FnMut(V)) -> bool {
         self.revision = self.revision.wrapping_add(1);
         let had_work = !self.ready.is_empty() || self.in_flight;
         self.in_flight = false;
@@ -249,6 +255,71 @@ impl DeviceImages {
     pub(super) fn release_all(&mut self, cx: &mut App) -> bool {
         self.cache.release_all(|old| cx.drop_image(old, None))
     }
+}
+
+#[derive(Default)]
+pub(super) struct SurfaceImages {
+    pub(super) cache: ImageCache<Arc<RenderImage>>,
+}
+
+impl SurfaceImages {
+    pub(super) fn get(
+        &self,
+        plugin_id: &str,
+        view_id: &str,
+        sha256: &str,
+    ) -> Option<Arc<RenderImage>> {
+        self.cache
+            .get(&(format!("{plugin_id}#{view_id}"), sha256.to_owned()))
+            .cloned()
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        key: ImageKey,
+        image: Arc<RenderImage>,
+        bytes: usize,
+        cx: &mut App,
+    ) {
+        self.cache
+            .insert(key, image, bytes, |old| cx.drop_image(old, None));
+    }
+
+    pub(super) fn release_all(&mut self, cx: &mut App) -> bool {
+        self.cache.release_all(|old| cx.drop_image(old, None))
+    }
+}
+
+pub(super) fn decode_raw_image(
+    key: ImageKey,
+    format: PluginImageFormat,
+    expected_width: u32,
+    expected_height: u32,
+    bytes: Vec<u8>,
+    svg_renderer: &SvgRenderer,
+) -> Option<(ImageKey, Arc<RenderImage>, usize)> {
+    let format = match format {
+        PluginImageFormat::Png => ImageFormat::Png,
+        PluginImageFormat::Webp => ImageFormat::Webp,
+    };
+    let raster = Image::from_bytes(format, bytes)
+        .to_image_data(svg_renderer.clone())
+        .ok()?;
+    let size = raster.size(0);
+    let width = u32::try_from(size.width.0).ok()?;
+    let height = u32::try_from(size.height.0).ok()?;
+    let decoded = (width, height);
+    if raster.frame_count() != 1
+        || (decoded != (expected_width, expected_height)
+            && decoded != (expected_height, expected_width))
+    {
+        return None;
+    }
+    let bytes = decoded_image_bytes(&raster)?;
+    if bytes > MAX_CACHED_DECODED_BYTES {
+        return None;
+    }
+    Some((key, raster, bytes))
 }
 
 impl Panel {
@@ -336,27 +407,14 @@ fn decode_package_image(
     image: PluginDeviceImage,
     svg_renderer: &SvgRenderer,
 ) -> Option<(ImageKey, Arc<RenderImage>, usize)> {
-    let format = match image.format {
-        PluginImageFormat::Png => ImageFormat::Png,
-        PluginImageFormat::Webp => ImageFormat::Webp,
-    };
-    let raster = Image::from_bytes(format, image.bytes)
-        .to_image_data(svg_renderer.clone())
-        .ok()?;
-    let size = raster.size(0);
-    let width = u32::try_from(size.width.0).ok()?;
-    let height = u32::try_from(size.height.0).ok()?;
-    let decoded = (width, height);
-    if raster.frame_count() != 1
-        || (decoded != (image.width, image.height) && decoded != (image.height, image.width))
-    {
-        return None;
-    }
-    let bytes = decoded_image_bytes(&raster)?;
-    if bytes > MAX_CACHED_DECODED_BYTES {
-        return None;
-    }
-    Some(((image.plugin_id, image.content_sha256), raster, bytes))
+    decode_raw_image(
+        (image.plugin_id, image.content_sha256),
+        image.format,
+        image.width,
+        image.height,
+        image.bytes,
+        svg_renderer,
+    )
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -376,7 +434,7 @@ fn resolve_stage_figure(has_image: bool) -> (StageFigureKind, &'static str) {
 /// Soft anti-blend stage backdrop. GPUI 0.3 exposes only 2-stop linear gradients
 /// (no radial gradient), so approximate DESIGN.md's `#162028 -> #0B1014` dark /
 /// `#DAE2E8 -> #E6EBEF` light lift with a restrained vertical sheen.
-fn stage_backdrop(p: Palette) -> Background {
+pub(super) fn stage_backdrop(p: Palette) -> Background {
     linear_gradient(
         180.,
         linear_color_stop(p.stage_glow, 0.),
@@ -384,7 +442,7 @@ fn stage_backdrop(p: Palette) -> Background {
     )
 }
 
-fn optical_reticle(active: bool, connected: bool, p: Palette) -> AnyElement {
+pub(super) fn optical_reticle(active: bool, connected: bool, p: Palette) -> AnyElement {
     let is_dark = p.mode.is_dark();
     let inner_shadow = if is_dark {
         hsla(0., 0., 0., 0.45)

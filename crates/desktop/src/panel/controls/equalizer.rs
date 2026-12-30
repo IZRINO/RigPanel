@@ -506,7 +506,7 @@ impl SettingsPanel {
         self.state.device_curve()
     }
 
-    pub(super) fn render_quick_eq(
+    pub(in crate::panel::controls) fn render_quick_eq(
         &self,
         viewport_width: Pixels,
         cx: &mut Context<Self>,
@@ -715,7 +715,11 @@ impl SettingsPanel {
         }
     }
 
-    pub(super) fn render_equalizer(&self, viewport_width: Pixels, cx: &mut Context<Self>) -> Div {
+    pub(in crate::panel::controls) fn render_equalizer(
+        &self,
+        viewport_width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let Palette {
             border,
             muted,

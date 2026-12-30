@@ -584,6 +584,9 @@ impl Panel {
                                         | "smoke.custom-mixed"
                                         | "smoke.microphone-gain"
                                         | "smoke.sources"
+                                        | "example.atk-f1-extreme-demo"
+                                        | "example.asus-tx75-analog-demo"
+                                        | "smoke.no-image-mouse"
                                 ) && (row.plugin_id != "smoke.sources"
                                     || source_connected)
                                 {

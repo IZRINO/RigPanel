@@ -592,7 +592,10 @@ impl Panel {
         self.window_hidden = true;
         self.home_readback_watch = None;
         if let Some(settings) = &self.settings {
-            settings.update(cx, |settings, cx| settings.release_viewport_gpu(cx));
+            settings.update(cx, |settings, cx| {
+                settings.release_viewport_gpu(cx);
+                settings.release_surface_images(cx);
+            });
         }
         if self.device_images.release_all(cx) {
             self.device_images_released = true;

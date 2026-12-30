@@ -116,6 +116,213 @@ struct State {
     /// disk-backed smoke packages executed in `rigpanel-worker-fixture.exe`.
     mock_custom: HashMap<&'static str, CustomValue>,
     mock_peq: EqCurve,
+    workbench: WorkbenchFixtureState,
+}
+
+struct WorkbenchFixtureState {
+    readings: HashMap<CapabilityId, Setting>,
+    indexed: HashMap<(CapabilityId, rigpanel_platform::PatchSelector), Setting>,
+}
+
+impl WorkbenchFixtureState {
+    fn for_demo() -> Self {
+        use rigpanel_platform::{
+            CanonicalInputId, CapabilityId, MACRO_IR_VERSION, MacroHidAction, MacroTriggerMode,
+            OnboardMacroIr, PatchSelector, Setting, TriggerBindingValue, Value,
+        };
+        let mut readings = HashMap::new();
+        readings.insert(
+            CapabilityId::MouseDpiActive,
+            Setting::Canonical {
+                capability: CapabilityId::MouseDpiActive,
+                value: Value::Integer(2),
+            },
+        );
+        readings.insert(
+            CapabilityId::MousePollingRate,
+            Setting::Canonical {
+                capability: CapabilityId::MousePollingRate,
+                value: Value::Choice("1000".into()),
+            },
+        );
+        readings.insert(
+            CapabilityId::MouseLod,
+            Setting::Canonical {
+                capability: CapabilityId::MouseLod,
+                value: Value::Choice("1mm".into()),
+            },
+        );
+        readings.insert(
+            CapabilityId::MouseDebounce,
+            Setting::Canonical {
+                capability: CapabilityId::MouseDebounce,
+                value: Value::Choice("2ms".into()),
+            },
+        );
+        readings.insert(
+            CapabilityId::MouseSensorAngle,
+            Setting::Canonical {
+                capability: CapabilityId::MouseSensorAngle,
+                value: Value::Integer(0),
+            },
+        );
+        readings.insert(
+            CapabilityId::MouseMotionSync,
+            Setting::Canonical {
+                capability: CapabilityId::MouseMotionSync,
+                value: Value::Bool(true),
+            },
+        );
+        readings.insert(
+            CapabilityId::KeyboardActuation,
+            Setting::Canonical {
+                capability: CapabilityId::KeyboardActuation,
+                value: Value::Integer(1_200),
+            },
+        );
+        readings.insert(
+            CapabilityId::KeyboardDeadZone,
+            Setting::Canonical {
+                capability: CapabilityId::KeyboardDeadZone,
+                value: Value::Integer(100),
+            },
+        );
+        readings.insert(
+            CapabilityId::KeyboardSocd,
+            Setting::Canonical {
+                capability: CapabilityId::KeyboardSocd,
+                value: Value::Bool(false),
+            },
+        );
+        readings.insert(
+            CapabilityId::KeyboardPollingRate,
+            Setting::Canonical {
+                capability: CapabilityId::KeyboardPollingRate,
+                value: Value::Choice("1000".into()),
+            },
+        );
+        readings.insert(
+            CapabilityId::DeviceActiveProfile,
+            Setting::Canonical {
+                capability: CapabilityId::DeviceActiveProfile,
+                value: Value::Integer(1),
+            },
+        );
+
+        let mut indexed = HashMap::new();
+        for (stage_idx, dpi) in [400_i64, 800, 1600, 3200, 6400, 12800, 20000, 26000]
+            .into_iter()
+            .enumerate()
+        {
+            let mut fields = std::collections::BTreeMap::new();
+            fields.insert("x".into(), Value::Integer(dpi));
+            fields.insert("y".into(), Value::Integer(dpi));
+            indexed.insert(
+                (
+                    CapabilityId::MouseDpiStage,
+                    PatchSelector::Stage {
+                        index: stage_idx as u16,
+                    },
+                ),
+                Setting::Canonical {
+                    capability: CapabilityId::MouseDpiStage,
+                    value: Value::Record(fields),
+                },
+            );
+        }
+        for input_name in [
+            "mouse_left",
+            "mouse_right",
+            "mouse_middle",
+            "mouse_back",
+            "mouse_forward",
+        ] {
+            let input = CanonicalInputId::parse(input_name).expect("valid");
+            indexed.insert(
+                (
+                    CapabilityId::MouseRemap,
+                    PatchSelector::Trigger {
+                        input,
+                        profile: None,
+                        layer: None,
+                    },
+                ),
+                Setting::Canonical {
+                    capability: CapabilityId::MouseRemap,
+                    value: Value::TriggerBinding(TriggerBindingValue::Passthrough),
+                },
+            );
+        }
+        indexed.insert(
+            (
+                CapabilityId::MacroOnboard,
+                PatchSelector::MacroSlot {
+                    slot: 0,
+                    profile: None,
+                },
+            ),
+            Setting::Canonical {
+                capability: CapabilityId::MacroOnboard,
+                value: Value::OnboardMacro(OnboardMacroIr {
+                    ir_version: MACRO_IR_VERSION,
+                    trigger_mode: MacroTriggerMode::OnceOnPress,
+                    repeat_interval_ms: None,
+                    repeat_count: None,
+                    events: vec![
+                        MacroHidAction::KeyTap {
+                            input: CanonicalInputId::parse("KeyA").expect("valid"),
+                            hold_ms: Some(10),
+                        },
+                        MacroHidAction::Delay { ms: 20 },
+                    ],
+                }),
+            },
+        );
+        for key_name in ["KeyW", "KeyA", "KeyS", "KeyD", "Space", "encoder_press:0"] {
+            let input = CanonicalInputId::parse(key_name).expect("valid");
+            let mut rt = std::collections::BTreeMap::new();
+            rt.insert("enabled".into(), Value::Bool(key_name == "KeyW"));
+            rt.insert("continuous".into(), Value::Bool(false));
+            rt.insert("press_um".into(), Value::Integer(300));
+            rt.insert("release_um".into(), Value::Integer(300));
+            indexed.insert(
+                (
+                    CapabilityId::KeyboardRapidTrigger,
+                    PatchSelector::Trigger {
+                        input: input.clone(),
+                        profile: None,
+                        layer: None,
+                    },
+                ),
+                Setting::Canonical {
+                    capability: CapabilityId::KeyboardRapidTrigger,
+                    value: Value::Record(rt),
+                },
+            );
+            indexed.insert(
+                (
+                    CapabilityId::KeyboardRemap,
+                    PatchSelector::Trigger {
+                        input,
+                        profile: None,
+                        layer: None,
+                    },
+                ),
+                Setting::Canonical {
+                    capability: CapabilityId::KeyboardRemap,
+                    value: Value::TriggerBinding(TriggerBindingValue::Passthrough),
+                },
+            );
+        }
+        Self { readings, indexed }
+    }
+}
+
+fn is_workbench_smoke_package(id: &str) -> bool {
+    matches!(
+        id,
+        "example.atk-f1-extreme-demo" | "example.asus-tx75-analog-demo" | "smoke.no-image-mouse"
+    )
 }
 
 struct AmpState {
@@ -400,6 +607,7 @@ impl Fixture {
                 ("mode", CustomValue::Choice("normal".into())),
             ]),
             mock_peq: curve,
+            workbench: WorkbenchFixtureState::for_demo(),
         })))
     }
 
@@ -412,6 +620,10 @@ impl Fixture {
         if is_disk_smoke_package(&row.plugin_id) {
             let ctx = ctx.expect("disk-backed smoke requires PlatformContext");
             return self.execute_via_worker_fixture(command, row, ctx);
+        }
+        if is_workbench_smoke_package(&row.plugin_id) {
+            let mut state = self.0.lock().unwrap();
+            return state.execute_workbench(command, row);
         }
         let mut state = self.0.lock().unwrap();
         state.amp.execute(command, row)
@@ -714,6 +926,286 @@ fn leak_static_key(id: &str) -> &'static str {
     }
 }
 
+impl State {
+    fn workbench_descriptors(row: &ModelRow) -> Vec<rigpanel_platform::OwnedCapabilityDescriptor> {
+        use rigpanel_platform::{
+            AtomicUnit, CapabilityId, GrantClass, Operation, OwnedCapabilityDescriptor,
+            OwnedValueSpec, ReadbackRule, TargetRole, Unit, ValueSpec,
+        };
+        const READ_ONBOARD: &[(Operation, GrantClass)] = &[
+            (Operation::Read, GrantClass::Inspect),
+            (Operation::Write, GrantClass::Onboard),
+        ];
+        row.declared_capabilities
+            .iter()
+            .filter_map(|&cap| {
+                let spec = match cap {
+                    CapabilityId::MouseDpiActive => OwnedValueSpec::Static(ValueSpec::Integer {
+                        unit: Unit::Count,
+                        min: 1,
+                        max: 8,
+                        step: 1,
+                    }),
+                    CapabilityId::MousePollingRate => OwnedValueSpec::Choice(
+                        ["125", "250", "500", "1000", "2000", "4000", "8000"]
+                            .into_iter()
+                            .map(str::to_owned)
+                            .collect(),
+                    ),
+                    CapabilityId::MouseLod => OwnedValueSpec::Choice(
+                        ["0.7mm", "1mm", "2mm"]
+                            .into_iter()
+                            .map(str::to_owned)
+                            .collect(),
+                    ),
+                    CapabilityId::MouseDebounce => OwnedValueSpec::Choice(
+                        ["0ms", "1ms", "2ms", "4ms", "8ms", "15ms", "20ms"]
+                            .into_iter()
+                            .map(str::to_owned)
+                            .collect(),
+                    ),
+                    CapabilityId::MouseSensorAngle => OwnedValueSpec::Static(ValueSpec::Integer {
+                        unit: Unit::Degree,
+                        min: -30,
+                        max: 30,
+                        step: 1,
+                    }),
+                    CapabilityId::MouseMotionSync | CapabilityId::KeyboardSocd => {
+                        OwnedValueSpec::Static(ValueSpec::Bool)
+                    }
+                    CapabilityId::KeyboardActuation => OwnedValueSpec::Static(ValueSpec::Integer {
+                        unit: Unit::Micrometer,
+                        min: 100,
+                        max: 3400,
+                        step: 10,
+                    }),
+                    CapabilityId::KeyboardDeadZone => OwnedValueSpec::Static(ValueSpec::Integer {
+                        unit: Unit::Micrometer,
+                        min: 0,
+                        max: 1000,
+                        step: 10,
+                    }),
+                    CapabilityId::KeyboardPollingRate => OwnedValueSpec::Choice(
+                        ["1000", "8000"].into_iter().map(str::to_owned).collect(),
+                    ),
+                    CapabilityId::DeviceActiveProfile => {
+                        OwnedValueSpec::Static(ValueSpec::Integer {
+                            unit: Unit::Count,
+                            min: 1,
+                            max: 6,
+                            step: 1,
+                        })
+                    }
+                    _ => return None,
+                };
+                Some(OwnedCapabilityDescriptor {
+                    id: cap,
+                    scope: TargetRole::PhysicalDevice,
+                    value: spec,
+                    access: READ_ONBOARD,
+                    atomic_unit: AtomicUnit::PhysicalDevice,
+                    readback: ReadbackRule::Exact,
+                    evidence: None,
+                })
+            })
+            .collect()
+    }
+
+    fn execute_workbench(&mut self, command: Command, row: &ModelRow) -> Update {
+        use rigpanel_platform::{PatchSelector, Value};
+        match command {
+            Command::PreviewDirect => {
+                Update::DirectPreview(Ok(Box::new(crate::panel::smoke::direct_preview(row))))
+            }
+            Command::SetDirectPermission { selected, .. } => {
+                let mut updated = row.clone();
+                updated.direct_permissions = selected;
+                updated.direct_authorization = (selected != PluginPermissions::default())
+                    .then(|| DirectAuthorizationEpoch::fixture(2));
+                updated.direct_inspect_authorization = selected
+                    .inspect
+                    .then(|| DirectAuthorizationEpoch::fixture(2));
+                updated.direct_read_authorization = selected
+                    .settings
+                    .read
+                    .then(|| DirectAuthorizationEpoch::fixture(2));
+                self.amp.direct_permissions = selected;
+                Update::DirectPermission {
+                    result: Ok(()),
+                    current: Ok(Box::new(updated)),
+                }
+            }
+            Command::ReadForeground { .. } => {
+                let perms = row.direct_permissions.settings;
+                if !perms.read {
+                    return Update::read(Err(ReadFailure::dispatched(
+                        CapabilityError::PermissionDenied,
+                    )));
+                }
+                let descriptors = Self::workbench_descriptors(row);
+                let readings: Vec<_> = descriptors
+                    .iter()
+                    .filter_map(|d| {
+                        self.workbench
+                            .readings
+                            .get(&d.id)
+                            .cloned()
+                            .map(|val| (d.id, Ok(val)))
+                    })
+                    .collect();
+                let writable: Vec<_> = if perms.onboard {
+                    descriptors.iter().map(|d| d.id).collect()
+                } else {
+                    Vec::new()
+                };
+                let mut indexed_readings = Vec::new();
+                let mut indexed_writable = Vec::new();
+                if row
+                    .declared_capabilities
+                    .contains(&CapabilityId::MouseDpiStage)
+                {
+                    let sel = PatchSelector::Stage { index: 1 };
+                    let key = (CapabilityId::MouseDpiStage, sel.clone());
+                    if let Some(val) = self.workbench.indexed.get(&key).cloned() {
+                        indexed_readings.push((CapabilityId::MouseDpiStage, sel.clone(), Ok(val)));
+                        if perms.onboard {
+                            indexed_writable.push((CapabilityId::MouseDpiStage, sel));
+                        }
+                    }
+                }
+                let controls = Controls::fixture_workbench(
+                    &row.plugin_id,
+                    perms,
+                    descriptors,
+                    readings,
+                    writable,
+                    indexed_readings,
+                    indexed_writable,
+                );
+                Update::Read {
+                    result: Box::new(Ok(controls)),
+                    fresh: Some(Ok(Box::new(row.clone()))),
+                }
+            }
+            Command::ReadIndexed { keys } => {
+                let perms = row.direct_permissions.settings;
+                if !perms.read {
+                    return Update::IndexedRead {
+                        result: Box::new(Err(ReadFailure::dispatched(
+                            CapabilityError::PermissionDenied,
+                        ))),
+                        fresh: Some(Ok(Box::new(row.clone()))),
+                    };
+                }
+                let mut indexed_readings = Vec::new();
+                let mut indexed_writable = Vec::new();
+                for (cap, selector) in keys {
+                    let key = (cap, selector.clone());
+                    if let Some(val) = self.workbench.indexed.get(&key).cloned() {
+                        indexed_readings.push((cap, selector.clone(), Ok(val)));
+                        if perms.onboard {
+                            indexed_writable.push((cap, selector));
+                        }
+                    } else {
+                        indexed_readings.push((
+                            cap,
+                            selector,
+                            Err(CapabilityError::UnsupportedCapability),
+                        ));
+                    }
+                }
+                let controls = Controls::fixture_workbench(
+                    &row.plugin_id,
+                    perms,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    indexed_readings,
+                    indexed_writable,
+                );
+                Update::IndexedRead {
+                    result: Box::new(Ok(controls)),
+                    fresh: Some(Ok(Box::new(row.clone()))),
+                }
+            }
+            Command::Apply {
+                expected, desired, ..
+            } => {
+                let perms = row.direct_permissions.settings;
+                if !perms.read || !perms.onboard {
+                    return Update::Applied {
+                        setting: desired,
+                        write: super::WriteReadback::without_snapshot(Err(
+                            CapabilityError::PermissionDenied,
+                        )),
+                    };
+                }
+                let cap = desired.capability();
+                let current = self.workbench.readings.get(&cap);
+                let result = if current == Some(&desired) {
+                    Ok(ApplyResult::AlreadySet)
+                } else if current != Some(&expected) {
+                    Err(CapabilityError::ExternalChange)
+                } else {
+                    self.workbench.readings.insert(cap, desired.clone());
+                    Ok(ApplyResult::Applied)
+                };
+                Update::Applied {
+                    setting: desired,
+                    write: super::WriteReadback::without_snapshot(result),
+                }
+            }
+            Command::ApplyIndexed {
+                selector,
+                expected,
+                desired,
+                ..
+            } => {
+                let perms = row.direct_permissions.settings;
+                if !perms.read || !perms.onboard {
+                    return Update::IndexedApplied {
+                        selector,
+                        setting: desired,
+                        write: super::WriteReadback::without_snapshot(Err(
+                            CapabilityError::PermissionDenied,
+                        )),
+                    };
+                }
+                let key = (desired.capability(), selector.clone());
+                let current = self.workbench.indexed.get(&key);
+                let matches = |a: &Setting, b: &Setting| match (a, b) {
+                    (
+                        Setting::Canonical {
+                            capability: CapabilityId::MacroOnboard,
+                            value: Value::OnboardMacro(ma),
+                        },
+                        Setting::Canonical {
+                            capability: CapabilityId::MacroOnboard,
+                            value: Value::OnboardMacro(mb),
+                        },
+                    ) => ma.normalize() == mb.normalize(),
+                    _ => a == b,
+                };
+                let result = if current.is_some_and(|c| matches(c, &desired)) {
+                    Ok(ApplyResult::AlreadySet)
+                } else if !current.is_some_and(|c| matches(c, &expected)) {
+                    Err(CapabilityError::ExternalChange)
+                } else {
+                    self.workbench.indexed.insert(key, desired.clone());
+                    Ok(ApplyResult::Applied)
+                };
+                Update::IndexedApplied {
+                    selector,
+                    setting: desired,
+                    write: super::WriteReadback::without_snapshot(result),
+                }
+            }
+            Command::Inspect => self.amp.execute(Command::Inspect, row),
+            _ => unreachable!("unsupported command for workbench smoke package"),
+        }
+    }
+}
+
 impl AmpState {
     fn execute(&mut self, command: Command, row: &ModelRow) -> Update {
         let standard_caps = [
@@ -841,6 +1333,9 @@ impl AmpState {
                 }
             }
             Command::ApplyCustom { .. } => unreachable!("no custom setting on this fixture"),
+            Command::ReadIndexed { .. } | Command::ApplyIndexed { .. } => {
+                unreachable!("no indexed settings on legacy amp fixture")
+            }
         }
     }
 

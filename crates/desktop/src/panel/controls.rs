@@ -5,7 +5,8 @@ use gpui_kit::{
 };
 use rigpanel_platform::{
     ApplyResult, CapabilityError, CapabilityId, ControlPermissions, Controls, CustomSettingKey,
-    CustomValue, EqCurve, GrantClass, LoadedPluginPresets, ModelRow, SessionBinding, Setting,
+    CustomValue, EqCurve, GrantClass, LoadedPluginPresets, ModelRow, PatchSelector, SessionBinding,
+    Setting,
     plugin_management::{self as plugins, DirectGrantPreview, ManagementError, PluginPermissions},
 };
 use rigpanel_presentation as text;
@@ -38,6 +39,7 @@ mod scalars;
 mod smoke;
 mod state;
 mod viewport;
+mod workbench;
 use custom::CustomInputs;
 use equalizer::EqualizerEditor;
 use scalars::ScalarDrafts;
@@ -50,6 +52,7 @@ use state::{
 };
 pub(super) use state::{ReadRecovery, TargetStateUnknown};
 use viewport::DeviceViewport;
+use workbench::WorkbenchState;
 
 impl From<StatusNotice> for Notice {
     fn from(notice: StatusNotice) -> Self {
@@ -105,6 +108,15 @@ enum Command {
         expected: CustomValue,
         desired: CustomValue,
     },
+    ReadIndexed {
+        keys: Vec<(CapabilityId, PatchSelector)>,
+    },
+    ApplyIndexed {
+        binding: SessionBinding,
+        selector: PatchSelector,
+        expected: Setting,
+        desired: Setting,
+    },
     LoadPresets,
     SavePreset {
         replacing: Option<String>,
@@ -125,7 +137,9 @@ impl Command {
             | Self::PreviewDirect
             | Self::SetDirectPermission { .. }
             | Self::Apply { .. }
-            | Self::ApplyCustom { .. } => Channel::Device,
+            | Self::ApplyCustom { .. }
+            | Self::ReadIndexed { .. }
+            | Self::ApplyIndexed { .. } => Channel::Device,
             Self::LoadPresets | Self::SavePreset { .. } | Self::DeletePreset { .. } => {
                 Channel::Presets
             }
@@ -134,11 +148,13 @@ impl Command {
 
     fn pending(&self) -> &'static str {
         match self {
-            Self::ReadForeground { .. } => "正在读取设备设置…",
+            Self::ReadForeground { .. } | Self::ReadIndexed { .. } => "正在读取设备设置…",
             Self::Inspect => "正在检查固件…",
             Self::PreviewDirect => "正在核对控制权限范围…",
             Self::SetDirectPermission { .. } => "正在更新设备控制权限…",
-            Self::Apply { .. } | Self::ApplyCustom { .. } => "正在同步设备…",
+            Self::Apply { .. } | Self::ApplyCustom { .. } | Self::ApplyIndexed { .. } => {
+                "正在同步设备…"
+            }
             Self::LoadPresets => "正在读取本地预设…",
             Self::SavePreset { .. } => "正在保存自定义预设…",
             Self::DeletePreset { .. } => "正在删除自定义预设…",
@@ -211,6 +227,48 @@ impl Command {
                 key,
                 value: desired,
             },
+            Self::ReadIndexed { keys } => {
+                let result = match ctx {
+                    Some(ctx) => platform::read_indexed_settings_with(ctx, row, keys),
+                    None => Err(CapabilityError::GrantUnavailable),
+                }
+                .map_err(ReadFailure::dispatched);
+                match refresh_device(ctx, id) {
+                    Ok(current) => Update::IndexedRead {
+                        result: Box::new(result.and_then(|controls| {
+                            readbacks::confirm_settings(controls, row, &current)
+                                .map_err(readbacks::read_failure)
+                        })),
+                        fresh: Some(Ok(Box::new(current))),
+                    },
+                    Err(error) => Update::IndexedRead {
+                        result: Box::new(result.and(Err(readbacks::read_failure(error)))),
+                        fresh: Some(Err(error)),
+                    },
+                }
+            }
+            Self::ApplyIndexed {
+                binding,
+                selector,
+                expected,
+                desired,
+            } => {
+                let result = match ctx {
+                    Some(ctx) => platform::apply_indexed_setting_with(
+                        ctx,
+                        &binding,
+                        selector.clone(),
+                        expected,
+                        desired.clone(),
+                    ),
+                    None => Err(CapabilityError::GrantUnavailable),
+                };
+                Update::IndexedApplied {
+                    selector,
+                    setting: desired,
+                    write: observe_write_readback(ctx, row, result),
+                }
+            }
             Self::LoadPresets => Update::Presets {
                 changed: PresetChange::Load,
                 result: load_presets_for_row(ctx, row),
@@ -321,13 +379,13 @@ fn live_result(update: &Update) -> Option<LiveOutcome> {
             }
             .into(),
         ),
-        Update::Applied { write, .. } | Update::CustomApplied { write, .. } => {
-            Some(match write.visible_result() {
-                Ok(ApplyResult::Applied | ApplyResult::AlreadySet) => LiveOutcome::Succeeded,
-                Ok(ApplyResult::Unconfirmed) => LiveOutcome::Failed(LiveFailure::Unconfirmed),
-                Err(error) => Err(error).into(),
-            })
-        }
+        Update::Applied { write, .. }
+        | Update::CustomApplied { write, .. }
+        | Update::IndexedApplied { write, .. } => Some(match write.visible_result() {
+            Ok(ApplyResult::Applied | ApplyResult::AlreadySet) => LiveOutcome::Succeeded,
+            Ok(ApplyResult::Unconfirmed) => LiveOutcome::Failed(LiveFailure::Unconfirmed),
+            Err(error) => Err(error).into(),
+        }),
         _ => None,
     }
 }
@@ -354,6 +412,8 @@ fn observe_write_readback(
     }
 }
 
+type StageBoundsCell = std::rc::Rc<std::cell::Cell<Option<(f32, f32, f32, f32)>>>;
+
 pub(super) struct SettingsPanel {
     state: SettingsState,
     focus: FocusHandle,
@@ -364,6 +424,12 @@ pub(super) struct SettingsPanel {
     readback_watch: Option<Task<()>>,
     equalizer: EqualizerEditor,
     viewport: DeviceViewport,
+    workbench: WorkbenchState,
+    surface_images: super::illustrations::SurfaceImages,
+    surface_focus: FocusHandle,
+    surface_stage_bounds: StageBoundsCell,
+    surface_load_revision: u64,
+    _surface_load_task: Option<Task<()>>,
     debug_output: Entity<DebugOutput>,
     platform_ctx: Option<rigpanel_platform::PlatformContext>,
     #[cfg(test)]
@@ -400,6 +466,8 @@ impl SettingsPanel {
         platform_ctx: Option<rigpanel_platform::PlatformContext>,
         cx: &App,
     ) -> Self {
+        let mut workbench = WorkbenchState::default();
+        workbench.refresh_domains(device, None);
         Self {
             state: SettingsState::new(device, firmware, recovery),
             focus: cx.focus_handle(),
@@ -410,6 +478,12 @@ impl SettingsPanel {
             readback_watch: None,
             equalizer: EqualizerEditor::new(device.package_presets_declared),
             viewport: DeviceViewport::new(cx),
+            workbench,
+            surface_images: super::illustrations::SurfaceImages::default(),
+            surface_focus: cx.focus_handle(),
+            surface_stage_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
+            surface_load_revision: 0,
+            _surface_load_task: None,
             debug_output,
             platform_ctx,
             #[cfg(test)]
@@ -420,6 +494,7 @@ impl SettingsPanel {
     fn activate(&mut self, prompt_on_entry: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
         self.start_viewport_load(window, cx);
+        self.start_input_surface_load(window, cx);
         if self.has_equalizer() {
             self.begin(Command::LoadPresets, window, cx);
         }
@@ -452,6 +527,129 @@ impl SettingsPanel {
 
     fn show_recovery_notice(&mut self) {
         self.state.show_recovery_notice();
+    }
+
+    fn start_input_surface_load(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(sha256) = self.state.row.content_sha256.clone() else {
+            return;
+        };
+        let Some(platform_ctx) = self.platform_ctx.clone() else {
+            return;
+        };
+        let plugin_id = self.state.row.plugin_id.clone();
+        self.surface_load_revision = self.surface_load_revision.wrapping_add(1);
+        let revision = self.surface_load_revision;
+        let svg_renderer = cx.svg_renderer();
+        let work = cx.background_executor().spawn(async move {
+            let loaded = rigpanel_platform::load_plugin_input_surface_with(
+                &platform_ctx,
+                &plugin_id,
+                &sha256,
+            )?;
+            let decoded: Vec<_> = loaded
+                .view_images
+                .into_iter()
+                .filter_map(|view_img| {
+                    let key = (
+                        format!("{}#{}", plugin_id, view_img.view_id),
+                        sha256.clone(),
+                    );
+                    super::illustrations::decode_raw_image(
+                        key,
+                        view_img.format,
+                        view_img.width,
+                        view_img.height,
+                        view_img.bytes,
+                        &svg_renderer,
+                    )
+                })
+                .collect();
+            Some((loaded.surface, loaded.onboard_macro, decoded))
+        });
+        self._surface_load_task = Some(cx.spawn_in(window, async move |view, cx| {
+            let outcome = work.await;
+            let _ = view.update_in(cx, |view, _, cx| {
+                if view.surface_load_revision != revision {
+                    if let Some((_, _, decoded)) = outcome {
+                        for (_, image, _) in decoded {
+                            cx.drop_image(image, None);
+                        }
+                    }
+                    return;
+                }
+                if let Some((surface, onboard_macro, decoded)) = outcome {
+                    view.workbench.fallback_to_line_art =
+                        !surface.views.is_empty() && decoded.is_empty();
+                    for (key, image, bytes) in decoded {
+                        view.surface_images.insert(key, image, bytes, cx);
+                    }
+                    view.workbench.set_input_surface(
+                        Some(surface),
+                        onboard_macro,
+                        &view.state.row,
+                        view.state.controls.as_ref(),
+                    );
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    pub(in crate::panel) fn release_surface_images(&mut self, cx: &mut Context<Self>) {
+        self.surface_load_revision = self.surface_load_revision.wrapping_add(1);
+        self._surface_load_task = None;
+        self.surface_images.release_all(cx);
+    }
+
+    fn read_indexed_keys(
+        &mut self,
+        keys: Vec<(CapabilityId, PatchSelector)>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if keys.is_empty() || self.finishing_settings() || !self.can_read() {
+            return;
+        }
+        self.dispatch(
+            Command::ReadIndexed { keys },
+            Some(LiveOperation::Read),
+            window,
+            cx,
+        );
+    }
+
+    fn apply_indexed_setting(
+        &mut self,
+        selector: PatchSelector,
+        expected: Setting,
+        desired: Setting,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cap = desired.capability();
+        if self.finishing_settings() || !self.state.can_read_direct_settings() {
+            return;
+        }
+        let binding = self
+            .workbench
+            .indexed_bindings
+            .get(&(cap, selector.clone()))
+            .cloned()
+            .or_else(|| self.state.controls.as_ref().map(|c| c.binding.clone()));
+        let Some(binding) = binding else {
+            return;
+        };
+        self.dispatch(
+            Command::ApplyIndexed {
+                binding,
+                selector,
+                expected,
+                desired,
+            },
+            Some(LiveOperation::Apply),
+            window,
+            cx,
+        );
     }
 
     fn can_read_direct_settings(&self) -> bool {
@@ -680,6 +878,43 @@ impl SettingsPanel {
                     self.receive_custom_write(key, value, result, window, cx);
                 }
             }
+            Update::IndexedRead { result, fresh } => {
+                if let Some(current) = fresh {
+                    self.reconcile_readbacks(current.map(|row| *row), cx);
+                }
+                match *result {
+                    Ok(controls) if controls.direct_permissions.read => {
+                        self.workbench.ingest_controls(&self.state.row, &controls);
+                    }
+                    Ok(_) => {
+                        self.state
+                            .error("未能读取设备设置", CapabilityError::PermissionDenied);
+                    }
+                    Err(failure) => {
+                        self.state.error("未能读取设备设置", failure.error);
+                    }
+                }
+            }
+            Update::IndexedApplied {
+                selector,
+                setting,
+                write,
+            } => {
+                if let Some(result) = self.receive_write_readback(write, window, cx) {
+                    if let Some(failure) = apply_failure(result) {
+                        let msg = failure.notice.detail.clone();
+                        self.workbench
+                            .rollback_indexed_write(setting.capability(), selector, msg);
+                        self.handle_write_failure(failure, result, window, cx);
+                    } else {
+                        let msg = match result {
+                            Ok(ApplyResult::AlreadySet) => "已与设备一致".to_owned(),
+                            _ => "已写入并读回确认".to_owned(),
+                        };
+                        self.workbench.confirm_indexed_write(selector, setting, msg);
+                    }
+                }
+            }
             Update::Presets { changed, result } => match result {
                 Ok(loaded) => {
                     self.equalizer.load_presets(loaded.presets);
@@ -742,6 +977,7 @@ impl SettingsPanel {
                 self.scalars = ScalarDrafts::default();
                 self.custom_inputs.clear();
                 self.equalizer.clear_device();
+                self.workbench.clear_readings();
             }
         }
         if reconciled.display_state_changed {
@@ -798,6 +1034,7 @@ impl SettingsPanel {
                 self.scalars = ScalarDrafts::default();
                 self.custom_inputs.clear();
                 self.equalizer.clear_device();
+                self.workbench.clear_readings();
             }
             WriteFailureOutcome::ResetDrafts => {
                 self.scalars.reset_unapplied(window, cx);
@@ -818,6 +1055,7 @@ impl SettingsPanel {
             ReadOutcome::Replaced { peq_curve } => {
                 if let Some(controls) = &self.state.controls {
                     self.scalars.refresh_from(controls, window, cx);
+                    self.workbench.ingest_controls(&self.state.row, controls);
                 }
                 if let Some(curve) = peq_curve {
                     self.equalizer.use_device(curve, window, cx);
@@ -832,6 +1070,7 @@ impl SettingsPanel {
                 self.scalars = ScalarDrafts::default();
                 self.custom_inputs.clear();
                 self.equalizer.clear_device();
+                self.workbench.clear_readings();
             }
         }
     }
@@ -1227,7 +1466,16 @@ impl Render for SettingsPanel {
         let shell = PageShell::for_viewport(full_width, rail::rail_width(full_width));
         let active = self.state.tab;
         let wide = full_width >= px(1120.);
-        let viewport_section = (active == Tab::Adjust)
+        let use_workbench = workbench::is_workbench_device(
+            &self.state.row,
+            self.state.controls.as_ref(),
+            self.workbench.surface.spec(),
+        );
+        let active_domain = self
+            .workbench
+            .active_domain
+            .or_else(|| self.workbench.domains.first().copied());
+        let viewport_section = (!use_workbench && active == Tab::Adjust)
             .then(|| {
                 self.render_device_viewport(if wide { px(360.) } else { px(240.) }, window, cx)
             })
@@ -1236,65 +1484,77 @@ impl Render for SettingsPanel {
             .id("detail-body")
             .accessibility_id("detail-body")
             .role(Role::TabPanel)
-            .aria_label(match active {
-                Tab::Adjust => "常规设置",
-                Tab::Equalizer => "均衡器",
+            .aria_label(if use_workbench {
+                active_domain.map_or("设备工作台", workbench::WorkbenchDomain::label)
+            } else {
+                match active {
+                    Tab::Adjust => "常规设置",
+                    Tab::Equalizer => "均衡器",
+                }
             })
             .flex()
             .flex_col()
             .gap_4()
             .py_4()
             .w_full();
-        body = match active {
-            Tab::Adjust => {
-                let controls_stack = div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .when(self.has_standard_scalars(), |col| {
-                        col.child(self.render_scalars(cx))
-                    })
-                    .when(self.shows_quick_eq(), |col| {
-                        col.child(self.render_quick_eq(full_width, cx))
-                    })
-                    .when(!self.state.row.custom_settings.is_empty(), |col| {
-                        col.child(self.render_custom_settings(cx))
-                    });
-                if let Some(viewport) = viewport_section {
-                    if wide {
-                        body.child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .gap_4()
-                                .w_full()
-                                .child(div().w(relative(0.46)).flex_shrink_0().child(viewport))
-                                .child(controls_stack),
-                        )
-                    } else {
-                        body.child(viewport).child(controls_stack)
-                    }
-                } else {
-                    body.child(controls_stack)
-                }
+        body = if use_workbench {
+            if let Some(domain) = active_domain {
+                body.child(self.render_workbench_body(domain, full_width, cx))
+            } else {
+                body
             }
-            Tab::Equalizer => body
-                .when(
-                    self.state.row.package_presets_declared && !self.peq_write_available(),
-                    |body| {
-                        body.child(
-                            NoticeBar::new(
-                                "eq-preview-only-notice",
-                                NoticeTone::Info,
-                                "此插件的均衡器预设当前仅供本机预览",
+        } else {
+            match active {
+                Tab::Adjust => {
+                    let controls_stack = div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .when(self.has_standard_scalars(), |col| {
+                            col.child(self.render_scalars(cx))
+                        })
+                        .when(self.shows_quick_eq(), |col| {
+                            col.child(self.render_quick_eq(full_width, cx))
+                        })
+                        .when(!self.state.row.custom_settings.is_empty(), |col| {
+                            col.child(self.render_custom_settings(cx))
+                        });
+                    if let Some(viewport) = viewport_section {
+                        if wide {
+                            body.child(
+                                div()
+                                    .flex()
+                                    .items_start()
+                                    .gap_4()
+                                    .w_full()
+                                    .child(div().w(relative(0.46)).flex_shrink_0().child(viewport))
+                                    .child(controls_stack),
                             )
-                            .alert(false),
-                        )
-                    },
-                )
-                .child(self.render_equalizer(full_width, cx)),
+                        } else {
+                            body.child(viewport).child(controls_stack)
+                        }
+                    } else {
+                        body.child(controls_stack)
+                    }
+                }
+                Tab::Equalizer => body
+                    .when(
+                        self.state.row.package_presets_declared && !self.peq_write_available(),
+                        |body| {
+                            body.child(
+                                NoticeBar::new(
+                                    "eq-preview-only-notice",
+                                    NoticeTone::Info,
+                                    "此插件的均衡器预设当前仅供本机预览",
+                                )
+                                .alert(false),
+                            )
+                        },
+                    )
+                    .child(self.render_equalizer(full_width, cx)),
+            }
         };
         let has_direct_access = self.state.row.direct_available.settings.read
             || self.state.row.direct_available.inspect;
@@ -1417,7 +1677,27 @@ impl Render for SettingsPanel {
                     .py_2()
                     .border_b_1()
                     .border_color(palette.border)
-                    .child(
+                    .child(if use_workbench {
+                        let current = active_domain.unwrap_or(workbench::WorkbenchDomain::Overview);
+                        ChoiceGroup::new(
+                            "wb-domain-tabs",
+                            "设备工作台能力域",
+                            self.workbench
+                                .domains
+                                .iter()
+                                .copied()
+                                .map(|domain| Choice::new(domain.id(), domain.label(), domain)),
+                            current,
+                        )
+                        .tabs(
+                            palette,
+                            cx.listener(|view, &domain, _, cx| {
+                                view.workbench.set_domain(domain);
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element()
+                    } else {
                         ChoiceGroup::new(
                             "device-tabs",
                             "设备设置页面",
@@ -1439,8 +1719,9 @@ impl Render for SettingsPanel {
                                 view.state.tab = tab;
                                 cx.notify();
                             }),
-                        ),
-                    )
+                        )
+                        .into_any_element()
+                    })
                     .child(
                         div()
                             .flex()

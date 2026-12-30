@@ -13,7 +13,7 @@ use std::{
 use rigpanel_platform::{
     ApplyResult, CapabilityError, CapabilityId, ControlPermissions, Controls, CustomSettingKey,
     CustomValue, EqCurve, ExternalSetting, GrantClass, LoadedPluginPresets, ModelRow, Operation,
-    Setting,
+    PatchSelector, Setting,
     plugin_management::{DirectGrantPreview, ManagementError},
 };
 use rigpanel_presentation as text;
@@ -190,6 +190,15 @@ pub(super) enum Update {
         value: CustomValue,
         write: WriteReadback,
     },
+    IndexedRead {
+        result: Box<Result<Controls, ReadFailure>>,
+        fresh: Option<Result<Box<ModelRow>, CapabilityError>>,
+    },
+    IndexedApplied {
+        selector: PatchSelector,
+        setting: Setting,
+        write: WriteReadback,
+    },
     Presets {
         changed: PresetChange,
         result: Result<LoadedPluginPresets, CapabilityError>,
@@ -215,9 +224,17 @@ impl Update {
                 Ok(controls) => read_errors(controls).any(unclear),
                 Err(_) => false,
             },
-            Self::Applied { write, .. } => {
+            Self::Applied { write, .. } | Self::IndexedApplied { write, .. } => {
                 write.result == Ok(ApplyResult::Unconfirmed) || write.result.is_err_and(unclear)
             }
+            Self::IndexedRead { result, .. } => match result.as_ref() {
+                Err(ReadFailure {
+                    dispatched: true,
+                    error,
+                }) => unclear(*error),
+                Ok(controls) => read_errors(controls).any(unclear),
+                Err(_) => false,
+            },
             Self::CustomApplied { write, .. } => {
                 write.result == Ok(ApplyResult::Unconfirmed)
                     || write.result.is_err_and(|error| {
@@ -331,6 +348,9 @@ impl ReadRecovery {
                 Err(_) => {}
             },
             Update::Applied { setting, .. } if update.state_unknown() => {
+                require(RecoveryRequirement::Standard(setting.capability()));
+            }
+            Update::IndexedApplied { setting, .. } if update.state_unknown() => {
                 require(RecoveryRequirement::Standard(setting.capability()));
             }
             Update::CustomApplied { key, .. } if update.state_unknown() => {

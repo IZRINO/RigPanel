@@ -244,7 +244,10 @@ fn slider_setting(id: CapabilityId, value: f32) -> Option<Setting> {
 }
 
 impl SettingsPanel {
-    pub(super) fn render_scalars(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(in crate::panel::controls) fn render_scalars(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let palette = Palette::new(cx);
         let list = div()
             .id("scalar-settings")
