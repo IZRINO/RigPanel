@@ -67,11 +67,11 @@ pub(super) fn read_device(
     }
 }
 
-fn read_failure(error: CapabilityError) -> ReadFailure {
+pub(super) fn read_failure(error: CapabilityError) -> ReadFailure {
     ReadFailure::preflight(error)
 }
 
-fn confirm_settings(
+pub(super) fn confirm_settings(
     mut controls: Controls,
     requested: &ModelRow,
     current: &ModelRow,

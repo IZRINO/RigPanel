@@ -345,6 +345,16 @@ impl Package {
         DeviceImage::prepare(path, self.asset(path)?)
     }
 
+    /// Return decoder input for one declared `[input_surface]` view image
+    /// after verifying its manifest declaration and container header.
+    pub fn input_surface_image(&self, path: &str) -> Option<DeviceImage<'_>> {
+        let surface = self.manifest.input_surface.as_ref()?;
+        if !surface.views.iter().any(|view| view.image == path) {
+            return None;
+        }
+        DeviceImage::prepare(path, self.asset(path)?)
+    }
+
     /// Return the explicitly declared 3D model specification, if any.
     pub fn device_model_spec(&self) -> Option<&DeviceModelSpec> {
         self.manifest.device_model.as_ref()

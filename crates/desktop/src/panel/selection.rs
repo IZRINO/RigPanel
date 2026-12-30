@@ -515,6 +515,7 @@ impl RenderOnce for SegmentedRadio {
         // Kit 0.11's segmented group paints the joined ends and shared edges. Its
         // toggles expose Button and single() permits zero checks. Keep its skin
         // inert and hidden from UIA. Native radios own focus, hit testing and state.
+        let decoration_id = format!("decoration:{}", self.id);
         RadioGroup::new(self.id.clone())
             .accessibility_id(self.id)
             .aria_label(self.label)
@@ -524,7 +525,7 @@ impl RenderOnce for SegmentedRadio {
             .min_w_0()
             .child(
                 div()
-                    .id("decoration")
+                    .id(decoration_id)
                     .role(Role::Group)
                     .a11y_synthetic_children(|tree| tree.parent_node().set_hidden())
                     .absolute()

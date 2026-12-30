@@ -40,10 +40,12 @@ pub use event_bus::{
 };
 pub use package_resources::{
     LoadedPluginPresets, PluginDeviceImage, PluginDeviceModel, PluginImageFormat,
-    delete_plugin_user_preset, delete_plugin_user_preset_with, load_plugin_device_images,
-    load_plugin_device_images_with, load_plugin_device_model, load_plugin_device_model_with,
-    load_plugin_presets, load_plugin_presets_with, load_plugin_presets_with_status,
-    load_plugin_presets_with_status_for, save_plugin_user_preset, save_plugin_user_preset_with,
+    PluginInputSurface, PluginSurfaceViewImage, delete_plugin_user_preset,
+    delete_plugin_user_preset_with, load_plugin_device_images, load_plugin_device_images_with,
+    load_plugin_device_model, load_plugin_device_model_with, load_plugin_input_surface,
+    load_plugin_input_surface_with, load_plugin_presets, load_plugin_presets_with,
+    load_plugin_presets_with_status, load_plugin_presets_with_status_for, save_plugin_user_preset,
+    save_plugin_user_preset_with,
 };
 pub use presets::{
     EqPreset, PresetGroup, PresetSource, delete_user_preset, delete_user_preset_with, load_presets,
@@ -56,12 +58,13 @@ pub use rigpanel_plugin_api::{
     CapabilityDescriptor, CapabilityError, CapabilityId, Connection, CustomSettingKey, CustomValue,
     DeviceCategory, DeviceModelSpec, DigitalFilter, EndpointCounts, EqBand, EqCurve,
     ExtendedInputKind, ExternalMatch, ExternalSetting, FirmwareVersion, GrantClass, GrantIdentity,
-    HidCollectionSpec, InputSurfaceSpec, Inspection, LogicalDeviceId, ModelCameraPreset,
-    ModelHotspot, Observation, ObservedState, OnboardMacroIr, OnboardMacroSpec, Operation,
-    OutputGain, OwnedCapabilityDescriptor, OwnedValueSpec, PatchSelector, PeripheralPushPayload,
-    PhysicalDeviceKey, PowerSource, ReadbackRule, Reason, Setting, SettingKey, SettingValue,
-    SubDeviceDescriptor, TargetRole, TelemetryEvent, TriggerBindingValue, Unit, Value, ValueSpec,
-    ValueSpecView, WorkerPoolKey, parse_physical_choice,
+    HidCollectionSpec, InputSurfaceSpec, InputSurfaceView, InputTriggerSpec, Inspection,
+    LogicalDeviceId, MACRO_IR_VERSION, MacroHidAction, MacroOpKind, MacroTriggerMode,
+    ModelCameraPreset, ModelHotspot, Observation, ObservedState, OnboardMacroIr, OnboardMacroSpec,
+    Operation, OutputGain, OwnedCapabilityDescriptor, OwnedValueSpec, PatchSelector,
+    PeripheralPushPayload, PhysicalDeviceKey, PowerSource, ReadbackRule, Reason, Setting,
+    SettingKey, SettingValue, SubDeviceDescriptor, TargetRole, TelemetryEvent, TriggerBindingValue,
+    TriggerSource, Unit, Value, ValueSpec, ValueSpecView, WorkerPoolKey, parse_physical_choice,
 };
 pub use rigpanel_plugin_host::worker_fence_flush_count;
 use rigpanel_plugin_host::{self as host, HostError};

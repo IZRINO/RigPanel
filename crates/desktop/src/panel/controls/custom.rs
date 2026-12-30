@@ -238,7 +238,7 @@ impl SettingsPanel {
         self.dispatch_staged(window, cx);
     }
 
-    pub(super) fn render_custom_settings(
+    pub(in crate::panel::controls) fn render_custom_settings(
         &self,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
