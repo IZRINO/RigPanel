@@ -83,6 +83,7 @@ impl SettingsPanel {
         let can_add = mouse.stages.len() < max_stages;
         let active_stage = mouse.active_stage_draft;
         let two_col = full_width >= px(760.);
+        let compact_ticks = (two_col && full_width < px(1000.)) || full_width < px(500.);
         let can_read_stages = self.can_read() && !self.finishing_settings();
         let can_write_active = self.can_apply(CapabilityId::MouseDpiActive);
 
@@ -95,6 +96,7 @@ impl SettingsPanel {
                     active_stage == Some(stage.index),
                     mouse.stages.len() > 1,
                     mouse.dpi_step,
+                    compact_ticks,
                     palette,
                     cx,
                 )
@@ -244,12 +246,14 @@ impl SettingsPanel {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_dpi_stage_card(
         &self,
         stage: &DpiStageDraft,
         is_active: bool,
         can_delete: bool,
         step: i64,
+        compact_ticks: bool,
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -368,6 +372,7 @@ impl SettingsPanel {
                     stage.confirmed.map(|(x, _)| x),
                     step,
                     can_edit,
+                    compact_ticks,
                     palette,
                     cx,
                 ))
@@ -379,6 +384,7 @@ impl SettingsPanel {
                     stage.confirmed.map(|(_, y)| y),
                     step,
                     can_edit,
+                    compact_ticks,
                     palette,
                     cx,
                 ))
@@ -392,6 +398,7 @@ impl SettingsPanel {
                 stage.confirmed.map(|(x, _)| x),
                 step,
                 can_edit,
+                compact_ticks,
                 palette,
                 cx,
             )
@@ -497,6 +504,7 @@ impl SettingsPanel {
         confirmed: Option<i64>,
         step: i64,
         can_edit: bool,
+        compact_ticks: bool,
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -709,17 +717,38 @@ impl SettingsPanel {
                     })),
             )
             .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .children(DPI_TICKS.iter().enumerate().map(|(tick_i, (_, label))| {
-                        Label::new(*label)
-                            .id(format!("wb-dpi-tick:{index}:{axis_key}:{tick_i}"))
-                            .font(mono_font(cx))
-                            .text_size(CAPTION)
-                            .line_height(LH_CAPTION)
-                            .text_color(palette.muted)
-                    })),
+                div().relative().w_full().h(px(14.)).children(
+                    DPI_TICKS
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (tick_dpi, _))| {
+                            !compact_ticks || matches!(*tick_dpi, 10 | 1600 | 3200 | 42_000)
+                        })
+                        .map(|(tick_i, &(tick_dpi, label))| {
+                            let tf = dpi_to_slider_fraction(tick_dpi);
+                            let text = Label::new(label)
+                                .id(format!("wb-dpi-tick:{index}:{axis_key}:{tick_i}"))
+                                .font(mono_font(cx))
+                                .text_size(CAPTION)
+                                .line_height(LH_CAPTION)
+                                .text_color(palette.muted);
+                            if tick_dpi == 10 {
+                                div().absolute().top_0().left_0().child(text)
+                            } else if tick_dpi == 42_000 {
+                                div().absolute().top_0().right_0().child(text)
+                            } else {
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left(relative(tf))
+                                    .w(px(40.))
+                                    .ml(px(-20.))
+                                    .flex()
+                                    .justify_center()
+                                    .child(text)
+                            }
+                        }),
+                ),
             )
             .into_any_element()
     }

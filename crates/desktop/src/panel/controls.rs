@@ -429,6 +429,7 @@ pub(super) struct SettingsPanel {
     surface_focus: FocusHandle,
     surface_stage_bounds: StageBoundsCell,
     surface_load_revision: u64,
+    surface_images_released: bool,
     _surface_load_task: Option<Task<()>>,
     debug_output: Entity<DebugOutput>,
     platform_ctx: Option<rigpanel_platform::PlatformContext>,
@@ -483,6 +484,7 @@ impl SettingsPanel {
             surface_focus: cx.focus_handle(),
             surface_stage_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             surface_load_revision: 0,
+            surface_images_released: false,
             _surface_load_task: None,
             debug_output,
             platform_ctx,
@@ -530,6 +532,7 @@ impl SettingsPanel {
     }
 
     fn start_input_surface_load(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.surface_images_released = false;
         let Some(sha256) = self.state.row.content_sha256.clone() else {
             return;
         };
@@ -597,8 +600,22 @@ impl SettingsPanel {
 
     pub(in crate::panel) fn release_surface_images(&mut self, cx: &mut Context<Self>) {
         self.surface_load_revision = self.surface_load_revision.wrapping_add(1);
-        self._surface_load_task = None;
-        self.surface_images.release_all(cx);
+        let had_task = self._surface_load_task.take().is_some();
+        let had_images = self.surface_images.release_all(cx);
+        if had_task || had_images {
+            self.surface_images_released = true;
+        }
+    }
+
+    pub(in crate::panel) fn reload_surface_images_if_needed(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.surface_images_released {
+            self.surface_images_released = false;
+            self.start_input_surface_load(window, cx);
+        }
     }
 
     fn read_indexed_keys(

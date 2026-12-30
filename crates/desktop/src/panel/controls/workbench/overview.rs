@@ -24,7 +24,7 @@ use rigpanel_presentation as text;
 
 use super::super::SettingsPanel;
 use super::WorkbenchDomain;
-use super::surface::{contained_rect, polygon_centroid};
+use super::surface::{contained_rect_px, polygon_centroid};
 use crate::panel::illustrations;
 use crate::panel::selection::{Choice, ChoiceGroup};
 use crate::theme::controls::{Button, chamfer_backdrop, section_heading, status_pill};
@@ -34,7 +34,7 @@ use crate::theme::{
 };
 
 const STAGE_HEIGHT: Pixels = px(280.);
-const SAFE_PADDING_FRAC: f32 = 0.08;
+const STAGE_PADDING_PX: f32 = 22.0;
 
 impl SettingsPanel {
     pub(in crate::panel::controls) fn render_workbench_overview(
@@ -306,7 +306,7 @@ impl SettingsPanel {
                 if bw <= 8.0 || bh <= 8.0 {
                     return;
                 }
-                let (rx, ry, rw, rh) = contained_rect(bw, bh, img_w, img_h, SAFE_PADDING_FRAC);
+                let (rx, ry, rw, rh) = contained_rect_px(bw, bh, img_w, img_h, STAGE_PADDING_PX);
                 let ox = f32::from(bounds.origin.x) + rx;
                 let oy = f32::from(bounds.origin.y) + ry;
 
@@ -434,7 +434,7 @@ impl SettingsPanel {
                         div()
                             .absolute()
                             .inset_0()
-                            .p(px(22.))
+                            .p(px(STAGE_PADDING_PX))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -447,7 +447,7 @@ impl SettingsPanel {
                             view.surface_focus.focus(window, cx);
                             if let Some((bx, by, bw, bh)) = view.surface_stage_bounds.get() {
                                 let (rx, ry, rw, rh) =
-                                    contained_rect(bw, bh, img_w, img_h, SAFE_PADDING_FRAC);
+                                    contained_rect_px(bw, bh, img_w, img_h, STAGE_PADDING_PX);
                                 let u = (f32::from(event.position.x) - (bx + rx)) / rw.max(1.0);
                                 let v = (f32::from(event.position.y) - (by + ry)) / rh.max(1.0);
                                 if let Some(hit) = view.workbench.surface.hit_test(u, v) {
@@ -640,22 +640,9 @@ impl SettingsPanel {
                     view.select_workbench_trigger(&input_for_click, cx);
                 }))
                 .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
-                    match event.keystroke.key.as_str() {
-                        "enter" | "space" => {
-                            view.select_workbench_trigger(&input_id, cx);
-                            cx.stop_propagation();
-                        }
-                        "down" => {
-                            view.workbench.surface.move_focus(1, true);
-                            cx.notify();
-                            cx.stop_propagation();
-                        }
-                        "up" => {
-                            view.workbench.surface.move_focus(-1, true);
-                            cx.notify();
-                            cx.stop_propagation();
-                        }
-                        _ => {}
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        view.select_workbench_trigger(&input_id, cx);
+                        cx.stop_propagation();
                     }
                 }))
         });

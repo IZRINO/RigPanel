@@ -925,7 +925,10 @@ impl Panel {
         let mut needs_refresh = false;
         if let Some(settings) = self.settings.take() {
             self._settings_events = None;
-            settings.update(cx, |settings, cx| settings.release_viewport_gpu(cx));
+            settings.update(cx, |settings, cx| {
+                settings.release_viewport_gpu(cx);
+                settings.release_surface_images(cx);
+            });
             self.commit_leaving_settings(&settings, cx);
             needs_refresh = true;
         }
@@ -1526,7 +1529,10 @@ impl Panel {
             &settings,
             window,
             move |view, source, _: &BackToDevices, window, cx| {
-                source.update(cx, |settings, cx| settings.release_viewport_gpu(cx));
+                source.update(cx, |settings, cx| {
+                    settings.release_viewport_gpu(cx);
+                    settings.release_surface_images(cx);
+                });
                 view.commit_leaving_settings(source, cx);
                 view.settings = None;
                 view._settings_events = None;
@@ -1608,10 +1614,18 @@ impl Render for Panel {
                 self.device_images_released = false;
                 self.load_device_images(cx);
             }
+            if let Some(settings) = &self.settings {
+                settings.update(cx, |settings, cx| {
+                    settings.reload_surface_images_if_needed(window, cx);
+                });
+            }
         } else {
             self.window_hidden = true;
             if let Some(settings) = &self.settings {
-                settings.update(cx, |settings, cx| settings.release_viewport_gpu(cx));
+                settings.update(cx, |settings, cx| {
+                    settings.release_viewport_gpu(cx);
+                    settings.release_surface_images(cx);
+                });
             }
             if self.device_images.release_all(cx) {
                 self.device_images_released = true;

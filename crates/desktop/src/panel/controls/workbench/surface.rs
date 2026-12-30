@@ -266,17 +266,18 @@ pub(in crate::panel::controls) fn point_in_polygon(px: f32, py: f32, polygon: &[
 }
 
 /// Compute the aspect-contained render rectangle `(x, y, w, h)` inside a stage
-/// box while reserving uniform safe margin (`padding_frac` per side, e.g. `0.08`).
-pub(in crate::panel::controls) fn contained_rect(
+/// box using the exact same uniform pixel padding on all four sides as the
+/// image container (`div().p(px(padding_px))`).
+pub(in crate::panel::controls) fn contained_rect_px(
     box_w: f32,
     box_h: f32,
     img_w: f32,
     img_h: f32,
-    padding_frac: f32,
+    padding_px: f32,
 ) -> (f32, f32, f32, f32) {
-    let pad = padding_frac.clamp(0.0, 0.4);
-    let inner_w = (box_w * (1.0 - 2.0 * pad)).max(1.0);
-    let inner_h = (box_h * (1.0 - 2.0 * pad)).max(1.0);
+    let pad = padding_px.max(0.0);
+    let inner_w = (box_w - 2.0 * pad).max(1.0);
+    let inner_h = (box_h - 2.0 * pad).max(1.0);
     let safe_img_w = img_w.max(1.0);
     let safe_img_h = img_h.max(1.0);
     let scale = (inner_w / safe_img_w).min(inner_h / safe_img_h);
@@ -446,11 +447,25 @@ mod tests {
     }
 
     #[test]
-    fn contained_rect_preserves_aspect_and_safe_padding() {
-        let (x, y, w, h) = contained_rect(400.0, 200.0, 800.0, 400.0, 0.10);
+    fn contained_rect_px_matches_uniform_padding_for_square_and_wide_images() {
+        let (x, y, w, h) = contained_rect_px(400.0, 200.0, 800.0, 400.0, 20.0);
         assert!((x - 40.0).abs() < 1e-3);
         assert!((y - 20.0).abs() < 1e-3);
         assert!((w - 320.0).abs() < 1e-3);
         assert!((h - 160.0).abs() < 1e-3);
+
+        // Wide 3:1 keyboard image in 650x280 stage with 22px uniform padding.
+        let (wx, wy, ww, wh) = contained_rect_px(650.0, 280.0, 900.0, 300.0, 22.0);
+        assert!((wx - 22.0).abs() < 1e-3);
+        assert!((wy - 39.0).abs() < 1e-3);
+        assert!((ww - 606.0).abs() < 1e-3);
+        assert!((wh - 202.0).abs() < 1e-3);
+
+        // Tall 1:2 image is height-constrained against (280 - 44 = 236).
+        let (tx, ty, tw, th) = contained_rect_px(650.0, 280.0, 200.0, 400.0, 22.0);
+        assert!((tw - 118.0).abs() < 1e-3);
+        assert!((th - 236.0).abs() < 1e-3);
+        assert!((tx - 266.0).abs() < 1e-3);
+        assert!((ty - 22.0).abs() < 1e-3);
     }
 }
