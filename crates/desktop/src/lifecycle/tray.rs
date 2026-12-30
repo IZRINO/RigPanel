@@ -40,8 +40,8 @@ use winreg::{
 
 use crate::{
     app_settings::{AppSettings, CloseAction},
-    panel::battery::Readout,
-    theme::{Palette, battery_tone},
+    panel::battery::BatteryDeviceSnapshot,
+    theme::{BatteryTone, Palette, battery_tone_with_threshold},
 };
 
 use super::{
@@ -56,6 +56,9 @@ const ICON_ID: u32 = 1;
 const OPEN_ITEM: usize = 1;
 const EXIT_ITEM: usize = 2;
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
+
+#[cfg(test)]
+use crate::panel::battery::Readout;
 
 #[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -74,6 +77,33 @@ impl TrayPresentation {
         let len = tip.iter().position(|&unit| unit == 0).unwrap_or(tip.len());
         Self {
             shows_battery_icon: battery.is_some(),
+            tooltip: String::from_utf16_lossy(&tip[..len]),
+        }
+    }
+
+    pub(crate) fn resolve_multi(
+        show_battery_in_taskbar: bool,
+        snapshots: &[BatteryDeviceSnapshot],
+        hidden: &[String],
+        low_threshold: u8,
+    ) -> Self {
+        if !show_battery_in_taskbar {
+            let tip = tooltip_multi(None, 0);
+            let len = tip.iter().position(|&unit| unit == 0).unwrap_or(tip.len());
+            return Self {
+                shows_battery_icon: false,
+                tooltip: String::from_utf16_lossy(&tip[..len]),
+            };
+        }
+        let picked = pick_primary_snapshot(snapshots, hidden, low_threshold);
+        let (primary, total) = match picked {
+            Some((snap, total)) => (Some(snap), total),
+            None => (None, 0),
+        };
+        let tip = tooltip_multi(primary, total);
+        let len = tip.iter().position(|&unit| unit == 0).unwrap_or(tip.len());
+        Self {
+            shows_battery_icon: primary.is_some(),
             tooltip: String::from_utf16_lossy(&tip[..len]),
         }
     }
@@ -96,7 +126,7 @@ impl Lifecycle {
     }
 
     pub(crate) fn starts_hidden(&self, requested: bool) -> bool {
-        let settings = self.0.state.settings.get();
+        let settings = self.0.state.settings.borrow();
         starts_hidden(
             requested,
             settings.launch_on_startup,
@@ -143,8 +173,15 @@ impl Lifecycle {
 
     pub(crate) fn set_settings(&self, settings: AppSettings) {
         let state = &self.0.state;
-        let previous = state.settings.replace(settings);
-        if previous.show_battery_in_taskbar != settings.show_battery_in_taskbar {
+        let changed = {
+            let previous = state.settings.borrow();
+            previous.show_battery_in_taskbar != settings.show_battery_in_taskbar
+                || previous.taskbar_battery_hidden_devices
+                    != settings.taskbar_battery_hidden_devices
+                || previous.taskbar_low_battery_threshold != settings.taskbar_low_battery_threshold
+        };
+        state.settings.replace(settings);
+        if changed {
             state.update_tray();
         }
     }
@@ -160,12 +197,35 @@ impl Lifecycle {
         self.0.state.on_hide.replace(Some(Box::new(callback)));
     }
 
-    pub(crate) fn set_battery(&self, readout: Option<&Readout>) {
+    pub(crate) fn set_on_open_device(&self, callback: impl Fn(String) + 'static) {
+        self.0
+            .state
+            .on_open_device
+            .replace(Some(Box::new(callback)));
+    }
+
+    pub(crate) fn show_and_focus_main_window(&self) {
+        self.0.state.open(true);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn open_device(&self, plugin_id: String) {
+        self.show_and_focus_main_window();
+        if let Some(callback) = self.0.state.on_open_device.borrow().as_ref() {
+            callback(plugin_id);
+        }
+    }
+
+    pub(crate) fn set_battery(&self, snapshots: &[BatteryDeviceSnapshot]) {
         let state = &self.0.state;
-        let readout = readout.filter(|reading| reading.percent <= 100);
-        if state.readout.borrow().as_ref() != readout {
-            state.readout.replace(readout.cloned());
-            if state.settings.get().show_battery_in_taskbar {
+        let filtered: Vec<BatteryDeviceSnapshot> = snapshots
+            .iter()
+            .filter(|snap| snap.percent <= 100)
+            .cloned()
+            .collect();
+        if *state.snapshots.borrow() != filtered {
+            state.snapshots.replace(filtered);
+            if state.settings.borrow().show_battery_in_taskbar {
                 state.update_tray();
             }
         }
@@ -185,10 +245,10 @@ impl Host {
             hwnd: Cell::new(null_mut()),
             main_window: Cell::new(null_mut()),
             taskbar_created: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
-            settings: Cell::new(settings),
+            settings: RefCell::new(settings),
             taskbar_mode: Cell::new(taskbar_mode()),
             main_icon: Icon::application(module),
-            readout: RefCell::new(None),
+            snapshots: RefCell::new(Vec::new()),
             tray_available: Cell::new(false),
             pending_open: Cell::new(false),
             pending_close: Cell::new(false),
@@ -197,6 +257,7 @@ impl Host {
             menu_open: Cell::new(false),
             first_reveal: RefCell::new(None),
             on_hide: RefCell::new(None),
+            on_open_device: RefCell::new(None),
         });
         let mut host = Self {
             module,
@@ -258,14 +319,16 @@ impl Drop for Host {
     }
 }
 
+type OpenDeviceCallback = RefCell<Option<Box<dyn Fn(String)>>>;
+
 struct State {
     hwnd: Cell<HWND>,
     main_window: Cell<HWND>,
     taskbar_created: u32,
-    settings: Cell<AppSettings>,
+    settings: RefCell<AppSettings>,
     taskbar_mode: Cell<ThemeMode>,
     main_icon: Option<Icon>,
-    readout: RefCell<Option<Readout>>,
+    snapshots: RefCell<Vec<BatteryDeviceSnapshot>>,
     tray_available: Cell<bool>,
     pending_open: Cell<bool>,
     pending_close: Cell<bool>,
@@ -274,6 +337,7 @@ struct State {
     menu_open: Cell<bool>,
     first_reveal: RefCell<Option<Box<dyn FnOnce()>>>,
     on_hide: RefCell<Option<Box<dyn Fn()>>>,
+    on_open_device: OpenDeviceCallback,
 }
 
 impl State {
@@ -289,16 +353,34 @@ impl State {
     fn presentation(&self) -> Option<(NOTIFYICONDATAW, Option<Icon>)> {
         let base = self.main_icon.as_ref()?;
         let mut data = self.notify_data();
-        let readout = self.readout.borrow();
-        let battery = readout
-            .as_ref()
-            .filter(|_| self.settings.get().show_battery_in_taskbar)
-            .filter(|reading| reading.percent <= 100);
-        let icon = battery.and_then(|reading| Icon::battery(reading, self.taskbar_mode.get()));
+        let settings = self.settings.borrow();
+        let snapshots = self.snapshots.borrow();
+        let picked = settings
+            .show_battery_in_taskbar
+            .then(|| {
+                pick_primary_snapshot(
+                    &snapshots,
+                    &settings.taskbar_battery_hidden_devices,
+                    settings.taskbar_low_battery_threshold,
+                )
+            })
+            .flatten();
+        let (primary, total) = match picked {
+            Some((snap, total)) => (Some(snap), total),
+            None => (None, 0),
+        };
+        let icon = primary.and_then(|snap| {
+            Icon::battery(
+                snap.percent,
+                snap.charging,
+                settings.taskbar_low_battery_threshold,
+                self.taskbar_mode.get(),
+            )
+        });
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         data.uCallbackMessage = TRAY_CALLBACK;
         data.hIcon = icon.as_ref().unwrap_or(base).0;
-        data.szTip = tooltip(battery);
+        data.szTip = tooltip_multi(primary, total);
         Some((data, icon))
     }
 
@@ -366,7 +448,7 @@ impl State {
         self.pending_close.set(false);
         if !self.exiting.get()
             && hides_on_close(
-                self.settings.get().close_action == CloseAction::MinimizeToTray,
+                self.settings.borrow().close_action == CloseAction::MinimizeToTray,
                 self.tray_available.get(),
             )
             && unsafe { PostMessageW(self.hwnd.get(), HIDE_WINDOW, 0, 0) } != 0
@@ -557,8 +639,8 @@ unsafe extern "system" fn window_proc(
             if is_theme_setting_change(lparam) {
                 let next = taskbar_mode();
                 if state.taskbar_mode.replace(next) != next
-                    && state.settings.get().show_battery_in_taskbar
-                    && state.readout.borrow().is_some()
+                    && state.settings.borrow().show_battery_in_taskbar
+                    && !state.snapshots.borrow().is_empty()
                 {
                     state.update_tray();
                 }
@@ -605,29 +687,92 @@ fn record_smoke_tray_state(battery_icon: bool, tip: &[u16; 128]) {
     }
 }
 
-fn tooltip(battery: Option<&Readout>) -> [u16; 128] {
-    let mut tip = [0; 128];
-    if let Some(battery) = battery {
-        let tail = format!(" · {}% · {}", battery.percent, battery.charging_label());
-        let tail_length = tail.encode_utf16().count();
-        let mut cursor = 0;
-        for letter in battery.device.chars().filter(|letter| !letter.is_control()) {
-            let length = letter.len_utf16();
-            if cursor + length + tail_length >= tip.len() {
-                break;
-            }
-            letter.encode_utf16(&mut tip[cursor..cursor + length]);
-            cursor += length;
+fn severity_rank(tone: BatteryTone) -> u8 {
+    match tone {
+        BatteryTone::Critical => 0,
+        BatteryTone::Low => 1,
+        BatteryTone::Charging => 2,
+        BatteryTone::Normal => 3,
+    }
+}
+
+fn pick_primary_snapshot<'a>(
+    snapshots: &'a [BatteryDeviceSnapshot],
+    hidden: &[String],
+    low_threshold: u8,
+) -> Option<(&'a BatteryDeviceSnapshot, usize)> {
+    let mut visible_count = 0usize;
+    let mut best: Option<(&'a BatteryDeviceSnapshot, (u8, u8, String))> = None;
+    for snap in snapshots {
+        if snap.percent > 100 {
+            continue;
         }
-        for (cell, letter) in tip[cursor..].iter_mut().zip(tail.encode_utf16()) {
-            *cell = letter;
+        let key = snap.logical_key();
+        if hidden.iter().any(|entry| entry == &key) {
+            continue;
         }
-    } else {
-        for (cell, letter) in tip.iter_mut().zip("RigPanel".encode_utf16()) {
-            *cell = letter;
+        visible_count += 1;
+        let tone = battery_tone_with_threshold(snap.percent, snap.charging, low_threshold)
+            .unwrap_or(BatteryTone::Normal);
+        let rank = (severity_rank(tone), snap.percent, key);
+        if best.as_ref().is_none_or(|(_, best_rank)| rank < *best_rank) {
+            best = Some((snap, rank));
         }
     }
+    best.map(|(snap, _)| (snap, visible_count))
+}
+
+fn format_tip_with_tail(device: &str, tail: &str) -> [u16; 128] {
+    let mut tip = [0; 128];
+    let tail_length = tail.encode_utf16().count();
+    let mut cursor = 0;
+    for letter in device.chars().filter(|letter| !letter.is_control()) {
+        let length = letter.len_utf16();
+        if cursor + length + tail_length >= tip.len() {
+            break;
+        }
+        letter.encode_utf16(&mut tip[cursor..cursor + length]);
+        cursor += length;
+    }
+    for (cell, letter) in tip[cursor..].iter_mut().zip(tail.encode_utf16()) {
+        *cell = letter;
+    }
     tip
+}
+
+fn tooltip_multi(primary: Option<&BatteryDeviceSnapshot>, total_visible: usize) -> [u16; 128] {
+    match primary {
+        Some(snap) if total_visible > 1 => {
+            let tail = format!(
+                " · {}% · {} 等 {} 台",
+                snap.percent,
+                snap.charging_label(),
+                total_visible
+            );
+            format_tip_with_tail(&snap.name, &tail)
+        }
+        Some(snap) => {
+            let tail = format!(" · {}% · {}", snap.percent, snap.charging_label());
+            format_tip_with_tail(&snap.name, &tail)
+        }
+        None => {
+            let mut tip = [0; 128];
+            for (cell, letter) in tip.iter_mut().zip("RigPanel".encode_utf16()) {
+                *cell = letter;
+            }
+            tip
+        }
+    }
+}
+
+#[cfg(test)]
+fn tooltip(battery: Option<&Readout>) -> [u16; 128] {
+    if let Some(battery) = battery {
+        let tail = format!(" · {}% · {}", battery.percent, battery.charging_label());
+        format_tip_with_tail(&battery.device, &tail)
+    } else {
+        tooltip_multi(None, 0)
+    }
 }
 
 struct Icon(HICON);
@@ -694,15 +839,21 @@ fn contrast_ratio(fg: Hsla, bg: Hsla) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-fn battery_fill_hsla(percent: u8, charging: bool, mode: ThemeMode) -> Hsla {
+fn battery_fill_hsla(percent: u8, charging: bool, low_threshold: u8, mode: ThemeMode) -> Hsla {
     let p = Palette::for_mode(mode);
-    let tone = battery_tone(percent, charging).unwrap_or(crate::theme::BatteryTone::Normal);
+    let tone = battery_tone_with_threshold(percent, charging, low_threshold)
+        .unwrap_or(BatteryTone::Normal);
     p.battery_color(tone)
 }
 
 #[cfg(test)]
 fn battery_fill(percent: u8, charging: bool, mode: ThemeMode) -> u32 {
-    argb(battery_fill_hsla(percent, charging, mode))
+    argb(battery_fill_hsla(
+        percent,
+        charging,
+        crate::theme::DEFAULT_LOW_BATTERY_THRESHOLD,
+        mode,
+    ))
 }
 
 /// Uniform bolt glyph (`p.ink`) paired with a high-contrast 1px halo so the
@@ -736,7 +887,7 @@ impl Icon {
         }
     }
 
-    fn battery(battery: &Readout, mode: ThemeMode) -> Option<Self> {
+    fn battery(percent: u8, charging: bool, low_threshold: u8, mode: ThemeMode) -> Option<Self> {
         const SIZE: i32 = 32;
         let p = Palette::for_mode(mode);
         let bitmap = BITMAPINFO {
@@ -768,15 +919,11 @@ impl Icon {
         // The 32-bit top-down DIB has no row padding. Packed colors are AARRGGBB.
         let pixels = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u32>(), 32 * 32) };
         pixels.fill(0);
-        let fill_end = 6 + (usize::from(battery.percent) * 19).div_ceil(100);
-        let fill_hsla = battery_fill_hsla(battery.percent, battery.charging, mode);
+        let fill_end = 6 + (usize::from(percent) * 19).div_ceil(100);
+        let fill_hsla = battery_fill_hsla(percent, charging, low_threshold, mode);
         let fill = argb(fill_hsla);
         let plate = argb(p.surface);
-        let outline = if battery.percent == 0 {
-            fill
-        } else {
-            argb(p.ink)
-        };
+        let outline = if percent == 0 { fill } else { argb(p.ink) };
         let rect = |x: usize, y: usize, w: usize, h: usize| (x..x + w, y..y + h);
         for (color, (xs, ys)) in [
             (plate, rect(1, 6, 28, 20)),
@@ -790,7 +937,7 @@ impl Icon {
                 pixels[y * 32 + xs.start..y * 32 + xs.end].fill(color);
             }
         }
-        if battery.charging {
+        if charging {
             let (bolt_hsla, halo_hsla) = charging_bolt_colors(p);
             let bolt = argb(bolt_hsla);
             let halo = argb(halo_hsla);
@@ -955,5 +1102,58 @@ mod tests {
         assert_eq!(taskbar_mode_from_registry(Some(1)), ThemeMode::Light);
         assert_eq!(taskbar_mode_from_registry(Some(0)), ThemeMode::Dark);
         assert_eq!(taskbar_mode_from_registry(None), ThemeMode::Dark);
+    }
+
+    #[test]
+    fn multi_device_tray_picks_highest_severity_respects_hidden_and_bounds_tooltip() {
+        use crate::panel::battery::BatterySource;
+        use rigpanel_platform::{Connection, DeviceCategory, LogicalDeviceId};
+
+        let make = |id: &str, name: &str, percent: u8, charging: bool| BatteryDeviceSnapshot {
+            logical_device: LogicalDeviceId::new(id),
+            plugin_id: id.into(),
+            subdevice_slot: None,
+            name: name.into(),
+            short_name: name.into(),
+            category: DeviceCategory::Mouse,
+            connection: Connection::Wireless24g,
+            percent,
+            charging,
+            power_saving: false,
+            voltage_mv: None,
+            source: BatterySource::Push,
+            updated_at_epoch_ms: 1_000,
+        };
+        let high = make("a.mouse", "鼠标", 85, true);
+        let low = make("b.kb", "键盘", 25, true);
+        let critical = make("c.hs", "耳机", 8, false);
+        let all = [high, low, critical];
+
+        let res = TrayPresentation::resolve_multi(true, &all, &[], 30);
+        assert!(res.shows_battery_icon);
+        assert_eq!(res.tooltip, "耳机 · 8% · 未充电 等 3 台");
+
+        // Hide critical -> low (25% charging under 30% threshold) beats high (85% charging).
+        let res = TrayPresentation::resolve_multi(true, &all, &["c.hs".into()], 30);
+        assert_eq!(res.tooltip, "键盘 · 25% · 充电中 等 2 台");
+
+        // Hide all -> brand fallback.
+        let res = TrayPresentation::resolve_multi(
+            true,
+            &all,
+            &["a.mouse".into(), "b.kb".into(), "c.hs".into()],
+            30,
+        );
+        assert!(!res.shows_battery_icon);
+        assert_eq!(res.tooltip, "RigPanel");
+
+        // Long Unicode names keep full suffix under 128 UTF-16 code units.
+        let long = [
+            make("x.long", &"🔋".repeat(100), 12, false),
+            make("y.other", "B", 90, false),
+        ];
+        let res = TrayPresentation::resolve_multi(true, &long, &[], 20);
+        assert!(res.tooltip.ends_with(" · 12% · 未充电 等 2 台"));
+        assert!(res.tooltip.encode_utf16().count() < 128);
     }
 }

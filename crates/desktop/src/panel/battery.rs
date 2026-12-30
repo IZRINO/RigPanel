@@ -1,19 +1,102 @@
 use super::{Panel, TargetStateUnknown, Task};
 use gpui_kit::Context;
+#[cfg(test)]
+use rigpanel_platform::SubDeviceDescriptor;
 use rigpanel_platform::{
-    BatteryReading, ConnectionEpoch, Dashboard, DirectAuthorizationEpoch, HidTopologyEpoch,
-    KernelEventKind, ModelRow, PlatformContext, read_device_battery_with,
+    BatteryReading, Connection, ConnectionEpoch, Dashboard, DeviceCategory,
+    DirectAuthorizationEpoch, HidTopologyEpoch, KernelEventKind, LogicalDeviceId, MatchRole,
+    ModelRow, PeripheralPushEvent, PeripheralPushPayload, PlatformContext, PowerSource,
+    TelemetryEvent, probe_sub_devices_with, read_device_battery_with, sub_device_grant_state_with,
+    subscribe_reports_with, unsubscribe_reports_with,
 };
+#[cfg(test)]
+use std::collections::BTreeSet;
 use std::{
     collections::BTreeMap,
     future::Future,
     pin::Pin,
     task::{Context as TaskContext, Poll},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const POLL_INTERVAL: Duration = Duration::from_secs(5);
+pub(crate) const NORMAL_FALLBACK_INTERVAL: Duration = Duration::from_secs(60);
+pub(crate) const ACTIVE_FALLBACK_INTERVAL: Duration = Duration::from_secs(30);
+pub(crate) const PUSH_FRESHNESS_WINDOW: Duration = Duration::from_secs(180);
 const READ_WINDOW: Duration = Duration::from_secs(4);
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis() as u64)
+}
+
+pub(crate) fn logical_device_key(id: &LogicalDeviceId) -> String {
+    match &id.discriminator {
+        Some(discriminator) => format!("{}/{discriminator}", id.plugin_id),
+        None => id.plugin_id.clone(),
+    }
+}
+
+pub(crate) fn row_logical_device(row: &ModelRow) -> LogicalDeviceId {
+    row.telemetry
+        .logical_device
+        .clone()
+        .unwrap_or_else(|| LogicalDeviceId::new(row.plugin_id.clone()))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BatterySource {
+    Push,
+    FallbackPoll,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct BatteryDeviceSnapshot {
+    pub(crate) logical_device: LogicalDeviceId,
+    pub(crate) plugin_id: String,
+    pub(crate) subdevice_slot: Option<u16>,
+    pub(crate) name: String,
+    pub(crate) short_name: String,
+    pub(crate) category: DeviceCategory,
+    pub(crate) connection: Connection,
+    pub(crate) percent: u8,
+    pub(crate) charging: bool,
+    pub(crate) power_saving: bool,
+    pub(crate) voltage_mv: Option<u16>,
+    pub(crate) source: BatterySource,
+    pub(crate) updated_at_epoch_ms: u64,
+}
+
+impl BatteryDeviceSnapshot {
+    pub(crate) fn charging_label(&self) -> &'static str {
+        if self.charging {
+            "充电中"
+        } else {
+            "未充电"
+        }
+    }
+
+    pub(crate) fn summary(&self) -> String {
+        format!(
+            "{} · {}% · {}",
+            self.name,
+            self.percent,
+            self.charging_label()
+        )
+    }
+
+    pub(crate) fn logical_key(&self) -> String {
+        logical_device_key(&self.logical_device)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PollSchedule {
+    Disabled,
+    PausedLockOrSleep,
+    IdleNoEligible,
+    NextDue { interval: Duration },
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Readout {
@@ -50,21 +133,87 @@ struct BatteryAuthorization {
 #[derive(Clone, Eq, PartialEq)]
 pub(super) struct Sample {
     pub(super) readout: Readout,
+    pub(super) snapshot: BatteryDeviceSnapshot,
     plugin_id: String,
     fingerprint: Option<String>,
     epoch: ConnectionEpoch,
     authorization: BatteryAuthorization,
+    sub_authorization: Option<DirectAuthorizationEpoch>,
 }
 
 impl Sample {
+    fn from_snapshot(
+        row: &ModelRow,
+        snapshot: BatteryDeviceSnapshot,
+        epoch: ConnectionEpoch,
+        authorization: BatteryAuthorization,
+        sub_authorization: Option<DirectAuthorizationEpoch>,
+    ) -> Self {
+        let readout = Readout {
+            device: snapshot.name.clone(),
+            percent: snapshot.percent,
+            charging: snapshot.charging,
+        };
+        Self {
+            readout,
+            snapshot,
+            plugin_id: row.plugin_id.clone(),
+            fingerprint: row.content_sha256.clone(),
+            epoch,
+            authorization,
+            sub_authorization,
+        }
+    }
+
     fn is_from(&self, id: &str, fingerprint: Option<&str>) -> bool {
         self.plugin_id == id && self.fingerprint.as_deref() == fingerprint
     }
 
     fn is_current(&self, row: &ModelRow) -> bool {
+        let Some((epoch, auth)) = authorized_target(row) else {
+            return false;
+        };
         self.is_from(&row.plugin_id, row.content_sha256.as_deref())
-            && authorized_target(row)
-                .is_some_and(|(epoch, auth)| epoch == self.epoch && auth == self.authorization)
+            && epoch == self.epoch
+            && auth == self.authorization
+    }
+
+    fn is_current_in_receiver(&self, row: &ModelRow) -> bool {
+        let Some((epoch, auth)) = receiver_probe_target(row) else {
+            return false;
+        };
+        self.sub_authorization.is_some()
+            && self.is_from(&row.plugin_id, row.content_sha256.as_deref())
+            && epoch == self.epoch
+            && auth == self.authorization
+    }
+
+    fn push_is_fresh(&self, now_ms: u64) -> bool {
+        self.snapshot.source == BatterySource::Push
+            && now_ms.saturating_sub(self.snapshot.updated_at_epoch_ms)
+                < PUSH_FRESHNESS_WINDOW.as_millis() as u64
+    }
+
+    fn prefers_over(&self, other: &Self) -> bool {
+        (
+            self.snapshot.updated_at_epoch_ms,
+            self.snapshot.charging,
+            self.snapshot.connection.is_v4_only(),
+        ) > (
+            other.snapshot.updated_at_epoch_ms,
+            other.snapshot.charging,
+            other.snapshot.connection.is_v4_only(),
+        )
+    }
+}
+
+fn insert_merged(samples: &mut BTreeMap<LogicalDeviceId, Sample>, candidate: Sample) {
+    let key = candidate.snapshot.logical_device.clone();
+    match samples.get(&key) {
+        Some(existing) if !candidate.prefers_over(existing) => {}
+        _ => {
+            samples.insert(key, candidate);
+        }
     }
 }
 
@@ -75,7 +224,7 @@ pub(super) enum Status {
     DiscoveryUnavailable,
     NeedsAuthorization,
     AwaitingReading,
-    Available(Sample),
+    Available(Box<Sample>),
 }
 
 fn connected_battery(row: &ModelRow) -> bool {
@@ -105,6 +254,32 @@ fn authorized_target(row: &ModelRow) -> Option<(ConnectionEpoch, BatteryAuthoriz
     ))
 }
 
+fn receiver_probe_target(row: &ModelRow) -> Option<(ConnectionEpoch, BatteryAuthorization)> {
+    if !row.connected
+        || row.connected_count != 1
+        || row.power_source != PowerSource::Battery
+        || row.content_sha256.is_none()
+        || row.telemetry.match_role != MatchRole::Receiver
+        || !row.telemetry.sub_device_probe
+        || !row.direct_permissions.settings.read
+    {
+        return None;
+    }
+    let epoch = row.connection_epoch.as_ref()?.clone();
+    let topology = row
+        .hid_topology
+        .as_ref()
+        .filter(|topology| !topology.is_empty())?
+        .clone();
+    Some((
+        epoch,
+        BatteryAuthorization {
+            generation: row.direct_authorization?,
+            topology,
+        },
+    ))
+}
+
 fn pollable_target(
     row: &ModelRow,
     recovery_required: bool,
@@ -114,16 +289,96 @@ fn pollable_target(
         .flatten()
 }
 
+fn push_subscribable_target(row: &ModelRow, recovery_required: bool) -> bool {
+    !recovery_required
+        && !row.telemetry.push_report_aliases.is_empty()
+        && authorized_target(row).is_some()
+}
+
+fn row_is_eligible(row: &ModelRow, recovery_required: bool) -> bool {
+    !recovery_required && (authorized_target(row).is_some() || receiver_probe_target(row).is_some())
+}
+
+fn sample_fallback_interval(sample: Option<&Sample>, low_threshold: u8) -> Duration {
+    match sample {
+        Some(sample) if sample.snapshot.charging || sample.snapshot.percent <= low_threshold => {
+            ACTIVE_FALLBACK_INTERVAL
+        }
+        _ => NORMAL_FALLBACK_INTERVAL,
+    }
+}
+
+pub(super) fn compute_poll_schedule(
+    enabled: bool,
+    system_paused: bool,
+    dashboard: Option<&Dashboard>,
+    blocked: &[bool],
+    samples: &BTreeMap<LogicalDeviceId, Sample>,
+    low_threshold: u8,
+    now_ms: u64,
+) -> PollSchedule {
+    if !enabled {
+        return PollSchedule::Disabled;
+    }
+    if system_paused {
+        return PollSchedule::PausedLockOrSleep;
+    }
+    let Some(dashboard) = dashboard else {
+        return PollSchedule::IdleNoEligible;
+    };
+    let freshness_ms = PUSH_FRESHNESS_WINDOW.as_millis() as u64;
+    let mut best: Option<Duration> = None;
+    for (index, row) in dashboard.devices.iter().enumerate() {
+        let recovery_required = blocked.get(index).copied().unwrap_or(false);
+        if !row_is_eligible(row, recovery_required) {
+            continue;
+        }
+        let interval = if receiver_probe_target(row).is_some() {
+            let sub_samples: Vec<&Sample> = samples
+                .values()
+                .filter(|sample| sample.plugin_id == row.plugin_id)
+                .collect();
+            if sub_samples.is_empty() {
+                NORMAL_FALLBACK_INTERVAL
+            } else {
+                sub_samples
+                    .into_iter()
+                    .map(|sample| sample_fallback_interval(Some(sample), low_threshold))
+                    .min()
+                    .unwrap_or(NORMAL_FALLBACK_INTERVAL)
+            }
+        } else {
+            let logical = row_logical_device(row);
+            let sample = samples.get(&logical);
+            let push_capable = !row.telemetry.push_report_aliases.is_empty();
+            if push_capable
+                && let Some(sample) = sample
+                && sample.push_is_fresh(now_ms)
+            {
+                let elapsed_ms = now_ms.saturating_sub(sample.snapshot.updated_at_epoch_ms);
+                let remaining_ms = freshness_ms.saturating_sub(elapsed_ms).max(1_000);
+                Duration::from_millis(remaining_ms)
+            } else {
+                sample_fallback_interval(sample, low_threshold)
+            }
+        };
+        best = Some(best.map_or(interval, |current| current.min(interval)));
+    }
+    best.map_or(PollSchedule::IdleNoEligible, |interval| {
+        PollSchedule::NextDue { interval }
+    })
+}
+
 fn idle_status(dashboard: &Dashboard) -> Status {
     let mut saw_connected = false;
     let mut saw_authorized = false;
     let mut saw_needs_consent = false;
     for row in &dashboard.devices {
-        if !connected_battery(row) {
+        if !connected_battery(row) && receiver_probe_target(row).is_none() {
             continue;
         }
         saw_connected = true;
-        if authorized_target(row).is_some() {
+        if authorized_target(row).is_some() || receiver_probe_target(row).is_some() {
             saw_authorized = true;
         } else if !has_battery_consent(row) {
             saw_needs_consent = true;
@@ -140,6 +395,13 @@ fn idle_status(dashboard: &Dashboard) -> Status {
     }
 }
 
+fn primary_status(samples: &BTreeMap<LogicalDeviceId, Sample>, dashboard: &Dashboard) -> Status {
+    samples.values().next().cloned().map_or_else(
+        || idle_status(dashboard),
+        |sample| Status::Available(Box::new(sample)),
+    )
+}
+
 impl Status {
     #[cfg(test)]
     pub(super) fn observe(
@@ -153,33 +415,53 @@ impl Status {
         dashboard: &Dashboard,
         mut recovery_required: impl FnMut(&ModelRow) -> bool,
         mut read: impl FnMut(&ModelRow) -> Option<BatteryReading>,
-    ) -> (BTreeMap<String, Sample>, Self) {
+        existing: &BTreeMap<LogicalDeviceId, Sample>,
+        now_ms: u64,
+    ) -> (BTreeMap<LogicalDeviceId, Sample>, Self) {
         let mut samples = BTreeMap::new();
         for row in &dashboard.devices {
-            if let Some((epoch, authorization)) = pollable_target(row, recovery_required(row))
-                && let Some(reading) = read(row)
-            {
-                samples.insert(
-                    row.plugin_id.clone(),
-                    Sample {
-                        readout: Readout {
-                            device: row.name.clone(),
+            let blocked = recovery_required(row);
+            if let Some((epoch, authorization)) = pollable_target(row, blocked) {
+                let logical = row_logical_device(row);
+                // Push-first: keep a fresh push sample instead of issuing a redundant fallback read.
+                if !row.telemetry.push_report_aliases.is_empty()
+                    && let Some(prev) = existing.get(&logical)
+                    && prev.is_current(row)
+                    && prev.push_is_fresh(now_ms)
+                {
+                    insert_merged(&mut samples, prev.clone());
+                    continue;
+                }
+                if let Some(reading) = read(row) {
+                    let prev = existing
+                        .get(&logical)
+                        .filter(|sample| sample.is_current(row));
+                    let candidate = Sample::from_snapshot(
+                        row,
+                        BatteryDeviceSnapshot {
+                            logical_device: logical,
+                            plugin_id: row.plugin_id.clone(),
+                            subdevice_slot: row.telemetry.subdevice_slot,
+                            name: row.name.clone(),
+                            short_name: row.short_name.clone(),
+                            category: row.category,
+                            connection: row.connection,
                             percent: reading.percent(),
                             charging: reading.charging(),
+                            power_saving: prev.is_some_and(|sample| sample.snapshot.power_saving),
+                            voltage_mv: prev.and_then(|sample| sample.snapshot.voltage_mv),
+                            source: BatterySource::FallbackPoll,
+                            updated_at_epoch_ms: now_ms,
                         },
-                        plugin_id: row.plugin_id.clone(),
-                        fingerprint: row.content_sha256.clone(),
                         epoch,
                         authorization,
-                    },
-                );
+                        None,
+                    );
+                    insert_merged(&mut samples, candidate);
+                }
             }
         }
-        let status = samples
-            .values()
-            .next()
-            .cloned()
-            .map_or_else(|| idle_status(dashboard), Self::Available);
+        let status = primary_status(&samples, dashboard);
         (samples, status)
     }
 
@@ -189,9 +471,17 @@ impl Status {
         recovery_required: impl FnMut(&ModelRow) -> bool,
         read: impl FnMut(&ModelRow) -> Option<BatteryReading>,
     ) -> Self {
-        Self::observe_filtered_table(dashboard, recovery_required, read).1
+        Self::observe_filtered_table(
+            dashboard,
+            recovery_required,
+            read,
+            &BTreeMap::new(),
+            now_epoch_ms(),
+        )
+        .1
     }
 
+    #[cfg(test)]
     fn readout(&self) -> Option<&Readout> {
         match self {
             Self::Available(sample) => Some(&sample.readout),
@@ -200,13 +490,15 @@ impl Status {
     }
 }
 
-/// Multi-device battery snapshot table keyed by `plugin_id`, retaining only
-/// readings whose authorization, connection epoch, and HID topology still match.
+/// Multi-device push-first battery snapshot table keyed by [`LogicalDeviceId`],
+/// supporting dual-mode deduplication, 1-to-N receiver sub-devices, and
+/// strict authorization/epoch/topology eviction.
 #[derive(Default)]
 pub(super) struct Monitor {
-    samples: BTreeMap<String, Sample>,
+    samples: BTreeMap<LogicalDeviceId, Sample>,
     status: Status,
     revision: u64,
+    system_paused: bool,
     task: Option<Task<()>>,
 }
 
@@ -216,13 +508,26 @@ impl Monitor {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    pub(crate) fn taskbar_snapshots(&self) -> Vec<BatteryDeviceSnapshot> {
+        self.samples
+            .values()
+            .filter(|sample| sample.snapshot.percent <= 100)
+            .map(|sample| sample.snapshot.clone())
+            .collect()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_system_paused(&self) -> bool {
+        self.system_paused
+    }
+
     fn replace_status(&mut self, status: Status) -> bool {
         let changed = self.status != status;
         match &status {
             Status::Available(sample) => {
                 self.samples.clear();
                 self.samples
-                    .insert(sample.plugin_id.clone(), sample.clone());
+                    .insert(sample.snapshot.logical_device.clone(), (**sample).clone());
             }
             _ => {
                 self.samples.clear();
@@ -232,7 +537,11 @@ impl Monitor {
         changed
     }
 
-    fn replace_table(&mut self, samples: BTreeMap<String, Sample>, status: Status) -> bool {
+    fn replace_table(
+        &mut self,
+        samples: BTreeMap<LogicalDeviceId, Sample>,
+        status: Status,
+    ) -> bool {
         let changed = self.samples != samples || self.status != status;
         self.samples = samples;
         self.status = status;
@@ -240,12 +549,7 @@ impl Monitor {
     }
 
     fn sync_status_from_samples(&mut self, dashboard: &Dashboard) -> bool {
-        let next = self
-            .samples
-            .values()
-            .next()
-            .cloned()
-            .map_or_else(|| idle_status(dashboard), Status::Available);
+        let next = primary_status(&self.samples, dashboard);
         if self.status == next {
             return false;
         }
@@ -266,12 +570,20 @@ impl Monitor {
         let Some(dashboard) = dashboard else {
             return self.replace_status(Status::DiscoveryUnavailable);
         };
+        let blocked: Vec<bool> = dashboard
+            .devices
+            .iter()
+            .map(&mut recovery_required)
+            .collect();
         let before_len = self.samples.len();
         self.samples.retain(|_, sample| {
             dashboard
                 .devices
                 .iter()
-                .any(|row| !recovery_required(row) && sample.is_current(row))
+                .zip(&blocked)
+                .any(|(row, &is_blocked)| {
+                    !is_blocked && (sample.is_current(row) || sample.is_current_in_receiver(row))
+                })
         });
         let removed = self.samples.len() != before_len;
         self.sync_status_from_samples(dashboard) || removed
@@ -299,24 +611,28 @@ impl Monitor {
         recovery_required: bool,
     ) -> bool {
         self.advance_revision();
-        let removed = self.samples.get(id).is_some_and(|sample| {
-            !sample.is_from(id, fingerprint)
-                || current.is_none_or(|row| recovery_required || !sample.is_current(row))
+        let before_len = self.samples.len();
+        self.samples.retain(|_, sample| {
+            if !sample.is_from(id, fingerprint) {
+                return true;
+            }
+            current.is_some_and(|row| {
+                !recovery_required && (sample.is_current(row) || sample.is_current_in_receiver(row))
+            })
         });
-        if removed {
-            self.samples.remove(id);
-        }
+        let removed = self.samples.len() != before_len;
         if let Some(primary) = self.samples.values().next().cloned() {
-            let next = Status::Available(primary);
+            let next = Status::Available(Box::new(primary));
             let changed = self.status != next;
             self.status = next;
             return removed || changed;
         }
         if !removed {
             if let Some(row) = current
-                && connected_battery(row)
+                && (connected_battery(row) || receiver_probe_target(row).is_some())
             {
                 let next = if pollable_target(row, recovery_required).is_none()
+                    && receiver_probe_target(row).is_none()
                     && !has_battery_consent(row)
                 {
                     Status::NeedsAuthorization
@@ -328,9 +644,11 @@ impl Monitor {
             return false;
         }
         if let Some(row) = current {
-            let next = if !connected_battery(row) {
+            let next = if !connected_battery(row) && receiver_probe_target(row).is_none() {
                 Status::NoSupportedDevice
-            } else if pollable_target(row, recovery_required).is_none() && !has_battery_consent(row)
+            } else if pollable_target(row, recovery_required).is_none()
+                && receiver_probe_target(row).is_none()
+                && !has_battery_consent(row)
             {
                 Status::NeedsAuthorization
             } else {
@@ -372,14 +690,263 @@ impl Monitor {
             .values()
             .next()
             .cloned()
-            .map_or(Status::AwaitingReading, Status::Available);
+            .map_or(Status::AwaitingReading, |sample| {
+                Status::Available(Box::new(sample))
+            });
         self.status = next;
         true
     }
 
-    fn readout_for(&self, row: &ModelRow) -> Option<&Readout> {
+    fn apply_push_event(
+        &mut self,
+        dashboard: Option<&Dashboard>,
+        mut recovery_required: impl FnMut(&ModelRow) -> bool,
+        event: &PeripheralPushEvent,
+        now_ms: u64,
+    ) -> bool {
+        if self.system_paused {
+            return false;
+        }
+        let Some(dashboard) = dashboard else {
+            return false;
+        };
+        let Some((row, epoch, authorization)) = dashboard.devices.iter().find_map(|row| {
+            if row.plugin_id != event.plugin_id
+                || row.vendor_id != event.usb.vid
+                || row.product_id != event.usb.pid
+                || recovery_required(row)
+            {
+                return None;
+            }
+            let (epoch, auth) = authorized_target(row)?;
+            if event.attachment != [0u64; 8] && !auth.topology.matches_attachment(event.attachment)
+            {
+                return None;
+            }
+            if !row.telemetry.push_report_aliases.is_empty()
+                && !event.collection_alias.is_empty()
+                && !row
+                    .telemetry
+                    .push_report_aliases
+                    .iter()
+                    .any(|alias| alias == &event.collection_alias)
+            {
+                return None;
+            }
+            Some((row, epoch, auth))
+        }) else {
+            return false;
+        };
+        let logical_device = if event.subdevice_slot == 0 {
+            row_logical_device(row)
+        } else {
+            let Some(found) = self.samples.iter().find_map(|(key, sample)| {
+                (sample.plugin_id == event.plugin_id
+                    && sample.snapshot.subdevice_slot == Some(event.subdevice_slot))
+                .then(|| key.clone())
+            }) else {
+                return false;
+            };
+            found
+        };
+
+        let changed = match &event.payload {
+            PeripheralPushPayload::Telemetry(TelemetryEvent::Battery(reading)) => {
+                if reading.percent() > 100 {
+                    return false;
+                }
+                let prev = self.samples.get(&logical_device);
+                let sample = Sample::from_snapshot(
+                    row,
+                    BatteryDeviceSnapshot {
+                        logical_device: logical_device.clone(),
+                        plugin_id: row.plugin_id.clone(),
+                        subdevice_slot: if event.subdevice_slot == 0 {
+                            row.telemetry.subdevice_slot
+                        } else {
+                            Some(event.subdevice_slot)
+                        },
+                        name: prev.map_or_else(|| row.name.clone(), |s| s.snapshot.name.clone()),
+                        short_name: prev.map_or_else(
+                            || row.short_name.clone(),
+                            |s| s.snapshot.short_name.clone(),
+                        ),
+                        category: row.category,
+                        connection: row.connection,
+                        percent: reading.percent(),
+                        charging: reading.charging(),
+                        power_saving: prev.is_some_and(|s| s.snapshot.power_saving),
+                        voltage_mv: prev.and_then(|s| s.snapshot.voltage_mv),
+                        source: BatterySource::Push,
+                        updated_at_epoch_ms: now_ms,
+                    },
+                    epoch,
+                    authorization,
+                    prev.and_then(|s| s.sub_authorization),
+                );
+                let prev_same = prev == Some(&sample);
+                self.samples.insert(logical_device, sample);
+                !prev_same
+            }
+            PeripheralPushPayload::Telemetry(TelemetryEvent::BatteryPercent { percent }) => {
+                if *percent > 100 {
+                    return false;
+                }
+                let prev = self.samples.get(&logical_device);
+                let sample = Sample::from_snapshot(
+                    row,
+                    BatteryDeviceSnapshot {
+                        logical_device: logical_device.clone(),
+                        plugin_id: row.plugin_id.clone(),
+                        subdevice_slot: if event.subdevice_slot == 0 {
+                            row.telemetry.subdevice_slot
+                        } else {
+                            Some(event.subdevice_slot)
+                        },
+                        name: prev.map_or_else(|| row.name.clone(), |s| s.snapshot.name.clone()),
+                        short_name: prev.map_or_else(
+                            || row.short_name.clone(),
+                            |s| s.snapshot.short_name.clone(),
+                        ),
+                        category: row.category,
+                        connection: row.connection,
+                        percent: *percent,
+                        charging: prev.is_some_and(|s| s.snapshot.charging),
+                        power_saving: prev.is_some_and(|s| s.snapshot.power_saving),
+                        voltage_mv: prev.and_then(|s| s.snapshot.voltage_mv),
+                        source: BatterySource::Push,
+                        updated_at_epoch_ms: now_ms,
+                    },
+                    epoch,
+                    authorization,
+                    prev.and_then(|s| s.sub_authorization),
+                );
+                let prev_same = prev == Some(&sample);
+                self.samples.insert(logical_device, sample);
+                !prev_same
+            }
+            PeripheralPushPayload::Telemetry(TelemetryEvent::Charging { charging }) => {
+                let Some(existing) = self.samples.get_mut(&logical_device) else {
+                    return false;
+                };
+                let changed = existing.snapshot.charging != *charging
+                    || existing.snapshot.source != BatterySource::Push;
+                existing.snapshot.charging = *charging;
+                existing.readout.charging = *charging;
+                existing.snapshot.source = BatterySource::Push;
+                existing.snapshot.updated_at_epoch_ms = now_ms;
+                changed
+            }
+            PeripheralPushPayload::Telemetry(TelemetryEvent::PowerSaving { enabled }) => {
+                let Some(existing) = self.samples.get_mut(&logical_device) else {
+                    return false;
+                };
+                let changed = existing.snapshot.power_saving != *enabled;
+                existing.snapshot.power_saving = *enabled;
+                existing.snapshot.source = BatterySource::Push;
+                existing.snapshot.updated_at_epoch_ms = now_ms;
+                changed
+            }
+            PeripheralPushPayload::Telemetry(TelemetryEvent::WirelessConnected {
+                connected,
+                ..
+            }) => {
+                if !connected {
+                    self.samples.remove(&logical_device).is_some()
+                } else if let Some(existing) = self.samples.get_mut(&logical_device) {
+                    existing.snapshot.source = BatterySource::Push;
+                    existing.snapshot.updated_at_epoch_ms = now_ms;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => return false,
+        };
+        let status_changed = self.sync_status_from_samples(dashboard);
+        changed || status_changed
+    }
+
+    #[cfg(test)]
+    fn apply_sub_device_probe(
+        &mut self,
+        row: &ModelRow,
+        descriptors: &[SubDeviceDescriptor],
+        mut grant_epoch: impl FnMut(&LogicalDeviceId) -> Option<DirectAuthorizationEpoch>,
+        mut read_battery: impl FnMut(&SubDeviceDescriptor) -> Option<BatteryReading>,
+        now_ms: u64,
+    ) -> bool {
+        let Some((epoch, authorization)) = receiver_probe_target(row) else {
+            return false;
+        };
+        let mut online_ids = BTreeSet::new();
+        let mut changed = false;
+        for desc in descriptors {
+            if !desc.online {
+                if self.samples.remove(&desc.logical_device).is_some() {
+                    changed = true;
+                }
+                continue;
+            }
+            let Some(sub_auth) = grant_epoch(&desc.logical_device) else {
+                if self.samples.remove(&desc.logical_device).is_some() {
+                    changed = true;
+                }
+                continue;
+            };
+            online_ids.insert(desc.logical_device.clone());
+            let Some(reading) = read_battery(desc) else {
+                if self.samples.remove(&desc.logical_device).is_some() {
+                    changed = true;
+                }
+                continue;
+            };
+            let prev = self.samples.get(&desc.logical_device);
+            let sample = Sample::from_snapshot(
+                row,
+                BatteryDeviceSnapshot {
+                    logical_device: desc.logical_device.clone(),
+                    plugin_id: row.plugin_id.clone(),
+                    subdevice_slot: Some(desc.slot),
+                    name: desc.display_name.clone(),
+                    short_name: desc.display_name.clone(),
+                    category: row.category,
+                    connection: row.connection,
+                    percent: reading.percent(),
+                    charging: reading.charging(),
+                    power_saving: prev.is_some_and(|s| s.snapshot.power_saving),
+                    voltage_mv: prev.and_then(|s| s.snapshot.voltage_mv),
+                    source: BatterySource::FallbackPoll,
+                    updated_at_epoch_ms: now_ms,
+                },
+                epoch.clone(),
+                authorization.clone(),
+                Some(sub_auth),
+            );
+            if prev != Some(&sample) {
+                self.samples.insert(desc.logical_device.clone(), sample);
+                changed = true;
+            }
+        }
+        let before_len = self.samples.len();
         self.samples
-            .get(&row.plugin_id)
+            .retain(|key, sample| sample.plugin_id != row.plugin_id || online_ids.contains(key));
+        changed || self.samples.len() != before_len
+    }
+
+    fn set_system_paused(&mut self, paused: bool) -> bool {
+        if self.system_paused == paused {
+            return false;
+        }
+        self.system_paused = paused;
+        self.advance_revision();
+        true
+    }
+
+    fn readout_for(&self, row: &ModelRow) -> Option<&Readout> {
+        let logical = row_logical_device(row);
+        self.samples
+            .get(&logical)
             .filter(|sample| sample.is_current(row))
             .map(|sample| &sample.readout)
     }
@@ -397,7 +964,7 @@ impl Monitor {
     fn finish_poll_table(
         &mut self,
         revision: u64,
-        samples: BTreeMap<String, Sample>,
+        samples: BTreeMap<LogicalDeviceId, Sample>,
         status: Status,
     ) -> bool {
         self.revision == revision && self.replace_table(samples, status)
@@ -408,10 +975,12 @@ fn poll_filtered_table(
     ctx: &PlatformContext,
     dashboard: &Dashboard,
     blocked: &[bool],
-) -> (BTreeMap<String, Sample>, Status) {
+    existing: &BTreeMap<LogicalDeviceId, Sample>,
+    now_ms: u64,
+) -> (BTreeMap<LogicalDeviceId, Sample>, Status) {
     let deadline = Instant::now() + READ_WINDOW;
     let mut index = 0;
-    Status::observe_filtered_table(
+    let (mut samples, _) = Status::observe_filtered_table(
         dashboard,
         |_| {
             let recovery_required = blocked.get(index).copied().unwrap_or(false);
@@ -424,40 +993,176 @@ fn poll_filtered_table(
             }
             read_device_battery_with(ctx, row).ok()
         },
-    )
+        existing,
+        now_ms,
+    );
+    // Probe 1-to-N receivers with authorized online sub-devices.
+    for (idx, row) in dashboard.devices.iter().enumerate() {
+        let recovery_required = blocked.get(idx).copied().unwrap_or(false);
+        if recovery_required || Instant::now() >= deadline {
+            continue;
+        }
+        let Some((epoch, authorization)) = receiver_probe_target(row) else {
+            continue;
+        };
+        let Some(sha) = row.content_sha256.as_deref() else {
+            continue;
+        };
+        let Ok(descriptors) = probe_sub_devices_with(ctx, row) else {
+            continue;
+        };
+        for desc in descriptors {
+            if !desc.online || Instant::now() >= deadline {
+                continue;
+            }
+            let Ok(grant) =
+                sub_device_grant_state_with(ctx, &row.plugin_id, sha, &desc.logical_device)
+            else {
+                continue;
+            };
+            if !grant.permissions.settings.read || !grant.permissions.background_battery {
+                continue;
+            }
+            let mut sub_row = row.clone();
+            sub_row.telemetry.logical_device = Some(desc.logical_device.clone());
+            sub_row.telemetry.subdevice_slot = Some(desc.slot);
+            if let Ok(reading) = read_device_battery_with(ctx, &sub_row) {
+                let candidate = Sample::from_snapshot(
+                    row,
+                    BatteryDeviceSnapshot {
+                        logical_device: desc.logical_device,
+                        plugin_id: row.plugin_id.clone(),
+                        subdevice_slot: Some(desc.slot),
+                        name: desc.display_name.clone(),
+                        short_name: desc.display_name,
+                        category: row.category,
+                        connection: row.connection,
+                        percent: reading.percent(),
+                        charging: reading.charging(),
+                        power_saving: false,
+                        voltage_mv: None,
+                        source: BatterySource::FallbackPoll,
+                        updated_at_epoch_ms: now_ms,
+                    },
+                    epoch.clone(),
+                    authorization.clone(),
+                    Some(grant.authorization),
+                );
+                insert_merged(&mut samples, candidate);
+            }
+        }
+    }
+    let status = primary_status(&samples, dashboard);
+    (samples, status)
 }
 
-enum Either<A, B> {
-    Left(A),
-    Right(B),
+fn sync_push_subscriptions(
+    ctx: &PlatformContext,
+    active: &mut BTreeMap<String, (ModelRow, Vec<String>)>,
+    dashboard: Option<&Dashboard>,
+    blocked: &[bool],
+    paused: bool,
+) {
+    let mut desired: BTreeMap<String, (ModelRow, Vec<String>)> = BTreeMap::new();
+    if !paused && let Some(dashboard) = dashboard {
+        for (idx, row) in dashboard.devices.iter().enumerate() {
+            let recovery_required = blocked.get(idx).copied().unwrap_or(false);
+            if push_subscribable_target(row, recovery_required) {
+                desired.insert(
+                    row.plugin_id.clone(),
+                    (row.clone(), row.telemetry.push_report_aliases.clone()),
+                );
+            }
+        }
+    }
+    // Unsubscribe removed or revoked plugins/aliases.
+    let old_keys: Vec<String> = active.keys().cloned().collect();
+    for plugin_id in old_keys {
+        let Some((old_row, old_aliases)) = active.get(&plugin_id) else {
+            continue;
+        };
+        let desired_aliases = desired
+            .get(&plugin_id)
+            .map(|(_, aliases)| aliases.as_slice());
+        for alias in old_aliases {
+            let still_wanted = desired_aliases.is_some_and(|list| list.contains(alias));
+            if !still_wanted {
+                let _ = unsubscribe_reports_with(ctx, old_row, alias);
+            }
+        }
+    }
+    // Subscribe newly authorized aliases.
+    for (plugin_id, (row, aliases)) in &desired {
+        let existing_aliases = active.get(plugin_id).map(|(_, list)| list.as_slice());
+        for alias in aliases {
+            let already_active = existing_aliases.is_some_and(|list| list.contains(alias));
+            if !already_active {
+                let _ = subscribe_reports_with(ctx, row, alias);
+            }
+        }
+    }
+    *active = desired;
 }
 
-struct Race<A, B> {
-    left: Pin<Box<A>>,
-    right: Pin<Box<B>>,
+enum Selected3<A, B, C> {
+    First(A),
+    Second(B),
+    Third(C),
 }
 
-impl<A, B> Future for Race<A, B>
+struct Select3<A, B, C> {
+    first: Option<Pin<Box<A>>>,
+    second: Option<Pin<Box<B>>>,
+    third: Option<Pin<Box<C>>>,
+}
+
+impl<A, B, C> Future for Select3<A, B, C>
 where
     A: Future,
     B: Future,
+    C: Future,
 {
-    type Output = Either<A::Output, B::Output>;
+    type Output = Option<Selected3<A::Output, B::Output, C::Output>>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-        if let Poll::Ready(left) = self.left.as_mut().poll(cx) {
-            return Poll::Ready(Either::Left(left));
+        let mut any_pending = false;
+        if let Some(fut) = self.first.as_mut() {
+            match fut.as_mut().poll(cx) {
+                Poll::Ready(val) => return Poll::Ready(Some(Selected3::First(val))),
+                Poll::Pending => any_pending = true,
+            }
         }
-        if let Poll::Ready(right) = self.right.as_mut().poll(cx) {
-            return Poll::Ready(Either::Right(right));
+        if let Some(fut) = self.second.as_mut() {
+            match fut.as_mut().poll(cx) {
+                Poll::Ready(val) => return Poll::Ready(Some(Selected3::Second(val))),
+                Poll::Pending => any_pending = true,
+            }
         }
-        Poll::Pending
+        if let Some(fut) = self.third.as_mut() {
+            match fut.as_mut().poll(cx) {
+                Poll::Ready(val) => return Poll::Ready(Some(Selected3::Third(val))),
+                Poll::Pending => any_pending = true,
+            }
+        }
+        if any_pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(None)
+        }
     }
 }
 
 impl Panel {
     pub(super) fn battery_status(&self) -> &Status {
         &self.battery.status
+    }
+
+    pub(super) fn battery_snapshots(&self) -> Vec<BatteryDeviceSnapshot> {
+        if self.app_settings().show_battery_in_taskbar {
+            self.battery.taskbar_snapshots()
+        } else {
+            Vec::new()
+        }
     }
 
     pub(super) fn battery_readout_for(&self, row: &ModelRow) -> Option<&Readout> {
@@ -476,7 +1181,8 @@ impl Panel {
     }
 
     fn publish_battery(&self, cx: &mut Context<Self>) {
-        self.set_tray_battery(self.battery.status.readout());
+        let snapshots = self.battery_snapshots();
+        self.set_tray_battery(&snapshots);
         cx.notify();
     }
 
@@ -551,6 +1257,8 @@ impl Panel {
                             BatteryReading::new(reading.percent, reading.charging).ok()
                         })
                     },
+                    &self.battery.samples,
+                    now_epoch_ms(),
                 )
             },
         );
@@ -563,6 +1271,21 @@ impl Panel {
             self.battery.advance_revision();
             if self.battery.replace_status(Status::NoSupportedDevice) {
                 self.publish_battery(cx);
+            } else {
+                self.set_tray_battery(&[]);
+            }
+            if let Some(platform_ctx) = self.platform_ctx.clone()
+                && let Some(dashboard) = self.dashboard.clone()
+            {
+                cx.background_executor()
+                    .spawn(async move {
+                        for row in &dashboard.devices {
+                            for alias in &row.telemetry.push_report_aliases {
+                                let _ = unsubscribe_reports_with(&platform_ctx, row, alias);
+                            }
+                        }
+                    })
+                    .detach();
             }
             return;
         }
@@ -573,6 +1296,8 @@ impl Panel {
             self.dashboard = dashboard;
             if changed {
                 self.publish_battery(cx);
+            } else {
+                self.set_tray_battery(&self.battery_snapshots());
             }
             return;
         }
@@ -585,107 +1310,232 @@ impl Panel {
                     })
             {
                 self.publish_battery(cx);
+            } else {
+                self.set_tray_battery(&self.battery_snapshots());
             }
             let Some(platform_ctx) = self.platform_ctx.clone() else {
                 return;
             };
-            let subscription = platform_ctx.event_bus().ok().map(|bus| bus.subscribe());
+            let bus = platform_ctx.event_bus().ok();
+            let kernel_sub = bus.as_ref().map(|bus| bus.subscribe());
+            let push_sub = bus.as_ref().map(|bus| bus.subscribe_push());
             let executor = cx.background_executor().clone();
             self.battery.task = Some(cx.spawn(async move |view, cx| {
+                let mut active_subscriptions: BTreeMap<String, (ModelRow, Vec<String>)> =
+                    BTreeMap::new();
+                let mut needs_refresh_and_poll = true;
                 loop {
-                    let Ok(revision) = view.update(cx, |view, _| view.battery.revision) else {
-                        break;
-                    };
-                    let ctx = platform_ctx.clone();
-                    let dashboard = executor
-                        .spawn(async move { rigpanel_platform::refresh_with(&ctx).ok() })
-                        .await;
-                    let Ok(plan) = view.update(cx, |view, cx| {
-                        if view.battery.revision != revision {
-                            return None;
-                        }
-                        if view.battery.reconcile_filtered(dashboard.as_ref(), |row| {
-                            view.read_recovery.required(row)
-                        }) {
-                            view.publish_battery(cx);
-                        }
-                        let blocked = dashboard.as_ref().map(|dashboard| {
-                            dashboard
-                                .devices
-                                .iter()
-                                .map(|row| view.read_recovery.required(row))
-                                .collect::<Vec<_>>()
-                        });
-                        Some((dashboard, blocked))
-                    }) else {
-                        break;
-                    };
-                    let Some((dashboard, blocked)) = plan else {
-                        continue;
-                    };
-                    let has_eligible_target = dashboard.as_ref().zip(blocked.as_ref()).is_some_and(
-                        |(dashboard, blocked)| {
-                            dashboard.devices.iter().zip(blocked).any(
-                                |(row, &recovery_required)| {
-                                    pollable_target(row, recovery_required).is_some()
-                                },
+                    let Ok((revision, paused, low_threshold, cached_dashboard)) =
+                        view.update(cx, |view, _| {
+                            (
+                                view.battery.revision,
+                                view.battery.system_paused,
+                                view.app_settings().taskbar_low_battery_threshold,
+                                view.dashboard.clone(),
                             )
-                        },
-                    );
-                    if has_eligible_target
-                        && let (Some(dashboard), Some(blocked)) = (dashboard, blocked)
-                    {
+                        })
+                    else {
+                        break;
+                    };
+
+                    let mut active_dashboard = cached_dashboard;
+                    let mut schedule = PollSchedule::IdleNoEligible;
+
+                    if paused {
+                        if !active_subscriptions.is_empty() {
+                            let ctx = platform_ctx.clone();
+                            let mut taken = std::mem::take(&mut active_subscriptions);
+                            executor
+                                .spawn(async move {
+                                    sync_push_subscriptions(&ctx, &mut taken, None, &[], true);
+                                })
+                                .await;
+                        }
+                        schedule = PollSchedule::PausedLockOrSleep;
+                    } else if needs_refresh_and_poll {
                         let ctx = platform_ctx.clone();
-                        let (samples, status) = executor
-                            .spawn(async move { poll_filtered_table(&ctx, &dashboard, &blocked) })
+                        let dashboard = executor
+                            .spawn(async move { rigpanel_platform::refresh_with(&ctx).ok() })
                             .await;
-                        let Ok(current) = view.update(cx, |view, cx| {
-                            if view.battery.finish_poll_table(revision, samples, status) {
+                        let Ok(plan) = view.update(cx, |view, cx| {
+                            if view.battery.revision != revision || view.battery.system_paused {
+                                return None;
+                            }
+                            if view.battery.reconcile_filtered(dashboard.as_ref(), |row| {
+                                view.read_recovery.required(row)
+                            }) {
                                 view.publish_battery(cx);
                             }
-                            view.battery.revision == revision
+                            let blocked = dashboard
+                                .as_ref()
+                                .map(|dashboard| {
+                                    dashboard
+                                        .devices
+                                        .iter()
+                                        .map(|row| view.read_recovery.required(row))
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default();
+                            let existing = view.battery.samples.clone();
+                            Some((dashboard, blocked, existing))
                         }) else {
                             break;
                         };
-                        if !current {
+                        let Some((dashboard, next_blocked, existing)) = plan else {
                             continue;
-                        }
-                    }
+                        };
+                        active_dashboard = dashboard.clone();
+                        let blocked = next_blocked;
 
-                    // Only keep a low-frequency fallback timer when an eligible
-                    // authorized wireless device is active without push events;
-                    // otherwise wait purely on the OS kernel event bus.
-                    match (has_eligible_target, subscription.as_ref()) {
-                        (true, Some(sub)) => {
-                            let raced = Race {
-                                left: Box::pin(sub.next_event()),
-                                right: Box::pin(executor.timer(POLL_INTERVAL)),
-                            }
+                        let ctx = platform_ctx.clone();
+                        let dash_for_sub = dashboard.clone();
+                        let blocked_for_sub = blocked.clone();
+                        let mut subs_moved = std::mem::take(&mut active_subscriptions);
+                        active_subscriptions = executor
+                            .spawn(async move {
+                                sync_push_subscriptions(
+                                    &ctx,
+                                    &mut subs_moved,
+                                    dash_for_sub.as_ref(),
+                                    &blocked_for_sub,
+                                    false,
+                                );
+                                subs_moved
+                            })
                             .await;
-                            match raced {
-                                Either::Left(Some(event)) => {
-                                    if is_plugins_invalidation(event.kind) {
-                                        platform_ctx.invalidate_plugin_cache();
-                                    }
+
+                        let now_ms = now_epoch_ms();
+                        let has_pollable = dashboard.as_ref().is_some_and(|dashboard| {
+                            dashboard.devices.iter().zip(&blocked).any(
+                                |(row, &recovery_required)| row_is_eligible(row, recovery_required),
+                            )
+                        });
+                        if has_pollable && let Some(dashboard) = dashboard {
+                            let ctx = platform_ctx.clone();
+                            let blocked_clone = blocked.clone();
+                            let (samples, status) = executor
+                                .spawn(async move {
+                                    poll_filtered_table(
+                                        &ctx,
+                                        &dashboard,
+                                        &blocked_clone,
+                                        &existing,
+                                        now_ms,
+                                    )
+                                })
+                                .await;
+                            let Ok(current) = view.update(cx, |view, cx| {
+                                if view.battery.finish_poll_table(revision, samples, status) {
+                                    view.publish_battery(cx);
                                 }
-                                Either::Left(None) => break,
-                                Either::Right(()) => {}
-                            }
-                        }
-                        (false, Some(sub)) => {
-                            let Some(event) = sub.next_event().await else {
+                                view.battery.revision == revision
+                            }) else {
                                 break;
                             };
+                            if !current {
+                                continue;
+                            }
+                        }
+
+                        let Ok(next_schedule) = view.update(cx, |view, _| {
+                            compute_poll_schedule(
+                                view.app_settings().show_battery_in_taskbar,
+                                view.battery.system_paused,
+                                active_dashboard.as_ref(),
+                                &blocked,
+                                &view.battery.samples,
+                                low_threshold,
+                                now_epoch_ms(),
+                            )
+                        }) else {
+                            break;
+                        };
+                        schedule = next_schedule;
+                        needs_refresh_and_poll = false;
+                    } else if let Some(ref dashboard) = active_dashboard {
+                        let Ok(next_schedule) = view.update(cx, |view, _| {
+                            let blocked: Vec<bool> = dashboard
+                                .devices
+                                .iter()
+                                .map(|row| view.read_recovery.required(row))
+                                .collect();
+                            compute_poll_schedule(
+                                view.app_settings().show_battery_in_taskbar,
+                                view.battery.system_paused,
+                                Some(dashboard),
+                                &blocked,
+                                &view.battery.samples,
+                                low_threshold,
+                                now_epoch_ms(),
+                            )
+                        }) else {
+                            break;
+                        };
+                        schedule = next_schedule;
+                    }
+
+                    let timer = match schedule {
+                        PollSchedule::NextDue { interval } => Some(executor.timer(interval)),
+                        PollSchedule::Disabled
+                        | PollSchedule::PausedLockOrSleep
+                        | PollSchedule::IdleNoEligible => None,
+                    };
+                    let raced = Select3 {
+                        first: kernel_sub.as_ref().map(|sub| Box::pin(sub.next_event())),
+                        second: push_sub.as_ref().map(|sub| Box::pin(sub.next_event())),
+                        third: timer.map(Box::pin),
+                    }
+                    .await;
+                    match raced {
+                        Some(Selected3::First(Some(event))) => {
                             if is_plugins_invalidation(event.kind) {
                                 platform_ctx.invalidate_plugin_cache();
                             }
+                            match event.kind {
+                                KernelEventKind::PowerSuspend | KernelEventKind::SessionLock => {
+                                    let _ = view.update(cx, |view, _| {
+                                        view.battery.set_system_paused(true);
+                                    });
+                                    needs_refresh_and_poll = false;
+                                }
+                                KernelEventKind::PowerResume | KernelEventKind::SessionUnlock => {
+                                    let _ = view.update(cx, |view, _| {
+                                        view.battery.set_system_paused(false);
+                                    });
+                                    needs_refresh_and_poll = true;
+                                }
+                                KernelEventKind::UsbOrHidTopology
+                                | KernelEventKind::PluginsDirectory
+                                | KernelEventKind::GrantsDirectory
+                                | KernelEventKind::DirectoryOverflow { .. }
+                                | KernelEventKind::DirectoryError { .. }
+                                | KernelEventKind::DirectoryParentReplaced { .. } => {
+                                    needs_refresh_and_poll = true;
+                                }
+                                KernelEventKind::PowerState => {
+                                    // Legacy coarse power hint does not force blind polling.
+                                }
+                            }
                         }
-                        (true, None) => {
-                            executor.timer(POLL_INTERVAL).await;
+                        Some(Selected3::First(None)) => break,
+                        Some(Selected3::Second(Some(push_event))) => {
+                            let _ = view.update(cx, |view, cx| {
+                                if view.battery.apply_push_event(
+                                    view.dashboard.as_ref(),
+                                    |row| view.read_recovery.required(row),
+                                    &push_event,
+                                    now_epoch_ms(),
+                                ) {
+                                    view.publish_battery(cx);
+                                }
+                            });
+                            needs_refresh_and_poll = false;
                         }
-                        (false, None) => {
-                            break;
+                        Some(Selected3::Second(None)) => break,
+                        Some(Selected3::Third(())) => {
+                            needs_refresh_and_poll = true;
                         }
+                        None => break,
                     }
                 }
             }));
@@ -707,7 +1557,7 @@ fn is_plugins_invalidation(kind: KernelEventKind) -> bool {
 mod tests {
     use super::super::smoke::model;
     use super::*;
-    use rigpanel_platform::{DeviceCategory, PowerSource};
+    use rigpanel_platform::{DeviceCategory, PowerSource, UsbId};
 
     #[test]
     fn displays_only_a_current_authorized_battery_sample() {
@@ -778,6 +1628,7 @@ mod tests {
         let mut row = direct_battery_row();
         row.plugin_id = "fixture.wireless".into();
         row.name = "Wireless".into();
+        row.telemetry.logical_device = Some(LogicalDeviceId::new("fixture.wireless"));
         row.direct_permissions.settings.read = true;
         row.direct_permissions.background_battery = true;
         row.direct_authorization = Some(DirectAuthorizationEpoch::fixture(1));
@@ -825,6 +1676,8 @@ mod tests {
         assert!(monitor.finish_poll(monitor.revision, sample(&dashboard)));
 
         dashboard.devices[0].plugin_id = "fixture.another".into();
+        dashboard.devices[0].telemetry.logical_device =
+            Some(LogicalDeviceId::new("fixture.another"));
         assert!(monitor.reconcile(Some(&dashboard)));
         assert!(matches!(monitor.status, Status::AwaitingReading));
     }
@@ -867,13 +1720,11 @@ mod tests {
         let no_read =
             |_: &ModelRow| panic!("background battery must not read without full consent");
 
-        // Global switch on, no grants yet -> no read, normal tray icon.
         assert!(matches!(
             Status::observe(&dashboard, no_read),
             Status::NeedsAuthorization
         ));
 
-        // DirectHid/read only, without per-package background battery consent -> no read.
         dashboard.devices[0].direct_permissions.settings.read = true;
         dashboard.devices[0].direct_authorization = Some(DirectAuthorizationEpoch::fixture(1));
         assert!(matches!(
@@ -881,7 +1732,6 @@ mod tests {
             Status::NeedsAuthorization
         ));
 
-        // Per-package background battery without read -> still no read.
         dashboard.devices[0].direct_permissions.settings.read = false;
         dashboard.devices[0].direct_permissions.background_battery = true;
         assert!(matches!(
@@ -889,7 +1739,6 @@ mod tests {
             Status::NeedsAuthorization
         ));
 
-        // Read + per-package background battery + unique epoch -> reads and shares readout.
         dashboard.devices[0].direct_permissions.settings.read = true;
         let mut monitor = Monitor::default();
         let observed = Status::observe(&dashboard, |row| {
@@ -905,14 +1754,12 @@ mod tests {
         assert_eq!(monitor.status.readout(), Some(&expected));
         assert_eq!(monitor.readout_for(&dashboard.devices[0]), Some(&expected));
 
-        // Subsequent poll failure or invalid reading clears both tray and desktop readout.
         let failed = Status::observe(&dashboard, |_| None);
         assert!(monitor.finish_poll(monitor.revision, failed));
         assert!(matches!(monitor.status, Status::AwaitingReading));
         assert!(monitor.status.readout().is_none());
         assert!(monitor.readout_for(&dashboard.devices[0]).is_none());
 
-        // Re-establish confirmed readout, then invalid percent (> 100) also clears both.
         let observed = Status::observe(&dashboard, |_| BatteryReading::new(50, false).ok());
         assert!(monitor.finish_poll(monitor.revision, observed));
         assert!(monitor.readout_for(&dashboard.devices[0]).is_some());
@@ -960,7 +1807,6 @@ mod tests {
             assert!(monitor.status.readout().is_none());
         }
 
-        // Turning off the global toggle clears active readout and discards late poll results.
         let mut row = direct_battery_row();
         row.direct_permissions.settings.read = true;
         row.direct_permissions.background_battery = true;
@@ -1019,18 +1865,15 @@ mod tests {
             devices: vec![base.clone()],
         };
 
-        // 1. Keeping read=true while revoking only background_battery immediately clears readout.
         let mut revoked_battery = base.clone();
         revoked_battery.direct_permissions.background_battery = false;
         revoked_battery.direct_authorization = Some(DirectAuthorizationEpoch::fixture(2));
 
-        // 2. Revoking read altogether clears readout.
         let mut revoked_read = base.clone();
         revoked_read.direct_permissions.settings.read = false;
         revoked_read.direct_permissions.background_battery = false;
         revoked_read.direct_authorization = Some(DirectAuthorizationEpoch::fixture(2));
 
-        // 3. Re-granting / advancing grant_generation invalidates the old-generation sample.
         let mut regranted = base.clone();
         regranted.direct_authorization = Some(DirectAuthorizationEpoch::fixture(3));
 
@@ -1082,7 +1925,6 @@ mod tests {
         assert!(monitor.finish_poll(monitor.revision, initial));
         assert!(monitor.status.readout().is_some());
 
-        // When read_recovery is required, reconcile clears the cached reading and polling skips it.
         assert!(monitor.reconcile_filtered(Some(&dashboard), |_| true));
         assert!(monitor.status.readout().is_none());
         assert!(pollable_target(&row, true).is_none());
@@ -1204,6 +2046,7 @@ mod tests {
         let mut mouse = direct_battery_row();
         mouse.plugin_id = "example.mouse".into();
         mouse.name = "Mouse".into();
+        mouse.telemetry.logical_device = Some(LogicalDeviceId::new("example.mouse"));
         mouse.vendor_id = 0x1001;
         mouse.direct_permissions.settings.read = true;
         mouse.direct_permissions.background_battery = true;
@@ -1212,6 +2055,7 @@ mod tests {
         let mut headset = direct_battery_row();
         headset.plugin_id = "example.headset".into();
         headset.name = "Headset".into();
+        headset.telemetry.logical_device = Some(LogicalDeviceId::new("example.headset"));
         headset.vendor_id = 0x1002;
         headset.hid_topology = Some(HidTopologyEpoch::fixture([2, 1, 3, 1, 4, 1, 0, 0]));
         headset.direct_permissions.settings.read = true;
@@ -1231,6 +2075,8 @@ mod tests {
                 "example.headset" => BatteryReading::new(45, true).ok(),
                 _ => None,
             },
+            &BTreeMap::new(),
+            1_000,
         );
         assert!(monitor.finish_poll_table(monitor.revision, samples, status));
         assert_eq!(monitor.snapshot_count(), 2);
@@ -1241,14 +2087,12 @@ mod tests {
             Some(true)
         );
 
-        // Revoking mouse drops only mouse while preserving headset snapshot.
         dashboard.devices[0].direct_permissions.background_battery = false;
         assert!(monitor.reconcile(Some(&dashboard)));
         assert_eq!(monitor.snapshot_count(), 1);
         assert!(monitor.readout_for(&mouse).is_none());
         assert_eq!(monitor.readout_for(&headset).map(|r| r.percent), Some(45));
 
-        // TargetStateUnknown for headset clears headset without panicking.
         let unknown = TargetStateUnknown::for_model(&headset);
         assert!(monitor.target_unknown(Some(&dashboard), &unknown));
         assert_eq!(monitor.snapshot_count(), 0);
@@ -1270,16 +2114,500 @@ mod tests {
             &dashboard,
             |_| false,
             |_| BatteryReading::new(90, false).ok(),
+            &BTreeMap::new(),
+            1_000,
         );
         assert!(monitor.finish_poll_table(monitor.revision, samples, status));
         assert_eq!(monitor.snapshot_count(), 1);
 
-        // Toggle off clears table and advances revision so no stale poll publishes.
         let stale_rev = monitor.revision;
         monitor.advance_revision();
         assert!(monitor.replace_status(Status::NoSupportedDevice));
         assert_eq!(monitor.snapshot_count(), 0);
         assert!(monitor.readout_for(&row).is_none());
         assert!(!monitor.finish_poll_table(stale_rev, BTreeMap::new(), Status::AwaitingReading));
+    }
+
+    fn push_event(
+        row: &ModelRow,
+        alias: &str,
+        attachment: [u64; 8],
+        payload: PeripheralPushPayload,
+    ) -> PeripheralPushEvent {
+        PeripheralPushEvent {
+            plugin_id: row.plugin_id.clone(),
+            collection_alias: alias.into(),
+            usb: UsbId {
+                vid: row.vendor_id,
+                pid: row.product_id,
+            },
+            subdevice_slot: 0,
+            attachment,
+            payload,
+        }
+    }
+
+    #[test]
+    fn push_first_validates_attachment_updates_state_and_evicts_on_wireless_disconnect() {
+        let mut row = direct_battery_row();
+        row.telemetry.push_report_aliases = vec!["events".into()];
+        row.direct_permissions.settings.read = true;
+        row.direct_permissions.background_battery = true;
+        row.direct_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+        let dashboard = Dashboard {
+            connected_models: Vec::new(),
+            devices: vec![row.clone()],
+        };
+        let mut monitor = Monitor::default();
+
+        // Wrong attachment proof is rejected without modifying state.
+        let bad = push_event(
+            &row,
+            "events",
+            [9, 9, 9, 9, 9, 9, 9, 9],
+            PeripheralPushPayload::Telemetry(TelemetryEvent::Battery(
+                BatteryReading::new(50, false).unwrap(),
+            )),
+        );
+        assert!(!monitor.apply_push_event(Some(&dashboard), |_| false, &bad, 10_000));
+        assert_eq!(monitor.snapshot_count(), 0);
+
+        // Wrong alias is rejected.
+        let bad_alias = push_event(
+            &row,
+            "wrong",
+            [1, 1, 2, 1, 3, 1, 0, 0],
+            PeripheralPushPayload::Telemetry(TelemetryEvent::Battery(
+                BatteryReading::new(50, false).unwrap(),
+            )),
+        );
+        assert!(!monitor.apply_push_event(Some(&dashboard), |_| false, &bad_alias, 10_000));
+
+        // Charging-only event without prior percent must not fabricate 0% or 100%.
+        let charging_only = push_event(
+            &row,
+            "events",
+            [1, 1, 2, 1, 3, 1, 0, 0],
+            PeripheralPushPayload::Telemetry(TelemetryEvent::Charging { charging: true }),
+        );
+        assert!(!monitor.apply_push_event(Some(&dashboard), |_| false, &charging_only, 10_000));
+        assert_eq!(monitor.snapshot_count(), 0);
+
+        // Valid push battery event populates snapshot as Push source.
+        let valid = push_event(
+            &row,
+            "events",
+            [1, 1, 2, 1, 3, 1, 0, 0],
+            PeripheralPushPayload::Telemetry(TelemetryEvent::Battery(
+                BatteryReading::new(72, false).unwrap(),
+            )),
+        );
+        assert!(monitor.apply_push_event(Some(&dashboard), |_| false, &valid, 10_000));
+        let snap = &monitor.taskbar_snapshots()[0];
+        assert_eq!(snap.percent, 72);
+        assert_eq!(snap.source, BatterySource::Push);
+
+        // Subsequent BatteryPercent, Charging, PowerSaving patch the same entry.
+        assert!(monitor.apply_push_event(
+            Some(&dashboard),
+            |_| false,
+            &push_event(
+                &row,
+                "events",
+                [1, 1, 2, 1, 3, 1, 0, 0],
+                PeripheralPushPayload::Telemetry(TelemetryEvent::BatteryPercent { percent: 75 }),
+            ),
+            12_000,
+        ));
+        assert!(monitor.apply_push_event(
+            Some(&dashboard),
+            |_| false,
+            &push_event(
+                &row,
+                "events",
+                [1, 1, 2, 1, 3, 1, 0, 0],
+                PeripheralPushPayload::Telemetry(TelemetryEvent::Charging { charging: true }),
+            ),
+            13_000,
+        ));
+        assert!(monitor.apply_push_event(
+            Some(&dashboard),
+            |_| false,
+            &push_event(
+                &row,
+                "events",
+                [1, 1, 2, 1, 3, 1, 0, 0],
+                PeripheralPushPayload::Telemetry(TelemetryEvent::PowerSaving { enabled: true }),
+            ),
+            14_000,
+        ));
+        let snap = &monitor.taskbar_snapshots()[0];
+        assert_eq!(snap.percent, 75);
+        assert!(snap.charging);
+        assert!(snap.power_saving);
+
+        // Fresh push suppresses redundant fallback poll read.
+        let (samples, _) = Status::observe_filtered_table(
+            &dashboard,
+            |_| false,
+            |_| panic!("fresh push sample must suppress fallback poll"),
+            &monitor.samples,
+            20_000,
+        );
+        assert_eq!(samples.len(), 1);
+
+        // WirelessConnected(false) immediately evicts without fabricating 100%.
+        assert!(monitor.apply_push_event(
+            Some(&dashboard),
+            |_| false,
+            &push_event(
+                &row,
+                "events",
+                [1, 1, 2, 1, 3, 1, 0, 0],
+                PeripheralPushPayload::Telemetry(TelemetryEvent::WirelessConnected {
+                    connected: false,
+                    mode: None,
+                }),
+            ),
+            21_000,
+        ));
+        assert!(monitor.taskbar_snapshots().is_empty());
+    }
+
+    #[test]
+    fn adaptive_scheduler_switches_60s_30s_fresh_push_disabled_and_paused() {
+        let mut row = direct_battery_row();
+        row.direct_permissions.settings.read = true;
+        row.direct_permissions.background_battery = true;
+        row.direct_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+        let dashboard = Dashboard {
+            connected_models: Vec::new(),
+            devices: vec![row.clone()],
+        };
+        let mut monitor = Monitor::default();
+
+        assert_eq!(
+            compute_poll_schedule(
+                false,
+                false,
+                Some(&dashboard),
+                &[false],
+                &monitor.samples,
+                20,
+                0
+            ),
+            PollSchedule::Disabled
+        );
+        assert_eq!(
+            compute_poll_schedule(
+                true,
+                true,
+                Some(&dashboard),
+                &[false],
+                &monitor.samples,
+                20,
+                0
+            ),
+            PollSchedule::PausedLockOrSleep
+        );
+        assert_eq!(
+            compute_poll_schedule(
+                true,
+                false,
+                Some(&dashboard),
+                &[true],
+                &monitor.samples,
+                20,
+                0
+            ),
+            PollSchedule::IdleNoEligible
+        );
+        assert_eq!(
+            compute_poll_schedule(
+                true,
+                false,
+                Some(&dashboard),
+                &[false],
+                &monitor.samples,
+                20,
+                0
+            ),
+            PollSchedule::NextDue {
+                interval: NORMAL_FALLBACK_INTERVAL
+            }
+        );
+
+        // Discharging above threshold -> 60s; charging or <= low threshold -> 30s.
+        let (normal, status) = Status::observe_filtered_table(
+            &dashboard,
+            |_| false,
+            |_| BatteryReading::new(60, false).ok(),
+            &BTreeMap::new(),
+            1_000,
+        );
+        monitor.finish_poll_table(monitor.revision, normal, status);
+        assert_eq!(
+            compute_poll_schedule(
+                true,
+                false,
+                Some(&dashboard),
+                &[false],
+                &monitor.samples,
+                20,
+                5_000
+            ),
+            PollSchedule::NextDue {
+                interval: NORMAL_FALLBACK_INTERVAL
+            }
+        );
+        assert_eq!(
+            compute_poll_schedule(
+                true,
+                false,
+                Some(&dashboard),
+                &[false],
+                &monitor.samples,
+                60,
+                5_000
+            ),
+            PollSchedule::NextDue {
+                interval: ACTIVE_FALLBACK_INTERVAL
+            }
+        );
+
+        let (charging, status) = Status::observe_filtered_table(
+            &dashboard,
+            |_| false,
+            |_| BatteryReading::new(80, true).ok(),
+            &BTreeMap::new(),
+            1_000,
+        );
+        monitor.finish_poll_table(monitor.revision, charging, status);
+        assert_eq!(
+            compute_poll_schedule(
+                true,
+                false,
+                Some(&dashboard),
+                &[false],
+                &monitor.samples,
+                20,
+                5_000
+            ),
+            PollSchedule::NextDue {
+                interval: ACTIVE_FALLBACK_INTERVAL
+            }
+        );
+
+        // Fresh push sample defers fallback until PUSH_FRESHNESS_WINDOW elapses.
+        let mut push_dash = dashboard;
+        push_dash.devices[0].telemetry.push_report_aliases = vec!["events".into()];
+        let mut push_monitor = Monitor::default();
+        assert!(push_monitor.apply_push_event(
+            Some(&push_dash),
+            |_| false,
+            &push_event(
+                &push_dash.devices[0],
+                "events",
+                [1, 1, 2, 1, 3, 1, 0, 0],
+                PeripheralPushPayload::Telemetry(TelemetryEvent::Battery(
+                    BatteryReading::new(50, false).unwrap(),
+                )),
+            ),
+            10_000,
+        ));
+        assert_eq!(
+            compute_poll_schedule(
+                true,
+                false,
+                Some(&push_dash),
+                &[false],
+                &push_monitor.samples,
+                20,
+                20_000
+            ),
+            PollSchedule::NextDue {
+                interval: Duration::from_secs(170)
+            }
+        );
+    }
+
+    #[test]
+    fn receiver_sub_devices_stay_independent_and_evict_offline_or_revoked() {
+        let mut receiver = direct_battery_row();
+        receiver.plugin_id = "example.receiver".into();
+        receiver.telemetry.match_role = MatchRole::Receiver;
+        receiver.telemetry.sub_device_probe = true;
+        receiver.direct_permissions.settings.read = true;
+        receiver.direct_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+
+        let sub1 = SubDeviceDescriptor {
+            slot: 1,
+            logical_device: LogicalDeviceId::with_discriminator("example.receiver", "mouse-a"),
+            display_name: "Mouse A".into(),
+            online: true,
+        };
+        let sub2 = SubDeviceDescriptor {
+            slot: 2,
+            logical_device: LogicalDeviceId::with_discriminator("example.receiver", "kb-b"),
+            display_name: "Keyboard B".into(),
+            online: true,
+        };
+        let mut monitor = Monitor::default();
+        assert!(monitor.apply_sub_device_probe(
+            &receiver,
+            &[sub1.clone(), sub2.clone()],
+            |_| Some(DirectAuthorizationEpoch::fixture(1)),
+            |desc| match desc.slot {
+                1 => BatteryReading::new(64, false).ok(),
+                2 => BatteryReading::new(28, true).ok(),
+                _ => None,
+            },
+            1_000,
+        ));
+        assert_eq!(monitor.snapshot_count(), 2);
+
+        // sub1 goes offline and sub2 is revoked -> both evicted immediately, never 100%.
+        let mut sub1_offline = sub1.clone();
+        sub1_offline.online = false;
+        assert!(monitor.apply_sub_device_probe(
+            &receiver,
+            &[sub1_offline, sub2],
+            |id| {
+                (id.discriminator.as_deref() != Some("kb-b"))
+                    .then(|| DirectAuthorizationEpoch::fixture(1))
+            },
+            |_| panic!("offline or revoked sub-device must not be read"),
+            2_000,
+        ));
+        assert_eq!(monitor.snapshot_count(), 0);
+        assert!(monitor.taskbar_snapshots().is_empty());
+
+        // Reconcile keeps authorized receiver sub-devices until receiver epoch changes.
+        assert!(monitor.apply_sub_device_probe(
+            &receiver,
+            &[sub1],
+            |_| Some(DirectAuthorizationEpoch::fixture(1)),
+            |_| BatteryReading::new(40, false).ok(),
+            3_000,
+        ));
+        assert_eq!(monitor.snapshot_count(), 1);
+        let mut changed = receiver;
+        changed.connection_epoch = Some(ConnectionEpoch::fixture(99));
+        let dashboard = Dashboard {
+            connected_models: Vec::new(),
+            devices: vec![changed],
+        };
+        assert!(monitor.reconcile(Some(&dashboard)));
+        assert_eq!(monitor.snapshot_count(), 0);
+    }
+
+    #[test]
+    fn dual_mode_rows_sharing_logical_device_id_dedup_preferring_fresher_charging_or_wireless() {
+        let shared_id = LogicalDeviceId::new("example.dual");
+        let mut usb = direct_battery_row();
+        usb.plugin_id = "example.usb".into();
+        usb.name = "Dual Mouse".into();
+        usb.connection = Connection::Usb;
+        usb.telemetry.logical_device = Some(shared_id.clone());
+        usb.direct_permissions.settings.read = true;
+        usb.direct_permissions.background_battery = true;
+        usb.direct_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+
+        let mut wireless = direct_battery_row();
+        wireless.plugin_id = "example.wireless".into();
+        wireless.name = "Dual Mouse".into();
+        wireless.connection = Connection::Wireless24g;
+        wireless.vendor_id = 0x2001;
+        wireless.hid_topology = Some(HidTopologyEpoch::fixture([2, 1, 2, 1, 3, 1, 0, 0]));
+        wireless.telemetry.logical_device = Some(shared_id);
+        wireless.direct_permissions.settings.read = true;
+        wireless.direct_permissions.background_battery = true;
+        wireless.direct_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+
+        let dashboard = Dashboard {
+            connected_models: Vec::new(),
+            devices: vec![usb, wireless],
+        };
+        let (samples, _) = Status::observe_filtered_table(
+            &dashboard,
+            |_| false,
+            |row| match row.connection {
+                Connection::Usb => BatteryReading::new(50, false).ok(),
+                Connection::Wireless24g => BatteryReading::new(50, false).ok(),
+                _ => None,
+            },
+            &BTreeMap::new(),
+            5_000,
+        );
+        // Same timestamp & charging state -> wireless wins and only one entry exists.
+        assert_eq!(samples.len(), 1);
+        let winner = samples.values().next().unwrap();
+        assert_eq!(winner.snapshot.connection, Connection::Wireless24g);
+
+        // When USB is charging at the same timestamp, charging wins.
+        let (samples, _) = Status::observe_filtered_table(
+            &dashboard,
+            |_| false,
+            |row| match row.connection {
+                Connection::Usb => BatteryReading::new(55, true).ok(),
+                Connection::Wireless24g => BatteryReading::new(55, false).ok(),
+                _ => None,
+            },
+            &BTreeMap::new(),
+            5_000,
+        );
+        assert_eq!(samples.len(), 1);
+        let winner = samples.values().next().unwrap();
+        assert!(winner.snapshot.charging);
+        assert_eq!(winner.snapshot.connection, Connection::Usb);
+    }
+
+    #[test]
+    fn pause_and_resume_reject_push_while_paused_and_bump_revision() {
+        let mut row = direct_battery_row();
+        row.telemetry.push_report_aliases = vec!["events".into()];
+        row.direct_permissions.settings.read = true;
+        row.direct_permissions.background_battery = true;
+        row.direct_authorization = Some(DirectAuthorizationEpoch::fixture(1));
+        let dashboard = Dashboard {
+            connected_models: Vec::new(),
+            devices: vec![row.clone()],
+        };
+        let mut monitor = Monitor::default();
+        let rev0 = monitor.revision;
+        assert!(monitor.set_system_paused(true));
+        assert!(monitor.is_system_paused());
+        assert_ne!(monitor.revision, rev0);
+        assert!(!monitor.apply_push_event(
+            Some(&dashboard),
+            |_| false,
+            &push_event(
+                &row,
+                "events",
+                [1, 1, 2, 1, 3, 1, 0, 0],
+                PeripheralPushPayload::Telemetry(TelemetryEvent::Battery(
+                    BatteryReading::new(80, false).unwrap(),
+                )),
+            ),
+            5_000,
+        ));
+        assert_eq!(monitor.snapshot_count(), 0);
+
+        assert!(monitor.set_system_paused(false));
+        assert!(!monitor.is_system_paused());
+        assert!(monitor.apply_push_event(
+            Some(&dashboard),
+            |_| false,
+            &push_event(
+                &row,
+                "events",
+                [1, 1, 2, 1, 3, 1, 0, 0],
+                PeripheralPushPayload::Telemetry(TelemetryEvent::Battery(
+                    BatteryReading::new(80, false).unwrap(),
+                )),
+            ),
+            6_000,
+        ));
+        assert_eq!(monitor.snapshot_count(), 1);
     }
 }

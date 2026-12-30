@@ -17,3 +17,12 @@ status: accepted
 代价是需维护 Windows 10 经典任务栏（`ReBarWindow32`/`TrayNotifyWnd` 及 `SHAppBarMessage(ABM_GETTASKBARPOS)` 上/下/左/右四边停靠）与 Windows 11 XAML 任务栏几何适配、多显示器 DPI 与自动隐藏任务栏的边界状态；换取的是零浏览器进程依赖、极低空闲资源占用与清晰可控的授权边界。
 
 本决定扩展桌面托盘能力，配合 [ADR 0012](0012-dedicated-persistent-worker-and-event-bus.md) 的按需持久 Worker 与 [ADR 0015](0015-universal-peripheral-plugin-platform.md) 的 `on_report` 主动上报通道。
+
+## 补充决议（2026-12-30）
+
+对照 `#44` 任务栏电量组件规格与洁净室架构评估，确认以下 4 项修订与细化决议（覆盖或补齐上文对应条款）：
+
+1. **宿主窗口层级策略（修订顶层弹窗表述）**：任务栏电量条改为**任务栏宿主内分层子窗口**（`WS_CHILD | WS_CLIPSIBLINGS | WS_EX_LAYERED | WS_EX_NOPARENTNOTIFY`，父窗口为目标显示器的 `Shell_TrayWnd` / `Shell_SecondaryTrayWnd`）；点击/悬停展开的多设备详情浮窗保持独立顶层非激活弹窗（`WS_POPUP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST`）。必须落实以下边界控制：创建后立即调用 `AttachThreadInput(..., false)` 解耦跨线程输入队列；任务栏自动隐藏至屏外时切换 `WS_EX_TRANSPARENT`；控制消息窗口通过 `ChangeWindowMessageFilterEx` 放行 `TaskbarCreated`、`WM_SETTINGCHANGE` 与 `WM_DISPLAYCHANGE`；仅在可见且非锁屏/待机状态下每 `500 ms` 核对 `GW_CHILD` 层级并按需无激活置顶；保留 `SHQueryUserNotificationState` 与前景全屏检测作为纵深防御。
+2. **Windows 10 经典任务栏空间策略**：P5 首版采用**非破坏性空闲空间避让 + 渐进紧凑折叠**，不调用 `SetWindowPos` 修改资源管理器 `MSTaskSwWClass` / `MSTaskListWClass` 边界；几何解算按长宽轴泛化支持上下左右四边停靠；显式避让 `ClockButton`、`DynamicContent2`（资讯和兴趣）与 `CiceroUIWndFrame`（停靠语言栏）；在 Windows 11 上增加 `laid_out_classic` 守卫（仅在任务按钮列表子窗口实际可见时按经典任务栏处理），避免误判原生 Windows 11。
+3. **Windows 11 XAML 元素发现**：补齐独立后台只读 `CUIAutomation8` 观察线程（`COINIT_MULTITHREADED`，连接与事务超时各 `1 s`，`RawViewCondition` 缓存查询），严格**仅提取边界矩形与类名**（严禁读取名称、标题或应用路径）；结合 `RegNotifyChangeKeyValue` 监听 `TaskbarAl` 与 `TaskbarDa`；处理较新构建版合并到 `TaskbarFrameRepeater` 的 `SystemTray.*` 前缀切分；对 Win32 托盘矩形与已校验 UIA 托盘左边界执行滞后取小值（`min`）防抖；UIA 不可用或超时时回退至保守预留宽度。
+4. **光栅化管线**：`UpdateLayeredWindow(AC_SRC_ALPHA)` 预乘 BGRA 契约维持不变，严禁与 GPUI `RenderImage` 非预乘 BGRA 混用缓冲区。为满足 `< 1 MiB`（挑战 `< 512 KiB`）内存增量目标，首选 **DirectWrite 灰度纹理（`1x1` + 伽马/对比度校正）+ CPU `1.5px` 矢量剪影合成 + 复用 top-down DIB 缓冲 + `[0, 0, 0, 1]` 命中测试 Alpha 地板**，规避额外 Direct2D 上下文开销；仅在后续实测矢量清晰度不足时按需评估升级 Direct2D。

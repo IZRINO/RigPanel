@@ -68,7 +68,7 @@ pub(crate) fn open(
             .map(rigpanel_platform::PlatformContext::data_dir),
     );
     let loaded = store.load();
-    let settings = loaded.settings;
+    let settings = loaded.settings.clone();
     run(
         move |window, cx| Panel::new(window, cx, Preferences::new(store, loaded), platform_ctx),
         None,
@@ -87,6 +87,8 @@ fn run(
 ) -> ExitCode {
     let failed = Rc::new(Cell::new(false));
     let failed_on_start = Rc::clone(&failed);
+    let theme_preference = settings.theme;
+    let initial_low_threshold = settings.taskbar_low_battery_threshold;
     let app = gpui_kit::application().with_assets(illustrations::DeviceAssets);
     let lifecycle = Lifecycle::new(primary, settings);
     let window_lifecycle = lifecycle.clone();
@@ -94,7 +96,8 @@ fn run(
         gpui_kit::init(cx);
         // Installing the custom palettes also syncs the current system appearance.
         theme::install(cx);
-        if let Some(mode) = forced_theme.or_else(|| manual_theme(settings.theme)) {
+        theme::set_low_battery_threshold(initial_low_threshold);
+        if let Some(mode) = forced_theme.or_else(|| manual_theme(theme_preference)) {
             Theme::change(mode, None, cx);
         }
         cx.bind_keys([
@@ -157,6 +160,25 @@ fn run(
                     .spawn(async move {
                         let _ = weak.update(&mut app, |panel, cx| {
                             panel.handle_window_hidden(cx);
+                        });
+                    })
+                    .detach();
+            });
+            let open_weak = panel.downgrade();
+            let open_executor = cx.foreground_executor().clone();
+            let open_handle = window.window_handle();
+            let open_app = cx.to_async();
+            let open_lifecycle = hide_lifecycle.clone();
+            hide_lifecycle.set_on_open_device(move |plugin_id| {
+                open_lifecycle.show_and_focus_main_window();
+                let weak = open_weak.clone();
+                let mut app = open_app.clone();
+                open_executor
+                    .spawn(async move {
+                        let _ = open_handle.update(&mut app, |_, window, cx| {
+                            let _ = weak.update(cx, |panel, cx| {
+                                panel.open_device_from_taskbar(&plugin_id, window, cx);
+                            });
                         });
                     })
                     .detach();
@@ -621,10 +643,56 @@ impl Panel {
             .is_some_and(Lifecycle::tray_unavailable)
     }
 
-    fn set_tray_battery(&self, readout: Option<&battery::Readout>) {
+    fn set_tray_battery(&self, snapshots: &[battery::BatteryDeviceSnapshot]) {
         if let Some(lifecycle) = &self.lifecycle {
-            lifecycle.set_battery(readout);
+            lifecycle.set_battery(snapshots);
         }
+    }
+
+    fn open_device_from_taskbar(
+        &mut self,
+        plugin_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.rail_navigation_blocked(window, cx) {
+            return;
+        }
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.read(cx).plugin_id() == plugin_id)
+        {
+            return;
+        }
+        if let Some(settings) = self.settings.take() {
+            self._settings_events = None;
+            settings.update(cx, |settings, cx| {
+                settings.release_viewport_gpu(cx);
+                settings.release_surface_images(cx);
+            });
+            self.commit_leaving_settings(&settings, cx);
+        }
+        if let Some(page) = self.plugin_management.take() {
+            self._plugin_management_events = None;
+            page.update(cx, |page, cx| page.cancel_before_leave(cx));
+        }
+        if self.app_settings_open {
+            self.app_settings_open = false;
+            self.license_details = None;
+        }
+        if let Some(row) = self
+            .dashboard
+            .as_ref()
+            .and_then(|dashboard| model(dashboard, plugin_id))
+            .filter(|row| row.settings_available())
+        {
+            self.open_settings(plugin_id, row.content_sha256.clone(), window, cx);
+        } else {
+            self.focus.focus(window, cx);
+            self.request_plugin_catalog_refresh(cx);
+        }
+        cx.notify();
     }
 
     fn ask_direct(

@@ -14,6 +14,9 @@ fn absent_and_damaged_preferences_start_with_safe_defaults() {
         close_action: CloseAction::Exit,
         theme: ThemePreference::System,
         developer_mode: false,
+        taskbar_battery_mode: TaskbarBatteryMode::Adaptive,
+        taskbar_battery_hidden_devices: Vec::new(),
+        taskbar_low_battery_threshold: 20,
     };
     assert_eq!(read_settings(&path).unwrap(), defaults);
     for damaged in [
@@ -43,6 +46,9 @@ fn version_one_without_a_theme_keeps_its_settings_and_follows_system() {
             close_action: CloseAction::MinimizeToTray,
             theme: ThemePreference::System,
             developer_mode: false,
+            taskbar_battery_mode: TaskbarBatteryMode::Adaptive,
+            taskbar_battery_hidden_devices: Vec::new(),
+            taskbar_low_battery_threshold: 20,
         }
     );
     assert_eq!(fs::read_to_string(path).unwrap(), old);
@@ -72,8 +78,11 @@ fn each_theme_round_trips_as_version_one_without_accessing_the_registry() {
         close_action: CloseAction::MinimizeToTray,
         theme: ThemePreference::System,
         developer_mode: false,
+        taskbar_battery_mode: TaskbarBatteryMode::Adaptive,
+        taskbar_battery_hidden_devices: Vec::new(),
+        taskbar_low_battery_threshold: 20,
     };
-    prepare_settings(&path, initial)
+    prepare_settings(&path, initial.clone())
         .unwrap()
         .persist(&path)
         .unwrap();
@@ -85,7 +94,10 @@ fn each_theme_round_trips_as_version_one_without_accessing_the_registry() {
         let saved = store.apply(Change::Theme(theme), StartupStatus::Minimized);
         assert!(saved.error.is_none());
         assert_eq!(saved.loaded.startup, StartupStatus::Minimized);
-        let expected = AppSettings { theme, ..initial };
+        let expected = AppSettings {
+            theme,
+            ..initial.clone()
+        };
         assert_eq!(saved.loaded.settings, expected);
         assert_eq!(read_settings(&path).unwrap(), expected);
         let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -188,6 +200,9 @@ fn startup_and_window_preferences_survive_reopening_the_settings_file() {
             close_action: CloseAction::MinimizeToTray,
             theme: ThemePreference::System,
             developer_mode: false,
+            taskbar_battery_mode: TaskbarBatteryMode::Adaptive,
+            taskbar_battery_hidden_devices: Vec::new(),
+            taskbar_low_battery_threshold: 20,
         },
     );
 
@@ -305,4 +320,79 @@ fn current_user_adapter_keeps_other_values_in_the_isolated_test_key() {
         "keep unchanged"
     );
     drop(test_key);
+}
+
+#[test]
+fn taskbar_battery_preferences_normalize_round_trip_v1_without_registry_access() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("app-settings.json");
+    let raw = r#"{"version":1,"launch_on_startup":false,"start_minimized_to_tray":false,"show_battery_in_taskbar":true,"close_action":"exit","taskbar_battery_mode":"inline","taskbar_battery_hidden_devices":["b","a","b","   "],"taskbar_low_battery_threshold":99}"#;
+    fs::write(&path, raw).unwrap();
+    let loaded = read_settings(&path).unwrap();
+    assert_eq!(loaded.taskbar_battery_mode, TaskbarBatteryMode::Inline);
+    assert_eq!(loaded.taskbar_battery_hidden_devices, vec!["a", "b"]);
+    assert_eq!(loaded.taskbar_low_battery_threshold, 50);
+
+    let store = test_store(path.clone(), Arc::new(NoRegistryAccess));
+    let saved = store.apply(Change::TaskbarLowBatteryThreshold(5), StartupStatus::Normal);
+    assert!(saved.error.is_none());
+    assert_eq!(saved.loaded.settings.taskbar_low_battery_threshold, 10);
+
+    let saved = store.apply(
+        Change::TaskbarBatteryMode(TaskbarBatteryMode::Compact),
+        StartupStatus::Normal,
+    );
+    assert!(saved.error.is_none());
+    assert_eq!(
+        saved.loaded.settings.taskbar_battery_mode,
+        TaskbarBatteryMode::Compact
+    );
+
+    let saved = store.apply(
+        Change::SetTaskbarDeviceHidden {
+            key: "a".into(),
+            hidden: false,
+        },
+        StartupStatus::Normal,
+    );
+    assert!(saved.error.is_none());
+    assert_eq!(
+        saved.loaded.settings.taskbar_battery_hidden_devices,
+        vec!["b"]
+    );
+
+    let saved = store.apply(
+        Change::SetTaskbarDeviceHidden {
+            key: "c".into(),
+            hidden: true,
+        },
+        StartupStatus::Normal,
+    );
+    assert!(saved.error.is_none());
+    assert_eq!(
+        saved.loaded.settings.taskbar_battery_hidden_devices,
+        vec!["b", "c"]
+    );
+
+    let saved = store.apply(
+        Change::SetTaskbarDeviceHidden {
+            key: "b".into(),
+            hidden: true,
+        },
+        StartupStatus::Normal,
+    );
+    assert!(saved.error.is_none());
+    assert_eq!(
+        saved.loaded.settings.taskbar_battery_hidden_devices,
+        vec!["b", "c"]
+    );
+
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(json["version"], 1);
+    assert_eq!(json["taskbar_battery_mode"], "compact");
+    assert_eq!(json["taskbar_low_battery_threshold"], 10);
+    assert_eq!(
+        json["taskbar_battery_hidden_devices"],
+        serde_json::json!(["b", "c"])
+    );
 }

@@ -6,7 +6,7 @@ use gpui_kit::{AssetSource, Bounds, Hsla, Rgba, SharedString, StyleRefinement, p
 use super::{
     BUNDLED_FONTS, BatteryTone, DISPLAY_FONT_CANDIDATES, MONO_FONT_CANDIDATES, Palette,
     RADIUS_CHAMFER, RADIUS_CONTROL, RADIUS_SHARP, ThemeMode, UI_FONT_CANDIDATES, battery_tone,
-    choose_font_family, config,
+    battery_tone_with_threshold, choose_font_family, config,
     controls::{
         ButtonKind, CHAMFER_NORMAL_FACTOR, Field, NoticeTone, SwitchPaint, build_chamfer_path,
         build_chamfer_path_styled, slider_thumb_paint, split_telemetry_runs,
@@ -714,6 +714,48 @@ fn tray_battery_priority_and_colors_match_palette_in_both_modes() {
         }
         assert_eq!(battery_tone(101, false), None);
     }
+}
+
+#[test]
+fn parameterized_battery_tone_respects_clamping_and_never_masks_low_with_charging() {
+    // Low threshold clamps to 10..=50.
+    assert_eq!(
+        battery_tone_with_threshold(10, true, 0),
+        Some(BatteryTone::Critical)
+    );
+    assert_eq!(
+        battery_tone_with_threshold(11, true, 0),
+        Some(BatteryTone::Charging)
+    );
+    assert_eq!(
+        battery_tone_with_threshold(15, true, 15),
+        Some(BatteryTone::Low)
+    );
+    assert_eq!(
+        battery_tone_with_threshold(16, true, 15),
+        Some(BatteryTone::Charging)
+    );
+    assert_eq!(
+        battery_tone_with_threshold(25, true, 25),
+        Some(BatteryTone::Low)
+    );
+    assert_eq!(
+        battery_tone_with_threshold(26, false, 25),
+        Some(BatteryTone::Normal)
+    );
+    assert_eq!(
+        battery_tone_with_threshold(50, true, 99),
+        Some(BatteryTone::Low)
+    );
+    assert_eq!(
+        battery_tone_with_threshold(51, true, 99),
+        Some(BatteryTone::Charging)
+    );
+    assert_eq!(
+        battery_tone_with_threshold(10, true, 30),
+        Some(BatteryTone::Critical)
+    );
+    assert_eq!(battery_tone_with_threshold(101, false, 30), None);
 }
 
 #[test]
