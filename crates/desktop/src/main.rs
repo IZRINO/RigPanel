@@ -15,6 +15,9 @@ mod numeric;
 mod panel;
 
 #[cfg(windows)]
+mod taskbar_battery;
+
+#[cfg(windows)]
 mod theme;
 
 #[cfg(windows)]
