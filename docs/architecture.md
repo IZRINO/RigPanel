@@ -17,18 +17,19 @@ RigPanel 提供控制面。**游戏播放和语音应用采集直接经 Windows 
 - **安装器门禁（`#27`，`052d840`）**：安装器正式签名离线快照验证门禁（`scripts/verify-installer-snapshot.py` / `scripts/smoke-installer-snapshot.ps1`）。
 - **真机采集脚本（`#50` Stage 0，`adcd7ed`）**：脱敏硬件证据采集软件脚本 `scripts/collect-hardware-evidence.py`。
 - **`P6-A`（`#47`，`73db51b` / `b7cbffa` / `4aa8e9d`）**：可选设置页 D3D11 PBR / Studio IBL / AgX 非预乘（Straight）BGRA 3D 视口（`[device_model]` / `[[model_hotspots]]` 契约、内存态 GLB 加载器并支持 `KHR_mesh_quantization`、阻尼轨道相机、射线热点拾取；主页零 D3D11 资源，失败或无模型时无缝回退 `preview.webp`，离开设置页或隐藏至托盘立即释放 GPU 资源）（[ADR 0014](adr/0014-3d-product-preview-and-d3d11-viewport.md)）。
+- **`P4-A`（`#46` P4-A，`b8bf4d4`..`dfaef91`）**：Manifest v4 schema（支持多 Report ID 数组与 `feature_bytes` 消歧的 `[[hid_collections]]`、多模 `[[matches]]`、`[input_surface]`、`[onboard_macro]`）、五维设备身份类型、双模鼠标控制面（多匹配授权预览与受 `ReadEvidence` 守护的首页卡片遥测）、分级 `WriteBudget`（`STANDARD` 与 `V4_ONBOARD_MACRO`）、限域于 `macro.onboard` 且写前/写后对称核验的 `ReadbackRule::Normalized`、`atk-f1-extreme-demo` 与 `asus-tx75-analog-demo` 离线示例，以及合入后的 worker 真实示例集成测试（[ADR 0017](adr/0017-manifest-v4-p4a-control-plane-and-macro-readback.md)）。
 
 ### 待真机硬件验收
 
 - **`#50` / `#43` / `#42`**：PureAural `0.5` 实机检查点（热插拔/休眠/同型号双机隔离、分协议时延实测、强杀与 `WorkerFence` 围栏回收、独立播放与采集连续性）。软件测试与夹具不等价于硬件验收。
 
-### 待评审解锁与实机验证（已完成首批只读协议调研归档）
+### 后续演进与实机验证（已完成首批只读协议调研归档，`P4-A` 已合入）
 
-已完成三份脱敏静态资源与零权限 HID 描述符调研归档（均未执行物理写入或掉电实测）：[ATK Wireless Charging-S dongle（`373B:1342`）](research/atk-wireless-charging-s-dongle.md)、[ATK 8k dongle-H（`373B:11D8`）/ `ATK F1 EXTREME 2.0`（`373B:11E3`）](research/atk-wireless-mouse-8k-dongle-h.md) 与 [ASUS TX75 Analog（`0B05:1D6A`）](research/asus-tx75-analog.md)。`ATK F1 EXTREME 2.0` 双模（`373B:11D8` + `373B:11E3`）只读描述符与静态调研均已完备，已解锁 `P4 / #46` 推进 Manifest v4 底座；以下演进阶段进度如下：
+已完成三份脱敏静态资源与零权限 HID 描述符调研归档（均未执行物理写入或掉电实测）：[ATK Wireless Charging-S dongle（`373B:1342`）](research/atk-wireless-charging-s-dongle.md)、[ATK 8k dongle-H（`373B:11D8`）/ `ATK F1 EXTREME 2.0`（`373B:11E3`）](research/atk-wireless-mouse-8k-dongle-h.md) 与 [ASUS TX75 Analog（`0B05:1D6A`）](research/asus-tx75-analog.md)。`P4-A` 已合入 `main`（`b8bf4d4`..`dfaef91`），以下演进阶段进度如下：
 
-- **`P4`（`#46`）**：Manifest v4 / 五维设备身份 / `CanonicalInputId` / 多集合 `on_report` / `CoreAudio` / 可选 `BleGatt`（[ADR 0015](adr/0015-universal-peripheral-plugin-platform.md)）。
+- **`P4`（`#46`）**：`P4-A` 已合入 `main`（[ADR 0017](adr/0017-manifest-v4-p4a-control-plane-and-macro-readback.md)）；`P4-B`（多集合 `DirectHid` / `hid.open(alias)` + `RGP3` 异步 `on_report` + 1 拖 N `sub_device_probe` 与按 `LogicalDeviceId` 隔离的 `GrantIdentity`，推进中）、`P4-C`（`CoreAudio` 拓扑绑定音频端点音量/静音）与 `P4-D`（可选 `ble-gatt`）仍待完成（[ADR 0015](adr/0015-universal-peripheral-plugin-platform.md)）。
 - **`P5`（`#44`）**：原生 Windows 10/11 Layered Direct2D 预乘 BGRA 多设备任务栏电量浮窗（[ADR 0013](adr/0013-native-win11-taskbar-battery-widget.md)）。
-- **`P6-B`（`#48`）**：Schema 驱动多品类全外设工作台 UI（主线基于 `preview.webp` + 2D 归一化热点，不依赖可选 `P6-A`）。
+- **`P6-B`（`#48`）**：Schema 驱动多品类全外设工作台 UI（主线基于 `preview.webp` + 2D 归一化热点，不依赖可选 `P6-A`；`P4-A` 合入后已解除阻塞，推进中）。
 - **`P6-C`（`#49`）**：全局 Profile、零轮询 `SetWinEventHook` 前景联动、统一 Macro IR 与三层执行后端（[ADR 0016](adr/0016-decoupled-macro-ir-and-execution-backends.md)）。
 
 ## 四层控制面
@@ -89,7 +90,7 @@ PureAural 桌面调节走单项设置的路径。未来的应用联动与 CLI �
 
 桌面宿主将用户偏好原子保存到 `%LOCALAPPDATA%\RigPanel\app-settings.json`，启动时构造显式 `PlatformContext` 并直接进入单实例窗口生命周期（不再在桌面主程序内承载 worker 入口，所有插件执行均委托同目录独立的 `rigpanel-worker.exe`）。已有窗口由当前用户会话内的单实例机制恢复。托盘与窗口共享生命周期，托盘不可用时保留可访问的主窗口。隐藏至托盘时释放有界 LRU 预览图显存；若设置页打开了可选 D3D11 3D 视口，离开设置页或隐藏至托盘会立即释放全部 D3D11 GPU 资源。
 
-启用托盘电量后，桌面在后台检查支持标准 `power.battery` 的电池供电设备，并通过多设备电量快照表独立跟踪多台在线设备。平台仅对持有设置读取与后台电量许可、可唯一绑定的外部包目标发出电量读取（走受监督 worker 路由），并核对连接代次。桌面按同一条读数显示设备名、整数百分比和充电状态。检测到设备、授权或读数失效时撤下旧值。有线供电设备沿用普通 RigPanel 图标。基于 Win32 Layered Direct2D 的原生任务栏多设备电量浮窗（`P5` / `#44`）仍阻塞于真实无线鼠键协议证据。
+启用托盘电量后，桌面在后台检查支持标准 `power.battery` 的电池供电设备，并通过多设备电量快照表独立跟踪多台在线设备。平台仅对持有设置读取与后台电量许可、可唯一绑定的外部包目标发出电量读取（走受监督 worker 路由），并核对连接代次。桌面按同一条读数显示设备名、整数百分比和充电状态。检测到设备、授权或读数失效时撤下旧值。有线供电设备沿用普通 RigPanel 图标。基于 Win32 Layered Direct2D 的原生任务栏多设备电量浮窗（`P5` / `#44`）仍待 `#46`（`P4-B` `on_report` 通道）与真实无线外设验证。
 
 ## 工作进程与能力调用
 
@@ -118,6 +119,7 @@ PureAural 桌面调节走单项设置的路径。未来的应用联动与 CLI �
 | --- | --- |
 | 显式 `PlatformContext` / `DataDir`、`plugin-package`（静态与资源预检）与 `plugin-luau`（运行时）物理拆分；三摘要内容寻址索引缓存与 O(1) `for_id`；OS 内核事件总线与零分配原子代次 `DirectHidSession`。[平台核心](../crates/platform/src/controls.rs) · [标准接口](../crates/plugin-api/src/settings.rs) | **待真机验证**：PureAural `0.5` 热插拔、休眠唤醒与双机物理隔离检查点（`#50` / `#43`）。 |
 | 独立微型 `rigpanel-worker.exe` 与 `WorkerSupervisor`（`RGP0`/`RGP2`/`RGP3` 按需持久池、单事务 Luau 重置、预派发 `WorkerFence` 稳态零刷盘、`CompareAndCommit`、`PhysicalDeviceKey` 串行化与拔出驱逐）；`criterion` 微基准与 `--fault-inject`。[宿主说明](../crates/plugin-host/README.md) | **待真机验证**：PureAural `0.5` 分协议延迟实测、强杀围栏与独立播放/采集连续性验收（`#50` / `#42`）。 |
-| 桌面无头状态机（`controls/state.rs`、`equalizer/state.rs`）、Manifest v3 透明 `preview.webp` 大卡片与有界 LRU、多设备电量快照、本机自定义 EQ 曲线（`custom.json`）、可选设置页 D3D11 PBR/IBL/AgX 3D 视口（`[device_model]` / `[[model_hotspots]]`、GLB `KHR_mesh_quantization`、回退 `preview.webp` 与离开即释放）、统一 `worker_fixture` `RGP3` 烟测、模块化 `scripts/smoke/`、安装器正式签名快照门禁（`#27`）与 `scripts/collect-hardware-evidence.py`。[桌面](../crates/desktop/src/panel/controls.rs) · [CLI](../crates/cli/src/main.rs) | **已完成三份只读协议调研与 `ATK F1 EXTREME 2.0` 双模（`373B:11D8` + `373B:11E3`）描述符采集，已解锁 `P4 / #46` 推进 Manifest v4 底座**：`P4`（`#46` Manifest v4 / 五维身份 / `CanonicalInputId` / 多集合 `on_report` / `CoreAudio` / 可选 `BleGatt`）、`P5`（`#44` Windows 10/11 Layered 任务栏电量浮窗）、`P6-B`（`#48` Schema 工作台）、`P6-C`（`#49` 全局 Profile / 前景联动 / Macro IR 与三层后端）按阶段推进并待授权真机验证。 |
+| 桌面无头状态机（`controls/state.rs`、`equalizer/state.rs`）、Manifest v3 透明 `preview.webp` 大卡片与有界 LRU、多设备电量快照、本机自定义 EQ 曲线（`custom.json`）、可选设置页 D3D11 PBR/IBL/AgX 3D 视口（`[device_model]` / `[[model_hotspots]]`、GLB `KHR_mesh_quantization`、回退 `preview.webp` 与离开即释放）、统一 `worker_fixture` `RGP3` 烟测、模块化 `scripts/smoke/`、安装器正式签名快照门禁（`#27`）与 `scripts/collect-hardware-evidence.py`。[桌面](../crates/desktop/src/panel/controls.rs) · [CLI](../crates/cli/src/main.rs) | **已解锁并推进 `P6-B` / `#48`**：Schema 驱动全外设工作台（主线 `preview.webp` + 2D 热点）推进中；`P5`（`#44` Windows 10/11 Layered 任务栏电量浮窗）与 `P6-C`（`#49` 全局 Profile / 前景联动 / Macro IR 与三层后端）仍待后续依赖与授权真机验证。 |
+| `P4-A`（`#46` P4-A，`b8bf4d4`..`dfaef91`）：Manifest v4 schema、五维设备身份类型、双模鼠标控制面、分级 `WriteBudget`、对称 `ReadbackRule::Normalized`、`atk-f1-extreme-demo` / `asus-tx75-analog-demo` 离线示例及 worker 真实示例集成测试。[ADR 0017](adr/0017-manifest-v4-p4a-control-plane-and-macro-readback.md) | **剩余 `P4`（`#46`）范围与真机验证**：`P4-B`（多集合 `DirectHid`、`hid.open(alias)`、`RGP3` 异步 `on_report`、1 拖 N `sub_device_probe` 与按 `LogicalDeviceId` 隔离的 `GrantIdentity`，推进中）、`P4-C`（`CoreAudio`）、`P4-D`（可选 `ble-gatt`）及 `#50` 检查点 3 真机读写/掉电验收。 |
 
 新增设备、写入能力和架构演进路线见[插件开发说明](plugin-development.md)与[架构 2.0 演进蓝图](architecture-v2-blueprint.md)。
