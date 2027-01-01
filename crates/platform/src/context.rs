@@ -9,6 +9,7 @@ use std::{
     fmt, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use super::{
@@ -16,9 +17,10 @@ use super::{
     event_bus::{
         EventBus, LazyEventBus, PeripheralPushEvent, PeripheralPushHub, PeripheralPushSubscription,
     },
+    macros::{MacroCompileError, WorkerMacroCompiler},
     registry::PluginIndexCache,
 };
-use rigpanel_plugin_api::{PhysicalDeviceKey, UsbId};
+use rigpanel_plugin_api::{MacroProgram, PhysicalDeviceKey, UsbId};
 #[cfg(windows)]
 use rigpanel_plugin_host as host;
 
@@ -112,6 +114,8 @@ pub struct PlatformContext {
     supervisor: Arc<host::WorkerSupervisor>,
     #[cfg(windows)]
     last_epochs: Arc<Mutex<BTreeMap<PhysicalDeviceKey, Option<ConnectionEpoch>>>>,
+    #[cfg(all(windows, feature = "test-fixtures"))]
+    macro_worker_exe: Option<PathBuf>,
 }
 
 impl fmt::Debug for PlatformContext {
@@ -169,6 +173,8 @@ impl PlatformContext {
             supervisor,
             #[cfg(windows)]
             last_epochs: Arc::new(Mutex::new(BTreeMap::new())),
+            #[cfg(all(windows, feature = "test-fixtures"))]
+            macro_worker_exe: None,
         }
     }
 
@@ -177,10 +183,36 @@ impl PlatformContext {
     pub fn with_worker_executable(mut self, executable: PathBuf) -> Self {
         self.supervisor = Arc::new(
             host::WorkerSupervisor::default()
-                .with_executable(executable)
+                .with_executable(executable.clone())
                 .with_report_push_handler(Self::make_push_handler(&self.push_hub)),
         );
+        self.macro_worker_exe = Some(executable);
         self
+    }
+
+    pub(crate) fn macro_worker_executable(&self) -> Option<&Path> {
+        #[cfg(all(windows, feature = "test-fixtures"))]
+        {
+            self.macro_worker_exe.as_deref()
+        }
+        #[cfg(not(all(windows, feature = "test-fixtures")))]
+        {
+            None
+        }
+    }
+
+    /// Construct a [`WorkerMacroCompiler`] scoped to this context's worker executable.
+    pub fn macro_compiler(&self) -> WorkerMacroCompiler {
+        WorkerMacroCompiler::from_context(self)
+    }
+
+    /// Compile a `*.macro.luau` script inside an isolated Job-Object worker process.
+    pub fn compile_macro(
+        &self,
+        source: &str,
+        timeout: Duration,
+    ) -> Result<MacroProgram, MacroCompileError> {
+        crate::macros::compile_macro_with(self, source, timeout)
     }
 
     #[cfg(windows)]

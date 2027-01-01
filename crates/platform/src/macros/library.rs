@@ -17,7 +17,7 @@ use std::time::Duration;
 
 pub const MACRO_LIBRARY_SCHEMA_VERSION: u16 = 1;
 pub const MAX_MACRO_FILE_BYTES: usize = 512 * 1024;
-pub const MAX_MACRO_SOURCE_BYTES: usize = 128 * 1024;
+pub const MAX_MACRO_SOURCE_BYTES: usize = rigpanel_plugin_host::MAX_REQUEST_BYTES;
 pub const MAX_MACRO_ENTRIES: usize = 128;
 const MAX_MACRO_TITLE_CHARS: usize = 64;
 const MAX_COMPILE_ERROR_CHARS: usize = 512;

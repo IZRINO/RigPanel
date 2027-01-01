@@ -1,12 +1,14 @@
 //! Zero-polling event-driven Foreground Linkage Engine implementing every
 //! rule in `docs/architecture-v2-blueprint.md#联动优先级与退出恢复规划规则`.
 
-use crate::macros::{DevicePatchExecutor, ForegroundEvent};
+use crate::macros::{DevicePatchExecutor, ForegroundEvent, ForegroundSource};
 use crate::profiles::{ApplyOutcome, ApplyState, GlobalProfile, TargetAvailability};
+use rigpanel_devices::{ForegroundObserver, process_image_name};
 use rigpanel_plugin_api::{LogicalDeviceId, SettingKey, SettingValue};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Alt-Tab debounce window preventing rapid focus flicker from triggering
@@ -92,6 +94,71 @@ struct PendingFocus {
     pid: u32,
     executable: String,
     deadline: Instant,
+}
+
+/// Convert a `rigpanel_devices::ForegroundEvent` into a normalized
+/// [`ForegroundEvent::FocusChanged`] edge for [`ForegroundLinkageEngine`].
+pub fn convert_device_foreground_event(
+    event: rigpanel_devices::ForegroundEvent,
+) -> ForegroundEvent {
+    let raw_name = event
+        .image_name
+        .or_else(|| event.image_path.as_deref().and_then(process_image_name))
+        .unwrap_or_default();
+    ForegroundEvent::FocusChanged {
+        pid: event.process_id,
+        executable: normalize_exe_name(&raw_name),
+    }
+}
+
+/// Zero-polling foreground observer adapter backed by
+/// `rigpanel_devices::ForegroundObserver` (`SetWinEventHook(EVENT_SYSTEM_FOREGROUND)`).
+pub struct WindowsForegroundSource {
+    observer: Option<ForegroundObserver>,
+}
+
+impl Default for WindowsForegroundSource {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WindowsForegroundSource {
+    pub fn new() -> Self {
+        Self { observer: None }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.observer.is_some()
+    }
+}
+
+impl ForegroundSource for WindowsForegroundSource {
+    fn start(&mut self, sink: Box<dyn FnMut(ForegroundEvent) + Send>) -> Result<(), String> {
+        self.stop();
+        let sink = Arc::new(Mutex::new(sink));
+        let observer = ForegroundObserver::start(move |event| {
+            let converted = convert_device_foreground_event(event);
+            if let Ok(mut guard) = sink.lock() {
+                guard(converted);
+            }
+        })
+        .map_err(|err| err.to_string())?;
+        self.observer = Some(observer);
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut observer) = self.observer.take() {
+            observer.stop();
+        }
+    }
+}
+
+impl Drop for WindowsForegroundSource {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 /// Pure-Rust, zero-polling, session-scoped foreground linkage state machine.
@@ -1161,5 +1228,47 @@ mod tests {
         let after_suspend_shutdown = engine.shutdown(&mut exec);
         assert!(after_suspend_shutdown.diagnostics.is_empty());
         assert_eq!(exec.writes.len(), writes_before);
+    }
+
+    #[test]
+    fn converts_device_foreground_events_to_normalized_focus_changed() {
+        let from_name = convert_device_foreground_event(rigpanel_devices::ForegroundEvent {
+            process_id: 42,
+            image_path: Some(std::path::PathBuf::from(r"C:\Games\Ignored.EXE")),
+            image_name: Some("TargetGame.EXE".into()),
+        });
+        assert_eq!(
+            from_name,
+            ForegroundEvent::FocusChanged {
+                pid: 42,
+                executable: "targetgame.exe".into(),
+            }
+        );
+
+        let from_path = convert_device_foreground_event(rigpanel_devices::ForegroundEvent {
+            process_id: 77,
+            image_path: Some(std::path::PathBuf::from(r"C:\Program Files\App\Tool.EXE")),
+            image_name: None,
+        });
+        assert_eq!(
+            from_path,
+            ForegroundEvent::FocusChanged {
+                pid: 77,
+                executable: "tool.exe".into(),
+            }
+        );
+
+        let empty = convert_device_foreground_event(rigpanel_devices::ForegroundEvent {
+            process_id: 9,
+            image_path: None,
+            image_name: None,
+        });
+        assert_eq!(
+            empty,
+            ForegroundEvent::FocusChanged {
+                pid: 9,
+                executable: String::new(),
+            }
+        );
     }
 }

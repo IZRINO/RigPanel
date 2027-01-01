@@ -2,6 +2,8 @@
 //! ADR 0016 execution planning, event-driven `IrRuntime`, atomic
 //! `MacroLibrary` storage, and clean transport/compiler boundary traits.
 
+pub mod adapters;
+pub mod compiler;
 pub mod library;
 pub mod planner;
 pub mod resolver;
@@ -15,6 +17,13 @@ use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
 pub use crate::profiles::{ApplyOutcome, ApplyState, TargetAvailability};
+pub use adapters::{
+    CoreAudioBackend, CoreAudioEndpointController, PortCoreAudioBackend, TrackedHostInputAdapter,
+    WindowsCoreAudioBackend, WindowsHostInputSink, WindowsRawInputSource,
+    canonical_input_to_hid_usage, canonical_input_to_mouse_button, convert_raw_input_event,
+    hid_usage_to_canonical_input, mouse_button_to_canonical_input,
+};
+pub use compiler::{WorkerMacroCompiler, compile_macro_with};
 pub use library::{
     MACRO_LIBRARY_SCHEMA_VERSION, MAX_MACRO_ENTRIES, MAX_MACRO_FILE_BYTES, MAX_MACRO_SOURCE_BYTES,
     MacroCompileStatus, MacroEntryKind, MacroLibrary, MacroLibraryEntry, MacroLibraryError,
@@ -78,6 +87,22 @@ impl PartialOrd for RawDeviceKey {
 impl Hash for RawDeviceKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.sort_key().hash(state);
+    }
+}
+
+impl From<rigpanel_devices::RawDeviceKey> for RawDeviceKey {
+    fn from(value: rigpanel_devices::RawDeviceKey) -> Self {
+        Self::new(value.usb, value.device_handle, value.path_hash)
+    }
+}
+
+impl From<RawDeviceKey> for rigpanel_devices::RawDeviceKey {
+    fn from(value: RawDeviceKey) -> Self {
+        Self {
+            usb: value.usb,
+            device_handle: value.device_handle,
+            path_hash: value.path_hash,
+        }
     }
 }
 
