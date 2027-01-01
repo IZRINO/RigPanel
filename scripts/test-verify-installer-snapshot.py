@@ -185,6 +185,7 @@ def write_stage_dir(stage_dir: Path, *, include: tuple[str, ...] = (
     "rigpanel-worker.exe",
     "rigpanel-cli.exe",
     "THIRD_PARTY_NOTICES.md",
+    "LICENSE",
 )) -> Path:
     stage_dir.mkdir(parents=True, exist_ok=True)
     lines = []
@@ -283,8 +284,18 @@ class VerifyInstallerSnapshotTest(unittest.TestCase):
         self.assertNotEqual(res_wrong.returncode, 0)
         self.assertIn("signature", res_wrong.stderr.lower())
 
-        # Legal JSON whitespace edit invalidates exact raw payload signature.
+        # Corrupted Ed25519 signature bytes with the right public key.
         original = index_path.read_bytes()
+        parsed_index = json.loads(original.decode("utf-8"))
+        sig_hex = parsed_index["signature"]["ed25519"]
+        flipped = f"{int(sig_hex[0:2], 16) ^ 0xFF:02x}" + sig_hex[2:]
+        index_path.write_bytes(original.replace(sig_hex.encode("ascii"), flipped.encode("ascii"), 1))
+        res_bad_sig = self.run_cli("--snapshot-dir", str(snap), "--verify-key", TEST_KEY_ID, TEST_PUBLIC_HEX)
+        self.assertNotEqual(res_bad_sig.returncode, 0)
+        self.assertIn("signature", res_bad_sig.stderr.lower())
+        index_path.write_bytes(original)
+
+        # Legal JSON whitespace edit invalidates exact raw payload signature.
         index_path.write_bytes(original.replace(b'"sequence":3', b'"sequence": 3', 1))
         res_ws = self.run_cli("--snapshot-dir", str(snap), "--verify-key", TEST_KEY_ID, TEST_PUBLIC_HEX)
         self.assertNotEqual(res_ws.returncode, 0)
@@ -363,12 +374,27 @@ class VerifyInstallerSnapshotTest(unittest.TestCase):
         self.assertIn("forbidden", res3.stderr.lower())
 
     def test_missing_stage_files_and_checksum_mismatches_rejected(self) -> None:
-        all_files = ("rigpanel-desktop.exe", "rigpanel-worker.exe", "rigpanel-cli.exe", "THIRD_PARTY_NOTICES.md")
+        all_files = (
+            "rigpanel-desktop.exe",
+            "rigpanel-worker.exe",
+            "rigpanel-cli.exe",
+            "THIRD_PARTY_NOTICES.md",
+            "LICENSE",
+        )
         for missing in all_files:
             stage = self.work / f"stage-missing-{missing}"
             write_stage_dir(stage, include=tuple(f for f in all_files if f != missing))
             res = self.run_cli("--stage-dir", str(stage))
             self.assertNotEqual(res.returncode, 0, f"expected failure when {missing} missing")
+            if missing in ("LICENSE", "rigpanel-worker.exe"):
+                self.assertIn(missing, res.stderr)
+
+        # Missing LICENSE also rejected with --skip-checksums.
+        stage_no_license = self.work / "stage-no-license-skip"
+        write_stage_dir(stage_no_license, include=tuple(f for f in all_files if f != "LICENSE"))
+        res_no_lic = self.run_cli("--stage-dir", str(stage_no_license), "--skip-checksums")
+        self.assertNotEqual(res_no_lic.returncode, 0)
+        self.assertIn("LICENSE", res_no_lic.stderr)
 
         # Empty file rejected.
         stage_empty = self.work / "stage-empty"
@@ -379,13 +405,41 @@ class VerifyInstallerSnapshotTest(unittest.TestCase):
         self.assertNotEqual(res_empty.returncode, 0)
         self.assertIn("empty", res_empty.stderr.lower())
 
-        # Mismatched hash rejected.
+        # Mismatched hash rejected (binary and LICENSE) and tampered SHA256SUMS.txt rejected.
         stage_bad_hash = self.work / "stage-bad-hash"
         write_stage_dir(stage_bad_hash)
         (stage_bad_hash / "rigpanel-worker.exe").write_bytes(b"tampered")
         res_hash = self.run_cli("--stage-dir", str(stage_bad_hash))
         self.assertNotEqual(res_hash.returncode, 0)
         self.assertIn("mismatch", res_hash.stderr.lower())
+
+        stage_bad_lic = self.work / "stage-bad-license"
+        write_stage_dir(stage_bad_lic)
+        (stage_bad_lic / "LICENSE").write_bytes(b"tampered-license")
+        res_bad_lic = self.run_cli("--stage-dir", str(stage_bad_lic))
+        self.assertNotEqual(res_bad_lic.returncode, 0)
+        self.assertIn("mismatch", res_bad_lic.stderr.lower())
+
+        stage_bad_sums = self.work / "stage-bad-sums"
+        checksums_bad = write_stage_dir(stage_bad_sums)
+        checksums_bad.write_text(
+            checksums_bad.read_text(encoding="ascii").replace("  LICENSE", "  WRONG", 1),
+            encoding="ascii",
+        )
+        res_bad_sums = self.run_cli("--stage-dir", str(stage_bad_sums))
+        self.assertNotEqual(res_bad_sums.returncode, 0)
+
+        # Forbidden rigpanel-worker-fixture.exe and .pdb rejected even when listed in SHA256SUMS.txt.
+        for forbidden_name in ("rigpanel-worker-fixture.exe", "rigpanel-worker.pdb"):
+            stage_forbid = self.work / f"stage-forbid-{forbidden_name}"
+            write_stage_dir(stage_forbid, include=(*all_files, forbidden_name))
+            res_forbid = self.run_cli("--stage-dir", str(stage_forbid))
+            self.assertNotEqual(res_forbid.returncode, 0, f"expected rejection of {forbidden_name}")
+            self.assertIn("forbidden", res_forbid.stderr.lower())
+
+            res_forbid_skip = self.run_cli("--stage-dir", str(stage_forbid), "--skip-checksums")
+            self.assertNotEqual(res_forbid_skip.returncode, 0, f"expected rejection of {forbidden_name} with --skip-checksums")
+            self.assertIn("forbidden", res_forbid_skip.stderr.lower())
 
         # Extra unlisted file rejected.
         stage_extra = self.work / "stage-extra"
@@ -462,7 +516,7 @@ class VerifyInstallerSnapshotTest(unittest.TestCase):
         bad_worker_iss = self.work / "bad-worker.iss"
         bad_worker_iss.write_text(
             ISS.read_text(encoding="utf-8-sig").replace(
-                'Source: "..\\target\\release\\rigpanel-worker.exe"; DestDir: "{app}"; Flags: ignoreversion\n',
+                'Source: "{#StageDir}\\rigpanel-worker.exe"; DestDir: "{app}"; Flags: ignoreversion\n',
                 "",
                 1,
             ),
@@ -471,6 +525,20 @@ class VerifyInstallerSnapshotTest(unittest.TestCase):
         res_bad_worker = self.run_cli("--iss-path", str(bad_worker_iss))
         self.assertNotEqual(res_bad_worker.returncode, 0)
         self.assertIn("rigpanel-worker.exe", res_bad_worker.stderr)
+
+        # Bad ISS missing LICENSE must fail.
+        bad_lic_iss = self.work / "bad-license.iss"
+        bad_lic_iss.write_text(
+            ISS.read_text(encoding="utf-8-sig").replace(
+                'Source: "{#StageDir}\\LICENSE"; DestDir: "{app}"; Flags: ignoreversion\n',
+                "",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        res_bad_lic = self.run_cli("--iss-path", str(bad_lic_iss))
+        self.assertNotEqual(res_bad_lic.returncode, 0)
+        self.assertIn("LICENSE", res_bad_lic.stderr)
 
         # Bad ISS calling RemoveLocalData during install/upgrade must fail.
         bad_call_iss = self.work / "bad-call.iss"
@@ -525,6 +593,139 @@ class VerifyInstallerSnapshotTest(unittest.TestCase):
         self.assertEqual(MOD.snapshot_user_data_hashes(data_dir), before)
         self.assertFalse((app_snap / "artifacts" / COMMIT_SHA / raw1_sha / "nicehck.pureaural.rgp").exists())
         self.assertTrue((app_snap / "artifacts" / COMMIT_SHA / raw2_sha / "nicehck.pureaural.rgp").exists())
+
+    def test_iss_preprocessor_branches_and_forbidden_entries(self) -> None:
+        base = ISS.read_text(encoding="utf-8-sig")
+        self.assertNotIn("FileExists", base)
+        self.assertIn("#ifndef StageDir", base)
+        lic_line = 'Source: "{#StageDir}\\LICENSE"; DestDir: "{app}"; Flags: ignoreversion'
+        fixture_line = 'Source: "{#StageDir}\\rigpanel-worker-fixture.exe"; DestDir: "{app}"; Flags: ignoreversion'
+        pdb_line = 'Source: "{#StageDir}\\rigpanel-worker.pdb"; DestDir: "{app}"; Flags: ignoreversion'
+        self.assertIn(lic_line, base)
+
+        def write_and_check(name: str, text: str) -> subprocess.CompletedProcess[str]:
+            path = self.work / f"{name}.iss"
+            path.write_text(text, encoding="utf-8")
+            return self.run_cli("--iss-path", str(path))
+
+        # Regression: #if FileExists(...) guarding LICENSE must be rejected.
+        res = write_and_check(
+            "lic-fileexists",
+            base.replace(lic_line, f'#if FileExists(AddBackslash(SourcePath) + "..\\LICENSE")\n{lic_line}\n#endif', 1),
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("LICENSE", res.stderr)
+
+        # #ifdef of unknown flag guarding required LICENSE must be rejected.
+        res = write_and_check(
+            "lic-ifdef",
+            base.replace(lic_line, f"#ifdef INCLUDE_LICENSE\n{lic_line}\n#endif", 1),
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("LICENSE", res.stderr)
+
+        # #if 0 ... #else ... LICENSE ... #endif places LICENSE in active #else branch -> pass.
+        res = write_and_check(
+            "lic-in-else",
+            base.replace(lic_line, f"#if 0\n{fixture_line}\n#else\n{lic_line}\n#endif", 1),
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+        # LICENSE only in dead #if 0 branch -> fail.
+        res = write_and_check(
+            "lic-in-dead",
+            base.replace(lic_line, f"#if 0\n{lic_line}\n#endif", 1),
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("LICENSE", res.stderr)
+
+        # #elif chain: dead #if 0, active #elif 1 (LICENSE), dead #else (fixture) -> pass.
+        res = write_and_check(
+            "lic-in-elif",
+            base.replace(lic_line, f"#if 0\n{pdb_line}\n#elif 1\n{lic_line}\n#else\n{fixture_line}\n#endif", 1),
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+        # Shadowed #elif 1 after active #if 1 is dead -> fixture ignored -> pass.
+        res = write_and_check(
+            "shadowed-elif",
+            base.replace(lic_line, f"#if 1\n{lic_line}\n#elif 1\n{fixture_line}\n#endif", 1),
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+        # Active #if 1 / optional #ifdef / top-level forbidden fixture or pdb -> rejected.
+        for label, snippet in (
+            ("fixture-top", f"{lic_line}\n{fixture_line}"),
+            ("fixture-if1", f"{lic_line}\n#if 1\n{fixture_line}\n#endif"),
+            ("fixture-ifdef", f"{lic_line}\n#ifdef DEBUG_FIXTURE\n{fixture_line}\n#endif"),
+            ("pdb-if1", f"{lic_line}\n#if 1\n{pdb_line}\n#endif"),
+            ("fixture-define-on", f"{lic_line}\n#define EnableFixture 1\n#if EnableFixture\n{fixture_line}\n#endif"),
+        ):
+            res = write_and_check(label, base.replace(lic_line, snippet, 1))
+            self.assertNotEqual(res.returncode, 0, f"expected rejection for {label}")
+            self.assertIn("forbidden", res.stderr.lower())
+
+        # Inactive branches (#if 0, #else after #if 1, #define EnableFixture 0) ignore forbidden files -> pass.
+        for label, snippet in (
+            ("fixture-dead-if0", f"{lic_line}\n#if 0\n{fixture_line}\n#endif"),
+            ("fixture-dead-else", f"#if 1\n{lic_line}\n#else\n{fixture_line}\n#endif"),
+            ("fixture-define-off", f"{lic_line}\n#define EnableFixture 0\n#if EnableFixture\n{fixture_line}\n#endif"),
+            ("fixture-nested-dead", f"{lic_line}\n#if 0\n#if 1\n{fixture_line}\n#endif\n#endif"),
+        ):
+            res = write_and_check(label, base.replace(lic_line, snippet, 1))
+            self.assertEqual(res.returncode, 0, f"{label} failed: {res.stderr + res.stdout}")
+
+        # Active vs inactive [Setup] override, [InstallDelete], and RemoveLocalData branches.
+        res = write_and_check(
+            "setup-dead-override",
+            base.replace("MinVersion=10.0.19041", "MinVersion=10.0.19041\n#if 0\nMinVersion=10.0.22000\n#endif", 1),
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        res = write_and_check(
+            "setup-opt-override",
+            base.replace("MinVersion=10.0.19041", "MinVersion=10.0.19041\n#ifdef WIN11_ONLY\nMinVersion=10.0.22000\n#endif", 1),
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("minversion", res.stderr.lower())
+
+        res = write_and_check(
+            "installdelete-dead",
+            base.replace(
+                "[InstallDelete]\n",
+                '[InstallDelete]\n#if 0\nType: filesandordirs; Name: "{localappdata}\\RigPanel\\grants"\n#endif\n',
+                1,
+            ),
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        res = write_and_check(
+            "installdelete-active",
+            base.replace(
+                "[InstallDelete]\n",
+                '[InstallDelete]\n#if 1\nType: filesandordirs; Name: "{localappdata}\\RigPanel\\grants"\n#endif\n',
+                1,
+            ),
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("installdelete", res.stderr.lower())
+
+        res = write_and_check(
+            "code-dead-call",
+            base.replace(
+                "if Step = ssPostInstall then begin",
+                "if Step = ssPostInstall then begin\n#if 0\n    RemoveLocalData(ExpandConstant('{localappdata}\\RigPanel'));\n#endif",
+                1,
+            ),
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+        # Unbalanced preprocessor directives rejected.
+        for label, suffix in (
+            ("unmatched-endif", "\n#endif\n"),
+            ("unclosed-if", "\n#if 1\n"),
+            ("elif-after-else", "\n#if 0\n#else\n#elif 1\n#endif\n"),
+        ):
+            res = write_and_check(label, base + suffix)
+            self.assertNotEqual(res.returncode, 0, f"expected rejection for {label}")
 
     def test_cli_cross_check_when_available(self) -> None:
         cli_env = os.environ.get("RIGPANEL_TEST_CLI")

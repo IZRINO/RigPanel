@@ -54,10 +54,18 @@ function Assert-InstalledPayload() {
             throw "Installed binary missing or mismatched: $exe"
         }
     }
-    $notices = Get-Item -LiteralPath (Join-Path $app 'THIRD_PARTY_NOTICES.md')
-    $expectedNotices = Get-FileHash -LiteralPath (Join-Path $repoRoot 'THIRD_PARTY_NOTICES.md') -Algorithm SHA256
-    if ($notices.Length -le 0 -or (Get-FileHash -LiteralPath $notices.FullName -Algorithm SHA256).Hash -cne $expectedNotices.Hash) {
-        throw 'Installed THIRD_PARTY_NOTICES.md missing or mismatched.'
+    foreach ($doc in @('THIRD_PARTY_NOTICES.md', 'LICENSE')) {
+        $installedDoc = Get-Item -LiteralPath (Join-Path $app $doc)
+        $expectedDoc = Get-FileHash -LiteralPath (Join-Path $repoRoot $doc) -Algorithm SHA256
+        if ($installedDoc.Length -le 0 -or (Get-FileHash -LiteralPath $installedDoc.FullName -Algorithm SHA256).Hash -cne $expectedDoc.Hash) {
+            throw "Installed $doc missing or mismatched."
+        }
+    }
+    if (Test-Path -LiteralPath (Join-Path $app 'rigpanel-worker-fixture.exe')) {
+        throw 'Forbidden rigpanel-worker-fixture.exe was installed.'
+    }
+    if (@(Get-ChildItem -LiteralPath $app -Filter '*.pdb' -File).Count -gt 0) {
+        throw 'Forbidden PDB symbol file was installed.'
     }
 }
 
