@@ -3,6 +3,7 @@
 //! isolation, `Blocked`/`Suspended` hints, onboard firmware flashing, and
 //! prominent non-anti-cheat disclosure.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -48,6 +49,8 @@ pub(in crate::panel) struct MacrosPage {
     automation_host: Option<Arc<AutomationHost>>,
     latest_dashboard: Option<Dashboard>,
     flashing: bool,
+    loading_from_disk: bool,
+    _release_guard: crate::lifecycle::ReleaseHookGuard,
     #[cfg(test)]
     synthetic: bool,
     show_new_rule_form: bool,
@@ -69,13 +72,15 @@ impl MacrosPage {
         cx: &mut Context<Self>,
     ) -> Self {
         let state = MacrosState::new();
-        crate::lifecycle::register_macro_release_hook(state.release_handle());
+        let release_guard = crate::lifecycle::register_macro_release_hook(state.release_handle());
         Self {
             state,
             platform_ctx,
             automation_host,
             latest_dashboard: None,
             flashing: false,
+            loading_from_disk: false,
+            _release_guard: release_guard,
             #[cfg(test)]
             synthetic: false,
             show_new_rule_form: false,
@@ -110,7 +115,13 @@ impl MacrosPage {
         if self.synthetic {
             return;
         }
+        self.state.set_device_names_from_dashboard(&dashboard);
         self.latest_dashboard = Some(dashboard);
+    }
+
+    pub(in crate::panel) fn set_assigned_macro_sets(&mut self, assigned: BTreeSet<String>) {
+        self.state.set_assigned_macro_sets(assigned);
+        self.sync_macros_to_host();
     }
 
     pub(in crate::panel) fn set_online_surfaces(
@@ -142,6 +153,7 @@ impl MacrosPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.loading_from_disk = false;
         self.state.replace_loaded_entries(entries);
         if let Some(selected) = self.state.selected_rule() {
             let trig = selected.trigger.as_str().to_owned();
@@ -161,18 +173,24 @@ impl MacrosPage {
         if self.synthetic {
             return;
         }
-        if self.state.loaded_from_disk {
+        if self.state.loaded_from_disk || self.loading_from_disk {
             return;
         }
         let Some(ctx) = self.platform_ctx.clone() else {
             return;
         };
+        self.loading_from_disk = true;
         let work = cx
             .background_executor()
             .spawn(async move { MacroLibrary::from_data_dir(ctx.data_dir()).list() });
         cx.spawn_in(window, async move |view, cx| {
             let result = work.await;
             let _ = view.update_in(cx, |page, window, cx| {
+                // Ignore stale disk loads if preloaded entries arrived while in flight.
+                if !page.loading_from_disk {
+                    return;
+                }
+                page.loading_from_disk = false;
                 page.state.loaded_from_disk = true;
                 match result {
                     Ok(entries) => page.apply_loaded_entries(entries, window, cx),
@@ -201,6 +219,15 @@ impl MacrosPage {
         if let Some(host) = &self.automation_host {
             host.set_global_pause(paused);
         }
+        let _ = self.state.set_global_paused(paused, reason);
+    }
+
+    /// Update local pause state when `Panel` has already dispatched pause to `AutomationHost`.
+    pub(in crate::panel) fn sync_global_paused_local(
+        &mut self,
+        paused: bool,
+        reason: Option<MacroReleaseReason>,
+    ) {
         let _ = self.state.set_global_paused(paused, reason);
     }
 
@@ -970,8 +997,13 @@ impl MacrosPage {
                                 .on_click(cx.listener(|page, _, window, cx| {
                                     let name = page.new_rule_name.read(cx).value().to_string();
                                     let trig = page.new_rule_trigger.read(cx).value().to_string();
+                                    let Ok(default_key) = CanonicalInputId::parse("KeyA") else {
+                                        page.state.last_error = Some("默认按键标识无效。".into());
+                                        cx.notify();
+                                        return;
+                                    };
                                     let default_action = MacroAction::Hid(MacroHidAction::KeyTap {
-                                        input: CanonicalInputId::parse("KeyA").unwrap(),
+                                        input: default_key,
                                         hold_ms: Some(15),
                                     });
                                     if page
@@ -1019,45 +1051,50 @@ impl MacrosPage {
                 let steps = rule.actions.clone();
                 let step_count = steps.len();
 
-                let quick_steps: Vec<(&'static str, MacroAction)> = vec![
-                    (
+                let mut quick_steps: Vec<(&'static str, MacroAction)> = Vec::new();
+                if let Ok(key_a) = CanonicalInputId::parse("KeyA") {
+                    quick_steps.push((
                         "按下 KeyA",
                         MacroAction::Hid(MacroHidAction::KeyDown {
-                            input: CanonicalInputId::parse("KeyA").unwrap(),
+                            input: key_a.clone(),
                         }),
-                    ),
-                    (
+                    ));
+                    quick_steps.push((
                         "抬起 KeyA",
-                        MacroAction::Hid(MacroHidAction::KeyUp {
-                            input: CanonicalInputId::parse("KeyA").unwrap(),
-                        }),
-                    ),
-                    (
+                        MacroAction::Hid(MacroHidAction::KeyUp { input: key_a }),
+                    ));
+                }
+                if let Ok(key_r) = CanonicalInputId::parse("KeyR") {
+                    quick_steps.push((
                         "轻按 KeyR",
                         MacroAction::Hid(MacroHidAction::KeyTap {
-                            input: CanonicalInputId::parse("KeyR").unwrap(),
+                            input: key_r,
                             hold_ms: Some(15),
                         }),
-                    ),
-                    (
+                    ));
+                }
+                if let Ok(mouse_left) = CanonicalInputId::parse("mouse_left") {
+                    quick_steps.push((
                         "鼠标按下",
                         MacroAction::Hid(MacroHidAction::MouseDown {
-                            input: CanonicalInputId::parse("mouse_left").unwrap(),
+                            input: mouse_left.clone(),
                         }),
-                    ),
-                    (
+                    ));
+                    quick_steps.push((
                         "鼠标抬起",
                         MacroAction::Hid(MacroHidAction::MouseUp {
-                            input: CanonicalInputId::parse("mouse_left").unwrap(),
+                            input: mouse_left.clone(),
                         }),
-                    ),
-                    (
+                    ));
+                    quick_steps.push((
                         "鼠标点击",
                         MacroAction::Hid(MacroHidAction::MouseClick {
-                            input: CanonicalInputId::parse("mouse_left").unwrap(),
+                            input: mouse_left,
                             hold_ms: Some(15),
                         }),
-                    ),
+                    ));
+                }
+                quick_steps.extend([
                     (
                         "相对移动",
                         MacroAction::Hid(MacroHidAction::MouseMoveRel { dx: 12, dy: 0 }),
@@ -1090,7 +1127,7 @@ impl MacrosPage {
                         "切换配置",
                         MacrosState::sample_switch_profile_action("fps-arena"),
                     ),
-                ];
+                ]);
 
                 div()
                     .flex()
@@ -1846,14 +1883,10 @@ impl Render for MacrosPage {
                                                     .checked(self.state.global_paused)
                                                     .on_change(cx.listener(
                                                         |page, &paused: &bool, _, cx| {
-                                                            let reason = paused
-                                                                .then_some(MacroReleaseReason::GlobalPause);
+                                                            let reason = paused.then_some(
+                                                                MacroReleaseReason::GlobalPause,
+                                                            );
                                                             page.set_global_paused(paused, reason);
-                                                            if paused {
-                                                                crate::lifecycle::trigger_macro_release_all(
-                                                                    MacroReleaseReason::GlobalPause,
-                                                                );
-                                                            }
                                                             cx.notify();
                                                         },
                                                     )),
@@ -1872,9 +1905,6 @@ impl Render for MacrosPage {
                                             .label("释放按下键")
                                             .on_click(cx.listener(|page, _, _, cx| {
                                                 let _ = page.release_all_inputs(
-                                                    MacroReleaseReason::ManualRelease,
-                                                );
-                                                crate::lifecycle::trigger_macro_release_all(
                                                     MacroReleaseReason::ManualRelease,
                                                 );
                                                 cx.notify();
