@@ -5,4 +5,4 @@
 pub(super) mod state;
 mod view;
 
-pub(super) use view::ProfilesPage;
+pub(super) use view::{MacroSetsAssignedChanged, ProfilesPage};

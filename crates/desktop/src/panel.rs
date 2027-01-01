@@ -39,6 +39,7 @@ mod plugin_sources;
 pub(crate) mod profiles;
 mod rail;
 mod readbacks;
+mod sanitize;
 mod selection;
 mod shell;
 pub(crate) use shell::reveal_on_focus;
@@ -192,15 +193,12 @@ fn run(
             let pause_executor = cx.foreground_executor().clone();
             let pause_app = cx.to_async();
             hide_lifecycle.set_on_system_paused(move |paused| {
-                if paused {
-                    crate::lifecycle::trigger_macro_release_all(MacroReleaseReason::GlobalPause);
-                }
                 let weak = pause_weak.clone();
                 let mut app = pause_app.clone();
                 pause_executor
                     .spawn(async move {
                         let _ = weak.update(&mut app, |panel, cx| {
-                            panel.set_system_paused_from_taskbar(paused);
+                            panel.set_system_paused_from_taskbar(paused, cx);
                             panel.set_macro_global_paused(
                                 paused,
                                 paused.then_some(MacroReleaseReason::GlobalPause),
@@ -548,9 +546,13 @@ struct Panel {
     profiles_open: bool,
     macros_open: bool,
     profiles_page: Option<Entity<profiles::ProfilesPage>>,
+    _profiles_events: Option<Subscription>,
     macros_page: Option<Entity<macros::MacrosPage>>,
     automation_host: Option<std::sync::Arc<AutomationHost>>,
     automation_watch: Option<automation::SnapshotWatch>,
+    automation_report_subs: automation::ReportSubscriptionState,
+    _macro_release_guard: Option<crate::lifecycle::ReleaseHookGuard>,
+    assigned_macro_sets: std::collections::BTreeSet<String>,
     latest_surfaces: Vec<OnlineDeviceSurface>,
     surfaces_revision: u64,
     preloaded_profiles: Option<(
@@ -860,9 +862,13 @@ impl Panel {
             profiles_open: false,
             macros_open: false,
             profiles_page: None,
+            _profiles_events: None,
             macros_page: None,
             automation_host: None,
             automation_watch: None,
+            automation_report_subs: automation::ReportSubscriptionState::default(),
+            _macro_release_guard: None,
+            assigned_macro_sets: std::collections::BTreeSet::new(),
             latest_surfaces: Vec::new(),
             surfaces_revision: 0,
             preloaded_profiles: None,
@@ -1001,15 +1007,17 @@ impl Panel {
             },
         ));
         let weak_host = std::sync::Arc::downgrade(&host);
-        crate::lifecycle::register_macro_release_hook(move |reason| {
-            if let Some(host) = weak_host.upgrade() {
-                if matches!(reason, MacroReleaseReason::Shutdown) {
-                    host.shutdown(reason);
-                } else {
-                    host.trigger_release_all(reason);
+        self._macro_release_guard = Some(crate::lifecycle::register_macro_release_hook(
+            move |reason| {
+                if let Some(host) = weak_host.upgrade() {
+                    if matches!(reason, MacroReleaseReason::Shutdown) {
+                        host.shutdown(reason);
+                    } else {
+                        host.trigger_release_all(reason);
+                    }
                 }
-            }
-        });
+            },
+        ));
         self.automation_host = Some(std::sync::Arc::clone(&host));
         self.automation_watch = Some(watch.clone());
 
@@ -1038,34 +1046,21 @@ impl Panel {
             if let Some(rules) = &rules {
                 preload_host.update_linkage_rules(rules.clone());
             }
+            let assigned = macros::assigned_macro_set_ids(
+                rules.as_deref().unwrap_or(&[]),
+                profiles.as_deref().unwrap_or(&[]),
+            );
             if let Some(entries) = &macros {
-                let mut always = Vec::new();
-                let mut sets = Vec::new();
-                for entry in entries {
-                    match &entry.entry {
-                        rigpanel_platform::MacroEntryKind::Visual { program }
-                            if program.validate().is_ok() =>
-                        {
-                            always.push(program.clone());
-                        }
-                        rigpanel_platform::MacroEntryKind::LuauScript {
-                            compiled_ir: Some(program),
-                            ..
-                        } if program.validate().is_ok() => {
-                            always.push(program.clone());
-                            sets.push((entry.id.clone(), program.clone()));
-                        }
-                        _ => {}
-                    }
-                }
+                let (always, sets) = macros::partition_library_entries(entries, &assigned);
                 preload_host.update_macro_programs(always);
                 preload_host.update_macro_sets(sets);
             }
-            (profiles, rules, macros)
+            (profiles, rules, macros, assigned)
         });
         cx.spawn(async move |view, cx| {
-            let (profiles, rules, macros) = load_work.await;
+            let (profiles, rules, macros, assigned) = load_work.await;
             let _ = view.update(cx, |panel, cx| {
+                panel.assigned_macro_sets = assigned.clone();
                 if let (Some(profiles), Some(rules)) = (profiles, rules) {
                     if let Some(page) = &panel.profiles_page {
                         page.update(cx, |page, cx| {
@@ -1075,10 +1070,14 @@ impl Panel {
                         panel.preloaded_profiles = Some((profiles, rules));
                     }
                 }
-                if let Some(macros) = macros
-                    && panel.macros_page.is_none()
-                {
-                    panel.preloaded_macros = Some(macros);
+                if let Some(macros) = macros {
+                    if let Some(page) = &panel.macros_page {
+                        page.update(cx, |page, _| {
+                            page.set_assigned_macro_sets(assigned);
+                        });
+                    } else {
+                        panel.preloaded_macros = Some(macros);
+                    }
                 }
             });
         })
@@ -1110,10 +1109,7 @@ impl Panel {
         }
         if let Some(page) = &self.macros_page {
             page.update(cx, |page, cx| {
-                page.set_global_paused(paused, reason);
-                if paused && let Some(reason) = reason {
-                    page.release_all_inputs(reason);
-                }
+                page.sync_global_paused_local(paused, reason);
                 cx.notify();
             });
         }
@@ -1145,6 +1141,25 @@ impl Panel {
             }
             page
         });
+        let sub = cx.subscribe(
+            &page,
+            |panel, _, event: &profiles::MacroSetsAssignedChanged, cx| {
+                let assigned = event.0.clone();
+                panel.assigned_macro_sets = assigned.clone();
+                if let Some(macros_page) = &panel.macros_page {
+                    macros_page.update(cx, |macros_page, _| {
+                        macros_page.set_assigned_macro_sets(assigned);
+                    });
+                } else if let (Some(host), Some(entries)) =
+                    (&panel.automation_host, &panel.preloaded_macros)
+                {
+                    let (always, sets) = macros::partition_library_entries(entries, &assigned);
+                    host.update_macro_programs(always);
+                    host.update_macro_sets(sets);
+                }
+            },
+        );
+        self._profiles_events = Some(sub);
         self.profiles_page = Some(page.clone());
         page
     }
@@ -1162,9 +1177,11 @@ impl Panel {
         let dashboard = self.dashboard.clone();
         let surfaces = self.latest_surfaces.clone();
         let preloaded = self.preloaded_macros.take();
+        let assigned = self.assigned_macro_sets.clone();
         let snapshot = self.latest_automation_snapshot.clone();
         let page = cx.new(|cx| {
             let mut page = macros::MacrosPage::new(ctx, host, window, cx);
+            page.set_assigned_macro_sets(assigned);
             if let Some(dashboard) = dashboard {
                 page.set_dashboard(dashboard);
             }
@@ -1542,6 +1559,7 @@ impl Panel {
                 self.telemetry_presets_revision = self.telemetry_presets_revision.wrapping_add(1);
                 self.home_scan_failed = true;
                 self.battery_dashboard_changed(None, cx);
+                self.refresh_automation_report_subscriptions(None, cx);
             }
         }
         cx.notify();
@@ -1555,6 +1573,7 @@ impl Panel {
             &self.read_recovery,
         );
         self.battery_dashboard_changed(Some(&dashboard), cx);
+        self.refresh_automation_report_subscriptions(Some(&dashboard), cx);
         if let Some(host) = &self.automation_host {
             host.update_dashboard(dashboard.clone());
         }
@@ -1570,6 +1589,38 @@ impl Panel {
             self.load_device_images(cx);
         }
         self.refresh_telemetry_presets(cx);
+    }
+
+    pub(in crate::panel) fn refresh_automation_report_subscriptions(
+        &self,
+        dashboard: Option<&Dashboard>,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(test)]
+        if self.synthetic {
+            return;
+        }
+        let Some(ctx) = self.platform_ctx.clone() else {
+            return;
+        };
+        let dashboard = dashboard.cloned();
+        let blocked: Vec<bool> = dashboard
+            .as_ref()
+            .map(|d| {
+                d.devices
+                    .iter()
+                    .map(|row| self.read_recovery.required(row))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let paused = self.battery.is_system_paused();
+        let battery_active = self.app_settings().show_battery_in_taskbar && !paused;
+        let subs = self.automation_report_subs.clone();
+        cx.background_executor()
+            .spawn(async move {
+                subs.reconcile(&ctx, dashboard.as_ref(), &blocked, battery_active, paused);
+            })
+            .detach();
     }
 
     fn refresh_online_surfaces(&mut self, dashboard: Dashboard, cx: &mut Context<Self>) {
@@ -1703,6 +1754,7 @@ impl Panel {
                 self.telemetry.clear();
                 self.telemetry_presets_revision = self.telemetry_presets_revision.wrapping_add(1);
                 self.battery_dashboard_changed(None, cx);
+                self.refresh_automation_report_subscriptions(None, cx);
                 let err = text::platform_error(err);
                 let detail = match done {
                     Some(done) => format!("{done}，但未能刷新设备列表：{err}"),
@@ -2021,6 +2073,16 @@ impl Drop for Panel {
     fn drop(&mut self) {
         if let Some(watch) = &self.automation_watch {
             watch.close();
+        }
+        #[cfg(test)]
+        if self.synthetic {
+            return;
+        }
+        if let Some(ctx) = self.platform_ctx.take()
+            && self.automation_report_subs.has_owned_nonblocking()
+        {
+            self.automation_report_subs
+                .unsubscribe_all_in_background(ctx);
         }
     }
 }

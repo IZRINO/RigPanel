@@ -14,34 +14,76 @@ pub(crate) use tray::Lifecycle;
 #[cfg(all(windows, test))]
 pub(crate) use tray::TrayPresentation;
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rigpanel_platform::MacroReleaseReason;
 
-type ReleaseHook = Box<dyn Fn(MacroReleaseReason) + Send + Sync + 'static>;
+type ReleaseHook = Arc<dyn Fn(MacroReleaseReason) + Send + Sync + 'static>;
 
-fn release_hooks() -> &'static Mutex<Vec<ReleaseHook>> {
-    static HOOKS: OnceLock<Mutex<Vec<ReleaseHook>>> = OnceLock::new();
-    HOOKS.get_or_init(|| Mutex::new(Vec::new()))
+struct ReleaseHookRegistry {
+    next_id: u64,
+    hooks: Vec<(u64, ReleaseHook)>,
+}
+
+/// RAII guard returned by [`register_macro_release_hook`]; unregisters the hook
+/// when dropped so short-lived views never leak callbacks.
+pub(crate) struct ReleaseHookGuard {
+    id: u64,
+    active: bool,
+}
+
+impl Drop for ReleaseHookGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            unregister_macro_release_hook(self.id);
+        }
+    }
+}
+
+fn release_hooks() -> &'static Mutex<ReleaseHookRegistry> {
+    static HOOKS: OnceLock<Mutex<ReleaseHookRegistry>> = OnceLock::new();
+    HOOKS.get_or_init(|| {
+        Mutex::new(ReleaseHookRegistry {
+            next_id: 1,
+            hooks: Vec::new(),
+        })
+    })
 }
 
 /// Register a shutdown/suspend/exit/pause callback that releases any held macro
 /// inputs (`AutomationHost` / `IrRuntime`) so keys never stick.
 pub(crate) fn register_macro_release_hook(
     hook: impl Fn(MacroReleaseReason) + Send + Sync + 'static,
-) {
-    if let Ok(mut hooks) = release_hooks().lock() {
-        hooks.push(Box::new(hook));
+) -> ReleaseHookGuard {
+    let mut id = 0;
+    if let Ok(mut reg) = release_hooks().lock() {
+        id = reg.next_id;
+        reg.next_id = reg.next_id.wrapping_add(1).max(1);
+        reg.hooks.push((id, Arc::new(hook)));
+    }
+    ReleaseHookGuard {
+        id,
+        active: id != 0,
+    }
+}
+
+fn unregister_macro_release_hook(id: u64) {
+    if let Ok(mut reg) = release_hooks().lock() {
+        reg.hooks.retain(|(hook_id, _)| *hook_id != id);
     }
 }
 
 /// Invoke all registered macro release hooks with a typed [`MacroReleaseReason`].
-/// Idempotent and safe to call from any exit path.
+/// Clones hook handles under the lock and drops the mutex before invoking them
+/// so callbacks may safely re-enter registration or release APIs without deadlock.
 pub(crate) fn trigger_macro_release_all(reason: MacroReleaseReason) {
-    if let Ok(guard) = release_hooks().lock() {
-        for hook in guard.iter() {
-            hook(reason);
-        }
+    let hooks: Vec<ReleaseHook> = match release_hooks().lock() {
+        Ok(reg) => reg.hooks.iter().map(|(_, hook)| Arc::clone(hook)).collect(),
+        Err(_) => return,
+    };
+    for hook in hooks {
+        hook(reason);
     }
 }
 
@@ -124,7 +166,7 @@ mod tests {
 
         let recorded: Arc<Mutex<Vec<MacroReleaseReason>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&recorded);
-        register_macro_release_hook(move |reason| {
+        let _guard = register_macro_release_hook(move |reason| {
             if let Ok(mut guard) = sink.lock() {
                 guard.push(reason);
             }
@@ -147,5 +189,33 @@ mod tests {
                 MacroReleaseReason::Shutdown,
             ]
         );
+    }
+
+    #[test]
+    fn release_hook_guard_unregisters_on_drop_and_allows_reentrant_calls() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = Arc::clone(&calls);
+        let guard = register_macro_release_hook(move |_| {
+            calls_hook.fetch_add(1, Ordering::SeqCst);
+        });
+        trigger_macro_release_all(MacroReleaseReason::ManualRelease);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        drop(guard);
+        trigger_macro_release_all(MacroReleaseReason::ManualRelease);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Re-entering register/unregister inside a release hook must not deadlock.
+        let nested_calls = Arc::new(AtomicUsize::new(0));
+        let nested_hook = Arc::clone(&nested_calls);
+        let _reentrant = register_macro_release_hook(move |_| {
+            nested_hook.fetch_add(1, Ordering::SeqCst);
+            let inner = register_macro_release_hook(|_| {});
+            drop(inner);
+        });
+        trigger_macro_release_all(MacroReleaseReason::GlobalPause);
+        assert_eq!(nested_calls.load(Ordering::SeqCst), 1);
     }
 }

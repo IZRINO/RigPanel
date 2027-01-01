@@ -11,17 +11,60 @@ use std::sync::{Arc, Mutex};
 
 use rigpanel_platform::{
     ApplyOutcome, ApplyState, AutomationSnapshot, BackendBadge, BindingResolver, BlockReason,
-    CanonicalInputId, CapabilityId, DeviceTargetMatcher, ExecutionPreference, ExecutionRoute,
-    HostInputError, HostInputEvent, HostInputSink, IrRuntime, LogicalDeviceId, MACRO_IR_VERSION,
-    MACRO_LIBRARY_SCHEMA_VERSION, MacroAction, MacroCompileError, MacroCompileStatus,
-    MacroControlValue, MacroDeviceControlAction, MacroEntryKind, MacroHidAction, MacroLayerAction,
-    MacroLibraryEntry, MacroLibraryError, MacroProgram, MacroReleaseReason, MacroRule,
-    MacroTriggerMode, OnboardFailureAction, OnboardFlashResult, OnboardIncompatibility,
-    OnlineDeviceSurface, PlannerPolicy, ResolvedRule, ResolverContext, RuleBindingState,
-    SuspendReason,
+    CanonicalInputId, CapabilityId, Dashboard, DeviceTargetMatcher, ExecutionPreference,
+    ExecutionRoute, GlobalProfile, HostInputError, HostInputEvent, HostInputSink, IrRuntime,
+    LinkageRule, LogicalDeviceId, MACRO_IR_VERSION, MACRO_LIBRARY_SCHEMA_VERSION, MacroAction,
+    MacroCompileError, MacroCompileStatus, MacroControlValue, MacroDeviceControlAction,
+    MacroEntryKind, MacroHidAction, MacroLayerAction, MacroLibraryEntry, MacroLibraryError,
+    MacroProgram, MacroReleaseReason, MacroRule, MacroTriggerMode, OnboardFailureAction,
+    OnboardFlashResult, OnboardIncompatibility, OnlineDeviceSurface, PlannerPolicy, ResolvedRule,
+    ResolverContext, RuleBindingState, SuspendReason,
 };
 
 use crate::panel::id::generate_safe_id;
+use crate::panel::sanitize::sanitize_user_detail;
+
+/// Collect every `macro_set_id` referenced by a `LinkageRule` or `GlobalProfile`.
+/// Compiled `*.macro.luau` entries whose ID appears in this set are gated behind
+/// foreground/profile selection and MUST NOT enter `always_active_programs`.
+pub(in crate::panel) fn assigned_macro_set_ids(
+    rules: &[LinkageRule],
+    profiles: &[GlobalProfile],
+) -> BTreeSet<String> {
+    rules
+        .iter()
+        .filter_map(|r| r.macro_set_id.clone())
+        .chain(profiles.iter().filter_map(|p| p.macro_set_id.clone()))
+        .collect()
+}
+
+/// Split persisted macro library entries into `(always_active_programs, macro_sets)`.
+/// Scripts assigned to a macro set are placed ONLY in `macro_sets`.
+pub(in crate::panel) fn partition_library_entries(
+    entries: &[MacroLibraryEntry],
+    assigned_sets: &BTreeSet<String>,
+) -> (Vec<MacroProgram>, Vec<(String, MacroProgram)>) {
+    let mut always = Vec::new();
+    let mut sets = Vec::new();
+    for entry in entries {
+        match &entry.entry {
+            MacroEntryKind::Visual { program } if program.validate().is_ok() => {
+                always.push(program.clone());
+            }
+            MacroEntryKind::LuauScript {
+                compiled_ir: Some(program),
+                ..
+            } if program.validate().is_ok() => {
+                if !assigned_sets.contains(&entry.id) {
+                    always.push(program.clone());
+                }
+                sets.push((entry.id.clone(), program.clone()));
+            }
+            _ => {}
+        }
+    }
+    (always, sets)
+}
 
 pub(super) const VISUAL_MACROS_ENTRY_ID: &str = "visual-macros";
 
@@ -247,7 +290,22 @@ pub(super) fn format_library_error(err: &MacroLibraryError) -> String {
     }
 }
 
-pub(super) fn format_block_reason(reason: &BlockReason) -> (String, String) {
+fn resolve_device_display_name<'a>(
+    device: &'a LogicalDeviceId,
+    device_names: &'a BTreeMap<String, String>,
+) -> &'a str {
+    let full_key = crate::panel::battery::logical_device_key(device);
+    device_names
+        .get(&full_key)
+        .or_else(|| device_names.get(&device.plugin_id))
+        .map(String::as_str)
+        .unwrap_or(&device.plugin_id)
+}
+
+pub(super) fn format_block_reason(
+    reason: &BlockReason,
+    device_names: &BTreeMap<String, String>,
+) -> (String, String) {
     match reason {
         BlockReason::CrossDeviceNotOnboard => (
             "规则包含设备控制动作，但策略限制为「仅板载固件」".into(),
@@ -274,18 +332,24 @@ pub(super) fn format_block_reason(reason: &BlockReason) -> (String, String) {
             )
         }
         BlockReason::DeviceTargetUnavailable(dev) => (
-            format!("目标设备 {} 当前离线或连接未核验", dev.plugin_id),
+            format!(
+                "目标设备 {} 当前离线或连接未核验",
+                resolve_device_display_name(dev, device_names)
+            ),
             "恢复建议：重新连接并完成设备连接核验后自动恢复。不会静默回退至主机模拟。".into(),
         ),
         BlockReason::DeviceTargetUnauthorized(dev) => (
-            format!("目标设备 {} 缺少控制或调节权限", dev.plugin_id),
+            format!(
+                "目标设备 {} 缺少控制或调节权限",
+                resolve_device_display_name(dev, device_names)
+            ),
             "恢复建议：在设备详情页授予「调节」或「板载写入」权限。不会静默回退至主机模拟。"
                 .into(),
         ),
         BlockReason::CapabilityUnsupported { device, capability } => (
             format!(
                 "目标设备 {} 不支持「{}」功能",
-                device.plugin_id,
+                resolve_device_display_name(device, device_names),
                 rigpanel_presentation::capability(*capability)
             ),
             "恢复建议：更换支持该功能的目标设备，或移除此动作步骤。不会静默回退至主机模拟。"
@@ -399,22 +463,8 @@ fn sanitize_onboard_reason(
     failure: Option<&OnboardFailureAction>,
 ) -> String {
     if let Some(detail) = outcome.detail.as_deref() {
-        let has_chinese = detail
-            .chars()
-            .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch));
-        let has_internal = [
-            "GrantClass",
-            "HostOSBackend",
-            "WorkerFence",
-            "onboard_macro",
-            "CompareAndCommit",
-            "ReadbackRule",
-            "SendInput",
-        ]
-        .iter()
-        .any(|needle| detail.contains(needle));
-        if has_chinese && !has_internal {
-            return detail.to_owned();
+        if let Some(clean) = sanitize_user_detail(detail) {
+            return clean.to_owned();
         }
         if detail.contains("GrantClass::Onboard") {
             return "目标设备缺少板载宏写入权限".into();
@@ -474,7 +524,10 @@ pub(super) struct RuleViewMeta {
 }
 
 impl RuleViewMeta {
-    pub(super) fn from_resolved(resolved: &ResolvedRule) -> Self {
+    pub(super) fn from_resolved(
+        resolved: &ResolvedRule,
+        device_names: &BTreeMap<String, String>,
+    ) -> Self {
         let badge = resolved.badge.map(backend_badge_label);
         match &resolved.state {
             RuleBindingState::Active { .. } => Self {
@@ -505,7 +558,7 @@ impl RuleViewMeta {
                 requires_anti_cheat_notice: false,
             },
             RuleBindingState::Blocked { reason } => {
-                let (detail, recovery) = format_block_reason(reason);
+                let (detail, recovery) = format_block_reason(reason, device_names);
                 Self {
                     rule_id: resolved.rule_id.clone(),
                     status_pill: "条件受阻",
@@ -573,12 +626,14 @@ pub(super) struct MacrosState {
     pub(super) program: MacroProgram,
     pub(super) selected_rule_id: Option<String>,
     pub(super) devices: Vec<OnlineDeviceSurface>,
+    pub(super) device_names: BTreeMap<String, String>,
     pub(super) has_standard_keyboard: bool,
     pub(super) has_standard_mouse: bool,
     pub(super) planner_policy: PlannerPolicy,
     pub(super) global_paused: bool,
     pub(super) foreground_paused: bool,
     pub(super) active_macro_set: Option<String>,
+    pub(super) assigned_macro_sets: BTreeSet<String>,
     pub(super) resolved: Vec<ResolvedRule>,
     pub(super) resolved_scripts: BTreeMap<String, Vec<ResolvedRule>>,
     pub(super) validation_error: Option<String>,
@@ -610,12 +665,14 @@ impl MacrosState {
             program,
             selected_rule_id: None,
             devices: Vec::new(),
+            device_names: BTreeMap::new(),
             has_standard_keyboard: true,
             has_standard_mouse: true,
             planner_policy: PlannerPolicy::default(),
             global_paused: false,
             foreground_paused: false,
             active_macro_set: None,
+            assigned_macro_sets: BTreeSet::new(),
             resolved: Vec::new(),
             resolved_scripts: BTreeMap::new(),
             validation_error: None,
@@ -677,6 +734,24 @@ impl MacrosState {
         self.recompute_resolution();
     }
 
+    pub(super) fn set_device_names_from_dashboard(&mut self, dashboard: &Dashboard) {
+        self.device_names.clear();
+        for row in &dashboard.devices {
+            self.device_names
+                .insert(row.plugin_id.clone(), row.name.clone());
+            if let Some(logical) = &row.telemetry.logical_device {
+                self.device_names.insert(
+                    crate::panel::battery::logical_device_key(logical),
+                    row.name.clone(),
+                );
+            }
+        }
+    }
+
+    pub(super) fn set_assigned_macro_sets(&mut self, assigned: BTreeSet<String>) {
+        self.assigned_macro_sets = assigned;
+    }
+
     pub(super) fn sync_automation_snapshot(&mut self, snapshot: &AutomationSnapshot) -> bool {
         let changed = self.foreground_paused != snapshot.foreground_paused
             || self.global_paused != snapshot.global_paused
@@ -708,14 +783,18 @@ impl MacrosState {
     }
 
     /// Programs that should be actively loaded into `AutomationHost` immediately:
-    /// the visual editor rules (when valid & non-empty) plus every compiled
-    /// `*.macro.luau` script's last valid `MacroProgram`.
+    /// the visual editor rules (when valid & non-empty) plus only unassigned /
+    /// global compiled `*.macro.luau` scripts (scripts assigned to a macro set
+    /// are gated behind `compiled_macro_sets()`).
     pub(super) fn active_programs(&self) -> Vec<MacroProgram> {
         let mut programs = Vec::new();
         if !self.program.rules.is_empty() && self.program.validate().is_ok() {
             programs.push(self.program.clone());
         }
         for script in &self.scripts {
+            if self.assigned_macro_sets.contains(&script.id) {
+                continue;
+            }
             if let Some(prog) = &script.last_valid_program
                 && prog.validate().is_ok()
             {
@@ -740,7 +819,7 @@ impl MacrosState {
         self.resolved
             .iter()
             .find(|r| r.rule_id == rule_id)
-            .map(RuleViewMeta::from_resolved)
+            .map(|r| RuleViewMeta::from_resolved(r, &self.device_names))
     }
 
     pub(super) fn selected_onboard_route(
@@ -1077,9 +1156,12 @@ impl MacrosState {
     }
 
     pub(super) fn release_handle(&self) -> impl Fn(MacroReleaseReason) + Send + Sync + 'static {
-        let runtime = Arc::clone(&self.runtime);
-        let safe_sink = Arc::clone(&self.safe_sink);
+        let runtime = Arc::downgrade(&self.runtime);
+        let safe_sink = Arc::downgrade(&self.safe_sink);
         move |reason| {
+            let (Some(runtime), Some(safe_sink)) = (runtime.upgrade(), safe_sink.upgrade()) else {
+                return;
+            };
             if let (Ok(mut runtime), Ok(mut sink)) = (runtime.lock(), safe_sink.lock()) {
                 if matches!(
                     reason,
@@ -1524,21 +1606,121 @@ mod tests {
 
     #[test]
     fn capability_unsupported_and_spec_exceeded_format_without_debug_or_jargon() {
-        let (title, recovery) = format_block_reason(&BlockReason::CapabilityUnsupported {
-            device: LogicalDeviceId::new("test.dac"),
-            capability: CapabilityId::MouseDpiActive,
-        });
-        assert!(title.contains("test.dac"));
+        let mut device_names = BTreeMap::new();
+        device_names.insert("test.dac".into(), "PureAural 解码耳放".into());
+
+        let (title, recovery) = format_block_reason(
+            &BlockReason::CapabilityUnsupported {
+                device: LogicalDeviceId::new("test.dac"),
+                capability: CapabilityId::MouseDpiActive,
+            },
+            &device_names,
+        );
+        assert!(title.contains("PureAural 解码耳放"));
+        assert!(!title.contains("test.dac"));
         assert!(title.contains(rigpanel_presentation::capability(
             CapabilityId::MouseDpiActive
         )));
         assert!(recovery.contains("不会静默回退至主机模拟"));
 
-        let (title, _) = format_block_reason(&BlockReason::OnboardUnavailable(
-            OnboardIncompatibility::SpecExceeded(CapabilityError::ConstraintViolation),
-        ));
+        let (fallback_title, _) = format_block_reason(
+            &BlockReason::DeviceTargetUnavailable(LogicalDeviceId::new("unknown.device")),
+            &device_names,
+        );
+        assert!(fallback_title.contains("unknown.device"));
+
+        let (title, _) = format_block_reason(
+            &BlockReason::OnboardUnavailable(OnboardIncompatibility::SpecExceeded(
+                CapabilityError::ConstraintViolation,
+            )),
+            &device_names,
+        );
         assert!(!title.contains("ConstraintViolation"));
         assert!(!title.contains("[onboard_macro]"));
+    }
+
+    #[test]
+    fn macro_set_assigned_scripts_are_gated_out_of_always_active_programs() {
+        use rigpanel_platform::{ForegroundEvent, ForegroundLinkageEngine, LinkageRule};
+        use std::time::{Duration, Instant};
+
+        let make_program = |id: &str, trigger: &str| MacroProgram {
+            ir_version: MACRO_IR_VERSION,
+            name: id.into(),
+            description: None,
+            rules: vec![MacroRule {
+                id: id.into(),
+                name: id.into(),
+                trigger: CanonicalInputId::parse(trigger).unwrap(),
+                modifiers: Vec::new(),
+                layer: None,
+                trigger_mode: MacroTriggerMode::OnceOnPress,
+                repeat_interval_ms: None,
+                repeat_count: None,
+                preference: Some(ExecutionPreference::HostFallbackAllowed),
+                actions: vec![tap_a()],
+            }],
+        };
+
+        let fps_prog = make_program("fps-rule", "F9");
+        let global_prog = make_program("global-rule", "F10");
+        let rule = LinkageRule {
+            id: "r-fps".into(),
+            name: "FPS 规则".into(),
+            process_names: vec!["fps.exe".into()],
+            priority: 100,
+            profile_id: None,
+            macro_set_id: Some("fps-set".into()),
+            pause_host_macros: false,
+            enabled: true,
+        };
+        let assigned = assigned_macro_set_ids(std::slice::from_ref(&rule), &[]);
+        assert!(assigned.contains("fps-set"));
+
+        let entries = vec![
+            MacrosState::make_demo_entry("fps-set", "fps.macro.luau", "return {}", Some(&fps_prog)),
+            MacrosState::make_demo_entry(
+                "global-set",
+                "global.macro.luau",
+                "return {}",
+                Some(&global_prog),
+            ),
+        ];
+        let (always, sets) = partition_library_entries(&entries, &assigned);
+        assert_eq!(always.len(), 1);
+        assert_eq!(always[0].name, "global-rule");
+        assert_eq!(sets.len(), 2);
+
+        let mut state = MacrosState::new();
+        state.replace_loaded_entries(entries);
+        state.set_assigned_macro_sets(assigned);
+        assert_eq!(state.active_programs().len(), 1);
+        assert_eq!(state.active_programs()[0].name, "global-rule");
+        assert_eq!(state.compiled_macro_sets().len(), 2);
+
+        // Verify selection gating with ForegroundLinkageEngine:
+        // inactive when no matching rule is focused, active once fps.exe wins.
+        let mut engine = ForegroundLinkageEngine::new();
+        let mut exec = crate::panel::profiles::state::OfflineFixtureExecutor;
+        engine.set_rules(vec![rule], &mut exec);
+        assert_eq!(engine.active_macro_set(), None);
+
+        let t0 = Instant::now();
+        engine.on_event(
+            ForegroundEvent::FocusChanged {
+                pid: 10,
+                executable: "fps.exe".into(),
+            },
+            t0,
+            &mut exec,
+        );
+        let _ = engine.advance_to(t0 + Duration::from_millis(300), &mut exec);
+        assert_eq!(engine.active_macro_set(), Some("fps-set"));
+        let active_set_prog = sets
+            .iter()
+            .find(|(id, _)| Some(id.as_str()) == engine.active_macro_set())
+            .map(|(_, p)| p);
+        assert_eq!(active_set_prog.map(|p| p.name.as_str()), Some("fps-rule"));
     }
 
     #[test]
@@ -1642,6 +1824,18 @@ mod tests {
         assert!(!notice.detail.contains("GrantClass"));
         assert!(!notice.detail.contains("HostOSBackend"));
         assert!(notice.detail.contains("不会回退到主机模拟"));
+
+        let worker_leak = flash_notice_from_result(
+            0,
+            Ok(OnboardFlashResult {
+                rule_id: "r2".into(),
+                target: LogicalDeviceId::new("test.mouse"),
+                slot: 0,
+                outcome: ApplyOutcome::not_executed("失败：rigpanel-worker 进程未响应"),
+                failure_action: None,
+            }),
+        );
+        assert!(!worker_leak.detail.contains("rigpanel-worker"));
     }
 
     #[test]

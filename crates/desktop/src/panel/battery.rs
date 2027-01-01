@@ -290,7 +290,7 @@ fn pollable_target(
         .flatten()
 }
 
-fn push_subscribable_target(row: &ModelRow, recovery_required: bool) -> bool {
+pub(super) fn push_subscribable_target(row: &ModelRow, recovery_required: bool) -> bool {
     !recovery_required
         && !row.telemetry.push_report_aliases.is_empty()
         && authorized_target(row).is_some()
@@ -1301,9 +1301,11 @@ impl Panel {
         })
     }
 
-    pub(super) fn set_system_paused_from_taskbar(&mut self, paused: bool) {
+    pub(super) fn set_system_paused_from_taskbar(&mut self, paused: bool, cx: &mut Context<Self>) {
         if self.battery.set_system_paused(paused) {
             self.battery.pause_wake.notify();
+            let dashboard = self.dashboard.clone();
+            self.refresh_automation_report_subscriptions(dashboard.as_ref(), cx);
         }
     }
 
@@ -1404,16 +1406,26 @@ impl Panel {
             if let Some(platform_ctx) = self.platform_ctx.clone()
                 && let Some(dashboard) = self.dashboard.clone()
             {
+                let automation_subs = self.automation_report_subs.clone();
                 cx.background_executor()
                     .spawn(async move {
+                        let skip = automation_subs.owned_keys();
                         for row in &dashboard.devices {
+                            if !push_subscribable_target(row, false) {
+                                continue;
+                            }
                             for alias in &row.telemetry.push_report_aliases {
+                                if skip.contains(&(row.plugin_id.clone(), alias.clone())) {
+                                    continue;
+                                }
                                 let _ = unsubscribe_reports_with(&platform_ctx, row, alias);
                             }
                         }
                     })
                     .detach();
             }
+            let dashboard = self.dashboard.clone();
+            self.refresh_automation_report_subscriptions(dashboard.as_ref(), cx);
             return;
         }
         #[cfg(test)]
@@ -1428,6 +1440,8 @@ impl Panel {
             }
             return;
         }
+        let dashboard = self.dashboard.clone();
+        self.refresh_automation_report_subscriptions(dashboard.as_ref(), cx);
         if self.battery.task.is_none() {
             if self.dashboard.is_some()
                 && self

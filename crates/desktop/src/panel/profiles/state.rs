@@ -19,6 +19,7 @@ use rigpanel_platform::{
 };
 
 use crate::panel::id::generate_safe_id;
+use crate::panel::sanitize::sanitize_user_detail;
 
 /// Single cohesive offline fixture executor strictly confined to `#[cfg(test)]`
 /// (unit tests and synthetic native smoke runs) so zero fake executors ship in
@@ -134,29 +135,13 @@ pub(super) fn sanitize_apply_detail(
     skip_reason: Option<TargetAvailability>,
     detail: Option<&str>,
 ) -> String {
-    if let Some(raw) = detail {
-        let contains_chinese = raw
-            .chars()
-            .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch));
-        let contains_internal = [
-            "GrantClass",
-            "HostOSBackend",
-            "WorkerFence",
-            "onboard_macro",
-            "CompareAndCommit",
-            "ReadbackRule",
-            "SendInput",
-            "rigpanel-worker",
-            "target not ready",
-        ]
-        .iter()
-        .any(|needle| raw.contains(needle));
-        if contains_chinese && !contains_internal {
-            return match skip_reason {
-                Some(avail) => format!("{} · {raw}", availability_label(avail)),
-                None => raw.to_owned(),
-            };
-        }
+    if let Some(raw) = detail
+        && let Some(clean) = sanitize_user_detail(raw)
+    {
+        return match skip_reason {
+            Some(avail) => format!("{} · {clean}", availability_label(avail)),
+            None => clean.to_owned(),
+        };
     }
     match (state, skip_reason) {
         (ApplyState::Verified, _) => "写后读回核验一致".into(),
@@ -253,6 +238,24 @@ impl Default for ProfilesState {
     fn default() -> Self {
         Self::new()
     }
+}
+
+pub(super) fn parse_rule_priority(raw: &str) -> Result<i32, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("优先级不能为空，请输入整数（例如 100）。".into());
+    }
+    trimmed.parse::<i32>().map_err(|_| {
+        format!(
+            "优先级「{trimmed}」不是有效整数，请输入范围在 {} 至 {} 之间的整数。",
+            i32::MIN,
+            i32::MAX
+        )
+    })
+}
+
+pub(super) fn toggle_rule_pause_host_macros_error(rule_id: &str) -> String {
+    format!("未找到规则：{rule_id}")
 }
 
 impl ProfilesState {
@@ -802,41 +805,71 @@ impl ProfilesState {
         false
     }
 
-    pub(super) fn toggle_rule_pause_host_macros(&mut self, rule_id: &str) -> bool {
-        if let Some(rule) = self.rules.iter_mut().find(|r| r.id == rule_id) {
-            rule.pause_host_macros = !rule.pause_host_macros;
-            let state = rule.pause_host_macros;
-            #[cfg(test)]
-            self.sync_engine_rules();
-            return state;
+    pub(super) fn toggle_rule_pause_host_macros(&mut self, rule_id: &str) -> Result<bool, String> {
+        let Some(rule) = self.rules.iter_mut().find(|r| r.id == rule_id) else {
+            return Err(toggle_rule_pause_host_macros_error(rule_id));
+        };
+        let next = !rule.pause_host_macros;
+        if !next && rule.profile_id.is_none() && rule.macro_set_id.is_none() {
+            let msg =
+                "无法关闭「暂停主机模拟宏」：规则至少需要保留目标配置、宏集或暂停主机模拟宏之一。"
+                    .to_owned();
+            self.notice = Some(ProfileNotice::warning("未能修改规则", msg.clone()));
+            return Err(msg);
         }
-        false
+        rule.pause_host_macros = next;
+        #[cfg(test)]
+        self.sync_engine_rules();
+        Ok(next)
     }
 
     pub(super) fn move_rule_up(&mut self, rule_id: &str) -> bool {
-        let Some(pos) = self.rules.iter().position(|r| r.id == rule_id) else {
+        let mut order = self.sorted_rule_indices();
+        let Some(rank) = order.iter().position(|&idx| self.rules[idx].id == rule_id) else {
             return false;
         };
-        if pos == 0 {
+        if rank == 0 {
             return false;
         }
-        self.rules.swap(pos - 1, pos);
+        let prev_idx = order[rank - 1];
+        let curr_idx = order[rank];
+        if self.rules[prev_idx].priority > self.rules[curr_idx].priority {
+            self.rules[curr_idx].priority = self.rules[prev_idx].priority;
+        }
+        order.swap(rank - 1, rank);
+        self.rebuild_rules_in_order(&order);
         #[cfg(test)]
         self.sync_engine_rules();
         true
     }
 
     pub(super) fn move_rule_down(&mut self, rule_id: &str) -> bool {
-        let Some(pos) = self.rules.iter().position(|r| r.id == rule_id) else {
+        let mut order = self.sorted_rule_indices();
+        let Some(rank) = order.iter().position(|&idx| self.rules[idx].id == rule_id) else {
             return false;
         };
-        if pos + 1 >= self.rules.len() {
+        if rank + 1 >= order.len() {
             return false;
         }
-        self.rules.swap(pos, pos + 1);
+        let curr_idx = order[rank];
+        let next_idx = order[rank + 1];
+        if self.rules[curr_idx].priority > self.rules[next_idx].priority {
+            self.rules[curr_idx].priority = self.rules[next_idx].priority;
+        }
+        order.swap(rank, rank + 1);
+        self.rebuild_rules_in_order(&order);
         #[cfg(test)]
         self.sync_engine_rules();
         true
+    }
+
+    fn rebuild_rules_in_order(&mut self, order: &[usize]) {
+        let old = std::mem::take(&mut self.rules);
+        let mut slots: Vec<Option<LinkageRule>> = old.into_iter().map(Some).collect();
+        self.rules = order
+            .iter()
+            .filter_map(|&idx| slots.get_mut(idx).and_then(Option::take))
+            .collect();
     }
 
     pub(super) fn set_linkage_enabled(&mut self, enabled: bool) {
@@ -1129,6 +1162,93 @@ mod tests {
             ),
             "未能确认设备写入结果，已停止自动恢复与重试"
         );
+        assert_eq!(
+            sanitize_apply_detail(
+                ApplyState::NotExecuted,
+                Some(TargetAvailability::Offline),
+                Some("连接 rigpanel-worker 失败"),
+            ),
+            "设备离线 · 已安全跳过，未执行写入"
+        );
+    }
+
+    #[test]
+    fn parse_rule_priority_rejects_invalid_values() {
+        assert_eq!(parse_rule_priority(" 100 "), Ok(100));
+        assert_eq!(parse_rule_priority("-5"), Ok(-5));
+        assert_eq!(parse_rule_priority("0"), Ok(0));
+        assert!(parse_rule_priority("").is_err());
+        assert!(parse_rule_priority("abc").is_err());
+        assert!(parse_rule_priority("12.5").is_err());
+        assert!(parse_rule_priority("999999999999").is_err());
+    }
+
+    #[test]
+    fn toggle_rule_pause_host_macros_prevents_zero_action_rule() {
+        let mut state = ProfilesState::new();
+        let profile_id = state.create_profile("竞技", None, None).unwrap();
+        let pause_only = state
+            .add_rule("仅暂停", "anticheat.exe", 200, None, None, true)
+            .unwrap();
+        let with_profile = state
+            .add_rule("切配置+暂停", "game.exe", 100, Some(profile_id), None, true)
+            .unwrap();
+
+        let err = state
+            .toggle_rule_pause_host_macros(&pause_only)
+            .unwrap_err();
+        assert!(err.contains("无法关闭"));
+        assert!(
+            state
+                .rules
+                .iter()
+                .find(|r| r.id == pause_only)
+                .unwrap()
+                .pause_host_macros
+        );
+
+        assert!(!state.toggle_rule_pause_host_macros(&with_profile).unwrap());
+        assert!(
+            !state
+                .rules
+                .iter()
+                .find(|r| r.id == with_profile)
+                .unwrap()
+                .pause_host_macros
+        );
+    }
+
+    #[test]
+    fn move_rule_up_and_down_follow_displayed_priority_order() {
+        let mut state = ProfilesState::new();
+        let r_a = state
+            .add_rule("规则A", "a.exe", 100, None, None, true)
+            .unwrap();
+        let r_b = state
+            .add_rule("规则B", "b.exe", 200, None, None, true)
+            .unwrap();
+        let r_c = state
+            .add_rule("规则C", "c.exe", 100, None, None, true)
+            .unwrap();
+
+        let order = |s: &ProfilesState| -> Vec<String> {
+            s.sorted_rule_indices()
+                .into_iter()
+                .map(|i| s.rules[i].id.clone())
+                .collect()
+        };
+        assert_eq!(order(&state), vec![r_b.clone(), r_a.clone(), r_c.clone()]);
+        assert!(!state.move_rule_up(&r_b));
+        assert!(!state.move_rule_down(&r_c));
+
+        assert!(state.move_rule_up(&r_a));
+        assert_eq!(order(&state), vec![r_a.clone(), r_b.clone(), r_c.clone()]);
+
+        assert!(state.move_rule_down(&r_a));
+        assert_eq!(order(&state), vec![r_b.clone(), r_a.clone(), r_c.clone()]);
+
+        assert!(state.move_rule_up(&r_c));
+        assert_eq!(order(&state), vec![r_b.clone(), r_c.clone(), r_a.clone()]);
     }
 
     #[test]

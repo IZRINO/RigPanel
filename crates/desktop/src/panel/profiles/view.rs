@@ -2,6 +2,7 @@
 //! 3-state multi-device apply diagnostics, foreground linkage / auto-pause
 //! rules, and strict JSON import/export.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use gpui_kit::{
@@ -21,8 +22,21 @@ use rigpanel_platform::{
 
 use super::state::{
     DiagnosticBannerMode, ProfileNotice, ProfileNoticeKind, ProfilesState, apply_state_label,
-    format_profile_error, sanitize_apply_detail,
+    format_profile_error, parse_rule_priority, sanitize_apply_detail,
 };
+
+pub(in crate::panel) struct MacroSetsAssignedChanged(pub(in crate::panel) BTreeSet<String>);
+
+impl EventEmitter<MacroSetsAssignedChanged> for ProfilesPage {}
+
+fn clear_target_if_deleted(target: &mut Option<String>, deleted_id: &str) -> bool {
+    if target.as_deref() == Some(deleted_id) {
+        *target = None;
+        true
+    } else {
+        false
+    }
+}
 use crate::panel::{rail, shell::PageShell};
 use crate::theme::controls::{
     Button, Field, NoticeBar, NoticeTone, Switch, chamfer_backdrop, mixed_telemetry_text,
@@ -156,8 +170,8 @@ impl ProfilesPage {
         cx: &mut Context<Self>,
     ) {
         self.state.replace_loaded(profiles, rules);
-        self.sync_profiles_to_host();
-        self.sync_rules_to_host();
+        self.sync_profiles_to_host(cx);
+        self.sync_rules_to_host(cx);
         cx.notify();
     }
 
@@ -184,8 +198,8 @@ impl ProfilesPage {
                 match (profiles_res, rules_res) {
                     (Ok(profiles), Ok(rules)) => {
                         page.state.replace_loaded(profiles, rules);
-                        page.sync_profiles_to_host();
-                        page.sync_rules_to_host();
+                        page.sync_profiles_to_host(cx);
+                        page.sync_rules_to_host(cx);
                     }
                     (Err(err), _) | (_, Err(err)) => {
                         page.state.notice = Some(ProfileNotice::danger(
@@ -200,16 +214,22 @@ impl ProfilesPage {
         .detach();
     }
 
-    fn sync_profiles_to_host(&self) {
-        if let Some(host) = &self.automation_host {
-            host.update_profiles(self.state.profiles.clone());
-        }
-    }
-
-    fn sync_rules_to_host(&self) {
+    fn sync_rules_to_host(&self, cx: &mut Context<Self>) {
         if let Some(host) = &self.automation_host {
             host.update_linkage_rules(self.state.rules.clone());
         }
+        let assigned =
+            crate::panel::macros::assigned_macro_set_ids(&self.state.rules, &self.state.profiles);
+        cx.emit(MacroSetsAssignedChanged(assigned));
+    }
+
+    fn sync_profiles_to_host(&self, cx: &mut Context<Self>) {
+        if let Some(host) = &self.automation_host {
+            host.update_profiles(self.state.profiles.clone());
+        }
+        let assigned =
+            crate::panel::macros::assigned_macro_set_ids(&self.state.rules, &self.state.profiles);
+        cx.emit(MacroSetsAssignedChanged(assigned));
     }
 
     fn persist_profile_async(&self, profile_id: &str, cx: &mut Context<Self>) {
@@ -217,7 +237,7 @@ impl ProfilesPage {
         if self.synthetic {
             return;
         }
-        self.sync_profiles_to_host();
+        self.sync_profiles_to_host(cx);
         let Some(ctx) = self.platform_ctx.clone() else {
             return;
         };
@@ -253,7 +273,7 @@ impl ProfilesPage {
         if self.synthetic {
             return;
         }
-        self.sync_profiles_to_host();
+        self.sync_profiles_to_host(cx);
         self.persist_rules_async(cx);
         let Some(ctx) = self.platform_ctx.clone() else {
             return;
@@ -281,7 +301,7 @@ impl ProfilesPage {
         if self.synthetic {
             return;
         }
-        self.sync_rules_to_host();
+        self.sync_rules_to_host(cx);
         let Some(ctx) = self.platform_ctx.clone() else {
             return;
         };
@@ -965,7 +985,13 @@ impl ProfilesPage {
                             .on_click(cx.listener(|page, _, _, cx| {
                                 if let Some(id) = page.state.selected_id.clone() {
                                     match page.state.delete_profile(&id) {
-                                        Ok(()) => page.delete_profile_async(id, cx),
+                                        Ok(()) => {
+                                            clear_target_if_deleted(
+                                                &mut page.rule_target_profile,
+                                                &id,
+                                            );
+                                            page.delete_profile_async(id, cx);
+                                        }
                                         Err(err) => {
                                             page.state.notice =
                                                 Some(ProfileNotice::danger("删除失败", err));
@@ -1290,13 +1316,19 @@ impl ProfilesPage {
                                             let name = page.rule_name.read(cx).value().to_string();
                                             let procs =
                                                 page.rule_procs.read(cx).value().to_string();
-                                            let priority = page
-                                                .rule_priority
-                                                .read(cx)
-                                                .value()
-                                                .trim()
-                                                .parse::<i32>()
-                                                .unwrap_or(0);
+                                            let raw_priority =
+                                                page.rule_priority.read(cx).value().to_string();
+                                            let priority = match parse_rule_priority(&raw_priority)
+                                            {
+                                                Ok(value) => value,
+                                                Err(err) => {
+                                                    page.state.notice = Some(
+                                                        ProfileNotice::danger("添加规则失败", err),
+                                                    );
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                            };
                                             match page.state.add_rule(
                                                 &name,
                                                 &procs,
@@ -1425,8 +1457,8 @@ impl ProfilesPage {
                         let pause_host = rule.pause_host_macros;
                         let enabled = rule.enabled;
                         let procs = rule.process_names.join(", ");
-                        let can_up = idx > 0;
-                        let can_down = idx + 1 < total;
+                        let can_up = rank > 0;
+                        let can_down = rank + 1 < total;
                         div()
                             .id(format!("profiles-rule-row:{rule_id}"))
                             .px_3()
@@ -1517,10 +1549,15 @@ impl ProfilesPage {
                                                 .selected(pause_host)
                                                 .label("暂停主机宏")
                                                 .on_click(cx.listener(move |page, _, _, cx| {
-                                                    page.state.toggle_rule_pause_host_macros(
-                                                        &pause_toggle_id,
-                                                    );
-                                                    page.persist_rules_async(cx);
+                                                    if page
+                                                        .state
+                                                        .toggle_rule_pause_host_macros(
+                                                            &pause_toggle_id,
+                                                        )
+                                                        .is_ok()
+                                                    {
+                                                        page.persist_rules_async(cx);
+                                                    }
                                                     cx.notify();
                                                 })),
                                             )
@@ -1920,5 +1957,19 @@ impl Render for ProfilesPage {
                     ),
             )
             .child(shell.scroll("profiles-scroll", body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clear_target_if_deleted;
+
+    #[test]
+    fn deleting_selected_rule_target_profile_clears_dangling_id() {
+        let mut target = Some("fps-arena".to_owned());
+        assert!(!clear_target_if_deleted(&mut target, "office"));
+        assert_eq!(target.as_deref(), Some("fps-arena"));
+        assert!(clear_target_if_deleted(&mut target, "fps-arena"));
+        assert_eq!(target, None);
     }
 }
