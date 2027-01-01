@@ -283,7 +283,7 @@ pub fn canonical_input_to_mouse_button(input: &CanonicalInputId) -> Option<HostM
 }
 
 /// Map a [`HostMouseButton`] back to its [`CanonicalInputId`].
-pub fn mouse_button_to_canonical_input(button: HostMouseButton) -> CanonicalInputId {
+pub fn mouse_button_to_canonical_input(button: HostMouseButton) -> Option<CanonicalInputId> {
     let name = match button {
         HostMouseButton::Left => "mouse_left",
         HostMouseButton::Right => "mouse_right",
@@ -291,7 +291,7 @@ pub fn mouse_button_to_canonical_input(button: HostMouseButton) -> CanonicalInpu
         HostMouseButton::Back => "mouse_back",
         HostMouseButton::Forward => "mouse_forward",
     };
-    CanonicalInputId::parse(name).expect("standard mouse button is canonical")
+    CanonicalInputId::parse(name).ok()
 }
 
 /// Adapter pairing any `rigpanel_devices::HostInputSink` with stuck-key
@@ -329,7 +329,7 @@ impl WindowsHostInputSink {
 fn held_item_to_canonical(item: HeldInput) -> Option<CanonicalInputId> {
     match item {
         HeldInput::Key(usage) => hid_usage_to_canonical_input(usage),
-        HeldInput::Mouse(button) => Some(mouse_button_to_canonical_input(button)),
+        HeldInput::Mouse(button) => mouse_button_to_canonical_input(button),
     }
 }
 

@@ -1,5 +1,7 @@
 //! Exercise host controls through a short-lived Windows worker and a fake HID session.
 #[cfg(windows)]
+mod common;
+#[cfg(windows)]
 #[path = "scoped_worker/presets.rs"]
 mod presets;
 #[cfg(windows)]
@@ -8,6 +10,7 @@ mod pureaural;
 
 #[cfg(windows)]
 mod suite {
+    use super::common::resolve_fixture_worker;
     use rigpanel_platform::plugin_management::{
         PluginPermissions, commit_import, preview_direct_grant, preview_import,
         set_direct_permissions,
@@ -316,50 +319,6 @@ return {
             assert_eq!(timeline.reports, expected);
             assert!(timeline.complete, "{timeline:?}");
         }
-    }
-
-    fn resolve_fixture_worker() -> PathBuf {
-        let exe = std::env::current_exe().unwrap();
-        let dir = exe.parent().unwrap();
-        let name = "rigpanel-worker-fixture.exe";
-        let mut candidates = vec![dir.join(name)];
-        if dir.file_name().is_some_and(|n| n == "deps")
-            && let Some(parent) = dir.parent()
-        {
-            candidates.push(parent.join(name));
-        }
-        if dir.file_name().is_some_and(|n| n == "out")
-            && let Some(build_dir) = dir.parent().and_then(Path::parent).and_then(Path::parent)
-            && build_dir.file_name().is_some_and(|n| n == "build")
-            && let Some(profile_dir) = build_dir.parent()
-        {
-            candidates.push(profile_dir.join(name));
-        }
-        for candidate in candidates {
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-        // Build the test-only fixture worker on demand if not prebuilt.
-        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let status = Command::new("cargo")
-            .current_dir(&workspace)
-            .args([
-                "build",
-                "--locked",
-                "-p",
-                "rigpanel-worker",
-                "--features",
-                "test-fixtures",
-                "--bin",
-                "rigpanel-worker-fixture",
-            ])
-            .status()
-            .expect("build rigpanel-worker-fixture");
-        assert!(status.success(), "failed building rigpanel-worker-fixture");
-        let built = workspace.join("target/debug").join(name);
-        assert!(built.is_file(), "missing {}", built.display());
-        built
     }
 
     fn grant(sha: &str, inspect: bool, settings: ControlPermissions) {
