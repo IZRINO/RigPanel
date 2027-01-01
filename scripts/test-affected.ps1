@@ -174,7 +174,7 @@ function Enable-FullFallback($State, [bool]$FullSmoke) {
     $State.clippyWorkspace = $true
     $State.runWorkspaceTest = $true
     $State.runScopedWorker = $true
-    $State.runDevicesOptionalFeatures = $true
+    $State.runTransportsOptionalFeatures = $true
     $State.runP6cMacroE2e = $true
     $State.runMacroCompileIsolation = $true
     foreach ($pkg in @('rigpanel-desktop', 'rigpanel-cli', 'rigpanel-worker')) {
@@ -214,7 +214,7 @@ function Add-FileRoute($State, [string]$Path) {
         $State.clippyWorkspace = $true
         $State.runWorkspaceTest = $true
         $State.runScopedWorker = $true
-        $State.runDevicesOptionalFeatures = $true
+        $State.runTransportsOptionalFeatures = $true
         $State.runP6cMacroE2e = $true
         $State.runMacroCompileIsolation = $true
         [void]$State.cargoBuildPackages.Add('rigpanel-worker')
@@ -237,14 +237,30 @@ function Add-FileRoute($State, [string]$Path) {
         $State.runClippy = $true
         [void]$State.cargoClippyPackages.Add('rigpanel-devices')
         [void]$State.cargoTestPackages.Add('rigpanel-devices')
-        $State.runDevicesOptionalFeatures = $true
         if ($Path -imatch 'hid_metadata' -or
             $Path -imatch '^crates/devices/src/lib\.rs$' -or
             $Path -imatch '^crates/devices/Cargo\.toml$') {
             [void]$State.cargoClippyPackages.Add('rigpanel-cli')
             [void]$State.cargoTestPackages.Add('rigpanel-cli')
         }
+        if ($Path -imatch '^crates/devices/src/lib\.rs$' -or
+            $Path -imatch '^crates/devices/Cargo\.toml$') {
+            $State.runTransportsOptionalFeatures = $true
+        }
         if ($Path -imatch '^crates/devices/Cargo\.toml$') {
+            $State.runNoticesCheck = $true
+        }
+        return
+    }
+
+    # 4b. crates/transports/** (isolated optional core-audio/ble-gatt crate)
+    if ($Path -imatch '^crates/transports/') {
+        [void]$State.matchedRules.Add('crate-transports')
+        $State.runDiffCheck = $true
+        $State.runFmt = $true
+        $State.runClippy = $true
+        $State.runTransportsOptionalFeatures = $true
+        if ($Path -imatch '^crates/transports/Cargo\.toml$') {
             $State.runNoticesCheck = $true
         }
         return
@@ -277,7 +293,7 @@ function Add-FileRoute($State, [string]$Path) {
         $State.clippyWorkspace = $true
         $State.runWorkspaceTest = $true
         $State.runScopedWorker = $true
-        $State.runDevicesOptionalFeatures = $true
+        $State.runTransportsOptionalFeatures = $true
         $State.runP6cMacroE2e = $true
         $State.runMacroCompileIsolation = $true
         [void]$State.cargoBuildPackages.Add('rigpanel-worker')
@@ -536,7 +552,7 @@ function Build-Plan([string[]]$ChangedFiles, [bool]$WithWorkingTree) {
         cargoTestPackages          = (New-StringSet)
         cargoTestFilters           = [ordered]@{}
         runScopedWorker            = $false
-        runDevicesOptionalFeatures = $false
+        runTransportsOptionalFeatures = $false
         runP6cMacroE2e             = $false
         runMacroCompileIsolation   = $false
         cargoBuildPackages         = (New-StringSet)
@@ -623,7 +639,7 @@ function Build-Plan([string[]]$ChangedFiles, [bool]$WithWorkingTree) {
         cargo_test_filters       = @($sortedFilters.ToArray())
         run_scoped_worker             = [bool]$state.runScopedWorker
         run_worker_fixture_build      = ([bool]$state.runScopedWorker -or [bool]$state.runP6cMacroE2e)
-        run_devices_optional_features = [bool]$state.runDevicesOptionalFeatures
+        run_transports_optional_features = [bool]$state.runTransportsOptionalFeatures
         run_p6c_macro_e2e             = [bool]$state.runP6cMacroE2e
         run_macro_compile_isolation   = [bool]$state.runMacroCompileIsolation
         cargo_build_packages          = @(Get-SortedArray $state.cargoBuildPackages)
@@ -784,9 +800,9 @@ try {
                 }
             }
         }
-        if ($plan.run_devices_optional_features) {
-            Invoke-Step 'cargo clippy --locked -p rigpanel-devices --features core-audio,ble-gatt --all-targets -- -D warnings' {
-                & cargo clippy --locked -p rigpanel-devices --features core-audio,ble-gatt --all-targets -- -D warnings
+        if ($plan.run_transports_optional_features) {
+            Invoke-Step 'cargo clippy --locked -p rigpanel-transports --features core-audio,ble-gatt --all-targets -- -D warnings' {
+                & cargo clippy --locked -p rigpanel-transports --features core-audio,ble-gatt --all-targets -- -D warnings
             }
         }
     }
@@ -830,9 +846,9 @@ try {
         }
     }
 
-    if ($plan.run_devices_optional_features) {
-        Invoke-Step 'cargo test --locked -p rigpanel-devices --features core-audio,ble-gatt' {
-            & cargo test --locked -p rigpanel-devices --features core-audio,ble-gatt
+    if ($plan.run_transports_optional_features) {
+        Invoke-Step 'cargo test --locked -p rigpanel-transports --features core-audio,ble-gatt' {
+            & cargo test --locked -p rigpanel-transports --features core-audio,ble-gatt
         }
     }
 

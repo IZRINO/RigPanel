@@ -35,7 +35,7 @@ $$T_{\text{total}} = T_{\text{software\_control\_plane}} + T_{\text{wire\_and\_p
 
 > 注：历史实测记录 `docs/pureaural-development.md` 中的 `243 ms`（历史内置适配器完整读取）与 `516 ms`（3B 外部试点对照读取）来自不同实现路径，不作为同一 `0.2.0` 基线的分布区间。
 >
-> **演进实测注记（`0a80eb1`，2027-01-01）**：上表 `rigpanel-worker.exe` Release `≤ 3.5 MB` 目标保持公开不改写；实测基线 `0aefc80` 为 **`4,647,936` B（`4.65 MB` / `4.43 MiB`）**，合入 `MacroCompiler`（`9e50133`）后为 **`4,867,584` B（`4.87 MB` / `4.64 MiB`，增量 `+219,648` B / `+214.5 KiB`；`.text` `3,818,997` B、`.rdata` `889,170` B）**。PE 静态与延迟导入表中 **`d3d11.dll` / `dcomp.dll` / `dwrite.dll` / `dxgi.dll` / `gdiplus.dll` / `uiautomationcore.dll` 全部为 0**，体积差距已单列为 Release 裁剪调优跟进项。
+> **演进实测注记（`9484c57` / Stage 3，2027-01-01）**：上表 `rigpanel-worker.exe` Release `≤ 3.5 MB` 目标保持公开不改写；实测基线 `0aefc80` 为 **`4,647,936` B（`4.65 MB` / `4.43 MiB`）**，合入 `MacroCompiler`（`9e50133`）后为 **`4,867,584` B（`4.87 MB` / `4.64 MiB`，增量 `+219,648` B / `+214.5 KiB`；`.text` `3,818,997` B、`.rdata` `889,170` B）**，`9484c57` 实测为 **`4,868,096` B（`4.87 MB` / `4.64 MiB`）**。拆分 `rigpanel-transports` 后的最终 Release 体积将在 Stage 4 复验。PE 静态与延迟导入表中 **`d3d11.dll` / `dcomp.dll` / `dwrite.dll` / `dxgi.dll` / `gdiplus.dll` / `uiautomationcore.dll` 全部为 0**，体积差距已单列为 Release 裁剪调优跟进项。
 
 ## 二、目标分层架构：稳定核心 + 可替换执行后端 + 按需持久化
 
@@ -66,11 +66,14 @@ $$T_{\text{total}} = T_{\text{software\_control\_plane}} + T_{\text{wire\_and\_p
    │   └─ 单次事务重置层：每次操作重建上下文、授权复核、预算、快照、写入计划，绝不携带上次可变脚本状态
    └─ MacroCompiler（Compile-Once 纯计算沙盒：加载/保存时一次性求值 *.macro.luau → 产出不可变 MacroProgram IR，零设备/文件/网络 I/O）
                     │ 白名单多传输抽象（零内核驱动、零 APO、零默认音频端点回退、不做反作弊对抗）
-4. 多传输系统抽象层 (rigpanel-devices v2)
-   ├─ DirectHid（热句柄 + 复用 OVERLAPPED + 原子代次核查 + 按证据设定的多集合/异步 Interrupt-IN 队列；设备插件严禁拦截标准键鼠热路径）
-   ├─ RawInputObserver & Host Input（只读 Raw Input 按 PhysicalDeviceKey 区分多台同类设备；标准 Windows SendInput 软件宏输出，无反作弊安全保证）
-   ├─ CoreAudio（windows 0.62，已证明归属端点的音量/静音，严禁打开/转发音频流）
-   └─ BleGatt（可选 ble-gatt feature，MTA WinRT + 独立于 USB 的 BLE 断连超时模型）
+4. 多传输系统抽象层 (rigpanel-devices + 物理隔离的 rigpanel-transports)
+   ├─ rigpanel-devices（零 windows 0.62 / core-audio / ble-gatt）：
+   │   ├─ DirectHid（热句柄 + 复用 OVERLAPPED + 原子代次核查 + 按证据设定的多集合/异步 Interrupt-IN 队列；设备插件严禁拦截标准键鼠热路径）
+   │   ├─ RawInputObserver & Host Input（只读 Raw Input 按 PhysicalDeviceKey 区分多台同类设备，拒接 hDevice == 0 合成事件；标准 Windows SendInput 软件宏输出，无反作弊安全保证）
+   │   └─ ForegroundObserver（SetWinEventHook + RegisterWaitForSingleObject 内核等待 ProcessExited）
+   └─ rigpanel-transports（独立 crate，严格分离可选 feature；worker 零依赖、platform 零 Devices_Bluetooth）：
+       ├─ CoreAudio（core-audio，windows 0.62：已证明归属端点的音量/静音，严禁打开/转发音频流）
+       └─ BleGatt（ble-gatt，windows 0.62 + windows-future 0.3.2：MTA WinRT + ConnectionStatusChanged + recv_timeout 持久化 BleLinkStateMachine，5..=20s 监督超时）
 ```
 
 ### 架构 2.0 六条刚性设计约束（审计纠偏固化）
@@ -105,7 +108,7 @@ $$T_{\text{total}} = T_{\text{software\_control\_plane}} + T_{\text{wire\_and\_p
 | **P6-C** | `#49` | 全局 Profile、零轮询 `SetWinEventHook` 前景应用联动（支持按前台自动切换/暂停规则）、**`MacroCompiler`（`rigpanel-worker` Compile-Once `*.macro.luau`）、纯 Rust 事件驱动 `IrRuntime`、`BindingResolver`（缺键 `Dormant` 优雅降级）、`ExecutionPlanner` 与三层执行后端（`OnboardFirmwareBackend` / `DeviceControlBackend` / `HostOSBackend`）、可视化普通宏编辑器、Luau 宏导入管理**与安装器正式签名快照自动门禁（`#27`，安装器门禁可按发版需要提前独立交付） | 依赖 `#46`, `#48` | 宏编排与三层后端回归、跨设备缺键降级验收与隔离安装器签名快照原位升级回归 |
 | **持续** | `#50` | 分阶段真机硬件验收辅助脚本（`H6-A` 脱敏采集）、PureAural `0.5` / 首款鼠键 / 无线电量 / 双机与休眠隔离 / 不可变制品与正式安装器发版总闭环 | 与 `P2`–`P6` 同步分检查点推进，不推迟至末尾 | 脱敏型号级真机证据归档 |
 
-> **实施进度快照（不改变上表设计决策与验收门禁）**：截至 `0a80eb1`，`P0`–`P3`、`P4-A`/`P4-B`/`P4-C`（`core-audio`，`9ab1ec7`/`31f024e`）/`P4-D`（`ble-gatt`，`9ab1ec7`）、`P5`、`P6-A`、`P6-B` 及 `P6-C` 后端/平台/安装器加固（`9ab1ec7`、`a6af018`/`459d071`、`9e50133`、`40f33ed`、`31f024e`）均已合入 `main`；`P6-C` 桌面 `Profiles`/`Macros` UI 与 `-Suite automation` 随 Wave 2 同批合入；`#50` 各阶段真机硬件验收与 `rigpanel-worker.exe` Release 体积调优（当前 `4.87 MB` vs 目标 `3.5 MB`）仍待完成。详见 [架构与扩展](architecture.md#已合入主线含-stage-2b--wave-2)。
+> **实施进度快照（不改变上表设计决策与验收门禁）**：`P0`–`P3`、`P4-A`/`P4-B`/`P4-C`（`core-audio`，`9ab1ec7`/`31f024e`）/`P4-D`（`ble-gatt`，`9ab1ec7`）、`P5`、`P6-A`、`P6-B`、`P6-C`（含 `6e3662e`/`8a08b81` 桌面 `Profiles`/`Macros` UI 与 `d17348c`/`9484c57` 文档/路由同步），以及 Stage 3 审校加固 `6ffbd8c`/`65f7e6b`（`rigpanel-transports` 物理拆分、持久化 `BleLinkStateMachine`、生产级内核等待 `ProcessExited`、`build-installer.ps1` 独立构建 worker）与 `bba67d8`/`0d7d2c0`（真实 `PlatformControlExecutor` / `OnboardFirmware` 零回退、`hDevice == 0` 拒接、`pinned` 保留反作弊暂停、`ExecutionPlanner` 能力校验、原子 `LinkageRuleStore`、零轮询实时 `AutomationHost`）均已合入 `main`；`fix-desktop` 真实运行时接线与 UI 打磨随本批 Stage 3 落地（不编造提交 SHA）。`#50` 各阶段真机硬件验收仍待完成，`rigpanel-worker.exe` Release 体积（`4,647,936` B `0aefc80` → `4,867,584` B `9e50133` → `4,868,096` B `9484c57`，Stage 4 复验，目标 `3.5 MB`）仍待调优。详见 [架构与扩展](architecture.md#已合入主线含-stage-2b--wave-2--stage-3)。
 
 ## 四、统一量化验收门禁（区分静态、基准、ETW 与分协议真机门禁）
 

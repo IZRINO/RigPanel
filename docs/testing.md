@@ -36,7 +36,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-affected.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-affected.ps1 -ForceFull
 ```
 
-- `-DryRun` 输出结构化 JSON 计划，不执行 Cargo、Python 或 UI 烟测。纯文档变更只运行 `git diff --check`；`viewport3d` 仅运行 `rigpanel-desktop` 的 `viewport3d` 单测；`crates/devices/**` 额外覆盖 `--features core-audio,ble-gatt`；`crates/platform/tests/p6c_macro_e2e.rs` 与 `crates/worker/tests/macro_compile_isolation.rs` 分别直连对应集成测试；`profiles`/`macros` 与 `scripts/smoke/automation.ps1` 路由至 `-Suite automation`；`scripts/smoke/workbench.ps1` 路由至 `-Suite workbench`；未知代码/配置文件会安全回退到全量 Rust 工作区和 Python 测试套件。
+- `-DryRun` 输出结构化 JSON 计划，不执行 Cargo、Python 或 UI 烟测。纯文档变更只运行 `git diff --check`；`viewport3d` 仅运行 `rigpanel-desktop` 的 `viewport3d` 单测；`crates/transports/**` 路由至 `rigpanel-transports --features core-audio,ble-gatt` 的 clippy 与测试；`crates/devices/**` 始终运行 `rigpanel-devices`，且仅在公开拓扑契约变更（`src/lib.rs` / `Cargo.toml`）时联动 `rigpanel-transports --features core-audio,ble-gatt`；`crates/platform/tests/p6c_macro_e2e.rs` 与 `crates/worker/tests/macro_compile_isolation.rs` 分别直连对应集成测试；`profiles`/`macros` 与 `scripts/smoke/automation.ps1` 路由至 `-Suite automation`；`scripts/smoke/workbench.ps1` 路由至 `-Suite workbench`；未知代码/配置文件会安全回退到全量 Rust 工作区和 Python 测试套件。
 - 默认不拉起桌面窗口；传入 `-RunSmoke` 且计划包含界面分组时，脚本调用 `scripts/smoke-desktop.ps1 -Suite <分组逗号列表>`。
 - `-ForceFull` 强制运行完整工作区测试、第三方许可检查、全部 Python 套件及全量烟测（配合 `-RunSmoke`）。
 - 路由器自身由 `uv run --no-project python scripts/test-affected-router.py -v`（Windows PowerShell 下避免 `python` 命中微软商店占位符）回归校验。
@@ -254,22 +254,29 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.
 
 ## P4-C / P4-D / P6-C 与安装器加固验证
 
-下列命令验证 `0a80eb1` 已合入的传输与宏隔离后端、安装器加固以及随 Wave 2 合入的 `-Suite automation` 桌面合成烟测（全部为软件验证，不等价于 `#50` 真机硬件验收）：
+下列命令验证已合入的传输隔离 crate（`6ffbd8c` / `65f7e6b`）、平台执行面与宏自动化收口（`bba67d8` / `0d7d2c0`）、安装器加固（`08046e3`）以及 `-Suite automation` 桌面合成烟测（`6e3662e` / `8a08b81`；`fix-desktop` 真实运行时接线与 UI 打磨随本批 Stage 3 落地，不编造提交 SHA）。以下全部为软件验证，**不等价于 `#50` 待执行的真机硬件验收**：
 
 ```powershell
-cargo test --locked -p rigpanel-devices --features core-audio,ble-gatt
+cargo test --locked -p rigpanel-transports --features core-audio,ble-gatt
+cargo test --locked -p rigpanel-devices
 cargo test --locked -p rigpanel-platform --features test-fixtures --test p6c_macro_e2e
 cargo test --locked -p rigpanel-worker --test macro_compile_isolation
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\smoke-desktop.ps1 -Suite automation
 uv run --no-project python scripts/test-verify-installer-snapshot.py -v
 ```
 
-- `rigpanel-devices --features core-audio,ble-gatt`：核验 `CoreAudio` 仅允许拓扑证明的物理 USB 端点读写/读回（拒绝 `DefaultEndpoint` 回退与音频流），以及 `ble-gatt` 专用 MTA WinRT、UUID 白名单（含 `0x180F`/`0x2A19`）、`5..=20s` 监督超时与断连状态机。
-- `p6c_macro_e2e`：以真实 `rigpanel-worker-fixture.exe`（支持 `RIGPANEL_TEST_WORKER_FIXTURE` 覆盖，否则按 `OnceLock` 重编）串联 `*.macro.luau` → `WorkerMacroCompiler`/`compile_macro_with` → `MacroLibrary` → `BindingResolver`（含 `Dormant` 与同级 `Active` 共存）→ `IrRuntime`（同型号 `RawDeviceKey` 隔离、零宿主注入 DAC 静音、暂停/退出 `release_all()`），并拒绝死循环、`VK_*` 与 `os.execute`。
+- `rigpanel-transports --features core-audio,ble-gatt`：核验 `CoreAudio` 仅允许拓扑证明的物理 USB 端点读写/读回（拒绝 `DefaultEndpoint` 回退与音频流），以及 `ble-gatt` 专用 MTA WinRT、UUID 白名单（含 `0x180F`/`0x2A19`）、`5..=20s` 监督超时与跨调用持久化 `BleLinkStateMachine`（`recv_timeout`、`ConnectionStatusChanged`、`SupervisionLost` 窗口内恢复及到期转 `DisconnectedTimedOut`）。
+- `rigpanel-devices`：核验独立于 `rigpanel-transports` 的设备发现、零访问 HID 元数据、`RawInputObserver` 及 `ForegroundObserver` 生产级内核等待 `ProcessExited`（`RegisterWaitForSingleObject` + `WM_APP_PROCESS_EXIT` + `UnregisterWaitEx` 清理）。
+- `p6c_macro_e2e`：以真实 `rigpanel-worker-fixture.exe`（支持 `RIGPANEL_TEST_WORKER_FIXTURE` 覆盖，否则按 `OnceLock` 重编）串联 `*.macro.luau` → `WorkerMacroCompiler`/`compile_macro_with` → `MacroLibrary` → `BindingResolver`（含 `Dormant` 与同级 `Active` 共存）→ `IrRuntime`（同型号 `RawDeviceKey` 隔离、拒接 `hDevice == 0` 合成 `SendInput`、零宿主注入 DAC 静音、暂停/退出 `release_all()`），并拒绝死循环、`VK_*` 与 `os.execute`；平台侧同时覆盖真实 `PlatformControlExecutor`（`RGP3` `CompareAndCommit` + `CoreAudio`）、真实 `OnboardFirmware` 刷写（`apply_indexed_setting_with` + 零静默回退）、手动固定 Profile 保留反作弊暂停、`ExecutionPlanner` 能力校验、原子 `LinkageRuleStore` 与实时零轮询 `AutomationHost`。
 - `macro_compile_isolation`：核验 `Operation::CompileMacro`（`RGP0` op 9）强制 Job Object 隔离、IR 等价性、越界/`VK_*` 拒绝、死循环截止时间终止及 16 MiB OOM 后下一编译保持干净。
-- `-Suite automation`：Wave 2 桌面合成烟测，核验 `Profiles` 三态诊断/前景规则、`Macros` 四种状态与后端徽标及 `HostOSBackend` 非反作弊声明（零真实 HID / `SendInput`）。
+- `-Suite automation`：桌面合成烟测，核验 `Profiles` 三态诊断/前景规则、`Macros` 四种状态与后端徽标及 `HostOSBackend` 非反作弊声明（零真实 HID / `SendInput`）。
 - `test-verify-installer-snapshot.py -v`：核验 `LICENSE` 强制无条件、`target\installer\stage` 暂存与 `SHA256SUMS.txt` 校验、篡改与坏 Ed25519 签名拒绝、禁止 `rigpanel-worker-fixture.exe`/`.pdb`，以及 `verify_iss` 对 `#if`/`#ifdef`/`#ifndef`/`#elif`/`#else`/`#endif` 分支的解析。
-- 依赖隔离核对：`cargo tree --locked -p rigpanel-desktop -i mlua`、`cargo tree --locked -p rigpanel-platform -i mlua` 与 `cargo tree --locked -p rigpanel-worker -i windows@0.62.2` 均须无匹配输出。
+- 依赖隔离核对（即使在多包联合构建语境下亦必须成立）：
+  - `cargo tree --locked -p rigpanel-desktop -i mlua`（必须为空）
+  - `cargo tree --locked -p rigpanel-platform -i mlua`（必须为空）
+  - `cargo tree --locked -p rigpanel-worker -i rigpanel-transports`（必须为空）
+  - `cargo tree --locked -p rigpanel-worker -i windows@0.62.2`（必须为空）
+  - `cargo tree --locked -p rigpanel-platform -i windows@0.62.2 --format "{p} {f}"`（不得包含任何 `Devices_Bluetooth` feature）
 
 ## Windows 安装器与第三方许可
 
@@ -282,7 +289,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-installe
 uv run --no-project python scripts/test-verify-installer-snapshot.py -v
 ```
 
-生成器读取锁定的 Cargo 元数据和桌面、CLI 发布构建的默认 feature 依赖图。检查会比较声明和关于区摘要的完整字节。升级依赖时核对对应版本的版权、许可、NOTICE 和嵌入内容。源包缺失的许可与手工核对的资源在 `third-party/evidence.json` 中记录来源，原文副本放在同目录的 `evidence` 下。安装目录无条件随附 `THIRD_PARTY_NOTICES.md` 与 `LICENSE`；`build-installer.ps1` 会先将精确允许列表（三份 exe、`THIRD_PARTY_NOTICES.md`、`LICENSE`，严禁 `rigpanel-worker-fixture.exe` 与 `.pdb`）拷入 `target\installer\stage` 并生成、校验 ISCC 前 `SHA256SUMS.txt`，传入 `/DStageDir=...` 并于退出时清理暂存目录。[第三方许可声明](../THIRD_PARTY_NOTICES.md) · [证据索引](../third-party/evidence.json)
+生成器读取锁定的 Cargo 元数据和桌面、CLI 发布构建的默认 feature 依赖图。检查会比较声明和关于区摘要的完整字节。升级依赖时核对对应版本的版权、许可、NOTICE 和嵌入内容。源包缺失的许可与手工核对的资源在 `third-party/evidence.json` 中记录来源，原文副本放在同目录的 `evidence` 下。安装目录无条件随附 `THIRD_PARTY_NOTICES.md` 与 `LICENSE`；`build-installer.ps1` 先单独调用 `cargo build --release --locked -p rigpanel-worker --bin rigpanel-worker` 构建独立 worker，再构建 `rigpanel-desktop` 与 `rigpanel-cli`，随后将精确允许列表（三份 exe、`THIRD_PARTY_NOTICES.md`、`LICENSE`，严禁 `rigpanel-worker-fixture.exe` 与 `.pdb`）拷入 `target\installer\stage` 并生成、校验 ISCC 前 `SHA256SUMS.txt`，传入 `/DStageDir=...` 并于退出时清理暂存目录。[第三方许可声明](../THIRD_PARTY_NOTICES.md) · [证据索引](../third-party/evidence.json)
 
 发布工作流在一次性 Windows 环境核对安装文件的 SHA-256、卸载时自启值的归属和静默卸载后设置保留。交互卸载在独立普通用户环境验证。先保存应用设置并选保留，确认 `%LOCALAPPDATA%\RigPanel\app-settings.json` 仍存在。重新安装后再选清理，确认该文件删除。
 
