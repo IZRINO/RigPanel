@@ -6,7 +6,7 @@ RigPanel 提供控制面。**游戏播放和语音应用采集直接经 Windows 
 
 在保持普通用户权限、音频零侵入（[ADR 0001](adr/0001-keep-control-off-the-audio-path.md)）、纯外部插件（[ADR 0009](adr/0009-external-only-device-plugins.md)）与单轨受限直通安全契约（[ADR 0010](adr/0010-single-scoped-direct-hid.md)）的前提下，主线按 [架构 2.0 演进蓝图](architecture-v2-blueprint.md) 分阶段演进。`0.2.0` 已退役全部随附设备插件及永久槽 `1` / `2`，并移除厂商在线预设拉取入口；当前各阶段状态如下：
 
-### 已合入主线（含 Stage 2B）
+### 已合入主线（含 Stage 2B / Wave 2）
 
 - **`P0`（`#40`，`f8075ef`）**：`criterion` 微基准套件、EQ `PreparedEqCurve` 预计算与静帧缓存、Q2.30 `proptest` 属性测试与 `plugin test --fault-inject`。
 - **`P1-B`（`#41`，`97fee70` / `069a076`）**：Blender 透明 `preview.webp` 通用导出脚本与基于现有 Manifest v3 的主页大卡片预览、有界 LRU 图片缓存及托盘隐藏时显存释放（[ADR 0014](adr/0014-3d-product-preview-and-d3d11-viewport.md)）。
@@ -21,36 +21,49 @@ RigPanel 提供控制面。**游戏播放和语音应用采集直接经 Windows 
 - **`P4-B`（`#46` P4-B，`a791d57` / `c796813` / `d3b14ea` / `f41d9b9`）**：多集合 `DirectHid`（`feature_bytes` 与多 Report ID 消歧、≤4 集合、拒接标准键鼠 TLC）、可取消 Overlapped Interrupt-IN `DirectHidEventReader`、`hid.open(alias)` / 单事务重置 `on_report` / `sub_device_probe`、`RGP3` 异步 `ReportPush` 多路复用、零轮询 `PeripheralPushHub` 与按 `LogicalDeviceId` 隔离的 `GrantIdentity`。
 - **`P6-B`（`#48`，`07b5ea5` / `655be7d` / `fe545c2` / `8bb8106`）**：`load_plugin_input_surface{,_with}`、Schema 驱动全外设无头状态机与模块化工作台 UI（多视角透明 `preview.webp`/PNG + 统一 22 px 内边距 `[0.0, 1.0]` 2D 热点多边形与纯键盘/触发器列表等价路径、8 档校准刻度 DPI 矩阵与 `X/Y` 独立轴、`mouse.remap`/`macro.onboard`、磁轴 RT/行程/死区/SOCD、64 项分组专属设置、托盘隐藏释放与恢复重载）及 `-Suite workbench` 离线烟测。
 - **`P5`（`#44`，`2e8b7fa` / `9e9c44e` / `040f424` / `45cbe8f` / `45effaa`）**：多设备推送优先电量数据面（优先订阅 `PeripheralPushHub` / `on_report`，不支持主动推送设备低频自适应回退，接入 `SessionLock`/`SessionUnlock`/`PowerSuspend`/`PowerResume` 内核事件、1 拖 N 子设备与多模归并、应用设置持久化与 4 条件授权门控）及懒启动原生 Windows 10/11 任务栏多设备电量组件 `TaskbarBatteryHost`（默认关闭零线程/零窗口/零像素缓冲，零 Chromium/WebView2、零 `explorer.exe` DLL 注入、零 DeskBand COM；任务栏分层子窗口 `WS_CHILD | WS_CLIPSIBLINGS | WS_EX_LAYERED | WS_EX_NOPARENTNOTIFY` + `AttachThreadInput(..., false)` 解耦 + 独立非激活顶层多设备详情浮窗；DirectWrite `1x1` 灰度纹理 + CPU 抗锯齿矢量剪影生成严格 **预乘 BGRA**，与 GPUI `RenderImage` 非预乘 BGRA 隔离；Win10 四边非破坏性避让与渐进折叠、Win11 只读 MTA `CUIAutomation8` 观察线程与 `laid_out_classic`/`SystemTray.*`/托盘滞后防抖、全屏自动隐藏与 `TaskbarCreated` 重建自愈，并接入桌面托盘生命周期与面板跳转）（[ADR 0013](adr/0013-native-win11-taskbar-battery-widget.md)）。
+- **`P4-C`（`#46`，`9ab1ec7` / `19da0ba` / `31f024e` / `0a80eb1`）**：可选 `core-audio` feature（`windows = "0.62"`，默认不进入 `rigpanel-worker.exe`）；通过 `EnumAudioEndpoints` + `PKEY_Device_InstanceId` + PnP `CM_*` 父链证明物理 `UsbId` 归属后读写/读回端点音量（`0.0..=1.0`）与静音，平台侧接入 `CoreAudioEndpointController`。严禁 `GetDefaultAudioEndpoint`、默认端点回退及任何音频流打开/采集/转发（[ADR 0001](adr/0001-keep-control-off-the-audio-path.md)、[ADR 0015](adr/0015-universal-peripheral-plugin-platform.md)）。
+- **`P4-D`（`#46`，`9ab1ec7` / `19da0ba`）**：可选 `ble-gatt` feature（`windows = "0.62"` + `windows-future = "0.3.2"`，默认不进入 `rigpanel-worker.exe` 与 `rigpanel-platform`）；专用 MTA WinRT 线程（`RoInitialize`/`CoInitializeEx`）、严格 `(service, characteristic)` `GattWhitelist`（含电池服务 `0x180F`/`0x2A19` 与设备信息 `0x180A`）、独立于 USB 的 `5..=20s` 监督超时校验及断连状态机（[ADR 0015](adr/0015-universal-peripheral-plugin-platform.md)）。
+- **`P6-C`（`#49` 与 `#50` 安装器加固）**：后端、平台与安装器加固已合入（`9ab1ec7` / `19da0ba`、`a6af018` / `459d071` / `08046e3`、`9e50133` / `f4bca25`、`40f33ed` / `215a5f9`、`31f024e` / `0a80eb1`），涵盖：全局 Profile `schema_version = 1`（禁存协议帧/授权/会话标识、原子持久化与非原子多设备三态诊断 `Verified` / `NotExecuted` / `UnverifiedNotRestored`）；零轮询 `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` 前景联动（`300 ms` Alt-Tab 防抖、手动固定优先、优先级+保存顺序、多实例追踪、首次接管捕获与条件恢复、前景宏自动切换/暂停）；`rigpanel-worker.exe` 内 `Operation::CompileMacro`（`RGP0` op 9，Job Object 隔离纯计算沙盒、16 MiB 堆上限与截止时间、Compile-Once `*.macro.luau`，`MAX_MACRO_SOURCE_BYTES = 32 KiB`）；纯 Rust 零轮询事件驱动 `IrRuntime`（单调 `BinaryHeap` `next_deadline()`、`RawDeviceKey` 同型号隔离、7 种触发模式与层栈）、`BindingResolver`（缺键 `Dormant` 降级与热插拔恢复）、`ExecutionPlanner`（`OnboardOnly` / 失败零静默回退 `HostOSBackend`）、`MacroLibrary` 原子存储；只读被动 `RawInputObserver`（`RIDEV_INPUTSINK | RIDEV_DEVNOTIFY`，输出 USB HID Usage/规范键名，严禁 `VK_*`）、`HostInputSink` 与 `TrackedHostInput::release_all()`（暂停/切前景/断连/退出释放）；`WorkerMacroCompiler` / `compile_macro_with` 与 `p6c_macro_e2e` 实进程端到端验收；以及 `#50` 安装器加固（`LICENSE` 强制无条件、`target\installer\stage` 洁净暂存与 ISCC 前 `SHA256SUMS.txt` 校验、拒绝 `rigpanel-worker-fixture.exe`/`.pdb`、ISS `#if`/`#ifdef`/`#ifndef`/`#elif`/`#else`/`#endif` 三态分支解析与 `RIGPANEL_OFFICIAL_INDEX_KEYS` 预检）。桌面全局 `Profiles` / `Macros` 无头状态机与 UI（含三态诊断、后端徽标、`Dormant`/`Blocked`/`Suspended` 提示与 `HostOSBackend` 非反作弊声明）、生命周期 `release_all()` 挂钩及 `-Suite automation` 合成烟测随 Wave 2 同批合入；`rigpanel-desktop` 与 `rigpanel-platform` 依赖树持续零 `mlua`（[ADR 0016](adr/0016-decoupled-macro-ir-and-execution-backends.md)）。
+  - **Release `rigpanel-worker.exe` 体积注记（待专项调优）**：基线 `0aefc80` 实测为 `4,647,936` B（`4.65 MB` / `4.43 MiB`）；合入 `MacroCompiler`（`9e50133`）后为 `4,867,584` B（`4.87 MB` / `4.64 MiB`，增量 `+219,648` B / `+214.5 KiB`；`.text` `3,818,997` B、`.rdata` `889,170` B），超出原 `3.5 MB`（`3,500,000` B）工程目标。PE 静态与延迟导入表中 **`d3d11.dll`、`dcomp.dll`、`dwrite.dll`、`dxgi.dll`、`gdiplus.dll`、`uiautomationcore.dll` 均为 0**。原 `3.5 MB` 目标保持公开不改写，后续独立安排 `[profile.release]` 与依赖体积调优。
 
 ### 待真机硬件验收
 
 - **`#50` / `#43` / `#42`**：PureAural `0.5` 实机检查点（热插拔/休眠/同型号双机隔离、分协议时延实测、强杀与 `WorkerFence` 围栏回收、独立播放与采集连续性）。软件测试与夹具不等价于硬件验收。
 - **`#50` / `#44`（`P5` 检查点 4）**：真实无线外设在 Windows 10 四边停靠经典任务栏与 Windows 11 XAML 任务栏下的多 DPI / 浅深色 / 自动隐藏 / 独占与无边框全屏游戏隐藏 / `explorer.exe` 重启自愈，以及 10 分钟空闲 WPR/ETW 实测（`CreateProcess = 0`、`FlushFileBuffers = 0`、内存增量 `< 1 MiB` 目标）。
+- **`#50` / `#46` / `#49`（`P4-C` / `P4-D` / `P6-C` 检查点 3–4）**：真实 USB 音频端点 `CoreAudio` 拓扑归属与读写/读回（零默认端点回退）、可选 `ble-gatt` 真机监督超时与断连恢复、多台同型号鼠键 `RawInputObserver` 隔离、前台应用联动切换/暂停与 `SendInput` 释键实测、以及安装器正式签名快照原位升级验收。
 
-### 后续演进与实机验证（已完成首批只读协议调研归档，`P4-A`、`P4-B`、`P5` 与 `P6-B` 已合入）
+### 后续跟进与体积调优（架构 2.0 `P0`–`P6` 软件主体已合入 / Wave 2 收口）
 
-已完成三份脱敏静态资源与零权限 HID 描述符调研归档（均未执行物理写入或掉电实测）：[ATK Wireless Charging-S dongle（`373B:1342`）](research/atk-wireless-charging-s-dongle.md)、[ATK 8k dongle-H（`373B:11D8`）/ `ATK F1 EXTREME 2.0`（`373B:11E3`）](research/atk-wireless-mouse-8k-dongle-h.md) 与 [ASUS TX75 Analog（`0B05:1D6A`）](research/asus-tx75-analog.md)。`P4-A`（`b8bf4d4`..`dfaef91`）、`P4-B`（`f41d9b9`）、`P5`（`45effaa`）与 `P6-B`（`8bb8106`）已合入 `main`，以下演进阶段进度如下：
+三份脱敏静态资源与零权限 HID 描述符调研已归档（均未执行物理写入或掉电实测）：[ATK Wireless Charging-S dongle（`373B:1342`）](research/atk-wireless-charging-s-dongle.md)、[ATK 8k dongle-H（`373B:11D8`）/ `ATK F1 EXTREME 2.0`（`373B:11E3`）](research/atk-wireless-mouse-8k-dongle-h.md) 与 [ASUS TX75 Analog（`0B05:1D6A`）](research/asus-tx75-analog.md)。`P4-A`、`P4-B`、`P4-C`、`P4-D`、`P5`、`P6-A`、`P6-B` 及 `P6-C` 后端/平台/安装器加固均已合入 `main`（桌面 Profiles/Macros UI 与 `-Suite automation` 随 Wave 2 同批合入）；后续公开待办为：
 
-- **`P4`（`#46`）**：`P4-A`（[ADR 0017](adr/0017-manifest-v4-p4a-control-plane-and-macro-readback.md)）与 `P4-B`（多集合 `DirectHid` / `hid.open(alias)` + `RGP3` 异步 `on_report` + 1 拖 N `sub_device_probe` 与按 `LogicalDeviceId` 隔离的 `GrantIdentity`）已合入 `main`；`P4-C`（`CoreAudio` 拓扑绑定音频端点音量/静音）与 `P4-D`（可选 `ble-gatt`）仍待完成（[ADR 0015](adr/0015-universal-peripheral-plugin-platform.md)）。
-- **`P6-C`（`#49`）**：全局 Profile、零轮询 `SetWinEventHook` 前景联动、统一 Macro IR 与三层执行后端（上游 `P4-A`、`P4-B` 与 `#48` 已合入，安装器签名快照门禁 `#27` 已交付，软件已解除阻塞待实现；硬件验收留待 `#50` 检查点 4，[ADR 0016](adr/0016-decoupled-macro-ir-and-execution-backends.md)）。
+- **`#50` 分阶段真机硬件验收**：上述所有检查点均须基于真实硬件留证，软件测试与离线夹具不等价于硬件验证。
+- **`rigpanel-worker.exe` Release 体积专项调优**：当前 `4,867,584` B（`4.87 MB` / `4.64 MiB`，基线 `0aefc80` 为 `4,647,936` B），超出 `3.5 MB`（`3,500,000` B）工程目标，须单独评估 `[profile.release]` 与静态依赖裁剪（保持零 GUI/DX DLL 导入）。
 
 ## 四层控制面
 
 ```text
 1  动态交互层             GPUI Desktop / CLI
                           ├─ 主页：Manifest v3 透明 preview.webp 大卡片（零 D3D11）
-                          ├─ 设置页：纯无头状态机（controls/state.rs、equalizer/state.rs）
-                          │          + 可选 D3D11 PBR/IBL/AgX 3D 视口（离开/托盘隐藏即释放）
+                          ├─ 设置页/工作台：纯无头状态机（controls/state.rs、equalizer/state.rs、workbench）
+                          │                + 可选 D3D11 PBR/IBL/AgX 3D 视口（离开/托盘隐藏即释放）
+                          ├─ 配置与宏（Wave 2）：Profiles / Macros 无头状态机与 UI（三态诊断、后端徽标、非反作弊声明）
+                          ├─ 任务栏电量：懒启动原生 Win10/11 分层组件 TaskbarBatteryHost（预乘 BGRA）
                           │ 用户意图 ↓   ↑ 能力描述、状态、结果
 2  核心能力与状态引擎     rigpanel-platform（显式 PlatformContext/DataDir，纯静态 plugin-package，零 mlua）
                           ├─ 三摘要内容寻址索引缓存 + O(1) for_id + 目录变更溢出全扫兜底
                           ├─ OS 内核事件总线（CM_Register_Notification / 睡眠唤醒 / ReadDirectoryChangesW）
                           ├─ Authorization / PhysicalDeviceKey 串行化 / 多设备电量快照
-                          │ 已校验的单项操作 + 当次物理绑定
+                          ├─ Profiles / Foreground Linkage（SetWinEventHook 零轮询 + 300 ms 防抖 + 条件恢复）
+                          ├─ Macro IR + BindingResolver + ExecutionPlanner + 事件驱动 IrRuntime + MacroLibrary
+                          │ 已校验的单项操作 + 当次物理绑定 / 编译请求
 3  插件宿主与协议适配层   rigpanel-plugin-host（WorkerSupervisor：RGP0 / RGP2 / RGP3）
                           ── 有界 IPC / 按需持久命名管道池 ──► 独立 rigpanel-worker.exe（plugin-luau，单事务状态重置）
-                          │                                      │ 设备协议 ↔ 标准值（预派发 WorkerFence）
-4  传输与系统抽象层       Windows PnP / Core Audio / 零分配原子代次 DirectHidSession（仅限已绑定目标）
+                          │                                      ├─ 设备协议 ↔ 标准值（预派发 WorkerFence）
+                          │                                      └─ MacroCompiler（RGP0 op 9 CompileMacro，Compile-Once 沙盒）
+4  传输与系统抽象层       Windows PnP / 零分配原子代次 DirectHidSession（仅限已绑定目标）
+                          ├─ RawInputObserver（只读 HID Usage + RawDeviceKey）/ HostInputSink（release_all） / ForegroundObserver
+                          ├─ CoreAudio（可选 core-audio feature：拓扑证明 USB 端点音量/静音，零默认端点回退/音频流）
+                          └─ BleGatt（可选 ble-gatt feature：专用 MTA WinRT，UUID 白名单，5..=20s 监督超时）
 
 独立音频路径：游戏 / 语音应用 ↔ Windows 音频 ↔ 目标设备
 ```
@@ -65,7 +78,7 @@ RigPanel 提供控制面。**游戏播放和语音应用采集直接经 Windows 
 | --- | --- | --- |
 | 设备发现与选择 | `platform` 按三摘要索引缓存与静态清单匹配，`crates/devices` 封装 Win32 枚举与内核事件。核心按 `PhysicalDeviceKey` 区分物理目标并串行调度，拔出时驱逐对应 worker；操作目标仅由已验证的物理绑定确定。 | 声明精确 VID/PID、连接方式、接口拓扑和目标角色，并在授权检查中解释本机型证据。 |
 | 能力与呈现 | 核心定义有版本的标准能力、单位和校验规则。`desktop` 通过无头状态机驱动控件、布局、2D 透明预览卡片及可选设置页 3D 视口，`cli` 用同一描述校验输入、呈现读回。 | 声明已证实的能力子集、范围、步进、枚举、静态资源（`preview.webp` / 可选 `[device_model]`）和可执行操作，返回标准值或错误。 |
-| 配置与自动化 | 规划中的全局 Profile、前景规则与 Macro IR（`P6-C`）由核心拥有创建、存储、调度与退出恢复；当前仅实现本机自定义 EQ 曲线（`custom.json`）。 | 翻译本次标准补丁或命令。有证据时未来可把 Macro IR 编译为板载格式。 |
+| 配置与自动化 | 核心拥有全局 Profile（`schema_version = 1` 与三态诊断）、零轮询 `SetWinEventHook` 前景联动、统一 Macro IR、`BindingResolver`、`ExecutionPlanner`、纯 Rust 事件驱动 `IrRuntime`、`MacroLibrary` 及本机自定义 EQ 曲线（`custom.json`）；`*.macro.luau` 经 `rigpanel-worker.exe` Compile-Once 求值（零 `mlua` 进入桌面/平台）。 | 翻译本次标准补丁或命令。有证据时可按 `OnboardOnly` / `PreferOnboard` 编译为板载格式，失败严禁静默回退至 `HostOSBackend`。 |
 | 授权、写入与恢复 | 核心核对操作授权、保存本次快照、串行调度、核对读回并决定是否停止或回滚。宿主监督独立 `rigpanel-worker.exe` 与 `WorkerFence`。 | 在指定目标上复核接口与拓扑，编码写入、解码读回。单次事务重置可变 Luau 状态，不在持久进程间携带脚本缓存。 |
 | 传输与发布 | 通用系统接口放在传输层，宿主只启动同目录的独立 `rigpanel-worker.exe`。`crates/plugin-api` 提供静态和外部包清单共用的契约。 | 型号专有的字段、换算及协议差异留在对应的 `.rgp` / `.rgp.luau` 外部包，适配器通过宿主提供的受限 HID 传输通信。 |
 
@@ -105,7 +118,7 @@ PureAural 桌面调节走单项设置的路径。未来的应用联动与 CLI �
 | [RGP1 平台发现与检查](../crates/plugin-host/README.md#ipc-v1) | 发现操作 `1` 使用 6 字节请求返回外部插件匹配型号的在线数量与连接证据；操作 `2`、`3`、`5` 已在 `0.2.0` 退役并拒绝。 |
 | [RGP2 设置控制（兼容短命后端）](../crates/plugin-host/README.md#ipc-v2) | 外部操作 `6` 用槽 `0` 并附上 ID 和指纹，承载固定检查与设备设置控制的单次短命调用（CLI 单次调用与迁移兼容）。每次提交仅变更一个物理目标上的一项能力；操作 `4` 已退役并拒绝。 |
 | [RGP3 按需持久命名管道](../crates/plugin-host/README.md#ipc-v3) | 20 字节 4 字节对齐帧头（`Hello` / `ControlExternal` / `InspectExternal` / `Shutdown` / `Error`）运行于 Overlapped 异步命名管道；单插件一进程、空闲自动回收、单事务 Luau 重置、预派发 `WorkerFence` 稳态零刷盘，承载桌面设置控制与 `CompareAndCommit`。 |
-| [RGP0 离线检查与测试](../crates/plugin-host/README.md#ipc-v0-离线开发) | CLI 和桌面插件管理使用操作 `7` 和槽 `0` 上传本次包与夹具字节，worker 运行假 HID 传输（含 `--fault-inject` 与图像/GLB 资产预检）。 |
+| [RGP0 离线检查与测试](../crates/plugin-host/README.md#ipc-v0-离线开发) | CLI 和桌面插件管理使用操作 `7`（离线检查/测试）、`8`（`--fault-inject`）和 `9`（`CompileMacro` 纯计算宏编译，2 字节长度、源码上限 `32 KiB`、强制 Job Object 隔离）；设备测试使用假 HID 传输与图像/GLB 资产预检。 |
 
 所有路由的回复正文上限为 **32 KiB**。RGP1、RGP2 和 RGP3 请求正文同样限 **32 KiB**，离线上传另限 **5 MiB**。设备调用的宿主期限为 **4 秒**，离线调用含上传为 **8 秒**。外部操作和离线 Luau 执行共用各自最长 **3400 ms** 的 worker 内预算。失败只回收本次进程，另等最多 **1 秒**确认退出。
 
@@ -117,12 +130,12 @@ PureAural 桌面调节走单项设置的路径。未来的应用联动与 CLI �
 
 ## 当前接口与后续工作
 
-| 现有接口（已合入主线，含 Stage 2B） | 后续工作与阻塞条件 |
+| 现有接口（已合入主线，含 Stage 2B / Wave 2） | 后续工作与阻塞条件 |
 | --- | --- |
 | 显式 `PlatformContext` / `DataDir`、`plugin-package`（静态与资源预检）与 `plugin-luau`（运行时）物理拆分；三摘要内容寻址索引缓存与 O(1) `for_id`；OS 内核事件总线与零分配原子代次 `DirectHidSession`。[平台核心](../crates/platform/src/controls.rs) · [标准接口](../crates/plugin-api/src/settings.rs) | **待真机验证**：PureAural `0.5` 热插拔、休眠唤醒与双机物理隔离检查点（`#50` / `#43`）。 |
 | 独立微型 `rigpanel-worker.exe` 与 `WorkerSupervisor`（`RGP0`/`RGP2`/`RGP3` 按需持久池、单事务 Luau 重置、预派发 `WorkerFence` 稳态零刷盘、`CompareAndCommit`、`PhysicalDeviceKey` 串行化与拔出驱逐）；`criterion` 微基准与 `--fault-inject`。[宿主说明](../crates/plugin-host/README.md) | **待真机验证**：PureAural `0.5` 分协议延迟实测、强杀围栏与独立播放/采集连续性验收（`#50` / `#42`）。 |
-| 桌面无头状态机（`controls/state.rs`、`equalizer/state.rs`）、Manifest v3 透明 `preview.webp` 大卡片与有界 LRU、多设备电量快照、本机自定义 EQ 曲线（`custom.json`）、可选设置页 D3D11 PBR/IBL/AgX 3D 视口（`[device_model]` / `[[model_hotspots]]`、GLB `KHR_mesh_quantization`、回退 `preview.webp` 与离开即释放）、`P6-B` Schema 驱动全外设工作台 UI（`#48`，`8bb8106`：`load_plugin_input_surface{,_with}`、多视角 22 px 内边距 `[0.0, 1.0]` 2D 热点与纯键盘/触发器列表等价路径、8 档校准刻度 DPI 矩阵与 `X/Y` 独立轴、`mouse.remap`/`macro.onboard`、磁轴 RT/行程/死区/SOCD、64 项分组专属设置、托盘隐藏释放与恢复重载、`-Suite workbench` 烟测）、统一 `worker_fixture` `RGP3` 烟测、模块化 `scripts/smoke/`、安装器正式签名快照门禁（`#27`）与 `scripts/collect-hardware-evidence.py`。[桌面](../crates/desktop/src/panel/controls.rs) · [CLI](../crates/cli/src/main.rs) | **`P6-C`（`#49`）软件已解除阻塞**：待实现全局 Profile、零轮询 `SetWinEventHook` 前景联动与统一 Macro IR 三层执行后端；真机 2D 热点与宏联动验证留待 `#50` 检查点 4。 |
+| 桌面无头状态机（`controls/state.rs`、`equalizer/state.rs`）、Manifest v3 透明 `preview.webp` 大卡片与有界 LRU、多设备电量快照、本机自定义 EQ 曲线（`custom.json`）、可选设置页 D3D11 PBR/IBL/AgX 3D 视口（`[device_model]` / `[[model_hotspots]]`、GLB `KHR_mesh_quantization`、回退 `preview.webp` 与离开即释放）、`P6-B` Schema 驱动全外设工作台 UI（`#48`，`8bb8106`）、`P6-C` 后端/平台/安装器加固（`9ab1ec7` / `a6af018` / `459d071` / `9e50133` / `40f33ed` / `31f024e`：Profiles、零轮询 `SetWinEventHook` 前景联动、`CompileMacro` `RGP0` op 9、`IrRuntime`/`BindingResolver`/`ExecutionPlanner`/`MacroLibrary`、`RawInputObserver`/`HostInputSink`/`release_all()`、`p6c_macro_e2e`、`#50` 强制 `LICENSE` 与洁净暂存 `SHA256SUMS.txt`）及 Wave 2 桌面 Profiles/Macros UI 与 `-Suite automation` 烟测、统一 `worker_fixture` `RGP3` 烟测、模块化 `scripts/smoke/`、安装器正式签名快照门禁（`#27`）与 `scripts/collect-hardware-evidence.py`。[桌面](../crates/desktop/src/panel/controls.rs) · [平台宏](../crates/platform/src/macros/mod.rs) · [CLI](../crates/cli/src/main.rs) | **待真机验证与体积调优**：`#50` 检查点 4 真机 2D 热点、`RawInputObserver` 多机隔离、前景联动、`SendInput` 释键与正式安装器签名快照原位升级验收；另须独立调优 Release `rigpanel-worker.exe` 体积（`4,867,584` B，超原 `3.5 MB` 目标；零 GUI/DX DLL 导入）。 |
 | `P5`（`#44`，`2e8b7fa`..`45effaa`）：多设备推送优先电量数据面（`PeripheralPushHub` / `on_report` + 低频自适应回退、`SessionLock`/`SessionUnlock`/`PowerSuspend`/`PowerResume` 感知、4 条件授权门控）与懒启动原生 Windows 10/11 任务栏多设备电量组件 `TaskbarBatteryHost`（DirectWrite 灰度 + CPU 矢量预乘 BGRA、Win10 四边避让、Win11 只读 MTA UIA 观察线程、全屏隐藏、`TaskbarCreated` 自愈与非激活详情浮窗）。[任务栏组件](../crates/desktop/src/taskbar_battery/mod.rs) · [电量数据面](../crates/desktop/src/panel/battery.rs) · [ADR 0013](adr/0013-native-win11-taskbar-battery-widget.md) | **待真机与系统实测**：Win10 四边停靠 / Win11 XAML 多 DPI 与浅深色任务栏、全屏隐藏、`explorer.exe` 重启自愈、无线外设推送/回退及 10 分钟空闲 WPR/ETW 实测（`#50` 检查点 4 / `#44`）。 |
-| `P4-A`（`#46` P4-A，`b8bf4d4`..`dfaef91`）与 `P4-B`（`#46` P4-B，`a791d57` / `c796813` / `d3b14ea` / `f41d9b9`）：Manifest v4 schema、五维设备身份类型、双模鼠标控制面、分级 `WriteBudget`、对称 `ReadbackRule::Normalized`、两套离线示例及 worker 集成测试；多集合 `DirectHid`、`DirectHidEventReader`、`hid.open(alias)` / 单事务重置 `on_report` / `sub_device_probe`、`RGP3` 异步 `ReportPush` 多路复用、零轮询 `PeripheralPushHub` 与按 `LogicalDeviceId` 隔离的 `GrantIdentity`。[ADR 0017](adr/0017-manifest-v4-p4a-control-plane-and-macro-readback.md) | **剩余 `P4`（`#46`）范围与真机验证**：`P4-C`（`CoreAudio`）、`P4-D`（可选 `ble-gatt`）及 `#50` 检查点 3 真机读写/掉电验收。 |
+| `P4-A`（`#46` P4-A，`b8bf4d4`..`dfaef91`）、`P4-B`（`#46` P4-B，`a791d57` / `c796813` / `d3b14ea` / `f41d9b9`）、`P4-C`（`9ab1ec7` / `31f024e`：可选 `core-audio` 拓扑证明 USB 端点音量/静音，零默认端点回退/音频流）与 `P4-D`（`9ab1ec7`：可选 `ble-gatt` 专用 MTA WinRT、UUID 白名单与 `5..=20s` 监督超时）。[ADR 0015](adr/0015-universal-peripheral-plugin-platform.md) · [ADR 0017](adr/0017-manifest-v4-p4a-control-plane-and-macro-readback.md) | **待真机验证（`#50` 检查点 3）**：真实鼠标/键盘/无线外设读写与掉电验收、`CoreAudio` 真实 USB 端点读写及可选 `ble-gatt` 断连超时实测。 |
 
 新增设备、写入能力和架构演进路线见[插件开发说明](plugin-development.md)与[架构 2.0 演进蓝图](architecture-v2-blueprint.md)。

@@ -32,7 +32,9 @@ $AllSmokeSuites = @(
     'plugins',
     'plugin-sources',
     'lifecycle',
-    'zero-plugins'
+    'zero-plugins',
+    'workbench',
+    'automation'
 )
 
 function New-StringSet([bool]$IgnoreCase = $false) {
@@ -172,6 +174,9 @@ function Enable-FullFallback($State, [bool]$FullSmoke) {
     $State.clippyWorkspace = $true
     $State.runWorkspaceTest = $true
     $State.runScopedWorker = $true
+    $State.runDevicesOptionalFeatures = $true
+    $State.runP6cMacroE2e = $true
+    $State.runMacroCompileIsolation = $true
     foreach ($pkg in @('rigpanel-desktop', 'rigpanel-cli', 'rigpanel-worker')) {
         [void]$State.cargoBuildPackages.Add($pkg)
     }
@@ -209,6 +214,9 @@ function Add-FileRoute($State, [string]$Path) {
         $State.clippyWorkspace = $true
         $State.runWorkspaceTest = $true
         $State.runScopedWorker = $true
+        $State.runDevicesOptionalFeatures = $true
+        $State.runP6cMacroE2e = $true
+        $State.runMacroCompileIsolation = $true
         [void]$State.cargoBuildPackages.Add('rigpanel-worker')
         return
     }
@@ -229,6 +237,7 @@ function Add-FileRoute($State, [string]$Path) {
         $State.runClippy = $true
         [void]$State.cargoClippyPackages.Add('rigpanel-devices')
         [void]$State.cargoTestPackages.Add('rigpanel-devices')
+        $State.runDevicesOptionalFeatures = $true
         if ($Path -imatch 'hid_metadata' -or
             $Path -imatch '^crates/devices/src/lib\.rs$' -or
             $Path -imatch '^crates/devices/Cargo\.toml$') {
@@ -268,6 +277,9 @@ function Add-FileRoute($State, [string]$Path) {
         $State.clippyWorkspace = $true
         $State.runWorkspaceTest = $true
         $State.runScopedWorker = $true
+        $State.runDevicesOptionalFeatures = $true
+        $State.runP6cMacroE2e = $true
+        $State.runMacroCompileIsolation = $true
         [void]$State.cargoBuildPackages.Add('rigpanel-worker')
         if ($Path -imatch '^crates/plugin-api/Cargo\.toml$') {
             $State.runNoticesCheck = $true
@@ -276,6 +288,17 @@ function Add-FileRoute($State, [string]$Path) {
     }
 
     # 7. Plugin runtime and worker crates (skip desktop UI smoke)
+    if ($Path -imatch '^crates/worker/tests/macro_compile_isolation\.rs$') {
+        [void]$State.matchedRules.Add('macro-compile-isolation')
+        $State.runDiffCheck = $true
+        $State.runFmt = $true
+        $State.runClippy = $true
+        [void]$State.cargoClippyPackages.Add('rigpanel-worker')
+        [void]$State.cargoBuildPackages.Add('rigpanel-worker')
+        $State.runMacroCompileIsolation = $true
+        $State.runP6cMacroE2e = $true
+        return
+    }
     if ($Path -imatch '^crates/(plugin-package|plugin-luau|plugin-host|worker)/') {
         $crateShort = $Matches[1].ToLowerInvariant()
         $cratePkg = "rigpanel-$crateShort"
@@ -287,6 +310,12 @@ function Add-FileRoute($State, [string]$Path) {
         [void]$State.cargoTestPackages.Add($cratePkg)
         $State.runScopedWorker = $true
         [void]$State.cargoBuildPackages.Add('rigpanel-worker')
+        if ($Path -imatch '^crates/worker/src/macro_compile\.rs$' -or
+            $Path -imatch '^crates/plugin-luau/src/macro_compiler\.rs$' -or
+            $Path -imatch '^crates/plugin-host/') {
+            $State.runMacroCompileIsolation = $true
+            $State.runP6cMacroE2e = $true
+        }
         if ($Path -imatch "^crates/$crateShort/Cargo\.toml$") {
             $State.runNoticesCheck = $true
         }
@@ -294,6 +323,16 @@ function Add-FileRoute($State, [string]$Path) {
     }
 
     # 8. crates/platform/**
+    if ($Path -imatch '^crates/platform/tests/p6c_macro_e2e\.rs$') {
+        [void]$State.matchedRules.Add('p6c-macro-e2e')
+        $State.runDiffCheck = $true
+        $State.runFmt = $true
+        $State.runClippy = $true
+        [void]$State.cargoClippyPackages.Add('rigpanel-platform')
+        [void]$State.cargoBuildPackages.Add('rigpanel-worker')
+        $State.runP6cMacroE2e = $true
+        return
+    }
     if ($Path -imatch '^crates/platform/') {
         [void]$State.matchedRules.Add('crate-platform')
         $State.runDiffCheck = $true
@@ -304,6 +343,7 @@ function Add-FileRoute($State, [string]$Path) {
             [void]$State.cargoTestPackages.Add($pkg)
         }
         $State.runScopedWorker = $true
+        $State.runP6cMacroE2e = $true
         [void]$State.cargoBuildPackages.Add('rigpanel-worker')
         if ($Path -imatch '^crates/platform/Cargo\.toml$') {
             $State.runNoticesCheck = $true
@@ -359,6 +399,9 @@ function Add-FileRoute($State, [string]$Path) {
         } elseif ($Path -imatch '^crates/desktop/src/panel/controls(/|\.rs$)') {
             [void]$State.matchedRules.Add('desktop-controls')
             foreach ($s in @('controls', 'preset-groups', 'microphone-gain')) { [void]$State.smokeSuites.Add($s) }
+        } elseif ($Path -imatch '^crates/desktop/src/panel/(profiles|macros)(/|\.rs$)') {
+            [void]$State.matchedRules.Add('desktop-automation')
+            [void]$State.smokeSuites.Add('automation')
         } elseif ($Path -imatch '^crates/desktop/src/panel/(plugin_management(/|\.rs$)|plugin_sources\.rs$)') {
             [void]$State.matchedRules.Add('desktop-plugin-management')
             foreach ($s in @('plugins', 'plugin-sources')) { [void]$State.smokeSuites.Add($s) }
@@ -405,6 +448,12 @@ function Add-FileRoute($State, [string]$Path) {
             }
             'zero-plugins.ps1' {
                 [void]$State.smokeSuites.Add('zero-plugins')
+            }
+            'workbench.ps1' {
+                [void]$State.smokeSuites.Add('workbench')
+            }
+            'automation.ps1' {
+                [void]$State.smokeSuites.Add('automation')
             }
             default {
                 foreach ($s in @('shared-ui', 'controls', 'plugins')) { [void]$State.smokeSuites.Add($s) }
@@ -483,11 +532,14 @@ function Build-Plan([string[]]$ChangedFiles, [bool]$WithWorkingTree) {
         runClippy          = $false
         clippyWorkspace    = $false
         cargoClippyPackages = (New-StringSet)
-        runWorkspaceTest   = $false
-        cargoTestPackages  = (New-StringSet)
-        cargoTestFilters   = [ordered]@{}
-        runScopedWorker    = $false
-        cargoBuildPackages = (New-StringSet)
+        runWorkspaceTest           = $false
+        cargoTestPackages          = (New-StringSet)
+        cargoTestFilters           = [ordered]@{}
+        runScopedWorker            = $false
+        runDevicesOptionalFeatures = $false
+        runP6cMacroE2e             = $false
+        runMacroCompileIsolation   = $false
+        cargoBuildPackages         = (New-StringSet)
         pythonSuites       = (New-StringSet)
         psParseFiles       = (New-StringSet -IgnoreCase $true)
         smokeSuites        = (New-StringSet)
@@ -569,9 +621,12 @@ function Build-Plan([string[]]$ChangedFiles, [bool]$WithWorkingTree) {
         run_workspace_test       = [bool]$state.runWorkspaceTest
         cargo_test_packages      = @(Get-SortedArray $state.cargoTestPackages)
         cargo_test_filters       = @($sortedFilters.ToArray())
-        run_scoped_worker        = [bool]$state.runScopedWorker
-        run_worker_fixture_build = [bool]$state.runScopedWorker
-        cargo_build_packages     = @(Get-SortedArray $state.cargoBuildPackages)
+        run_scoped_worker             = [bool]$state.runScopedWorker
+        run_worker_fixture_build      = ([bool]$state.runScopedWorker -or [bool]$state.runP6cMacroE2e)
+        run_devices_optional_features = [bool]$state.runDevicesOptionalFeatures
+        run_p6c_macro_e2e             = [bool]$state.runP6cMacroE2e
+        run_macro_compile_isolation   = [bool]$state.runMacroCompileIsolation
+        cargo_build_packages          = @(Get-SortedArray $state.cargoBuildPackages)
         python_suites            = @(Get-SortedArray $state.pythonSuites)
         ps_parse_files           = @(Get-SortedArray $state.psParseFiles)
         smoke_suites             = @(Get-SortedArray $state.smokeSuites)
@@ -729,6 +784,11 @@ try {
                 }
             }
         }
+        if ($plan.run_devices_optional_features) {
+            Invoke-Step 'cargo clippy --locked -p rigpanel-devices --features core-audio,ble-gatt --all-targets -- -D warnings' {
+                & cargo clippy --locked -p rigpanel-devices --features core-audio,ble-gatt --all-targets -- -D warnings
+            }
+        }
     }
 
     foreach ($pkg in $plan.cargo_build_packages) {
@@ -767,6 +827,24 @@ try {
     if ($plan.run_scoped_worker) {
         Invoke-Step 'cargo test --locked -p rigpanel-platform --features test-fixtures --test scoped_worker' {
             & cargo test --locked -p rigpanel-platform --features test-fixtures --test scoped_worker
+        }
+    }
+
+    if ($plan.run_devices_optional_features) {
+        Invoke-Step 'cargo test --locked -p rigpanel-devices --features core-audio,ble-gatt' {
+            & cargo test --locked -p rigpanel-devices --features core-audio,ble-gatt
+        }
+    }
+
+    if ($plan.run_p6c_macro_e2e) {
+        Invoke-Step 'cargo test --locked -p rigpanel-platform --features test-fixtures --test p6c_macro_e2e' {
+            & cargo test --locked -p rigpanel-platform --features test-fixtures --test p6c_macro_e2e
+        }
+    }
+
+    if ($plan.run_macro_compile_isolation -and -not $plan.run_workspace_test -and -not ($plan.cargo_test_packages -contains 'rigpanel-worker')) {
+        Invoke-Step 'cargo test --locked -p rigpanel-worker --test macro_compile_isolation' {
+            & cargo test --locked -p rigpanel-worker --test macro_compile_isolation
         }
     }
 
