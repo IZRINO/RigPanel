@@ -45,6 +45,7 @@ enum Command {
     },
     LinkLossSignal {
         address: u64,
+        attempt_epoch: u64,
         at: Instant,
     },
     Disconnect {
@@ -129,11 +130,12 @@ impl BleGattWorker {
                     &whitelist,
                     timeout,
                     &rx,
-                    |whitelist, link, address, service, characteristic| {
+                    |whitelist, link, address, attempt_epoch, service, characteristic| {
                         read_characteristic_mta(
                             whitelist,
                             link,
                             address,
+                            attempt_epoch,
                             service,
                             characteristic,
                             &notify_tx,
@@ -208,16 +210,36 @@ impl Drop for BleGattWorker {
     }
 }
 
-fn next_supervision_deadline(links: &HashMap<u64, BleLinkStateMachine>) -> Option<Instant> {
+struct TrackedLink {
+    machine: BleLinkStateMachine,
+    attempt_epoch: u64,
+}
+
+impl TrackedLink {
+    fn new(timeout: BleSupervisionTimeout) -> Self {
+        Self {
+            machine: BleLinkStateMachine::new(timeout),
+            attempt_epoch: 0,
+        }
+    }
+
+    fn next_attempt_epoch(&mut self) -> u64 {
+        // Monotonic per-link generation; never lands on 0 after the first attempt.
+        self.attempt_epoch = self.attempt_epoch.wrapping_add(1).max(1);
+        self.attempt_epoch
+    }
+}
+
+fn next_supervision_deadline(links: &HashMap<u64, TrackedLink>) -> Option<Instant> {
     links
         .values()
-        .filter_map(BleLinkStateMachine::next_deadline)
+        .filter_map(|entry| entry.machine.next_deadline())
         .min()
 }
 
-fn poll_all_deadlines(links: &mut HashMap<u64, BleLinkStateMachine>, now: Instant) {
-    for link in links.values_mut() {
-        let _ = link.poll_deadline(now);
+fn poll_all_deadlines(links: &mut HashMap<u64, TrackedLink>, now: Instant) {
+    for entry in links.values_mut() {
+        let _ = entry.machine.poll_deadline(now);
     }
 }
 
@@ -231,11 +253,12 @@ fn run_worker_loop<F>(
         &GattWhitelist,
         &mut BleLinkStateMachine,
         u64,
+        u64,
         BleUuid,
         BleUuid,
     ) -> Result<Vec<u8>, BleGattError>,
 {
-    let mut links: HashMap<u64, BleLinkStateMachine> = HashMap::new();
+    let mut links: HashMap<u64, TrackedLink> = HashMap::new();
 
     loop {
         let command = match next_supervision_deadline(&links) {
@@ -272,32 +295,109 @@ fn run_worker_loop<F>(
                     let _ = reply.send(Err(err));
                     continue;
                 }
-                let link = links
+                let entry = links
                     .entry(address)
-                    .or_insert_with(|| BleLinkStateMachine::new(timeout));
-                let result = read_fn(whitelist, link, address, service, characteristic);
+                    .or_insert_with(|| TrackedLink::new(timeout));
+                let attempt_epoch = entry.next_attempt_epoch();
+                let result = read_fn(
+                    whitelist,
+                    &mut entry.machine,
+                    address,
+                    attempt_epoch,
+                    service,
+                    characteristic,
+                );
                 poll_all_deadlines(&mut links, Instant::now());
                 let _ = reply.send(result);
             }
             Command::QueryState { address, reply } => {
                 let state = links
                     .get(&address)
-                    .map_or(BleLinkState::Disconnected, BleLinkStateMachine::state);
+                    .map_or(BleLinkState::Disconnected, |entry| entry.machine.state());
                 let _ = reply.send(state);
             }
-            Command::LinkLossSignal { address, at } => {
-                if let Some(link) = links.get_mut(&address) {
-                    let _ = link.on_link_loss_signal(at);
-                    let _ = link.poll_deadline(Instant::now());
+            Command::LinkLossSignal {
+                address,
+                attempt_epoch,
+                at,
+            } => {
+                // Ignore delayed disconnect callbacks from superseded attempts.
+                if let Some(entry) = links.get_mut(&address)
+                    && entry.attempt_epoch == attempt_epoch
+                {
+                    let _ = entry.machine.on_link_loss_signal(at);
+                    let _ = entry.machine.poll_deadline(Instant::now());
                 }
             }
             Command::Disconnect { address, reply } => {
-                if let Some(link) = links.get_mut(&address) {
-                    let _ = link.disconnect();
+                if let Some(entry) = links.get_mut(&address) {
+                    let _ = entry.machine.disconnect();
+                    let _ = entry.next_attempt_epoch();
                 }
                 let _ = reply.send(());
             }
         }
+    }
+}
+
+enum GattExchangeResult<T> {
+    Confirmed(Result<T, BleGattError>),
+    LinkLostOrNonSuccess,
+    Error(BleGattError),
+}
+
+fn confirm_gatt_connected(link: &mut BleLinkStateMachine, now: Instant) {
+    match link.state() {
+        BleLinkState::Connecting { .. } => {
+            let _ = link.on_connected(now);
+        }
+        BleLinkState::Connected { .. } | BleLinkState::SupervisionLost { .. } => {
+            let _ = link.on_activity(now);
+        }
+        BleLinkState::Disconnected | BleLinkState::DisconnectedTimedOut { .. } => {}
+    }
+}
+
+fn perform_read_attempt<D, T, Acquire, Exchange>(
+    link: &mut BleLinkStateMachine,
+    started: Instant,
+    acquire_device: Acquire,
+    exchange_gatt: Exchange,
+) -> Result<T, BleGattError>
+where
+    Acquire: FnOnce(Instant) -> Result<D, BleGattError>,
+    Exchange: FnOnce(Instant, D) -> GattExchangeResult<T>,
+{
+    let deadline = started + link.timeout().as_duration();
+    // Preserve an active Connecting or SupervisionLost window across retries so
+    // repeated failures never extend the original deadline.
+    if matches!(
+        link.state(),
+        BleLinkState::Disconnected | BleLinkState::DisconnectedTimedOut { .. }
+    ) {
+        let _ = link.begin_connect(started);
+    }
+
+    let device = match acquire_device(deadline) {
+        Ok(device) => device,
+        Err(err) => {
+            if matches!(link.state(), BleLinkState::SupervisionLost { .. }) {
+                return Err(record_link_loss(link, Instant::now()));
+            }
+            return Err(err);
+        }
+    };
+
+    // Do NOT call `on_connected` after `FromBluetoothAddressAsync`: it can
+    // return a cached offline handle. Only mark Connected after a confirmed
+    // GATT service/characteristic/read exchange returns Success.
+    match exchange_gatt(deadline, device) {
+        GattExchangeResult::Confirmed(res) => {
+            confirm_gatt_connected(link, Instant::now());
+            res
+        }
+        GattExchangeResult::LinkLostOrNonSuccess => Err(record_link_loss(link, Instant::now())),
+        GattExchangeResult::Error(err) => Err(err),
     }
 }
 
@@ -314,172 +414,181 @@ fn read_characteristic_mta(
     _whitelist: &GattWhitelist,
     link: &mut BleLinkStateMachine,
     address: u64,
+    attempt_epoch: u64,
     service_uuid: BleUuid,
     char_uuid: BleUuid,
     notify_tx: &SyncSender<Command>,
 ) -> Result<Vec<u8>, BleGattError> {
-    let started = Instant::now();
-    let deadline = started + link.timeout().as_duration();
-    // Preserve an active SupervisionLost window across retries so repeated
-    // failures never extend the original supervision deadline.
-    if matches!(
-        link.state(),
-        BleLinkState::Disconnected | BleLinkState::DisconnectedTimedOut { .. }
-    ) {
-        let _ = link.begin_connect(started);
-    }
+    perform_read_attempt(
+        link,
+        Instant::now(),
+        |deadline| {
+            let device_op =
+                BluetoothLEDevice::FromBluetoothAddressAsync(address).map_err(|err| {
+                    BleGattError::Windows {
+                        operation: "BluetoothLEDevice::FromBluetoothAddressAsync",
+                        code: err.code().0,
+                    }
+                })?;
+            wait_async_operation(&device_op, deadline, "FromBluetoothAddressAsync")
+        },
+        |deadline, device| {
+            let _close_device = CloseOnDrop::new(|| {
+                let _ = device.Close();
+            });
 
-    let device_op = BluetoothLEDevice::FromBluetoothAddressAsync(address).map_err(|err| {
-        if matches!(link.state(), BleLinkState::SupervisionLost { .. }) {
-            return record_link_loss(link, Instant::now());
-        }
-        BleGattError::Windows {
-            operation: "BluetoothLEDevice::FromBluetoothAddressAsync",
-            code: err.code().0,
-        }
-    })?;
-    let device = match wait_async_operation(&device_op, deadline, "FromBluetoothAddressAsync") {
-        Ok(device) => device,
-        Err(err) => {
-            if matches!(link.state(), BleLinkState::SupervisionLost { .. }) {
-                return Err(record_link_loss(link, Instant::now()));
-            }
-            return Err(err);
-        }
-    };
-    let _close_device = CloseOnDrop::new(|| {
-        let _ = device.Close();
-    });
-
-    let link_lost = Arc::new(AtomicBool::new(false));
-    let cb_lost = Arc::clone(&link_lost);
-    let cb_tx = notify_tx.clone();
-    let status_handler =
-        TypedEventHandler::<BluetoothLEDevice, IInspectable>::new(move |sender, _args| {
-            let disconnected = sender
-                .as_ref()
-                .and_then(|dev| dev.ConnectionStatus().ok())
-                .is_some_and(|status| status == BluetoothConnectionStatus::Disconnected);
-            if disconnected {
-                cb_lost.store(true, Ordering::Release);
-                let _ = cb_tx.try_send(Command::LinkLossSignal {
-                    address,
-                    at: Instant::now(),
+            let link_lost = Arc::new(AtomicBool::new(false));
+            let cb_lost = Arc::clone(&link_lost);
+            let cb_tx = notify_tx.clone();
+            let status_handler =
+                TypedEventHandler::<BluetoothLEDevice, IInspectable>::new(move |sender, _args| {
+                    let disconnected = sender
+                        .as_ref()
+                        .and_then(|dev| dev.ConnectionStatus().ok())
+                        .is_some_and(|status| status == BluetoothConnectionStatus::Disconnected);
+                    if disconnected {
+                        cb_lost.store(true, Ordering::Release);
+                        let _ = cb_tx.try_send(Command::LinkLossSignal {
+                            address,
+                            attempt_epoch,
+                            at: Instant::now(),
+                        });
+                    }
+                    Ok(())
                 });
-            }
-            Ok(())
-        });
-    let status_token = device.ConnectionStatusChanged(&status_handler).ok();
-    let _remove_status = CloseOnDrop::new(|| {
-        if let Some(token) = status_token {
-            let _ = device.RemoveConnectionStatusChanged(token);
-        }
-    });
+            let status_token = device.ConnectionStatusChanged(&status_handler).ok();
+            let _remove_status = CloseOnDrop::new(|| {
+                if let Some(token) = status_token {
+                    let _ = device.RemoveConnectionStatusChanged(token);
+                }
+            });
 
-    if matches!(link.state(), BleLinkState::Connecting { .. }) {
-        let _ = link.on_connected(Instant::now());
-    }
+            let services_op =
+                match device.GetGattServicesForUuidAsync(GUID::from_u128(service_uuid.as_u128())) {
+                    Ok(op) => op,
+                    Err(err) => {
+                        if link_lost.load(Ordering::Acquire) {
+                            return GattExchangeResult::LinkLostOrNonSuccess;
+                        }
+                        return GattExchangeResult::Error(BleGattError::Windows {
+                            operation: "BluetoothLEDevice::GetGattServicesForUuidAsync",
+                            code: err.code().0,
+                        });
+                    }
+                };
+            let services_result: GattDeviceServicesResult =
+                match wait_async_operation(&services_op, deadline, "GetGattServicesForUuidAsync") {
+                    Ok(res) => res,
+                    Err(BleGattError::Disconnected) => {
+                        return GattExchangeResult::LinkLostOrNonSuccess;
+                    }
+                    Err(_) if link_lost.load(Ordering::Acquire) => {
+                        return GattExchangeResult::LinkLostOrNonSuccess;
+                    }
+                    Err(err) => return GattExchangeResult::Error(err),
+                };
+            if link_lost.load(Ordering::Acquire)
+                || services_result.Status().ok() != Some(GattCommunicationStatus::Success)
+            {
+                return GattExchangeResult::LinkLostOrNonSuccess;
+            }
+            let services = match services_result.Services() {
+                Ok(s) => s,
+                Err(err) => {
+                    return GattExchangeResult::Error(BleGattError::Windows {
+                        operation: "GattDeviceServicesResult::Services",
+                        code: err.code().0,
+                    });
+                }
+            };
+            let service = match services.GetAt(0) {
+                Ok(s) => s,
+                Err(_) => return GattExchangeResult::Error(BleGattError::NotFound),
+            };
+            let _close_service = CloseOnDrop::new(|| {
+                let _ = service.Close();
+            });
 
-    let services_op = device
-        .GetGattServicesForUuidAsync(GUID::from_u128(service_uuid.as_u128()))
-        .map_err(|err| {
-            if link_lost.load(Ordering::Acquire) {
-                return record_link_loss(link, Instant::now());
+            let chars_op = match service
+                .GetCharacteristicsForUuidAsync(GUID::from_u128(char_uuid.as_u128()))
+            {
+                Ok(op) => op,
+                Err(err) => {
+                    if link_lost.load(Ordering::Acquire) {
+                        return GattExchangeResult::LinkLostOrNonSuccess;
+                    }
+                    return GattExchangeResult::Error(BleGattError::Windows {
+                        operation: "GattDeviceService::GetCharacteristicsForUuidAsync",
+                        code: err.code().0,
+                    });
+                }
+            };
+            let chars_result: GattCharacteristicsResult =
+                match wait_async_operation(&chars_op, deadline, "GetCharacteristicsForUuidAsync") {
+                    Ok(res) => res,
+                    Err(BleGattError::Disconnected) => {
+                        return GattExchangeResult::LinkLostOrNonSuccess;
+                    }
+                    Err(_) if link_lost.load(Ordering::Acquire) => {
+                        return GattExchangeResult::LinkLostOrNonSuccess;
+                    }
+                    Err(err) => return GattExchangeResult::Error(err),
+                };
+            if link_lost.load(Ordering::Acquire)
+                || chars_result.Status().ok() != Some(GattCommunicationStatus::Success)
+            {
+                return GattExchangeResult::LinkLostOrNonSuccess;
             }
-            BleGattError::Windows {
-                operation: "BluetoothLEDevice::GetGattServicesForUuidAsync",
-                code: err.code().0,
-            }
-        })?;
-    let services_result: GattDeviceServicesResult =
-        match wait_async_operation(&services_op, deadline, "GetGattServicesForUuidAsync") {
-            Ok(res) => res,
-            Err(BleGattError::Disconnected) => return Err(record_link_loss(link, Instant::now())),
-            Err(err) if link_lost.load(Ordering::Acquire) => {
-                let _ = err;
-                return Err(record_link_loss(link, Instant::now()));
-            }
-            Err(err) => return Err(err),
-        };
-    if link_lost.load(Ordering::Acquire)
-        || services_result.Status().ok() != Some(GattCommunicationStatus::Success)
-    {
-        return Err(record_link_loss(link, Instant::now()));
-    }
-    let services = services_result
-        .Services()
-        .map_err(|err| BleGattError::Windows {
-            operation: "GattDeviceServicesResult::Services",
-            code: err.code().0,
-        })?;
-    let service = services.GetAt(0).map_err(|_| BleGattError::NotFound)?;
-    let _close_service = CloseOnDrop::new(|| {
-        let _ = service.Close();
-    });
+            let characteristics = match chars_result.Characteristics() {
+                Ok(c) => c,
+                Err(err) => {
+                    return GattExchangeResult::Error(BleGattError::Windows {
+                        operation: "GattCharacteristicsResult::Characteristics",
+                        code: err.code().0,
+                    });
+                }
+            };
+            let characteristic = match characteristics.GetAt(0) {
+                Ok(c) => c,
+                Err(_) => return GattExchangeResult::Error(BleGattError::NotFound),
+            };
 
-    let chars_op = service
-        .GetCharacteristicsForUuidAsync(GUID::from_u128(char_uuid.as_u128()))
-        .map_err(|err| {
-            if link_lost.load(Ordering::Acquire) {
-                return record_link_loss(link, Instant::now());
+            let read_op = match characteristic.ReadValueAsync() {
+                Ok(op) => op,
+                Err(err) => {
+                    if link_lost.load(Ordering::Acquire) {
+                        return GattExchangeResult::LinkLostOrNonSuccess;
+                    }
+                    return GattExchangeResult::Error(BleGattError::Windows {
+                        operation: "GattCharacteristic::ReadValueAsync",
+                        code: err.code().0,
+                    });
+                }
+            };
+            let read_result: GattReadResult =
+                match wait_async_operation(&read_op, deadline, "ReadValueAsync") {
+                    Ok(res) => res,
+                    Err(BleGattError::Disconnected) => {
+                        return GattExchangeResult::LinkLostOrNonSuccess;
+                    }
+                    Err(_) if link_lost.load(Ordering::Acquire) => {
+                        return GattExchangeResult::LinkLostOrNonSuccess;
+                    }
+                    Err(err) => return GattExchangeResult::Error(err),
+                };
+            if link_lost.load(Ordering::Acquire)
+                || read_result.Status().ok() != Some(GattCommunicationStatus::Success)
+            {
+                return GattExchangeResult::LinkLostOrNonSuccess;
             }
-            BleGattError::Windows {
-                operation: "GattDeviceService::GetCharacteristicsForUuidAsync",
-                code: err.code().0,
-            }
-        })?;
-    let chars_result: GattCharacteristicsResult =
-        match wait_async_operation(&chars_op, deadline, "GetCharacteristicsForUuidAsync") {
-            Ok(res) => res,
-            Err(BleGattError::Disconnected) => return Err(record_link_loss(link, Instant::now())),
-            Err(err) if link_lost.load(Ordering::Acquire) => {
-                let _ = err;
-                return Err(record_link_loss(link, Instant::now()));
-            }
-            Err(err) => return Err(err),
-        };
-    if link_lost.load(Ordering::Acquire)
-        || chars_result.Status().ok() != Some(GattCommunicationStatus::Success)
-    {
-        return Err(record_link_loss(link, Instant::now()));
-    }
-    let characteristics = chars_result
-        .Characteristics()
-        .map_err(|err| BleGattError::Windows {
-            operation: "GattCharacteristicsResult::Characteristics",
-            code: err.code().0,
-        })?;
-    let characteristic = characteristics
-        .GetAt(0)
-        .map_err(|_| BleGattError::NotFound)?;
 
-    let read_op = characteristic.ReadValueAsync().map_err(|err| {
-        if link_lost.load(Ordering::Acquire) {
-            return record_link_loss(link, Instant::now());
-        }
-        BleGattError::Windows {
-            operation: "GattCharacteristic::ReadValueAsync",
-            code: err.code().0,
-        }
-    })?;
-    let read_result: GattReadResult =
-        match wait_async_operation(&read_op, deadline, "ReadValueAsync") {
-            Ok(res) => res,
-            Err(BleGattError::Disconnected) => return Err(record_link_loss(link, Instant::now())),
-            Err(err) if link_lost.load(Ordering::Acquire) => {
-                let _ = err;
-                return Err(record_link_loss(link, Instant::now()));
-            }
-            Err(err) => return Err(err),
-        };
-    if link_lost.load(Ordering::Acquire)
-        || read_result.Status().ok() != Some(GattCommunicationStatus::Success)
-    {
-        return Err(record_link_loss(link, Instant::now()));
-    }
-    // Successful GATT read refreshes Connected or recovers SupervisionLost -> Connected.
-    let _ = link.on_activity(Instant::now());
+            // Successful GATT read confirms the connection (or recovers SupervisionLost).
+            GattExchangeResult::Confirmed(decode_gatt_read_result(&read_result))
+        },
+    )
+}
 
+fn decode_gatt_read_result(read_result: &GattReadResult) -> Result<Vec<u8>, BleGattError> {
     let buffer = read_result.Value().map_err(|err| BleGattError::Windows {
         operation: "GattReadResult::Value",
         code: err.code().0,
@@ -627,28 +736,33 @@ mod tests {
         let step_worker = Arc::clone(&step);
 
         let worker = thread::spawn(move || {
-            run_worker_loop(&whitelist, timeout, &rx, move |_wl, link, _addr, _s, _c| {
-                let n = step_worker.fetch_add(1, Ordering::AcqRel);
-                let now = Instant::now();
-                match n {
-                    // 1st read succeeds -> Connected
-                    0 => {
-                        let _ = link.begin_connect(now);
-                        let _ = link.on_connected(now);
-                        let _ = link.on_activity(now);
-                        Ok(vec![88])
+            run_worker_loop(
+                &whitelist,
+                timeout,
+                &rx,
+                move |_wl, link, _addr, _epoch, _s, _c| {
+                    let n = step_worker.fetch_add(1, Ordering::AcqRel);
+                    let now = Instant::now();
+                    match n {
+                        // 1st read succeeds -> Connected
+                        0 => {
+                            let _ = link.begin_connect(now);
+                            let _ = link.on_connected(now);
+                            let _ = link.on_activity(now);
+                            Ok(vec![88])
+                        }
+                        // 2nd read hits link-loss -> persistent SupervisionLost (NOT immediate Disconnected)
+                        1 => Err(record_link_loss(link, now)),
+                        // 3rd read succeeds inside grace window -> recovers to Connected
+                        2 => {
+                            let _ = link.on_activity(now);
+                            Ok(vec![87])
+                        }
+                        // 4th read hits link-loss again and stays silent until recv_timeout expires
+                        _ => Err(record_link_loss(link, now)),
                     }
-                    // 2nd read hits link-loss -> persistent SupervisionLost (NOT immediate Disconnected)
-                    1 => Err(record_link_loss(link, now)),
-                    // 3rd read succeeds inside grace window -> recovers to Connected
-                    2 => {
-                        let _ = link.on_activity(now);
-                        Ok(vec![87])
-                    }
-                    // 4th read hits link-loss again and stays silent until recv_timeout expires
-                    _ => Err(record_link_loss(link, now)),
-                }
-            });
+                },
+            );
         });
 
         let addr = 0x1122_3344_5566;
@@ -703,6 +817,172 @@ mod tests {
             Err(BleGattError::UuidNotWhitelisted { .. })
         ));
         assert_eq!(query_state(&tx, 0x99), BleLinkState::Disconnected);
+
+        tx.send(Command::Shutdown).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn stale_link_loss_signal_from_earlier_epoch_does_not_flip_recovered_link() {
+        let whitelist = GattWhitelist::standard_readonly();
+        let timeout = BleSupervisionTimeout::from_raw_for_test(Duration::from_secs(5));
+        let (tx, rx) = mpsc::sync_channel::<Command>(COMMAND_QUEUE_BOUND);
+        let epochs = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+        let epochs_worker = Arc::clone(&epochs);
+
+        let worker = thread::spawn(move || {
+            run_worker_loop(
+                &whitelist,
+                timeout,
+                &rx,
+                move |_wl, link, _addr, attempt_epoch, _s, _c| {
+                    epochs_worker.lock().unwrap().push(attempt_epoch);
+                    perform_read_attempt(
+                        link,
+                        Instant::now(),
+                        |_deadline| Ok(()),
+                        |_deadline, ()| {
+                            GattExchangeResult::Confirmed(Ok(vec![attempt_epoch as u8]))
+                        },
+                    )
+                },
+            );
+        });
+
+        let addr = 0xAA_BB_CC_DD_EE_FF;
+        // Attempt 1 succeeds -> Connected at epoch 1.
+        assert_eq!(read_char(&tx, addr), Ok(vec![1]));
+        assert!(matches!(
+            query_state(&tx, addr),
+            BleLinkState::Connected { .. }
+        ));
+
+        // Current-epoch disconnect signal transitions Connected -> SupervisionLost.
+        let epoch1 = epochs.lock().unwrap()[0];
+        tx.send(Command::LinkLossSignal {
+            address: addr,
+            attempt_epoch: epoch1,
+            at: Instant::now(),
+        })
+        .unwrap();
+        assert!(matches!(
+            query_state(&tx, addr),
+            BleLinkState::SupervisionLost { .. }
+        ));
+
+        // Attempt 2 recovers -> Connected at epoch 2 (> epoch 1).
+        assert_eq!(read_char(&tx, addr), Ok(vec![2]));
+        let epoch2 = epochs.lock().unwrap()[1];
+        assert!(epoch2 > epoch1);
+        assert!(matches!(
+            query_state(&tx, addr),
+            BleLinkState::Connected { .. }
+        ));
+
+        // Delayed callback from epoch 1 MUST be ignored and must not flip back to SupervisionLost.
+        tx.send(Command::LinkLossSignal {
+            address: addr,
+            attempt_epoch: epoch1,
+            at: Instant::now(),
+        })
+        .unwrap();
+        assert!(matches!(
+            query_state(&tx, addr),
+            BleLinkState::Connected { .. }
+        ));
+
+        // Explicit disconnect invalidates epoch 2 as well.
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(Command::Disconnect {
+            address: addr,
+            reply: reply_tx,
+        })
+        .unwrap();
+        reply_rx.recv().unwrap();
+        assert_eq!(query_state(&tx, addr), BleLinkState::Disconnected);
+
+        // Attempt 3 reconnects at epoch 3 (> epoch 2); late epoch 2 signal is ignored.
+        assert!(read_char(&tx, addr).is_ok());
+        let epoch3 = epochs.lock().unwrap()[2];
+        assert!(epoch3 > epoch2);
+        tx.send(Command::LinkLossSignal {
+            address: addr,
+            attempt_epoch: epoch2,
+            at: Instant::now(),
+        })
+        .unwrap();
+        assert!(matches!(
+            query_state(&tx, addr),
+            BleLinkState::Connected { .. }
+        ));
+
+        // Active epoch 3 disconnect signal is still honored.
+        tx.send(Command::LinkLossSignal {
+            address: addr,
+            attempt_epoch: epoch3,
+            at: Instant::now(),
+        })
+        .unwrap();
+        assert!(matches!(
+            query_state(&tx, addr),
+            BleLinkState::SupervisionLost { .. }
+        ));
+
+        tx.send(Command::Shutdown).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn cached_device_handle_whose_gatt_exchange_fails_never_marks_connected() {
+        let whitelist = GattWhitelist::standard_readonly();
+        let timeout = BleSupervisionTimeout::from_raw_for_test(Duration::from_secs(5));
+        let (tx, rx) = mpsc::sync_channel::<Command>(COMMAND_QUEUE_BOUND);
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_worker = Arc::clone(&step);
+
+        let worker = thread::spawn(move || {
+            run_worker_loop(
+                &whitelist,
+                timeout,
+                &rx,
+                move |_wl, link, _addr, _epoch, _s, _c| {
+                    let n = step_worker.fetch_add(1, Ordering::AcqRel);
+                    perform_read_attempt(
+                        link,
+                        Instant::now(),
+                        // Simulates FromBluetoothAddressAsync returning a cached offline handle.
+                        |_deadline| Ok("cached-handle"),
+                        |_deadline, _device| match n {
+                            // GATT service/characteristic/read returns non-Success status.
+                            0 => GattExchangeResult::LinkLostOrNonSuccess,
+                            // GATT exchange fails with timeout error.
+                            1 => GattExchangeResult::Error(BleGattError::Timeout),
+                            // Confirmed GATT exchange returns Success.
+                            _ => GattExchangeResult::Confirmed(Ok(vec![77])),
+                        },
+                    )
+                },
+            );
+        });
+
+        let addr = 0x01_02_03_04_05_06;
+        assert_eq!(read_char(&tx, addr), Err(BleGattError::Disconnected));
+        assert!(
+            matches!(query_state(&tx, addr), BleLinkState::Connecting { .. }),
+            "cached handle with non-Success GATT status must not become Connected"
+        );
+
+        assert_eq!(read_char(&tx, addr), Err(BleGattError::Timeout));
+        assert!(
+            matches!(query_state(&tx, addr), BleLinkState::Connecting { .. }),
+            "cached handle with failed GATT exchange must not become Connected"
+        );
+
+        assert_eq!(read_char(&tx, addr), Ok(vec![77]));
+        assert!(matches!(
+            query_state(&tx, addr),
+            BleLinkState::Connected { .. }
+        ));
 
         tx.send(Command::Shutdown).unwrap();
         worker.join().unwrap();

@@ -2,18 +2,18 @@
 //! kernel threadpool waits (`RegisterWaitForSingleObject`) for `ProcessExited`.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
-use windows_sys::Win32::Foundation::{GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{FILETIME, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentThreadId, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentThreadId, GetProcessTimes, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, RegisterWaitForSingleObject, UnregisterWaitEx,
     WT_EXECUTEONLYONCE,
 };
@@ -39,7 +39,8 @@ type Callback = Arc<dyn Fn(ForegroundNotification) + Send + Sync + 'static>;
 /// guarantees any in-flight callback has exited.
 struct ProcessWaitContext {
     thread_id: Arc<AtomicU32>,
-    process_id: u32,
+    pending_exits: Arc<Mutex<VecDeque<u64>>>,
+    token: u64,
 }
 
 struct TrackedProcessWait {
@@ -60,10 +61,72 @@ impl TrackedProcessWait {
     }
 }
 
+struct TrackedWaitEntry<W> {
+    process_id: u32,
+    creation_time: Option<u64>,
+    wait: W,
+}
+
+/// Token-keyed registry so fast PID reuse can never overwrite or misattribute
+/// an earlier process instance's kernel exit wait.
+struct TrackedWaitTable<W> {
+    next_token: u64,
+    entries: HashMap<u64, TrackedWaitEntry<W>>,
+}
+
+impl<W> TrackedWaitTable<W> {
+    fn new() -> Self {
+        Self {
+            next_token: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn already_tracking(&self, process_id: u32, creation_time: Option<u64>) -> bool {
+        let Some(creation_time) = creation_time else {
+            return false;
+        };
+        self.entries.values().any(|entry| {
+            entry.process_id == process_id && entry.creation_time == Some(creation_time)
+        })
+    }
+
+    fn alloc_token(&mut self) -> u64 {
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        self.next_token
+    }
+
+    fn insert(
+        &mut self,
+        token: u64,
+        process_id: u32,
+        creation_time: Option<u64>,
+        wait: W,
+    ) -> Option<TrackedWaitEntry<W>> {
+        self.entries.insert(
+            token,
+            TrackedWaitEntry {
+                process_id,
+                creation_time,
+                wait,
+            },
+        )
+    }
+
+    fn remove(&mut self, token: u64) -> Option<TrackedWaitEntry<W>> {
+        self.entries.remove(&token)
+    }
+
+    fn drain_all(&mut self) -> Vec<TrackedWaitEntry<W>> {
+        self.entries.drain().map(|(_, entry)| entry).collect()
+    }
+}
+
 struct LoopState {
     callback: Callback,
     thread_id: Arc<AtomicU32>,
-    tracked: HashMap<u32, TrackedProcessWait>,
+    pending_exits: Arc<Mutex<VecDeque<u64>>>,
+    tracked: TrackedWaitTable<TrackedProcessWait>,
 }
 
 thread_local! {
@@ -155,12 +218,14 @@ fn run_loop(
     // SAFETY: always returns the calling thread's OS ID.
     let thread_id = unsafe { GetCurrentThreadId() };
     let shared_thread_id = Arc::new(AtomicU32::new(thread_id));
+    let pending_exits = Arc::new(Mutex::new(VecDeque::new()));
 
     LOOP_STATE.with(|slot| {
         *slot.borrow_mut() = Some(LoopState {
             callback,
             thread_id: Arc::clone(&shared_thread_id),
-            tracked: HashMap::new(),
+            pending_exits: Arc::clone(&pending_exits),
+            tracked: TrackedWaitTable::new(),
         });
     });
 
@@ -193,25 +258,30 @@ fn run_loop(
     let _ = ready.send(Ok(thread_id));
 
     // Blocking zero-polling message loop until PostThreadMessageW(WM_QUIT).
+    // Drain `pending_exits` before blocking and after every wakeup so a
+    // queue-full `PostThreadMessageW` failure never loses a signaled token.
     while !stopped.load(Ordering::Acquire) {
+        drain_pending_exits();
         // SAFETY: reads messages queued for this thread; blocks with zero timers/polling.
         let status = unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) };
         if status <= 0 {
             break;
         }
         if msg.message == WM_APP_PROCESS_EXIT {
-            handle_process_exit(msg.wParam as u32);
+            drain_pending_exits();
             continue;
         }
         #[cfg(test)]
         if msg.message == WM_APP_WATCH_PROCESS {
             track_process_exit(msg.wParam as u32);
+            drain_pending_exits();
             continue;
         }
         unsafe {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        drain_pending_exits();
     }
 
     // Disallow future callbacks from posting to this thread ID, unhook window
@@ -224,34 +294,85 @@ fn run_loop(
     let pending_waits = LOOP_STATE.with(|slot| {
         slot.borrow_mut()
             .take()
-            .map(|state| state.tracked.into_values().collect::<Vec<_>>())
+            .map(|mut state| state.tracked.drain_all())
             .unwrap_or_default()
     });
-    for wait in pending_waits {
-        wait.unregister_and_free();
+    for entry in pending_waits {
+        entry.wait.unregister_and_free();
     }
+}
+
+fn pack_filetime(ft: FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+fn query_process_creation_time(handle: HANDLE) -> Option<u64> {
+    let mut creation = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exit = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut kernel = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut user = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    // SAFETY: `handle` has PROCESS_QUERY_LIMITED_INFORMATION and all output
+    // FILETIME pointers are valid and writable on this stack frame.
+    let ok = unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+    (ok != 0).then(|| pack_filetime(creation))
+}
+
+fn enqueue_process_exit<F>(
+    thread_id: &AtomicU32,
+    pending_exits: &Mutex<VecDeque<u64>>,
+    token: u64,
+    post_wake: F,
+) -> bool
+where
+    F: FnOnce(u32) -> bool,
+{
+    let tid = thread_id.load(Ordering::Acquire);
+    if tid == 0 {
+        return false;
+    }
+    {
+        let mut queue = pending_exits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.push_back(token);
+    }
+    // Keep `token` in `pending_exits` even if `post_wake` fails (e.g. queue full).
+    post_wake(tid)
+}
+
+fn drain_pending_tokens(pending_exits: &Mutex<VecDeque<u64>>) -> Vec<u64> {
+    let mut queue = pending_exits
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    queue.drain(..).collect()
 }
 
 fn track_process_exit(process_id: u32) {
     if process_id == 0 {
         return;
     }
-    let thread_id = LOOP_STATE.with(|slot| {
+    let active = LOOP_STATE.with(|slot| {
         let borrow = slot.borrow();
         let state = borrow.as_ref()?;
-        if state.tracked.contains_key(&process_id) {
-            return None;
-        }
-        if state.thread_id.load(Ordering::Acquire) == 0 {
-            return None;
-        }
-        Some(Arc::clone(&state.thread_id))
+        (state.thread_id.load(Ordering::Acquire) != 0).then_some(())
     });
-    let Some(thread_id) = thread_id else {
+    if active.is_none() {
         return;
-    };
+    }
 
-    // SAFETY: least-privilege wait + image-name query rights only.
+    // SAFETY: least-privilege wait + image-name/creation-time query rights only.
     let raw_handle = unsafe {
         OpenProcess(
             PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -264,10 +385,32 @@ fn track_process_exit(process_id: u32) {
     }
     // SAFETY: OpenProcess succeeded and transferred handle ownership.
     let process = unsafe { OwnedHandle::from_raw_handle(raw_handle) };
+    let creation_time = query_process_creation_time(process.as_raw_handle());
+
+    let registration = LOOP_STATE.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let state = borrow.as_mut()?;
+        if state.thread_id.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        if state.tracked.already_tracking(process_id, creation_time) {
+            return None;
+        }
+        let token = state.tracked.alloc_token();
+        Some((
+            token,
+            Arc::clone(&state.thread_id),
+            Arc::clone(&state.pending_exits),
+        ))
+    });
+    let Some((token, thread_id, pending_exits)) = registration else {
+        return;
+    };
 
     let context = Box::into_raw(Box::new(ProcessWaitContext {
         thread_id,
-        process_id,
+        pending_exits,
+        token,
     }));
     let mut wait_handle: HANDLE = ptr::null_mut();
     // SAFETY: `process` remains alive inside `TrackedProcessWait` until after
@@ -291,36 +434,53 @@ fn track_process_exit(process_id: u32) {
         return;
     }
 
-    let entry = TrackedProcessWait {
+    let wait = TrackedProcessWait {
         _process: process,
         wait_handle,
         context,
     };
     let rejected = LOOP_STATE.with(|slot| {
         if let Some(state) = slot.borrow_mut().as_mut() {
-            state.tracked.insert(process_id, entry)
+            state.tracked.insert(token, process_id, creation_time, wait)
         } else {
-            Some(entry)
+            Some(TrackedWaitEntry {
+                process_id,
+                creation_time,
+                wait,
+            })
         }
     });
     if let Some(old_entry) = rejected {
-        old_entry.unregister_and_free();
+        old_entry.wait.unregister_and_free();
     }
 }
 
-fn handle_process_exit(process_id: u32) {
+fn drain_pending_exits() {
+    let pending_exits =
+        LOOP_STATE.with(|slot| slot.borrow().as_ref().map(|s| Arc::clone(&s.pending_exits)));
+    let Some(pending_exits) = pending_exits else {
+        return;
+    };
+    // Drain without holding the Mutex or RefCell borrow across UnregisterWaitEx or callbacks.
+    for token in drain_pending_tokens(&pending_exits) {
+        handle_process_exit(token);
+    }
+}
+
+fn handle_process_exit(token: u64) {
     let (entry, callback) = LOOP_STATE.with(|slot| {
         let mut borrow = slot.borrow_mut();
         let Some(state) = borrow.as_mut() else {
             return (None, None);
         };
-        let entry = state.tracked.remove(&process_id);
+        let entry = state.tracked.remove(token);
         let callback = entry.as_ref().map(|_| Arc::clone(&state.callback));
         (entry, callback)
     });
     if let Some(entry) = entry {
+        let process_id = entry.process_id;
         // Wait for the one-shot callback to return before releasing context/handle.
-        entry.unregister_and_free();
+        entry.wait.unregister_and_free();
         if let Some(callback) = callback {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 callback(ForegroundNotification::ProcessExited { process_id });
@@ -339,13 +499,11 @@ unsafe extern "system" fn process_exit_wait_callback(
     // SAFETY: `context` stays valid until `UnregisterWaitEx(wait_handle, INVALID_HANDLE_VALUE)`
     // returns on the message-loop thread after this callback exits.
     let ctx = unsafe { &*context.cast::<ProcessWaitContext>() };
-    let thread_id = ctx.thread_id.load(Ordering::Acquire);
-    if thread_id != 0 {
-        // SAFETY: ignoring failure handles queue-full or shutdown races cleanly.
-        unsafe {
-            let _ = PostThreadMessageW(thread_id, WM_APP_PROCESS_EXIT, ctx.process_id as usize, 0);
-        }
-    }
+    let _ = enqueue_process_exit(&ctx.thread_id, &ctx.pending_exits, ctx.token, |tid| {
+        // SAFETY: wakeup-only message with zero pointer payload; failure leaves
+        // `ctx.token` in `ctx.pending_exits` for the message loop to drain.
+        unsafe { PostThreadMessageW(tid, WM_APP_PROCESS_EXIT, 0, 0) != 0 }
+    });
 }
 
 unsafe extern "system" fn win_event_proc(
@@ -485,5 +643,119 @@ mod tests {
 
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn tokens_are_unique_and_reused_pid_never_overwrites_existing_wait() {
+        let mut table: TrackedWaitTable<&'static str> = TrackedWaitTable::new();
+        assert!(!table.already_tracking(4242, Some(100)));
+
+        let t1 = table.alloc_token();
+        assert!(table.insert(t1, 4242, Some(100), "old-instance").is_none());
+        assert!(table.already_tracking(4242, Some(100)));
+
+        // Fast PID reuse: same PID with a newer creation time gets a distinct token.
+        assert!(!table.already_tracking(4242, Some(200)));
+        let t2 = table.alloc_token();
+        assert_ne!(t1, t2);
+        assert!(table.insert(t2, 4242, Some(200), "new-instance").is_none());
+
+        // Unknown creation time must never collide with or overwrite an existing entry.
+        assert!(!table.already_tracking(4242, None));
+        let t3 = table.alloc_token();
+        assert_ne!(t3, t1);
+        assert_ne!(t3, t2);
+        assert!(table.insert(t3, 4242, None, "unknown-time").is_none());
+
+        // Removing the older token leaves the reused-PID entries intact.
+        let removed_old = table.remove(t1).expect("old token should exist");
+        assert_eq!(removed_old.process_id, 4242);
+        assert_eq!(removed_old.wait, "old-instance");
+        assert!(table.remove(t1).is_none());
+        assert!(table.already_tracking(4242, Some(200)));
+
+        let remaining = table.drain_all();
+        assert_eq!(remaining.len(), 2);
+    }
+
+    #[test]
+    fn pending_exit_queue_retains_tokens_on_post_failure_and_drains_cleanly() {
+        let thread_id = AtomicU32::new(77);
+        let pending_exits = Mutex::new(VecDeque::new());
+        let mut table: TrackedWaitTable<u32> = TrackedWaitTable::new();
+
+        let t1 = table.alloc_token();
+        let t2 = table.alloc_token();
+        assert!(table.insert(t1, 1001, Some(10), 1).is_none());
+        assert!(table.insert(t2, 1001, Some(20), 2).is_none());
+
+        // Simulate queue-full PostThreadMessageW failures: tokens stay queued.
+        assert!(!enqueue_process_exit(
+            &thread_id,
+            &pending_exits,
+            t1,
+            |_| false
+        ));
+        assert!(!enqueue_process_exit(
+            &thread_id,
+            &pending_exits,
+            t2,
+            |_| false
+        ));
+        // Duplicate wakeup for t1 and a stale unknown token are harmless on drain.
+        assert!(!enqueue_process_exit(
+            &thread_id,
+            &pending_exits,
+            t1,
+            |_| false
+        ));
+        assert!(enqueue_process_exit(
+            &thread_id,
+            &pending_exits,
+            999,
+            |_| true
+        ));
+
+        // Shutdown clears thread_id, so late callbacks stop enqueueing.
+        thread_id.store(0, Ordering::Release);
+        assert!(!enqueue_process_exit(
+            &thread_id,
+            &pending_exits,
+            888,
+            |_| true
+        ));
+
+        let drained = drain_pending_tokens(&pending_exits);
+        assert_eq!(drained, vec![t1, t2, t1, 999]);
+        assert!(drain_pending_tokens(&pending_exits).is_empty());
+
+        let mut removed = Vec::new();
+        for token in drained {
+            if let Some(entry) = table.remove(token) {
+                removed.push((token, entry.process_id, entry.wait));
+            }
+        }
+        assert_eq!(removed, vec![(t1, 1001, 1), (t2, 1001, 2)]);
+        assert!(table.drain_all().is_empty());
+    }
+
+    #[test]
+    fn packs_filetime_and_queries_current_process_creation_time() {
+        let packed = pack_filetime(FILETIME {
+            dwLowDateTime: 0x89ab_cdef,
+            dwHighDateTime: 0x0123_4567,
+        });
+        assert_eq!(packed, 0x0123_4567_89ab_cdef);
+
+        // SAFETY: least-privilege query on our own process handle.
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, std::process::id()) };
+        assert!(!raw.is_null());
+        // SAFETY: OpenProcess succeeded and transferred ownership.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let creation = query_process_creation_time(handle.as_raw_handle());
+        assert!(
+            creation.is_some_and(|t| t > 0),
+            "expected non-zero GetProcessTimes creation time, got {creation:?}"
+        );
     }
 }
