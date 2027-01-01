@@ -99,11 +99,28 @@ impl Future for NextPushEvent<'_> {
     }
 }
 
+type PushCallback = Arc<dyn Fn(&PeripheralPushEvent) + Send + Sync>;
+
+pub(crate) struct PushCallbackGuard {
+    id: u64,
+    callbacks: Arc<Mutex<Vec<(u64, PushCallback)>>>,
+}
+
+impl Drop for PushCallbackGuard {
+    fn drop(&mut self) {
+        if let Ok(mut list) = self.callbacks.lock() {
+            list.retain(|(id, _)| *id != self.id);
+        }
+    }
+}
+
 /// Zero-thread, zero-polling fan-out hub connecting `RGP3` reader threads to
-/// `EventBus` and `PlatformContext` subscribers.
+/// `EventBus`, `PlatformContext`, and `AutomationHost` listeners.
 #[derive(Default)]
 pub(crate) struct PeripheralPushHub {
     subscribers: Arc<Mutex<Vec<Arc<Mutex<PushQueue>>>>>,
+    callbacks: Arc<Mutex<Vec<(u64, PushCallback)>>>,
+    next_callback_id: std::sync::atomic::AtomicU64,
 }
 
 impl PeripheralPushHub {
@@ -118,15 +135,38 @@ impl PeripheralPushHub {
         }
     }
 
+    pub(crate) fn subscribe_callback(
+        &self,
+        callback: impl Fn(&PeripheralPushEvent) + Send + Sync + 'static,
+    ) -> PushCallbackGuard {
+        let id = self
+            .next_callback_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut list) = self.callbacks.lock() {
+            list.push((id, Arc::new(callback)));
+        }
+        PushCallbackGuard {
+            id,
+            callbacks: Arc::clone(&self.callbacks),
+        }
+    }
+
     pub(crate) fn publish(&self, event: PeripheralPushEvent) {
         let targets: Vec<Arc<Mutex<PushQueue>>> = match self.subscribers.lock() {
             Ok(list) => list.clone(),
-            Err(_) => return,
+            Err(_) => Vec::new(),
         };
         for target in targets {
             if let Ok(mut queue) = target.lock() {
                 queue.push(event.clone());
             }
+        }
+        let callbacks: Vec<PushCallback> = match self.callbacks.lock() {
+            Ok(list) => list.iter().map(|(_, cb)| Arc::clone(cb)).collect(),
+            Err(_) => Vec::new(),
+        };
+        for callback in callbacks {
+            callback(&event);
         }
     }
 }

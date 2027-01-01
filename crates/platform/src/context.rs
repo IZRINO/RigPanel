@@ -303,6 +303,10 @@ impl PlatformContext {
     pub fn subscribe_peripheral_push(&self) -> PeripheralPushSubscription {
         self.push_hub.subscribe()
     }
+
+    pub(crate) fn push_hub(&self) -> &Arc<PeripheralPushHub> {
+        &self.push_hub
+    }
 }
 
 #[cfg(any(windows, test))]

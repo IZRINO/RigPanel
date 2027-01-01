@@ -1,6 +1,5 @@
 use super::*;
 use crate::ApplyState;
-use crate::macros::RawDeviceKey;
 use rigpanel_devices::{
     HID_PAGE_BUTTON, HID_PAGE_CONSUMER, HID_PAGE_KEYBOARD, RawHidUsage, hid_usage_to_scancode,
 };
@@ -72,8 +71,25 @@ impl rigpanel_devices::HostInputSink for MockDeviceHostSink {
 }
 
 #[test]
-fn raw_input_converter_drops_vk_and_converts_wheel_impulses() {
+fn raw_input_converter_drops_synthetic_unattributed_and_vk_events() {
     let now = Instant::now();
+    let synthetic_dev = rigpanel_devices::RawDeviceKey {
+        usb: None,
+        device_handle: 0,
+        path_hash: 0,
+    };
+    let synthetic_press = rigpanel_devices::RawInputEvent {
+        device: synthetic_dev,
+        hid_usage: RawHidUsage {
+            page: HID_PAGE_KEYBOARD,
+            usage: 0x04,
+        },
+        canonical_name: "KeyA",
+        state: RawInputState::Pressed,
+    };
+    assert!(!synthetic_dev.is_attributed());
+    assert!(convert_raw_input_event(synthetic_press, now).is_empty());
+
     let dev = rigpanel_devices::RawDeviceKey {
         usb: Some(UsbId {
             vid: 0x046D,
@@ -105,7 +121,7 @@ fn raw_input_converter_drops_vk_and_converts_wheel_impulses() {
     };
     let converted = convert_raw_input_event(press, now);
     assert_eq!(converted.len(), 1);
-    assert_eq!(converted[0].device, RawDeviceKey::from(dev));
+    assert_eq!(converted[0].device, dev);
     assert_eq!(converted[0].input, CanonicalInputId::parse("KeyA").unwrap());
     assert!(converted[0].pressed);
 

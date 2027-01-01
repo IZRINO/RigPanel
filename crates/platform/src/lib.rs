@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+pub mod automation;
 mod context;
 mod controls;
 mod direct_grants;
@@ -20,6 +21,7 @@ pub mod plugin_sources;
 mod presets;
 pub mod profiles;
 mod registry;
+pub use automation::{AutomationHost, AutomationSnapshot, peripheral_push_to_raw_input};
 pub use context::{DataDir, PlatformContext};
 #[cfg(all(windows, feature = "test-fixtures"))]
 pub use controls::PureAuralCandidateFixture;
@@ -53,14 +55,15 @@ pub use macros::{
     HostInputEvent, HostInputSink, IrRuntime, LayerState, MACRO_LIBRARY_SCHEMA_VERSION,
     MAX_MACRO_ENTRIES, MAX_MACRO_FILE_BYTES, MAX_MACRO_SOURCE_BYTES, MacroCompileBackend,
     MacroCompileError, MacroCompileStatus, MacroEntryKind, MacroLibrary, MacroLibraryEntry,
-    MacroLibraryError, OnboardFailureAction, OnboardIncompatibility, OnlineDeviceSurface,
-    PlannedOutcome, PlannerPolicy, PortCoreAudioBackend, RawDeviceKey, RawInputEvent,
-    RawInputSource, ResolvedRule, ResolverContext, RuleActionKind, RuleBindingState, RuntimeEvents,
-    SuspendReason, TrackedHostInputAdapter, WindowsCoreAudioBackend, WindowsHostInputSink,
-    WindowsRawInputSource, WorkerMacroCompiler, canonical_input_to_hid_usage,
+    MacroLibraryError, MacroReleaseReason, OnboardFailureAction, OnboardFlashResult,
+    OnboardIncompatibility, OnlineDeviceSurface, PlannedOutcome, PlannerPolicy,
+    PortCoreAudioBackend, RawDeviceKey, RawInputEvent, RawInputSource, ResolvedRule,
+    ResolverContext, RuleActionKind, RuleBindingState, RuntimeEvents, SuspendReason,
+    TrackedHostInputAdapter, WindowsCoreAudioBackend, WindowsHostInputSink, WindowsRawInputSource,
+    WorkerMacroCompiler, apply_onboard_rules, canonical_input_to_hid_usage,
     canonical_input_to_mouse_button, classify_actions, compile_macro_with, convert_raw_input_event,
-    hid_usage_to_canonical_input, is_standard_hid_input, mouse_button_to_canonical_input,
-    to_onboard_macro_ir,
+    flash_onboard_rule, hid_usage_to_canonical_input, is_standard_hid_input,
+    mouse_button_to_canonical_input, to_onboard_macro_ir,
 };
 pub use package_resources::{
     LoadedPluginPresets, PluginDeviceImage, PluginDeviceModel, PluginImageFormat,
@@ -76,10 +79,12 @@ pub use presets::{
     load_presets_with, save_user_preset, save_user_preset_with, unique_matching_preset,
 };
 pub use profiles::{
-    ApplyOutcome, ApplyState, GlobalProfile, MAX_PROFILE_BYTES, MAX_PROFILE_DESC_CHARS,
-    MAX_PROFILE_ENTRIES, MAX_PROFILE_NAME_CHARS, MAX_PROFILE_TARGETS, MAX_PROFILES,
-    PROFILE_SCHEMA_VERSION, ProfileApplyItemReport, ProfileApplyReport, ProfileError, ProfileStore,
-    ProfileTarget, TargetAvailability, apply_profile, validate_profile_json,
+    ApplyOutcome, ApplyState, GlobalProfile, LINKAGE_RULES_FILENAME, LINKAGE_RULES_SCHEMA_VERSION,
+    LinkageRuleStore, MAX_LINKAGE_RULES, MAX_LINKAGE_RULES_BYTES, MAX_PROFILE_BYTES,
+    MAX_PROFILE_DESC_CHARS, MAX_PROFILE_ENTRIES, MAX_PROFILE_NAME_CHARS, MAX_PROFILE_TARGETS,
+    MAX_PROFILES, PROFILE_SCHEMA_VERSION, PlatformControlExecutor, ProfileApplyItemReport,
+    ProfileApplyReport, ProfileError, ProfileStore, ProfileTarget, TargetAvailability,
+    apply_profile, validate_profile_json,
 };
 use registry::{DirectTrust, Registry};
 pub use rigpanel_devices::UsbId;
@@ -87,15 +92,17 @@ use rigpanel_devices::{DiscoveryError, HidTopologyRequest, UsbPresence};
 pub use rigpanel_plugin_api::{
     AmplifierMode, AtomicUnit, AttachmentProof, BatteryReading, CanonicalInputId,
     CapabilityDescriptor, CapabilityError, CapabilityId, Connection, CustomSettingKey, CustomValue,
-    DeviceCategory, DeviceModelSpec, DigitalFilter, EndpointCounts, EqBand, EqCurve,
-    ExtendedInputKind, ExternalMatch, ExternalSetting, FirmwareVersion, GrantClass, GrantIdentity,
-    HidCollectionSpec, InputSurfaceSpec, InputSurfaceView, InputTriggerSpec, Inspection,
-    LogicalDeviceId, MACRO_IR_VERSION, MacroHidAction, MacroOpKind, MacroTriggerMode, MatchRole,
-    ModelCameraPreset, ModelHotspot, Observation, ObservedState, OnboardMacroIr, OnboardMacroSpec,
-    Operation, OutputGain, OwnedCapabilityDescriptor, OwnedValueSpec, PatchSelector,
-    PeripheralPushPayload, PhysicalDeviceKey, PowerSource, ReadbackRule, Reason, Setting,
-    SettingKey, SettingValue, SubDeviceDescriptor, TargetRole, TelemetryEvent, TriggerBindingValue,
-    TriggerSource, Unit, Value, ValueSpec, ValueSpecView, WorkerPoolKey, parse_physical_choice,
+    DeviceCategory, DeviceModelSpec, DeviceTargetMatcher, DigitalFilter, EndpointCounts, EqBand,
+    EqCurve, ExecutionPreference, ExtendedInputKind, ExternalMatch, ExternalSetting,
+    FirmwareVersion, GrantClass, GrantIdentity, HidCollectionSpec, InputSurfaceSpec,
+    InputSurfaceView, InputTriggerSpec, Inspection, LogicalDeviceId, MACRO_IR_VERSION, MacroAction,
+    MacroControlValue, MacroDeviceControlAction, MacroHidAction, MacroLayerAction, MacroOpKind,
+    MacroProgram, MacroRule, MacroTriggerMode, MatchRole, ModelCameraPreset, ModelHotspot,
+    Observation, ObservedState, OnboardMacroIr, OnboardMacroSpec, Operation, OutputGain,
+    OwnedCapabilityDescriptor, OwnedValueSpec, PatchSelector, PeripheralPushPayload,
+    PhysicalDeviceKey, PowerSource, ReadbackRule, Reason, Setting, SettingKey, SettingValue,
+    SubDeviceDescriptor, TargetRole, TelemetryEvent, TriggerBindingValue, TriggerSource, Unit,
+    Value, ValueSpec, ValueSpecView, WorkerPoolKey, parse_physical_choice,
 };
 pub use rigpanel_plugin_host::worker_fence_flush_count;
 use rigpanel_plugin_host::{self as host, HostError};

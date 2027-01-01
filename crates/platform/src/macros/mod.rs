@@ -11,9 +11,7 @@ pub mod runtime;
 #[cfg(test)]
 mod tests;
 
-use std::cmp::Ordering;
 use std::fmt;
-use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
 pub use crate::profiles::{ApplyOutcome, ApplyState, TargetAvailability};
@@ -30,79 +28,53 @@ pub use library::{
 };
 pub use planner::{
     BackendBadge, BlockReason, ExecutionPlanner, ExecutionRoute, OnboardFailureAction,
-    OnboardIncompatibility, PlannedOutcome, PlannerPolicy, RuleActionKind, classify_actions,
-    to_onboard_macro_ir,
+    OnboardFlashResult, OnboardIncompatibility, PlannedOutcome, PlannerPolicy, RuleActionKind,
+    apply_onboard_rules, classify_actions, flash_onboard_rule, to_onboard_macro_ir,
 };
 pub use resolver::{
     BindingPermissions, BindingResolver, OnlineDeviceSurface, ResolvedRule, ResolverContext,
     RuleBindingState, SuspendReason, is_standard_hid_input,
 };
+pub use rigpanel_devices::RawDeviceKey;
 use rigpanel_plugin_api::{
     CanonicalInputId, CapabilityError, LogicalDeviceId, MacroProgram, OnboardMacroIr, SettingKey,
-    SettingValue, UsbId,
+    SettingValue,
 };
 pub use runtime::{
     DeviceControlDispatch, DeviceTakeoverRecord, IrRuntime, LayerState, RuntimeEvents,
 };
+use serde::{Deserialize, Serialize};
 
-/// Physical input device disambiguator so two identical-model peripherals
-/// (same VID/PID) never cross-trigger macros, modifiers, or layers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RawDeviceKey {
-    pub usb: Option<UsbId>,
-    pub device_handle: u64,
-    pub path_hash: u64,
+/// Typed reason why active host macro outputs were released via `release_all()`.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MacroReleaseReason {
+    WindowClose,
+    PowerSuspend,
+    Shutdown,
+    GlobalPause,
+    ForegroundPause,
+    DeviceDisconnect,
+    ManualRelease,
 }
 
-impl RawDeviceKey {
-    pub const fn new(usb: Option<UsbId>, device_handle: u64, path_hash: u64) -> Self {
-        Self {
-            usb,
-            device_handle,
-            path_hash,
+impl MacroReleaseReason {
+    pub const fn display_label(&self) -> &'static str {
+        match self {
+            Self::WindowClose => "窗口关闭",
+            Self::PowerSuspend => "系统休眠",
+            Self::Shutdown => "程序退出",
+            Self::GlobalPause => "全局暂停",
+            Self::ForegroundPause => "前台策略暂停",
+            Self::DeviceDisconnect => "设备断开",
+            Self::ManualRelease => "手动释放",
         }
     }
-
-    fn sort_key(&self) -> (Option<(u16, u16)>, u64, u64) {
-        (
-            self.usb.map(|id| (id.vid, id.pid)),
-            self.device_handle,
-            self.path_hash,
-        )
-    }
 }
 
-impl Ord for RawDeviceKey {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.sort_key().cmp(&other.sort_key())
-    }
-}
-
-impl PartialOrd for RawDeviceKey {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Hash for RawDeviceKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.sort_key().hash(state);
-    }
-}
-
-impl From<rigpanel_devices::RawDeviceKey> for RawDeviceKey {
-    fn from(value: rigpanel_devices::RawDeviceKey) -> Self {
-        Self::new(value.usb, value.device_handle, value.path_hash)
-    }
-}
-
-impl From<RawDeviceKey> for rigpanel_devices::RawDeviceKey {
-    fn from(value: RawDeviceKey) -> Self {
-        Self {
-            usb: value.usb,
-            device_handle: value.device_handle,
-            path_hash: value.path_hash,
-        }
+impl fmt::Display for MacroReleaseReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.display_label())
     }
 }
 

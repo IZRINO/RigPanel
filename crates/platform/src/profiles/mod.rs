@@ -2,6 +2,8 @@
 //! multi-device apply orchestration.
 
 mod apply;
+mod executor;
+mod linkage_store;
 mod schema;
 mod store;
 #[cfg(test)]
@@ -10,6 +12,11 @@ mod tests;
 pub use apply::{
     ApplyOutcome, ApplyState, ProfileApplyItemReport, ProfileApplyReport, TargetAvailability,
     apply_profile,
+};
+pub use executor::PlatformControlExecutor;
+pub use linkage_store::{
+    LINKAGE_RULES_FILENAME, LINKAGE_RULES_SCHEMA_VERSION, LinkageRuleStore, MAX_LINKAGE_RULES,
+    MAX_LINKAGE_RULES_BYTES,
 };
 pub use schema::{
     GlobalProfile, MAX_PROFILE_BYTES, MAX_PROFILE_DESC_CHARS, MAX_PROFILE_ENTRIES,
