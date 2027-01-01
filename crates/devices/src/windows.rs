@@ -21,6 +21,28 @@ mod events;
 use events::PowerRegistration;
 pub(super) use events::{DirectoryWatcher, KernelEventBus};
 
+#[cfg(feature = "core-audio")]
+mod core_audio;
+#[cfg(feature = "core-audio")]
+pub(super) use core_audio::{
+    read_usb_audio_state, resolve_usb_audio_endpoint, resolve_usb_audio_endpoints,
+    set_usb_audio_mute, set_usb_audio_volume,
+};
+
+#[cfg(feature = "ble-gatt")]
+mod ble_gatt;
+#[cfg(feature = "ble-gatt")]
+pub(super) use ble_gatt::BleGattWorker;
+
+mod foreground;
+pub(super) use foreground::ForegroundObserver;
+
+mod raw_input;
+pub(super) use raw_input::RawInputObserver;
+
+mod host_input;
+pub(super) use host_input::{send_key, send_mouse_button, send_mouse_move_rel, send_mouse_wheel};
+
 mod hid;
 pub(super) use hid::{
     DirectHidCollectionSet, DirectHidEventReader, DirectHidSession, HidEventStopHandle, HidSession,
