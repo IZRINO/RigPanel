@@ -82,6 +82,14 @@ impl DataDir {
         self.root.join("presets")
     }
 
+    pub fn profiles(&self) -> PathBuf {
+        self.root.join("profiles")
+    }
+
+    pub fn macros(&self) -> PathBuf {
+        self.root.join("macros")
+    }
+
     pub fn locks(&self) -> PathBuf {
         self.root.join("locks")
     }
@@ -336,6 +344,8 @@ mod tests {
         assert_eq!(dir.sources(), expected.join("sources"));
         assert_eq!(dir.sources_file(), expected.join("plugin-sources.json"));
         assert_eq!(dir.presets(), expected.join("presets"));
+        assert_eq!(dir.profiles(), expected.join("profiles"));
+        assert_eq!(dir.macros(), expected.join("macros"));
         assert_eq!(dir.locks(), expected.join("locks"));
         assert_eq!(dir.app_settings(), expected.join("app-settings.json"));
         let ctx = PlatformContext::new(dir.clone());
