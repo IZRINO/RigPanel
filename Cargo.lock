@@ -5967,6 +5967,8 @@ dependencies = [
 name = "rigpanel-devices"
 version = "0.2.0"
 dependencies = [
+ "windows 0.62.2",
+ "windows-future 0.3.2",
  "windows-sys 0.61.2",
 ]
 
