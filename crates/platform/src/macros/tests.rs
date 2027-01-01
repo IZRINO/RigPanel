@@ -544,22 +544,22 @@ fn binding_resolver_degrades_missing_keys_to_dormant_and_recovers_on_hotplug() {
 
 #[test]
 fn ir_runtime_isolates_two_identical_model_devices() {
-    let dev_a = RawDeviceKey::new(
-        Some(UsbId {
+    let dev_a = RawDeviceKey {
+        usb: Some(UsbId {
             vid: 0x1111,
             pid: 0x0001,
         }),
-        100,
-        1,
-    );
-    let dev_b = RawDeviceKey::new(
-        Some(UsbId {
+        device_handle: 100,
+        path_hash: 1,
+    };
+    let dev_b = RawDeviceKey {
+        usb: Some(UsbId {
             vid: 0x1111,
             pid: 0x0001,
         }),
-        200,
-        2,
-    );
+        device_handle: 200,
+        path_hash: 2,
+    };
 
     let program = MacroProgram {
         ir_version: MACRO_IR_VERSION,
@@ -673,14 +673,14 @@ fn ir_runtime_isolates_two_identical_model_devices() {
 
 #[test]
 fn ir_runtime_releases_all_stuck_keys_on_pause_foreground_disconnect_and_exit() {
-    let dev = RawDeviceKey::new(
-        Some(UsbId {
+    let dev = RawDeviceKey {
+        usb: Some(UsbId {
             vid: 0x1111,
             pid: 0x0001,
         }),
-        1,
-        1,
-    );
+        device_handle: 1,
+        path_hash: 1,
+    };
     let program = MacroProgram {
         ir_version: MACRO_IR_VERSION,
         name: "Hold".into(),
@@ -780,14 +780,14 @@ fn ir_runtime_releases_all_stuck_keys_on_pause_foreground_disconnect_and_exit() 
 
 #[test]
 fn ir_runtime_device_control_toggle_has_zero_os_injection_and_repeat_modes_work() {
-    let dev = RawDeviceKey::new(
-        Some(UsbId {
+    let dev = RawDeviceKey {
+        usb: Some(UsbId {
             vid: 0x1111,
             pid: 0x0001,
         }),
-        1,
-        1,
-    );
+        device_handle: 1,
+        path_hash: 1,
+    };
     let program = MacroProgram {
         ir_version: MACRO_IR_VERSION,
         name: "CtrlAndRepeat".into(),
@@ -954,14 +954,14 @@ fn macro_library_persists_visual_and_luau_entries_with_zero_mlua() {
 
 #[test]
 fn ir_runtime_covers_hold_toggle_any_key_on_release_and_layers() {
-    let dev = RawDeviceKey::new(
-        Some(UsbId {
+    let dev = RawDeviceKey {
+        usb: Some(UsbId {
             vid: 0x1111,
             pid: 0x0001,
         }),
-        7,
-        7,
-    );
+        device_handle: 7,
+        path_hash: 7,
+    };
     let program = MacroProgram {
         ir_version: MACRO_IR_VERSION,
         name: "ModesAndLayers".into(),
@@ -1216,4 +1216,128 @@ fn ir_runtime_covers_hold_toggle_any_key_on_release_and_layers() {
         &mut exec,
     );
     assert_eq!(rt.active_layer_for(dev), 3);
+}
+
+#[test]
+fn ir_runtime_drops_synthetic_unattributed_events_with_zero_self_trigger() {
+    let synthetic = RawDeviceKey {
+        usb: None,
+        device_handle: 0,
+        path_hash: 0,
+    };
+    let program = MacroProgram {
+        ir_version: MACRO_IR_VERSION,
+        name: "NoSelfTrigger".into(),
+        description: None,
+        rules: vec![hid_rule(
+            "tap_c",
+            "KeyA",
+            ExecutionPreference::HostFallbackAllowed,
+        )],
+    };
+    let ctx = ResolverContext::default();
+    let resolved = BindingResolver::resolve(&program, &ctx);
+    let mut rt = IrRuntime::new();
+    let mut sink = RecordingHostSink::default();
+    let mut exec = RecordingDeviceExec::new();
+    rt.load_resolved(program, &resolved, Vec::new(), &mut sink);
+
+    let events = rt.handle_input(
+        RawInputEvent {
+            device: synthetic,
+            input: input("KeyA"),
+            pressed: true,
+            timestamp: Instant::now(),
+        },
+        &mut sink,
+        &mut exec,
+    );
+    assert!(sink.events.is_empty());
+    assert!(rt.held_host_inputs().is_empty());
+    assert!(events.released_inputs.is_empty());
+    assert!(events.host_errors.is_empty());
+}
+
+#[test]
+fn planner_blocks_unsupported_device_control_capability_and_onboard_failure_never_falls_back() {
+    let mouse_ok = mouse_surface(
+        "test.mouse",
+        &["mouse_forward"],
+        Some(onboard_spec(16)),
+        true,
+    );
+    let mut dac_missing_cap = dac_surface(true, true);
+    dac_missing_cap.available_capabilities.clear();
+    let dac_with_cap = dac_surface(true, true);
+    let trigger_src = vec![mouse_id("test.mouse")];
+    let rule = device_rule(
+        "mute_rule",
+        "mouse_forward",
+        ExecutionPreference::DeviceControlOnly,
+    );
+
+    assert_eq!(
+        ExecutionPlanner::plan_rule(
+            &rule,
+            &[mouse_ok.clone(), dac_missing_cap],
+            &trigger_src,
+            PlannerPolicy::default(),
+        ),
+        PlannedOutcome::Blocked(BlockReason::CapabilityUnsupported {
+            device: dac_id(),
+            capability: CapabilityId::AudioDeviceMute,
+        })
+    );
+    assert!(matches!(
+        ExecutionPlanner::plan_rule(
+            &rule,
+            &[mouse_ok.clone(), dac_with_cap],
+            &trigger_src,
+            PlannerPolicy::default(),
+        ),
+        PlannedOutcome::Planned(ExecutionRoute::DeviceControl { .. })
+    ));
+
+    // Onboard flash failure reports fallback_to_host == false via flash_onboard_rule.
+    let onboard_program = MacroProgram {
+        ir_version: MACRO_IR_VERSION,
+        name: "Onboard".into(),
+        description: None,
+        rules: vec![hid_rule(
+            "ob_rule",
+            "mouse_forward",
+            ExecutionPreference::OnboardOnly,
+        )],
+    };
+    let resolved = BindingResolver::resolve(
+        &onboard_program,
+        &ResolverContext {
+            devices: vec![mouse_ok],
+            ..Default::default()
+        },
+    );
+    let mut exec = RecordingDeviceExec::new();
+    let results = apply_onboard_rules(&resolved, |_| Some(0), &mut exec);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].outcome.state, ApplyState::NotExecuted);
+    let action = results[0].failure_action.as_ref().expect("failure action");
+    assert!(!action.fallback_to_host);
+
+    // Typed release reasons carry Chinese display labels.
+    assert_eq!(MacroReleaseReason::WindowClose.display_label(), "窗口关闭");
+    assert_eq!(MacroReleaseReason::PowerSuspend.display_label(), "系统休眠");
+    assert_eq!(MacroReleaseReason::Shutdown.display_label(), "程序退出");
+    assert_eq!(MacroReleaseReason::GlobalPause.display_label(), "全局暂停");
+    assert_eq!(
+        MacroReleaseReason::ForegroundPause.display_label(),
+        "前台策略暂停"
+    );
+    assert_eq!(
+        MacroReleaseReason::DeviceDisconnect.display_label(),
+        "设备断开"
+    );
+    assert_eq!(
+        MacroReleaseReason::ManualRelease.display_label(),
+        "手动释放"
+    );
 }

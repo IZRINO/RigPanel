@@ -519,6 +519,19 @@ impl ForegroundLinkageEngine {
         let mut desired: BTreeMap<(LogicalDeviceId, SettingKey), (String, SettingValue)> =
             BTreeMap::new();
 
+        // Anti-cheat host macro pause follows the debounced focused window
+        // unconditionally: manual pinning overrides Profile selection only,
+        // never foreground software-macro pause policy.
+        let (focused_macro_set, focused_host_paused) = {
+            let focused_rules = self.sorted_matching_rules_for_focused();
+            (
+                focused_rules
+                    .iter()
+                    .find_map(|rule| rule.macro_set_id.clone()),
+                focused_rules.iter().any(|rule| rule.pause_host_macros),
+            )
+        };
+
         if let Some(pinned_id) = &self.pinned_profile_id {
             if let Some(profile) = self.profiles.get(pinned_id) {
                 for target in &profile.targets {
@@ -535,7 +548,7 @@ impl ForegroundLinkageEngine {
                 .profiles
                 .get(pinned_id)
                 .and_then(|profile| profile.macro_set_id.clone());
-            self.host_macros_paused = false;
+            self.host_macros_paused = focused_host_paused;
         } else {
             // For each bound target, select only ONE winning Profile strictly
             // ordered by (priority DESC, saved_rule_order ASC).
@@ -562,17 +575,8 @@ impl ForegroundLinkageEngine {
 
             // Foreground macro auto-switch & auto-pause follow the debounced
             // focused window, ordered by (priority DESC, saved_rule_order ASC).
-            let (next_macro_set, next_host_paused) = {
-                let focused_rules = self.sorted_matching_rules_for_focused();
-                (
-                    focused_rules
-                        .iter()
-                        .find_map(|rule| rule.macro_set_id.clone()),
-                    focused_rules.iter().any(|rule| rule.pause_host_macros),
-                )
-            };
-            self.active_macro_set = next_macro_set;
-            self.host_macros_paused = next_host_paused;
+            self.active_macro_set = focused_macro_set;
+            self.host_macros_paused = focused_host_paused;
         }
 
         // 1. Restore only items taken over in this session that the newly
@@ -1304,5 +1308,94 @@ mod tests {
                 executable: "demo.exe".into(),
             }
         );
+    }
+
+    #[test]
+    fn pinned_profile_preserves_foreground_anti_cheat_host_macro_pause() {
+        let mut engine = ForegroundLinkageEngine::new();
+        let mut exec = FakeExec::new();
+        exec.state.insert(
+            (dac(), vol_key()),
+            SettingValue::Standard(Setting::DeviceVolume(40)),
+        );
+        engine.register_profile(make_profile(
+            "pinned",
+            Some("pinned-macros"),
+            vec![ProfileTarget {
+                logical_device: dac(),
+                settings: vec![SettingValue::Standard(Setting::DeviceVolume(75))],
+            }],
+        ));
+        engine.register_profile(make_profile(
+            "game",
+            Some("game-macros"),
+            vec![ProfileTarget {
+                logical_device: dac(),
+                settings: vec![SettingValue::Standard(Setting::DeviceVolume(90))],
+            }],
+        ));
+        engine.set_rules(
+            vec![LinkageRule {
+                id: "anticheat_game".into(),
+                name: "Anti-Cheat Game".into(),
+                process_names: vec!["anticheat.exe".into()],
+                priority: 100,
+                profile_id: Some("game".into()),
+                macro_set_id: Some("game-macros".into()),
+                pause_host_macros: true,
+                enabled: true,
+            }],
+            &mut exec,
+        );
+
+        let t0 = Instant::now();
+        engine.on_event(
+            ForegroundEvent::FocusChanged {
+                pid: 4242,
+                executable: "anticheat.exe".into(),
+            },
+            t0,
+            &mut exec,
+        );
+        let before_pin = engine
+            .advance_to(t0 + FOREGROUND_DEBOUNCE, &mut exec)
+            .unwrap();
+        assert!(before_pin.host_macros_paused);
+        assert_eq!(
+            before_pin.winning_profiles.get(&dac()).map(String::as_str),
+            Some("game")
+        );
+
+        // Pin overrides profile & macro-set selection ONLY; anti-cheat host pause stays active!
+        let pinned = engine.pin_profile("pinned", &mut exec);
+        assert_eq!(
+            pinned.winning_profiles.get(&dac()).map(String::as_str),
+            Some("pinned")
+        );
+        assert_eq!(pinned.active_macro_set.as_deref(), Some("pinned-macros"));
+        assert!(pinned.host_macros_paused);
+        assert!(engine.host_macros_paused());
+
+        // Switching focus to editor while still pinned lifts the anti-cheat pause.
+        let t1 = t0 + Duration::from_secs(1);
+        engine.on_event(
+            ForegroundEvent::FocusChanged {
+                pid: 99,
+                executable: "editor.exe".into(),
+            },
+            t1,
+            &mut exec,
+        );
+        let after_alt_tab = engine
+            .advance_to(t1 + FOREGROUND_DEBOUNCE, &mut exec)
+            .unwrap();
+        assert_eq!(
+            after_alt_tab
+                .winning_profiles
+                .get(&dac())
+                .map(String::as_str),
+            Some("pinned")
+        );
+        assert!(!after_alt_tab.host_macros_paused);
     }
 }

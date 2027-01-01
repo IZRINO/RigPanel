@@ -333,6 +333,11 @@ impl IrRuntime {
         device_exec: &mut dyn DevicePatchExecutor,
     ) -> RuntimeEvents {
         let mut events = RuntimeEvents::default();
+        // Drop unattributed/synthetic events (e.g. SendInput with hDevice == 0)
+        // so host-injected outputs never self-trigger macro rules.
+        if !event.device.is_attributed() {
+            return events;
+        }
         let now = event.timestamp;
 
         if event.pressed {

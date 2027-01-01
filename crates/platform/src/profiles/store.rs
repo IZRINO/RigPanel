@@ -30,7 +30,9 @@ impl ProfileStore {
     }
 
     fn path_for(&self, id: &str) -> Result<PathBuf, ProfileError> {
-        if !valid_safe_entry_id(id) {
+        if !valid_safe_entry_id(id)
+            || id == super::linkage_store::LINKAGE_RULES_FILENAME.trim_end_matches(".json")
+        {
             return Err(ProfileError::InvalidId(id.to_owned()));
         }
         Ok(self.dir.join(format!("{id}.json")))
@@ -47,6 +49,11 @@ impl ProfileStore {
             let entry = entry.map_err(|err| ProfileError::Storage(err.to_string()))?;
             let path = entry.path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            if path.file_name().and_then(|name| name.to_str())
+                == Some(super::linkage_store::LINKAGE_RULES_FILENAME)
+            {
                 continue;
             }
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {

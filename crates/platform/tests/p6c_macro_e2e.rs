@@ -6,72 +6,34 @@
 //! `RawDeviceKey` isolation, and `release_all()` on pause/exit).
 #![cfg(all(windows, feature = "test-fixtures"))]
 
+mod common;
+
+use common::resolve_fixture_worker;
+use rigpanel_platform::plugin_management::{
+    PluginPermissions, commit_import_with, preview_direct_grant_with, preview_import_with,
+    set_direct_permissions_with,
+};
 use rigpanel_platform::{
-    ApplyOutcome, ApplyState, BindingPermissions, BindingResolver, DataDir, DevicePatchExecutor,
-    HostInputError, HostInputEvent, HostInputSink, IrRuntime, LogicalDeviceId, MacroCompileStatus,
-    MacroEntryKind, MacroLibrary, OnlineDeviceSurface, PlannerPolicy, PlatformContext,
+    ApplyOutcome, ApplyState, BindingPermissions, BindingResolver, ConnectionEpoch,
+    ControlPermissions, Dashboard, DataDir, DevicePatchExecutor, ExecutionRoute, GlobalProfile,
+    HidTopologyEpoch, HostInputError, HostInputEvent, HostInputSink, IrRuntime, LogicalDeviceId,
+    MacroCompileStatus, MacroEntryKind, MacroLibrary, ModelRow, OnlineDeviceSurface,
+    PROFILE_SCHEMA_VERSION, PlannerPolicy, PlatformContext, PlatformControlExecutor, ProfileTarget,
     RawDeviceKey, RawInputEvent, ResolverContext, RuleBindingState, TargetAvailability,
-    WorkerMacroCompiler, compile_macro_with,
+    WorkerMacroCompiler, apply_profile, compile_macro_with, flash_onboard_rule,
+    offline_fixture_dashboard_with,
 };
 use rigpanel_plugin_api::{
     CanonicalInputId, CapabilityError, CapabilityId, DeviceCategory, InputSurfaceSpec,
-    InputTriggerSpec, PhysicalDeviceKey, Setting, SettingKey, SettingValue, TriggerSource, UsbId,
+    InputTriggerSpec, MACRO_IR_VERSION, MacroHidAction, MacroTriggerMode, OnboardMacroIr,
+    PhysicalDeviceKey, Setting, SettingKey, SettingValue, TriggerSource, UsbId, Value,
+    mock::MockExchange,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-
-fn resolve_fixture_worker() -> PathBuf {
-    static FIXTURE_WORKER: OnceLock<PathBuf> = OnceLock::new();
-    FIXTURE_WORKER
-        .get_or_init(|| {
-            if let Some(explicit) = std::env::var_os("RIGPANEL_TEST_WORKER_FIXTURE") {
-                let path = PathBuf::from(explicit);
-                assert!(
-                    path.is_file(),
-                    "RIGPANEL_TEST_WORKER_FIXTURE does not point to a file: {}",
-                    path.display()
-                );
-                return path;
-            }
-            let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-            let status = Command::new("cargo")
-                .current_dir(&workspace)
-                .args([
-                    "build",
-                    "--locked",
-                    "-p",
-                    "rigpanel-worker",
-                    "--features",
-                    "test-fixtures",
-                    "--bin",
-                    "rigpanel-worker-fixture",
-                ])
-                .status()
-                .expect("failed to invoke cargo build for rigpanel-worker-fixture");
-            assert!(status.success(), "building rigpanel-worker-fixture failed");
-            let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-                .map(PathBuf::from)
-                .map(|dir| {
-                    if dir.is_absolute() {
-                        dir
-                    } else {
-                        workspace.join(dir)
-                    }
-                })
-                .unwrap_or_else(|| workspace.join("target"));
-            let built = target_dir.join("debug").join("rigpanel-worker-fixture.exe");
-            assert!(
-                built.is_file(),
-                "expected built fixture binary at {}",
-                built.display()
-            );
-            built
-        })
-        .clone()
-}
 
 struct FakeHostSink {
     events: Vec<HostInputEvent>,
@@ -328,8 +290,16 @@ fn macro_luau_compiles_persists_resolves_isolates_devices_and_releases_all() {
         vid: 0x046D,
         pid: 0xC547,
     });
-    let dev_a = RawDeviceKey::new(same_usb, 0x1001, 0xAAAA_1111);
-    let dev_b = RawDeviceKey::new(same_usb, 0x1002, 0xBBBB_2222);
+    let dev_a = RawDeviceKey {
+        usb: same_usb,
+        device_handle: 0x1001,
+        path_hash: 0xAAAA_1111,
+    };
+    let dev_b = RawDeviceKey {
+        usb: same_usb,
+        device_handle: 0x1002,
+        path_hash: 0xBBBB_2222,
+    };
     let t0 = Instant::now();
 
     // Press mouse_forward on dev_a -> holds LeftCtrl + KeyC.
@@ -510,4 +480,417 @@ fn real_worker_rejects_infinite_loop_vk_and_os_scripts_with_zero_side_effects() 
             ..
         }
     ));
+}
+
+const V4_EXEC_BINDING: [u64; 8] = [253, 8732, 171, 7743, 456, 7780, 20, 30];
+const V4_EXEC_PLUGIN: &str = r#"--[[rigpanel
+schema_version = 4
+version = "0.1.0"
+grant_version = 1
+plugin_id = "test.p6c-v4-exec"
+device = "Synthetic V4 Executor Mouse"
+short_name = "V4Exec"
+category = "mouse"
+power_source = "battery"
+
+[[matches]]
+vid = 0x373B
+pid = 0x11D8
+connection = "wireless_24g"
+
+[[hid_collections]]
+alias = "control"
+role = "control"
+interface = 1
+usage_page = 0xFF02
+usage = 0x0002
+input_bytes = 17
+output_bytes = 17
+input_report_id = 0x08
+output_report_id = 0x08
+
+[input_surface]
+triggers = [
+  { input = "mouse_back", label = "Back", remappable = true, source = "standard_hid" },
+]
+
+[onboard_macro]
+supported_ops = ["key_down", "key_up", "key_tap", "delay"]
+supported_triggers = ["once_on_press"]
+max_slots = 4
+max_events_per_slot = 32
+delay_granularity_ms = 1
+max_delay_ms = 5000
+readback = "normalized"
+
+[[capabilities]]
+id = "device.firmware_version"
+type = "firmware_version"
+access = "read"
+readback = "exact"
+
+[[capabilities]]
+id = "mouse.polling_rate"
+type = "choice"
+values = ["500", "1000", "2000"]
+access = ["read", "onboard"]
+readback = "exact"
+
+[[capabilities]]
+id = "macro.onboard"
+type = "onboard_macro"
+selector = "macro_slot"
+access = ["read", "onboard"]
+readback = "normalized"
+]]
+
+local function frame17(cmd, a, b, c)
+    local buf = buffer.create(17)
+    buffer.writeu8(buf, 0, 0x08)
+    buffer.writeu8(buf, 1, cmd)
+    if a then buffer.writeu8(buf, 2, a) end
+    if b then buffer.writeu8(buf, 3, b) end
+    if c then buffer.writeu8(buf, 4, c) end
+    return buf
+end
+
+local function match_cmd(cmd)
+    return function(buf)
+        return buffer.len(buf) == 17 and buffer.readu8(buf, 0) == 0x08 and buffer.readu8(buf, 1) == cmd
+    end
+end
+
+local function rate_from_code(code)
+    if code == 1 then return "500" end
+    if code == 2 then return "1000" end
+    if code == 3 then return "2000" end
+    rigpanel.err("invalid_response")
+end
+
+local function code_from_rate(rate)
+    if rate == "500" then return 1 end
+    if rate == "1000" then return 2 end
+    if rate == "2000" then return 3 end
+    rigpanel.err("constraint_violation")
+end
+
+return {
+    read = function(hid, key, selector)
+        if key == "mouse.polling_rate" then
+            local r = hid.query(frame17(0x22), match_cmd(0x22))
+            return rate_from_code(buffer.readu8(r, 2)), nil
+        elseif key == "macro.onboard" then
+            local r = hid.query(frame17(0x24, selector.slot), match_cmd(0x24))
+            local tag = buffer.readu8(r, 2)
+            local key_name = tag == 1 and "KeyA" or "KeyC"
+            return {
+                ir_version = 1,
+                trigger_mode = "once_on_press",
+                events = {
+                    { op = "key_tap", input = key_name, hold_ms = buffer.readu8(r, 3) },
+                },
+            }, nil
+        end
+        rigpanel.err("unsupported_capability")
+    end,
+    encode = function(key, value, _ctx, selector)
+        if key == "mouse.polling_rate" then
+            return { frame17(0x32, code_from_rate(value)) }
+        elseif key == "macro.onboard" then
+            local first = value.events[1]
+            local tag = (first and first.input == "KeyC") and 2 or 1
+            local hold = (first and first.hold_ms) or 10
+            return { frame17(0x34, selector.slot, tag, hold) }
+        end
+        rigpanel.err("unsupported_capability")
+    end,
+}
+"#;
+
+fn frame17(cmd: u8, a: u8, b: u8, c: u8) -> Vec<u8> {
+    let mut out = vec![0u8; 17];
+    out[0] = 0x08;
+    out[1] = cmd;
+    out[2] = a;
+    out[3] = b;
+    out[4] = c;
+    out
+}
+
+fn install_v4_exec_plugin(ctx: &PlatformContext, perms: PluginPermissions) -> ModelRow {
+    let src_path = ctx.data_dir().root().join("v4-exec.rgp.luau");
+    fs::create_dir_all(ctx.data_dir().root()).unwrap();
+    fs::write(&src_path, V4_EXEC_PLUGIN.as_bytes()).unwrap();
+    let preview = preview_import_with(ctx, &src_path).unwrap();
+    let plugin_id = preview.summary().plugin_id.clone();
+    let sha = preview.summary().content_sha256.clone();
+    commit_import_with(ctx, &preview).unwrap();
+    let grant_preview = preview_direct_grant_with(ctx, &plugin_id, &sha).unwrap();
+    set_direct_permissions_with(ctx, &grant_preview, perms).unwrap();
+    let dash = offline_fixture_dashboard_with(ctx).unwrap();
+    let mut row = dash
+        .devices
+        .into_iter()
+        .find(|d| d.plugin_id == plugin_id)
+        .unwrap();
+    row.connected = true;
+    row.connected_count = 1;
+    row.connection_epoch = Some(ConnectionEpoch::fixture_for_target(V4_EXEC_BINDING));
+    row.hid_topology = Some(HidTopologyEpoch::fixture(V4_EXEC_BINDING));
+    row
+}
+
+fn run_in_p6c_subproc(test_name: &str, inner: impl FnOnce(&Path)) {
+    if std::env::var_os("RIGPANEL_P6C_SUBPROC").is_some() {
+        let data = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+        inner(&data);
+        return;
+    }
+    let _worker = resolve_fixture_worker();
+    let data = tempfile::tempdir().unwrap();
+    fs::write(data.path().join("scoped-worker-fixture"), []).unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name, "--nocapture"])
+        .env("LOCALAPPDATA", data.path())
+        .env("RIGPANEL_P6C_SUBPROC", "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "subprocess {test_name} failed");
+}
+
+#[test]
+fn platform_control_executor_runs_real_rgp3_compare_and_commit_and_onboard_flash_without_fallback()
+{
+    run_in_p6c_subproc(
+        "platform_control_executor_runs_real_rgp3_compare_and_commit_and_onboard_flash_without_fallback",
+        |data| {
+            let worker = resolve_fixture_worker();
+            let ctx = PlatformContext::new(DataDir::from_local_app_data(data).unwrap())
+                .with_worker_executable(worker);
+            let row = install_v4_exec_plugin(
+                &ctx,
+                PluginPermissions {
+                    inspect: true,
+                    settings: ControlPermissions {
+                        read: true,
+                        adjust: false,
+                        onboard: true,
+                    },
+                    background_battery: false,
+                },
+            );
+            let mouse_id = LogicalDeviceId::new("test.p6c-v4-exec");
+
+            // Scripted HID sessions:
+            // 1. ReadAll for mouse.polling_rate (= "1000")
+            // 2. CompareAndCommit mouse.polling_rate "1000" -> "2000" (verified readback "2000")
+            // 3. read_indexed macro.onboard slot 0 (= KeyA tap 10ms)
+            // 4. CompareAndCommit macro.onboard slot 0 -> KeyC tap 20ms (verified normalized readback)
+            // 5. read_indexed macro.onboard slot 0 (= KeyC tap 20ms)
+            // 6. CompareAndCommit macro.onboard slot 0 -> KeyA tap 15ms (mismatched readback KeyC 20ms -> UnverifiedNotRestored!)
+            let sessions = serde_json::json!([
+                {
+                    "target": "Either",
+                    "exchanges": [MockExchange::Query {
+                        request: frame17(0x22, 0, 0, 0),
+                        replies: vec![frame17(0x22, 2, 0, 0)],
+                    }]
+                },
+                {
+                    "target": "Bound",
+                    "exchanges": [
+                        MockExchange::Query {
+                            request: frame17(0x22, 0, 0, 0),
+                            replies: vec![frame17(0x22, 2, 0, 0)],
+                        },
+                        MockExchange::Send {
+                            request: frame17(0x32, 3, 0, 0),
+                        },
+                        MockExchange::Query {
+                            request: frame17(0x22, 0, 0, 0),
+                            replies: vec![frame17(0x22, 3, 0, 0)],
+                        },
+                    ]
+                },
+                {
+                    "target": "Either",
+                    "exchanges": [MockExchange::Query {
+                        request: frame17(0x24, 0, 0, 0),
+                        replies: vec![frame17(0x24, 1, 10, 0)],
+                    }]
+                },
+                {
+                    "target": "Bound",
+                    "exchanges": [
+                        MockExchange::Query {
+                            request: frame17(0x24, 0, 0, 0),
+                            replies: vec![frame17(0x24, 1, 10, 0)],
+                        },
+                        MockExchange::Send {
+                            request: frame17(0x34, 0, 2, 20),
+                        },
+                        MockExchange::Query {
+                            request: frame17(0x24, 0, 0, 0),
+                            replies: vec![frame17(0x24, 2, 20, 0)],
+                        },
+                    ]
+                },
+                {
+                    "target": "Either",
+                    "exchanges": [MockExchange::Query {
+                        request: frame17(0x24, 0, 0, 0),
+                        replies: vec![frame17(0x24, 2, 20, 0)],
+                    }]
+                },
+                {
+                    "target": "Bound",
+                    "exchanges": [
+                        MockExchange::Query {
+                            request: frame17(0x24, 0, 0, 0),
+                            replies: vec![frame17(0x24, 2, 20, 0)],
+                        },
+                        MockExchange::Send {
+                            request: frame17(0x34, 0, 1, 15),
+                        },
+                        MockExchange::Query {
+                            request: frame17(0x24, 0, 0, 0),
+                            replies: vec![frame17(0x24, 2, 20, 0)],
+                        },
+                    ]
+                },
+            ]);
+            fs::write(
+                data.join("sessions.json"),
+                serde_json::to_vec(&sessions).unwrap(),
+            )
+            .unwrap();
+
+            // 1. Offline/unauthorized checks emit ZERO worker sessions.
+            let mut offline_row = row.clone();
+            offline_row.connected = false;
+            offline_row.connected_count = 0;
+            let mut offline_exec = PlatformControlExecutor::new(
+                ctx.clone(),
+                Dashboard {
+                    devices: vec![offline_row],
+                    connected_models: Vec::new(),
+                },
+            );
+            let polling_key = SettingKey::Standard(CapabilityId::MousePollingRate);
+            assert_eq!(
+                offline_exec.check_target(&mouse_id, &polling_key),
+                TargetAvailability::Offline
+            );
+            let desired_polling = SettingValue::Standard(
+                Setting::from_value(
+                    CapabilityId::MousePollingRate,
+                    &Value::Choice("2000".into()),
+                )
+                .unwrap(),
+            );
+            let report_offline = apply_profile(
+                &GlobalProfile {
+                    schema_version: PROFILE_SCHEMA_VERSION,
+                    id: "offline-test".into(),
+                    name: "Offline".into(),
+                    description: None,
+                    macro_set_id: None,
+                    targets: vec![ProfileTarget {
+                        logical_device: mouse_id.clone(),
+                        settings: vec![desired_polling.clone()],
+                    }],
+                },
+                &mut offline_exec,
+            );
+            assert_eq!(report_offline.not_executed_count(), 1);
+            assert_eq!(
+                report_offline.items[0].skip_reason,
+                Some(TargetAvailability::Offline)
+            );
+            assert!(!data.join("timeline.jsonl").exists());
+
+            // 2. Real RGP3 CompareAndCommit profile execution succeeds as Verified.
+            let mut exec = PlatformControlExecutor::new(
+                ctx.clone(),
+                Dashboard {
+                    devices: vec![row],
+                    connected_models: vec![(0x373B, 0x11D8)],
+                },
+            );
+            let read_before = exec.read_verified(&mouse_id, &polling_key).unwrap();
+            assert_eq!(
+                read_before,
+                Some(SettingValue::Standard(
+                    Setting::from_value(
+                        CapabilityId::MousePollingRate,
+                        &Value::Choice("1000".into()),
+                    )
+                    .unwrap(),
+                ))
+            );
+            let profile_report = apply_profile(
+                &GlobalProfile {
+                    schema_version: PROFILE_SCHEMA_VERSION,
+                    id: "live-polling".into(),
+                    name: "Live Polling".into(),
+                    description: None,
+                    macro_set_id: None,
+                    targets: vec![ProfileTarget {
+                        logical_device: mouse_id.clone(),
+                        settings: vec![desired_polling],
+                    }],
+                },
+                &mut exec,
+            );
+            assert!(!profile_report.is_atomic_transaction);
+            assert_eq!(profile_report.verified_count(), 1);
+
+            // 3. Real OnboardFirmware flash succeeds via GrantClass::Onboard + normalized readback.
+            let ok_ir = OnboardMacroIr {
+                ir_version: MACRO_IR_VERSION,
+                trigger_mode: MacroTriggerMode::OnceOnPress,
+                repeat_interval_ms: None,
+                repeat_count: None,
+                events: vec![MacroHidAction::KeyTap {
+                    input: input("KeyC"),
+                    hold_ms: Some(20),
+                }],
+            };
+            let ok_route = ExecutionRoute::OnboardFirmware {
+                target: mouse_id.clone(),
+                ir: ok_ir,
+            };
+            let ok_flash = flash_onboard_rule("ob_ok", &ok_route, 0, &mut exec).unwrap();
+            assert_eq!(ok_flash.outcome.state, ApplyState::Verified);
+            assert!(ok_flash.failure_action.is_none());
+
+            // 4. OnboardFirmware readback mismatch reports UnverifiedNotRestored +
+            //    failure_action.fallback_to_host == false (ZERO silent fallback to HostOSBackend!).
+            let fail_ir = OnboardMacroIr {
+                ir_version: MACRO_IR_VERSION,
+                trigger_mode: MacroTriggerMode::OnceOnPress,
+                repeat_interval_ms: None,
+                repeat_count: None,
+                events: vec![MacroHidAction::KeyTap {
+                    input: input("KeyA"),
+                    hold_ms: Some(15),
+                }],
+            };
+            let fail_route = ExecutionRoute::OnboardFirmware {
+                target: mouse_id.clone(),
+                ir: fail_ir,
+            };
+            let fail_flash = flash_onboard_rule("ob_fail", &fail_route, 0, &mut exec).unwrap();
+            assert_eq!(fail_flash.outcome.state, ApplyState::UnverifiedNotRestored);
+            let failure_action = fail_flash
+                .failure_action
+                .expect("failed onboard flash must return OnboardFailureAction");
+            assert!(!failure_action.fallback_to_host);
+
+            // Double-check all 6 scripted RGP3 sessions completed strictly.
+            let timeline = fs::read_to_string(data.join("timeline.jsonl")).unwrap();
+            assert_eq!(timeline.lines().count(), 6);
+            ctx.shutdown_workers();
+        },
+    );
 }

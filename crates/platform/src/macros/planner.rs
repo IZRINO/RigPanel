@@ -2,10 +2,12 @@
 //! all four `ExecutionPreference` values and action kinds, with strict
 //! no-silent-fallback guarantees.
 
-use super::resolver::OnlineDeviceSurface;
+use super::DevicePatchExecutor;
+use super::resolver::{OnlineDeviceSurface, ResolvedRule, RuleBindingState};
+use crate::profiles::{ApplyOutcome, ApplyState};
 use rigpanel_plugin_api::{
-    CapabilityError, DeviceTargetMatcher, ExecutionPreference, LogicalDeviceId, MACRO_IR_VERSION,
-    MacroAction, MacroDeviceControlAction, MacroRule, OnboardMacroIr,
+    CapabilityError, CapabilityId, DeviceTargetMatcher, ExecutionPreference, LogicalDeviceId,
+    MACRO_IR_VERSION, MacroAction, MacroDeviceControlAction, MacroRule, OnboardMacroIr,
 };
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +47,10 @@ pub enum BlockReason {
     HostFallbackNotAllowed(OnboardIncompatibility),
     DeviceTargetUnavailable(LogicalDeviceId),
     DeviceTargetUnauthorized(LogicalDeviceId),
+    CapabilityUnsupported {
+        device: LogicalDeviceId,
+        capability: CapabilityId,
+    },
     NoMatchingDeviceTarget,
 }
 
@@ -311,14 +317,113 @@ fn find_onboard_candidate(
     Err(first_error.unwrap_or(OnboardIncompatibility::NoOnboardCapability))
 }
 
+/// Outcome of explicitly flashing a single `OnboardFirmware`-planned rule.
+/// Any failure populates `failure_action` with `fallback_to_host == false`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OnboardFlashResult {
+    pub rule_id: String,
+    pub target: LogicalDeviceId,
+    pub slot: u16,
+    pub outcome: ApplyOutcome,
+    pub failure_action: Option<OnboardFailureAction>,
+}
+
+/// Flash one `ExecutionRoute::OnboardFirmware` rule through `executor`.
+/// On ANY validation or write failure, calls
+/// [`ExecutionPlanner::handle_onboard_failure`] and strictly refuses fallback
+/// to `HostOSBackend`.
+pub fn flash_onboard_rule(
+    rule_id: &str,
+    route: &ExecutionRoute,
+    slot: u16,
+    executor: &mut dyn DevicePatchExecutor,
+) -> Result<OnboardFlashResult, OnboardFailureAction> {
+    let ExecutionRoute::OnboardFirmware { target, ir } = route else {
+        return Err(OnboardFailureAction {
+            error: CapabilityError::UnsupportedOperation,
+            fallback_to_host: false,
+            message: "only onboard firmware routes may be flashed".into(),
+        });
+    };
+    if let Err(err) = ir.validate_standalone() {
+        return Err(ExecutionPlanner::handle_onboard_failure(route, err));
+    }
+    let outcome = executor.apply_onboard_macro(target, slot, ir);
+    let failure_action = match outcome.state {
+        ApplyState::Verified => None,
+        ApplyState::UnverifiedNotRestored => Some(ExecutionPlanner::handle_onboard_failure(
+            route,
+            CapabilityError::Unconfirmed,
+        )),
+        ApplyState::NotExecuted => Some(ExecutionPlanner::handle_onboard_failure(
+            route,
+            CapabilityError::WorkerFailed,
+        )),
+    };
+    Ok(OnboardFlashResult {
+        rule_id: rule_id.to_owned(),
+        target: target.clone(),
+        slot,
+        outcome,
+        failure_action,
+    })
+}
+
+/// Flash all active `OnboardFirmware` rules returned by `BindingResolver`.
+/// Non-onboard rules are skipped untouched; failed flashes never fall back to
+/// `HostOSBackend`.
+pub fn apply_onboard_rules(
+    resolved: &[ResolvedRule],
+    slot_for: impl Fn(&str) -> Option<u16>,
+    executor: &mut dyn DevicePatchExecutor,
+) -> Vec<OnboardFlashResult> {
+    let mut results = Vec::new();
+    for rule in resolved {
+        let RuleBindingState::Active { route } = &rule.state else {
+            continue;
+        };
+        let ExecutionRoute::OnboardFirmware { target, .. } = route else {
+            continue;
+        };
+        let Some(slot) = slot_for(&rule.rule_id) else {
+            let failure_action = ExecutionPlanner::handle_onboard_failure(
+                route,
+                CapabilityError::ConstraintViolation,
+            );
+            results.push(OnboardFlashResult {
+                rule_id: rule.rule_id.clone(),
+                target: target.clone(),
+                slot: 0,
+                outcome: ApplyOutcome::not_executed("missing onboard macro slot assignment"),
+                failure_action: Some(failure_action),
+            });
+            continue;
+        };
+        match flash_onboard_rule(&rule.rule_id, route, slot, executor) {
+            Ok(result) => results.push(result),
+            Err(failure_action) => results.push(OnboardFlashResult {
+                rule_id: rule.rule_id.clone(),
+                target: target.clone(),
+                slot,
+                outcome: ApplyOutcome::not_executed(failure_action.message.clone()),
+                failure_action: Some(failure_action),
+            }),
+        }
+    }
+    results
+}
+
 fn resolve_device_control_targets(
     actions: &[MacroAction],
     devices: &[OnlineDeviceSurface],
 ) -> Result<Vec<LogicalDeviceId>, BlockReason> {
     let mut resolved = Vec::new();
     for action in actions {
-        let MacroAction::DeviceControl(MacroDeviceControlAction::DevicePatch { target, .. }) =
-            action
+        let MacroAction::DeviceControl(MacroDeviceControlAction::DevicePatch {
+            target,
+            capability,
+            ..
+        }) = action
         else {
             continue;
         };
@@ -328,6 +433,12 @@ fn resolve_device_control_targets(
             return Err(BlockReason::DeviceTargetUnavailable(
                 matched.logical_device.clone(),
             ));
+        }
+        if !matched.available_capabilities.contains(capability) {
+            return Err(BlockReason::CapabilityUnsupported {
+                device: matched.logical_device.clone(),
+                capability: *capability,
+            });
         }
         if !matched.permissions.adjust && !matched.permissions.onboard {
             return Err(BlockReason::DeviceTargetUnauthorized(
