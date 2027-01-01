@@ -34,6 +34,8 @@ $$T_{\text{total}} = T_{\text{software\_control\_plane}} + T_{\text{wire\_and\_p
 | **既有基础能力（切勿低估）** | 仓库**已具备**：`DeviceCategory::{Mouse, Keyboard}`、`PowerSource::Battery`、`power.battery` 能力、PNG/WebP 插件设备图后台解码与 `cx.drop_image` 释放（`illustrations.rs`）、CLI `ReadDirectoryChangesW` Overlapped 监听（`watch/windows.rs`）、`TaskbarCreated` 托盘自愈（`tray.rs`）。 | 真正缺失的是：鼠标/键盘完整标准控制语义、多传输（多集合/`on_report`/CoreAudio/BLE）、五维身份模型、3D 视口与任务栏电量浮窗。 | **透明建模预览图（`assets/preview.webp`）可直接基于现有 Manifest v3 立即交付**，无需等待 Manifest v4 或 3D 渲染器。 |
 
 > 注：历史实测记录 `docs/pureaural-development.md` 中的 `243 ms`（历史内置适配器完整读取）与 `516 ms`（3B 外部试点对照读取）来自不同实现路径，不作为同一 `0.2.0` 基线的分布区间。
+>
+> **演进实测注记（`0a80eb1`，2027-01-01）**：上表 `rigpanel-worker.exe` Release `≤ 3.5 MB` 目标保持公开不改写；实测基线 `0aefc80` 为 **`4,647,936` B（`4.65 MB` / `4.43 MiB`）**，合入 `MacroCompiler`（`9e50133`）后为 **`4,867,584` B（`4.87 MB` / `4.64 MiB`，增量 `+219,648` B / `+214.5 KiB`；`.text` `3,818,997` B、`.rdata` `889,170` B）**。PE 静态与延迟导入表中 **`d3d11.dll` / `dcomp.dll` / `dwrite.dll` / `dxgi.dll` / `gdiplus.dll` / `uiautomationcore.dll` 全部为 0**，体积差距已单列为 Release 裁剪调优跟进项。
 
 ## 二、目标分层架构：稳定核心 + 可替换执行后端 + 按需持久化
 
@@ -102,6 +104,8 @@ $$T_{\text{total}} = T_{\text{software\_control\_plane}} + T_{\text{wire\_and\_p
 | **P6-B** | `#48` | Schema 驱动模块化全外设工作台 UI（音频/鼠标/磁轴键盘 RT 行程/灯光/专属设置），**可视化改键与宏映射主线基于 `P1-B` 透明 `preview.webp`（支持多视角）+ 2D 归一化热点多边形直接绑定 `CanonicalInputId`**（并保留纯键盘与列表等价控制路径） | 依赖 `#41`, `#45`, `#46`（不再依赖可选 `#47`） | 多品类离线夹具与实机 2D 热点工作台验收 |
 | **P6-C** | `#49` | 全局 Profile、零轮询 `SetWinEventHook` 前景应用联动（支持按前台自动切换/暂停规则）、**`MacroCompiler`（`rigpanel-worker` Compile-Once `*.macro.luau`）、纯 Rust 事件驱动 `IrRuntime`、`BindingResolver`（缺键 `Dormant` 优雅降级）、`ExecutionPlanner` 与三层执行后端（`OnboardFirmwareBackend` / `DeviceControlBackend` / `HostOSBackend`）、可视化普通宏编辑器、Luau 宏导入管理**与安装器正式签名快照自动门禁（`#27`，安装器门禁可按发版需要提前独立交付） | 依赖 `#46`, `#48` | 宏编排与三层后端回归、跨设备缺键降级验收与隔离安装器签名快照原位升级回归 |
 | **持续** | `#50` | 分阶段真机硬件验收辅助脚本（`H6-A` 脱敏采集）、PureAural `0.5` / 首款鼠键 / 无线电量 / 双机与休眠隔离 / 不可变制品与正式安装器发版总闭环 | 与 `P2`–`P6` 同步分检查点推进，不推迟至末尾 | 脱敏型号级真机证据归档 |
+
+> **实施进度快照（不改变上表设计决策与验收门禁）**：截至 `0a80eb1`，`P0`–`P3`、`P4-A`/`P4-B`/`P4-C`（`core-audio`，`9ab1ec7`/`31f024e`）/`P4-D`（`ble-gatt`，`9ab1ec7`）、`P5`、`P6-A`、`P6-B` 及 `P6-C` 后端/平台/安装器加固（`9ab1ec7`、`a6af018`/`459d071`、`9e50133`、`40f33ed`、`31f024e`）均已合入 `main`；`P6-C` 桌面 `Profiles`/`Macros` UI 与 `-Suite automation` 随 Wave 2 同批合入；`#50` 各阶段真机硬件验收与 `rigpanel-worker.exe` Release 体积调优（当前 `4.87 MB` vs 目标 `3.5 MB`）仍待完成。详见 [架构与扩展](architecture.md#已合入主线含-stage-2b--wave-2)。
 
 ## 四、统一量化验收门禁（区分静态、基准、ETW 与分协议真机门禁）
 
