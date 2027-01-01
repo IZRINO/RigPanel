@@ -502,6 +502,10 @@ impl Panel {
             devices,
             connected_models,
         });
+        let profiles_page = panel.ensure_profiles_page(window, cx);
+        profiles_page.update(cx, |page, cx| page.install_smoke_fixture(cx));
+        let macros_page = panel.ensure_macros_page(window, cx);
+        macros_page.update(cx, |page, cx| page.install_smoke_fixture(window, cx));
         panel
     }
 

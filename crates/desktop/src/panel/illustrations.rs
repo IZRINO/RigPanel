@@ -63,6 +63,7 @@ gpui_kit::assets::icon_assets!(
         FolderOpen,
         Inbox,
         Info,
+        Layers,
         LayoutGrid,
         Loader,
         Minus,
@@ -80,6 +81,7 @@ gpui_kit::assets::icon_assets!(
         WindowMaximize,
         WindowMinimize,
         WindowRestore,
+        Workflow,
     ]
 );
 

@@ -29,8 +29,10 @@ mod debug_output;
 mod direct_consent;
 pub(crate) mod home;
 pub(crate) mod illustrations;
+pub(crate) mod macros;
 pub(crate) mod plugin_management;
 mod plugin_sources;
+pub(crate) mod profiles;
 mod rail;
 mod readbacks;
 mod selection;
@@ -121,6 +123,7 @@ fn run(
             ..Default::default()
         };
         cx.on_window_closed(|cx, _| {
+            crate::lifecycle::trigger_macro_release_all("window_close");
             if cx.windows().is_empty() {
                 cx.quit();
             }
@@ -185,12 +188,20 @@ fn run(
             let pause_executor = cx.foreground_executor().clone();
             let pause_app = cx.to_async();
             hide_lifecycle.set_on_system_paused(move |paused| {
+                if paused {
+                    crate::lifecycle::trigger_macro_release_all("power_suspend");
+                }
                 let weak = pause_weak.clone();
                 let mut app = pause_app.clone();
                 pause_executor
                     .spawn(async move {
-                        let _ = weak.update(&mut app, |panel, _| {
+                        let _ = weak.update(&mut app, |panel, cx| {
                             panel.set_system_paused_from_taskbar(paused);
+                            panel.set_macro_global_paused(
+                                paused,
+                                if paused { "global_pause" } else { "resume" },
+                                cx,
+                            );
                         });
                     })
                     .detach();
@@ -217,6 +228,7 @@ fn run(
         })
         .detach();
     });
+    crate::lifecycle::trigger_macro_release_all("shutdown");
     lifecycle.shutdown();
     if failed.get() {
         ExitCode::FAILURE
@@ -529,6 +541,10 @@ struct Panel {
     forced_theme: Option<ThemeMode>,
     app_settings_open: bool,
     app_settings_focus: FocusHandle,
+    profiles_open: bool,
+    macros_open: bool,
+    profiles_page: Option<Entity<profiles::ProfilesPage>>,
+    macros_page: Option<Entity<macros::MacrosPage>>,
     license_details: Option<Entity<app_preferences::LicenseText>>,
     plugin_management: Option<Entity<PluginManagement>>,
     _plugin_management_events: Option<Subscription>,
@@ -693,6 +709,8 @@ impl Panel {
             self.app_settings_open = false;
             self.license_details = None;
         }
+        self.profiles_open = false;
+        self.macros_open = false;
         if let Some(row) = self
             .dashboard
             .as_ref()
@@ -825,6 +843,10 @@ impl Panel {
             forced_theme: None,
             app_settings_open: false,
             app_settings_focus: cx.focus_handle(),
+            profiles_open: false,
+            macros_open: false,
+            profiles_page: None,
+            macros_page: None,
             license_details: None,
             plugin_management: None,
             _plugin_management_events: None,
@@ -939,6 +961,77 @@ impl Panel {
                 .is_some_and(|p| p.read(cx).blocks_exit())
     }
 
+    fn set_macro_global_paused(
+        &mut self,
+        paused: bool,
+        reason: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(page) = &self.macros_page {
+            page.update(cx, |page, cx| {
+                page.set_global_paused(paused, reason);
+                if paused {
+                    page.release_all_inputs(reason);
+                }
+                cx.notify();
+            });
+        }
+    }
+
+    fn ensure_profiles_page(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<profiles::ProfilesPage> {
+        if let Some(page) = &self.profiles_page {
+            return page.clone();
+        }
+        let ctx = self.platform_ctx.clone();
+        let page = cx.new(|cx| profiles::ProfilesPage::new(ctx, window, cx));
+        self.profiles_page = Some(page.clone());
+        page
+    }
+
+    fn ensure_macros_page(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<macros::MacrosPage> {
+        if let Some(page) = &self.macros_page {
+            return page.clone();
+        }
+        let ctx = self.platform_ctx.clone();
+        let page = cx.new(|cx| macros::MacrosPage::new(ctx, window, cx));
+        self.macros_page = Some(page.clone());
+        page
+    }
+
+    fn sync_profiles_devices(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = &self.profiles_page else {
+            return;
+        };
+        let devices = self
+            .dashboard
+            .as_ref()
+            .map(|d| {
+                d.devices
+                    .iter()
+                    .map(|row| {
+                        (
+                            row.telemetry.logical_device.clone().unwrap_or_else(|| {
+                                rigpanel_platform::LogicalDeviceId::new(row.plugin_id.clone())
+                            }),
+                            row.name.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        page.update(cx, |page, _| {
+            page.set_known_devices(devices);
+        });
+    }
+
     fn active_route(&self) -> ActiveRoute {
         if self.settings.is_some() {
             ActiveRoute::DeviceSettings
@@ -946,6 +1039,10 @@ impl Panel {
             ActiveRoute::AppSettings
         } else if self.plugin_management.is_some() {
             ActiveRoute::Plugins
+        } else if self.profiles_open {
+            ActiveRoute::Profiles
+        } else if self.macros_open {
+            ActiveRoute::Macros
         } else {
             ActiveRoute::Devices
         }
@@ -992,6 +1089,8 @@ impl Panel {
         }
         let next = match target {
             RailDestination::Devices => ActiveRoute::Devices,
+            RailDestination::Profiles => ActiveRoute::Profiles,
+            RailDestination::Macros => ActiveRoute::Macros,
             RailDestination::Plugins => ActiveRoute::Plugins,
             RailDestination::AppSettings => ActiveRoute::AppSettings,
         };
@@ -1021,6 +1120,8 @@ impl Panel {
             self.app_settings_open = false;
             self.license_details = None;
         }
+        self.profiles_open = false;
+        self.macros_open = false;
         match next {
             ActiveRoute::Devices => {
                 self.focus.focus(window, cx);
@@ -1029,6 +1130,22 @@ impl Panel {
                 } else {
                     self.refresh_plugin_catalog_when_idle(cx);
                 }
+            }
+            ActiveRoute::Profiles => {
+                let page = self.ensure_profiles_page(window, cx);
+                self.sync_profiles_devices(cx);
+                page.update(cx, |page, cx| {
+                    page.load_from_disk_if_needed(cx);
+                    page.focus_page(window, cx);
+                });
+                self.profiles_open = true;
+            }
+            ActiveRoute::Macros => {
+                let page = self.ensure_macros_page(window, cx);
+                page.update(cx, |page, cx| {
+                    page.focus_page(window, cx);
+                });
+                self.macros_open = true;
             }
             ActiveRoute::Plugins => {
                 if needs_refresh {
@@ -1164,6 +1281,8 @@ impl Panel {
         self.busy.is_none()
             && self.settings.is_none()
             && !self.app_settings_open
+            && !self.profiles_open
+            && !self.macros_open
             && self.plugin_management.is_none()
             && (self.telemetry.values().any(|cache| !cache.is_empty())
                 || self.battery_visible_on_home())
@@ -1507,7 +1626,12 @@ impl Panel {
                 view.busy = None;
                 let available = snapshot.is_ok();
                 view.receive(Update::Snapshot(snapshot, rejected_plugins, None), cx);
-                if available && !view.app_settings_open && view.plugin_management.is_none() {
+                if available
+                    && !view.app_settings_open
+                    && !view.profiles_open
+                    && !view.macros_open
+                    && view.plugin_management.is_none()
+                {
                     view.show_settings(&id, expected_sha256.as_deref(), window, cx);
                 }
                 cx.notify();
@@ -1722,6 +1846,18 @@ impl Render for Panel {
                 .settings
                 .as_ref()
                 .expect("settings route active")
+                .clone()
+                .into_any_element(),
+            ActiveRoute::Profiles => self
+                .profiles_page
+                .as_ref()
+                .expect("profiles route active")
+                .clone()
+                .into_any_element(),
+            ActiveRoute::Macros => self
+                .macros_page
+                .as_ref()
+                .expect("macros route active")
                 .clone()
                 .into_any_element(),
             ActiveRoute::AppSettings => self.render_app_preferences(shell, cx).into_any_element(),

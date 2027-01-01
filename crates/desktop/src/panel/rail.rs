@@ -1,4 +1,4 @@
-//! Persistent `64px` left navigation rail (`设备` / `插件` / `设置`).
+//! Persistent `64px` left navigation rail (`设备` / `配置` / `宏` / `插件` / `设置`).
 //! Collapses to a compact horizontal top switcher bar below `640px` client width so
 //! `520×400` windows retain full content width.
 
@@ -21,6 +21,8 @@ const COMPACT_BREAKPOINT: Pixels = px(640.);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ActiveRoute {
     Devices,
+    Profiles,
+    Macros,
     Plugins,
     AppSettings,
     DeviceSettings,
@@ -30,6 +32,8 @@ impl ActiveRoute {
     pub(super) fn rail_selection(self) -> RailDestination {
         match self {
             Self::Devices | Self::DeviceSettings => RailDestination::Devices,
+            Self::Profiles => RailDestination::Profiles,
+            Self::Macros => RailDestination::Macros,
             Self::Plugins => RailDestination::Plugins,
             Self::AppSettings => RailDestination::AppSettings,
         }
@@ -39,16 +43,26 @@ impl ActiveRoute {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RailDestination {
     Devices,
+    Profiles,
+    Macros,
     Plugins,
     AppSettings,
 }
 
 impl RailDestination {
-    const ALL: [Self; 3] = [Self::Devices, Self::Plugins, Self::AppSettings];
+    const ALL: [Self; 5] = [
+        Self::Devices,
+        Self::Profiles,
+        Self::Macros,
+        Self::Plugins,
+        Self::AppSettings,
+    ];
 
     pub(super) fn id(self) -> &'static str {
         match self {
             Self::Devices => "nav-devices",
+            Self::Profiles => "nav-profiles",
+            Self::Macros => "nav-macros",
             Self::Plugins => "nav-plugins",
             Self::AppSettings => "nav-app-settings",
         }
@@ -57,6 +71,8 @@ impl RailDestination {
     pub(super) fn short_label(self) -> &'static str {
         match self {
             Self::Devices => "设备",
+            Self::Profiles => "配置",
+            Self::Macros => "宏",
             Self::Plugins => "插件",
             Self::AppSettings => "设置",
         }
@@ -65,6 +81,8 @@ impl RailDestination {
     pub(super) fn tooltip_label(self) -> &'static str {
         match self {
             Self::Devices => "我的设备",
+            Self::Profiles => "配置与前景联动",
+            Self::Macros => "宏与脚本",
             Self::Plugins => "插件管理",
             Self::AppSettings => "应用设置",
         }
@@ -73,6 +91,8 @@ impl RailDestination {
     fn icon(self) -> Icon {
         match self {
             Self::Devices => Icon::new(AssetIcon::LayoutGrid),
+            Self::Profiles => Icon::new(AssetIcon::Layers),
+            Self::Macros => Icon::new(AssetIcon::Workflow),
             Self::Plugins => Icon::new(AssetIcon::Plug),
             Self::AppSettings => Icon::new(IconName::Settings),
         }
@@ -209,8 +229,8 @@ pub(super) fn render(
             if compact {
                 button
                     .h(px(32.))
-                    .px_3()
-                    .gap_2()
+                    .px_2()
+                    .gap_1()
                     .flex_shrink_0()
                     .child(dest.icon().size(px(16.)).flex_shrink_0())
                     .child(
@@ -307,6 +327,14 @@ mod tests {
             RailDestination::Devices
         );
         assert_eq!(
+            ActiveRoute::Profiles.rail_selection(),
+            RailDestination::Profiles
+        );
+        assert_eq!(
+            ActiveRoute::Macros.rail_selection(),
+            RailDestination::Macros
+        );
+        assert_eq!(
             ActiveRoute::Plugins.rail_selection(),
             RailDestination::Plugins
         );
@@ -330,6 +358,8 @@ mod tests {
     fn rail_labels_use_plain_chinese_and_avoid_page_heading_collisions() {
         let pairs = [
             (RailDestination::Devices, "设备", "我的设备"),
+            (RailDestination::Profiles, "配置", "配置与前景联动"),
+            (RailDestination::Macros, "宏", "宏与脚本"),
             (RailDestination::Plugins, "插件", "插件管理"),
             (RailDestination::AppSettings, "设置", "应用设置"),
         ];

@@ -14,6 +14,34 @@ pub(crate) use tray::Lifecycle;
 #[cfg(all(windows, test))]
 pub(crate) use tray::TrayPresentation;
 
+use std::sync::{Mutex, OnceLock};
+
+type ReleaseHook = Box<dyn Fn(&'static str) + Send + Sync + 'static>;
+
+fn release_hooks() -> &'static Mutex<Vec<ReleaseHook>> {
+    static HOOKS: OnceLock<Mutex<Vec<ReleaseHook>>> = OnceLock::new();
+    HOOKS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Register a shutdown/suspend/exit/pause callback that releases any held macro
+/// inputs (`IrRuntime::release_all_inputs` / `shutdown`) so keys never stick.
+pub(crate) fn register_macro_release_hook(hook: impl Fn(&'static str) + Send + Sync + 'static) {
+    if let Ok(mut hooks) = release_hooks().lock() {
+        hooks.push(Box::new(hook));
+    }
+}
+
+/// Invoke all registered macro release hooks with a diagnostic reason string
+/// (`"window_close"`, `"exit"`, `"shutdown"`, `"power_suspend"`, `"global_pause"`).
+/// Idempotent and safe to call from any exit path.
+pub(crate) fn trigger_macro_release_all(reason: &'static str) {
+    if let Ok(guard) = release_hooks().lock() {
+        for hook in guard.iter() {
+            hook(reason);
+        }
+    }
+}
+
 fn starts_hidden(
     requested: bool,
     launch_on_startup: bool,
@@ -85,5 +113,38 @@ mod tests {
         assert!(!acknowledge_wake(false, false, || panic!("no window yet")));
         assert!(!acknowledge_wake(false, true, || false));
         assert!(acknowledge_wake(false, true, || true));
+    }
+
+    #[test]
+    fn macro_release_hooks_fire_for_exit_suspend_shutdown_and_pause_reasons() {
+        use std::sync::{Arc, Mutex};
+
+        let recorded: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&recorded);
+        register_macro_release_hook(move |reason| {
+            if let Ok(mut guard) = sink.lock() {
+                guard.push(reason);
+            }
+        });
+        for reason in [
+            "global_pause",
+            "power_suspend",
+            "window_close",
+            "exit",
+            "shutdown",
+        ] {
+            trigger_macro_release_all(reason);
+        }
+        let guard = recorded.lock().unwrap();
+        assert_eq!(
+            *guard,
+            vec![
+                "global_pause",
+                "power_suspend",
+                "window_close",
+                "exit",
+                "shutdown"
+            ]
+        );
     }
 }
