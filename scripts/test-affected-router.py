@@ -75,6 +75,7 @@ class TestAffectedRouter(unittest.TestCase):
         plan = run_router("crates/devices/src/hid_metadata.rs")
         self.assertEqual(plan["mode"], "targeted")
         self.assertEqual(plan["cargo_test_packages"], ["rigpanel-cli", "rigpanel-devices"])
+        self.assertFalse(plan["run_transports_optional_features"])
         self.assertEqual(plan["smoke_suites"], [])
         self.assertEqual(plan["python_suites"], [])
         self.assertFalse(plan["run_scoped_worker"])
@@ -83,16 +84,54 @@ class TestAffectedRouter(unittest.TestCase):
         plan = run_router("crates/devices/src/events.rs")
         self.assertEqual(plan["mode"], "targeted")
         self.assertEqual(plan["cargo_test_packages"], ["rigpanel-devices"])
-        self.assertTrue(plan["run_devices_optional_features"])
+        self.assertFalse(plan["run_transports_optional_features"])
         self.assertEqual(plan["smoke_suites"], [])
 
-    def test_devices_core_audio_and_ble_gatt_enable_optional_features(self) -> None:
-        plan = run_router("crates/devices/src/core_audio.rs", "crates/devices/src/ble_gatt.rs")
+    def test_devices_public_topology_also_checks_transports_optional_features(self) -> None:
+        lib_plan = run_router("crates/devices/src/lib.rs")
+        self.assertEqual(lib_plan["mode"], "targeted")
+        self.assertEqual(lib_plan["cargo_test_packages"], ["rigpanel-cli", "rigpanel-devices"])
+        self.assertTrue(lib_plan["run_transports_optional_features"])
+        self.assertFalse(lib_plan["run_notices_check"])
+
+        toml_plan = run_router("crates/devices/Cargo.toml")
+        self.assertEqual(toml_plan["mode"], "targeted")
+        self.assertEqual(toml_plan["cargo_test_packages"], ["rigpanel-cli", "rigpanel-devices"])
+        self.assertTrue(toml_plan["run_transports_optional_features"])
+        self.assertTrue(toml_plan["run_notices_check"])
+
+    def test_transports_core_audio_and_ble_gatt_enable_optional_features(self) -> None:
+        plan = run_router(
+            "crates/transports/src/core_audio.rs",
+            "crates/transports/src/ble_gatt.rs",
+        )
         self.assertEqual(plan["mode"], "targeted")
-        self.assertEqual(plan["cargo_test_packages"], ["rigpanel-devices"])
-        self.assertTrue(plan["run_devices_optional_features"])
+        self.assertEqual(plan["matched_rules"], ["crate-transports"])
+        self.assertEqual(plan["cargo_test_packages"], [])
+        self.assertEqual(plan["cargo_clippy_packages"], [])
+        self.assertTrue(plan["run_transports_optional_features"])
         self.assertFalse(plan["run_p6c_macro_e2e"])
+        self.assertFalse(plan["run_notices_check"])
         self.assertEqual(plan["smoke_suites"], [])
+
+        toml_plan = run_router("crates/transports/Cargo.toml")
+        self.assertEqual(toml_plan["mode"], "targeted")
+        self.assertEqual(toml_plan["matched_rules"], ["crate-transports"])
+        self.assertTrue(toml_plan["run_transports_optional_features"])
+        self.assertTrue(toml_plan["run_notices_check"])
+
+    def test_router_script_targets_transports_crate_for_optional_features(self) -> None:
+        script_text = SCRIPT.read_text(encoding="utf-8")
+        self.assertNotIn("rigpanel-devices --features core-audio,ble-gatt", script_text)
+        self.assertNotIn("run_devices_optional_features", script_text)
+        self.assertIn(
+            "cargo clippy --locked -p rigpanel-transports --features core-audio,ble-gatt",
+            script_text,
+        )
+        self.assertIn(
+            "cargo test --locked -p rigpanel-transports --features core-audio,ble-gatt",
+            script_text,
+        )
 
     def test_cli_source_runs_plugin_source_suite_and_build(self) -> None:
         plan = run_router("crates/cli/src/plugin/source.rs")
@@ -157,7 +196,7 @@ class TestAffectedRouter(unittest.TestCase):
         self.assertTrue(plan["run_workspace_test"])
         self.assertTrue(plan["run_scoped_worker"])
         self.assertTrue(plan["run_worker_fixture_build"])
-        self.assertTrue(plan["run_devices_optional_features"])
+        self.assertTrue(plan["run_transports_optional_features"])
         self.assertTrue(plan["run_p6c_macro_e2e"])
         self.assertTrue(plan["run_macro_compile_isolation"])
         self.assertEqual(plan["python_suites"], [])
@@ -289,7 +328,7 @@ class TestAffectedRouter(unittest.TestCase):
         self.assertIn("plugin-sources", plan["smoke_suites"])
         self.assertIn("workbench", plan["smoke_suites"])
         self.assertIn("automation", plan["smoke_suites"])
-        self.assertTrue(plan["run_devices_optional_features"])
+        self.assertTrue(plan["run_transports_optional_features"])
         self.assertTrue(plan["run_p6c_macro_e2e"])
         self.assertTrue(plan["run_macro_compile_isolation"])
 
