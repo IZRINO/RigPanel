@@ -49,6 +49,10 @@ REQUIRED_STAGE_BINARIES = (
     "rigpanel-cli.exe",
 )
 REQUIRED_NOTICES_FILE = "THIRD_PARTY_NOTICES.md"
+REQUIRED_LICENSE_FILE = "LICENSE"
+FORBIDDEN_STAGE_FILENAMES = frozenset({"rigpanel-worker-fixture.exe"})
+FORBIDDEN_STAGE_SUFFIXES = (".pdb",)
+DEFAULT_ISS_DEFINES = {"AppVersion": "0.2.0", "StageDir": "stage"}
 CHECKSUMS_NAME = "SHA256SUMS.txt"
 
 FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
@@ -1189,10 +1193,17 @@ def verify_checksums_file(
     return len(listed)
 
 
+def check_forbidden_stage_file(rel: PurePosixPath) -> None:
+    lower_name = rel.name.lower()
+    if lower_name in FORBIDDEN_STAGE_FILENAMES or lower_name.endswith(FORBIDDEN_STAGE_SUFFIXES):
+        raise VerificationError(f"forbidden file in staging directory: {rel}")
+
+
 def verify_stage_dir(
     stage_dir: Path,
     *,
     notices_path: Path | None,
+    license_path: Path | None = None,
     checksums_path: Path | None,
     skip_checksums: bool,
 ) -> dict[str, int]:
@@ -1201,11 +1212,19 @@ def verify_stage_dir(
         ensure_plain_file(stage_dir / binary, nonempty=True)
     effective_notices = notices_path if notices_path is not None else (stage_dir / REQUIRED_NOTICES_FILE)
     ensure_plain_file(effective_notices, nonempty=True)
+    effective_license = license_path if license_path is not None else (stage_dir / REQUIRED_LICENSE_FILE)
+    ensure_plain_file(effective_license, nonempty=True)
+    required_count = len(REQUIRED_STAGE_BINARIES) + 2
 
     if skip_checksums:
-        return {"required_files": len(REQUIRED_STAGE_BINARIES) + 1, "checksums_verified": 0}
+        with os.scandir(stage_dir) as entries:
+            for item in entries:
+                check_forbidden_stage_file(PurePosixPath(item.name))
+        return {"required_files": required_count, "checksums_verified": 0}
 
     present = walk_regular_tree(stage_dir)
+    for rel in sorted(present):
+        check_forbidden_stage_file(rel)
     effective_checksums = checksums_path if checksums_path is not None else (stage_dir / CHECKSUMS_NAME)
     ensure_plain_file(effective_checksums, nonempty=True)
     count = verify_checksums_file(
@@ -1214,33 +1233,474 @@ def verify_stage_dir(
         reject_extra=True,
         all_files=present,
     )
-    return {"required_files": len(REQUIRED_STAGE_BINARIES) + 1, "checksums_verified": count}
+    return {"required_files": required_count, "checksums_verified": count}
 
 
-def parse_iss_sections(iss_text: str) -> dict[str, list[str]]:
-    sections: dict[str, list[str]] = {}
-    current = ""
+def _strip_iss_pp_comment(line: str) -> str:
+    in_quote: str | None = None
+    idx = 0
+    length = len(line)
+    while idx < length:
+        ch = line[idx]
+        if in_quote is not None:
+            if ch == in_quote:
+                if in_quote == "'" and idx + 1 < length and line[idx + 1] == "'":
+                    idx += 2
+                    continue
+                in_quote = None
+            idx += 1
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+            idx += 1
+            continue
+        if ch == ";" or (ch == "/" and idx + 1 < length and line[idx + 1] == "/"):
+            return line[:idx].rstrip()
+        idx += 1
+    return line.rstrip()
+
+
+def _k_not(value: bool | None) -> bool | None:
+    return None if value is None else (not value)
+
+
+def _k_and(left: bool | None, right: bool | None) -> bool | None:
+    if left is False or right is False:
+        return False
+    if left is True and right is True:
+        return True
+    return None
+
+
+def _k_or(left: bool | None, right: bool | None) -> bool | None:
+    if left is True or right is True:
+        return True
+    if left is False and right is False:
+        return False
+    return None
+
+
+def _pp_value_to_bool(value: object) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value != 0
+    if isinstance(value, str):
+        return bool(value)
+    return None
+
+
+def _parse_pp_literal(raw: str) -> tuple[bool, object]:
+    stripped = raw.strip()
+    lower = stripped.lower()
+    if lower == "true":
+        return True, True
+    if lower == "false":
+        return True, False
+    if re.fullmatch(r"(?:0[xX][0-9a-fA-F]+|[0-9]+)", stripped):
+        return True, int(stripped, 0)
+    if len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in ('"', "'"):
+        return True, stripped[1:-1]
+    return False, None
+
+
+def _tokenize_pp_expr(expr: str) -> list[tuple[str, str]] | None:
+    tokens: list[tuple[str, str]] = []
+    idx = 0
+    length = len(expr)
+    while idx < length:
+        ch = expr[idx]
+        if ch.isspace():
+            idx += 1
+            continue
+        if expr.startswith("&&", idx) or expr.startswith("||", idx) or expr.startswith("==", idx) or expr.startswith("!=", idx):
+            tokens.append(("OP", expr[idx : idx + 2]))
+            idx += 2
+            continue
+        if ch in "(),!":
+            tokens.append((ch, ch))
+            idx += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            end = idx + 1
+            while end < length and expr[end] != quote:
+                end += 1
+            if end >= length:
+                return None
+            tokens.append(("STR", expr[idx + 1 : end]))
+            idx = end + 1
+            continue
+        if ch.isdigit():
+            end = idx
+            while end < length and (expr[end].isalnum() or expr[end] == "_"):
+                end += 1
+            tokens.append(("NUM", expr[idx:end]))
+            idx = end
+            continue
+        if ch.isalpha() or ch == "_":
+            end = idx
+            while end < length and (expr[end].isalnum() or expr[end] == "_"):
+                end += 1
+            tokens.append(("IDENT", expr[idx:end]))
+            idx = end
+            continue
+        return None
+    return tokens
+
+
+def _eval_pp_symbol_defined(
+    name: str,
+    defined_vars: dict[str, str | None],
+    explicitly_undefined: set[str],
+) -> bool | None:
+    key = name.lower()
+    if key in defined_vars:
+        return True
+    if key in explicitly_undefined:
+        return False
+    return None
+
+
+def _eval_pp_expr(
+    expr: str,
+    defined_vars: dict[str, str | None],
+    explicitly_undefined: set[str],
+) -> bool | None:
+    tokens = _tokenize_pp_expr(expr)
+    if not tokens:
+        return None
+    pos = 0
+
+    def peek() -> tuple[str, str] | None:
+        return tokens[pos] if pos < len(tokens) else None
+
+    def consume() -> tuple[str, str]:
+        nonlocal pos
+        tok = tokens[pos]
+        pos += 1
+        return tok
+
+    def parse_or() -> tuple[bool, object]:
+        known, val = parse_and()
+        acc = _pp_value_to_bool(val) if known else None
+        while True:
+            tok = peek()
+            if tok is not None and ((tok[0] == "OP" and tok[1] == "||") or (tok[0] == "IDENT" and tok[1].lower() == "or")):
+                consume()
+                r_known, r_val = parse_and()
+                r_bool = _pp_value_to_bool(r_val) if r_known else None
+                acc = _k_or(acc, r_bool)
+                known = acc is not None
+                val = acc
+            else:
+                break
+        return known, val
+
+    def parse_and() -> tuple[bool, object]:
+        known, val = parse_cmp()
+        acc = _pp_value_to_bool(val) if known else None
+        while True:
+            tok = peek()
+            if tok is not None and ((tok[0] == "OP" and tok[1] == "&&") or (tok[0] == "IDENT" and tok[1].lower() == "and")):
+                consume()
+                r_known, r_val = parse_cmp()
+                r_bool = _pp_value_to_bool(r_val) if r_known else None
+                acc = _k_and(acc, r_bool)
+                known = acc is not None
+                val = acc
+            else:
+                break
+        return known, val
+
+    def parse_cmp() -> tuple[bool, object]:
+        l_known, l_val = parse_unary()
+        tok = peek()
+        if tok is not None and tok[0] == "OP" and tok[1] in ("==", "!="):
+            op = consume()[1]
+            r_known, r_val = parse_unary()
+            if not l_known or not r_known:
+                return False, None
+            equal = l_val == r_val and type(l_val) is type(r_val)
+            return True, (equal if op == "==" else not equal)
+        return l_known, l_val
+
+    def parse_unary() -> tuple[bool, object]:
+        tok = peek()
+        if tok is not None and (tok[0] == "!" or (tok[0] == "IDENT" and tok[1].lower() == "not")):
+            consume()
+            known, val = parse_unary()
+            res = _k_not(_pp_value_to_bool(val) if known else None)
+            return (res is not None), res
+        return parse_primary()
+
+    def skip_balanced_parens() -> bool:
+        nonlocal pos
+        if peek() is None or peek()[0] != "(":
+            return False
+        depth = 0
+        while pos < len(tokens):
+            tok = consume()
+            if tok[0] == "(":
+                depth += 1
+            elif tok[0] == ")":
+                depth -= 1
+                if depth == 0:
+                    return True
+        return False
+
+    def parse_primary() -> tuple[bool, object]:
+        tok = peek()
+        if tok is None:
+            return False, None
+        kind, text = tok
+        if kind == "(":
+            consume()
+            res = parse_or()
+            if peek() is None or peek()[0] != ")":
+                return False, None
+            consume()
+            return res
+        if kind == "STR":
+            consume()
+            return True, text
+        if kind == "NUM":
+            consume()
+            try:
+                return True, int(text, 0)
+            except ValueError:
+                return False, None
+        if kind == "IDENT":
+            consume()
+            lower = text.lower()
+            if lower == "true":
+                return True, True
+            if lower == "false":
+                return True, False
+            if lower == "defined" and peek() is not None and peek()[0] == "(":
+                consume()
+                arg = peek()
+                if arg is None or arg[0] != "IDENT":
+                    return False, None
+                sym = consume()[1]
+                if peek() is None or peek()[0] != ")":
+                    return False, None
+                consume()
+                state = _eval_pp_symbol_defined(sym, defined_vars, explicitly_undefined)
+                return (state is not None), state
+            if peek() is not None and peek()[0] == "(":
+                if not skip_balanced_parens():
+                    return False, None
+                return False, None
+            key = lower
+            if key in defined_vars:
+                raw_val = defined_vars[key]
+                if raw_val is None:
+                    return False, None
+                return _parse_pp_literal(raw_val)
+            return False, None
+        return False, None
+
+    try:
+        known, value = parse_or()
+    except (IndexError, ValueError):
+        return None
+    if pos != len(tokens):
+        return None
+    return _pp_value_to_bool(value) if known else None
+
+
+def parse_iss_sections_with_pp(
+    iss_text: str,
+    *,
+    defines: dict[str, str] | None = None,
+    undefines: set[str] | None = None,
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """Parse Inno Setup sections while tracking tri-state preprocessor branches."""
+    effective_defines = DEFAULT_ISS_DEFINES if defines is None else defines
+    defined_vars: dict[str, str | None] = {k.lower(): v for k, v in effective_defines.items()}
+    explicitly_undefined: set[str] = {k.lower() for k in (undefines or set())} - set(defined_vars)
+
+    unconditional: dict[str, list[str]] = {}
+    reachable: dict[str, list[str]] = {}
+    current_section = ""
+    # Each frame: [parent_state, any_true, any_unknown, current_state, saw_else]
+    stack: list[list[bool | None]] = []
+
+    def outer_state() -> bool | None:
+        return stack[-1][3] if stack else True
+
+    def combine(outer: bool | None, cond: bool | None) -> bool | None:
+        if outer is False:
+            return False
+        if outer is True:
+            return cond
+        return False if cond is False else None
+
     for raw_line in iss_text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith(";"):
+        stripped = raw_line.strip()
+        if not stripped:
             continue
-        if line.startswith("[") and line.endswith("]") and len(line) > 2:
-            current = line[1:-1].strip().lower()
-            sections.setdefault(current, [])
+        if stripped.startswith("#"):
+            pp_line = _strip_iss_pp_comment(stripped[1:]).strip()
+            match = re.match(r"^([A-Za-z]+)(?:\s+(.*))?$", pp_line)
+            if not match:
+                continue
+            directive = match.group(1).lower()
+            rest = (match.group(2) or "").strip()
+
+            if directive in ("if", "ifdef", "ifndef"):
+                parent = outer_state()
+                if parent is False:
+                    cond: bool | None = False
+                elif directive == "if":
+                    cond = _eval_pp_expr(rest, defined_vars, explicitly_undefined)
+                else:
+                    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", rest):
+                        cond = None
+                    else:
+                        is_def = _eval_pp_symbol_defined(rest, defined_vars, explicitly_undefined)
+                        cond = is_def if directive == "ifdef" else _k_not(is_def)
+                cur = combine(parent, cond)
+                stack.append([parent, (parent is not False and cond is True), (parent is not False and cond is None), cur, False])
+                continue
+
+            if directive == "elif":
+                if not stack:
+                    raise VerificationError("unmatched #elif in rigpanel.iss")
+                frame = stack[-1]
+                if frame[4]:
+                    raise VerificationError("unexpected #elif after #else in rigpanel.iss")
+                parent = frame[0]
+                if parent is False or frame[1]:
+                    frame[3] = False
+                else:
+                    cond = _eval_pp_expr(rest, defined_vars, explicitly_undefined)
+                    if cond is False:
+                        frame[3] = False
+                    elif cond is True:
+                        frame[3] = None if frame[2] else True
+                        frame[1] = True
+                    else:
+                        frame[3] = None
+                        frame[2] = True
+                continue
+
+            if directive == "else":
+                if not stack:
+                    raise VerificationError("unmatched #else in rigpanel.iss")
+                frame = stack[-1]
+                if frame[4]:
+                    raise VerificationError("duplicate #else in rigpanel.iss")
+                frame[4] = True
+                parent = frame[0]
+                if parent is False or frame[1]:
+                    frame[3] = False
+                elif frame[2]:
+                    frame[3] = None
+                else:
+                    frame[3] = True
+                continue
+
+            if directive == "endif":
+                if not stack:
+                    raise VerificationError("unmatched #endif in rigpanel.iss")
+                stack.pop()
+                continue
+
+            state = outer_state()
+            if state is False:
+                continue
+
+            if directive == "error" and state is True:
+                raise VerificationError(f"rigpanel.iss contains active #error directive: {rest}")
+
+            if directive == "define":
+                def_match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\s+(.*))?$", rest)
+                if def_match and not rest[len(def_match.group(1)):].startswith("("):
+                    key = def_match.group(1).lower()
+                    raw_val = (def_match.group(2) or "").strip()
+                    if state is True:
+                        if not raw_val:
+                            defined_vars[key] = None
+                        elif raw_val.lower() in defined_vars and defined_vars[raw_val.lower()] is not None:
+                            defined_vars[key] = defined_vars[raw_val.lower()]
+                        else:
+                            defined_vars[key] = raw_val
+                        explicitly_undefined.discard(key)
+                    else:
+                        defined_vars.pop(key, None)
+                        explicitly_undefined.discard(key)
+                continue
+
+            if directive == "undef":
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", rest):
+                    key = rest.lower()
+                    defined_vars.pop(key, None)
+                    if state is True:
+                        explicitly_undefined.add(key)
+                    else:
+                        explicitly_undefined.discard(key)
+                continue
+
             continue
-        sections.setdefault(current, []).append(line)
-    return sections
+
+        if stripped.startswith(";"):
+            continue
+        state = outer_state()
+        if state is False:
+            continue
+        if stripped.startswith("[") and stripped.endswith("]") and len(stripped) > 2:
+            current_section = stripped[1:-1].strip().lower()
+            reachable.setdefault(current_section, [])
+            if state is True:
+                unconditional.setdefault(current_section, [])
+            continue
+        reachable.setdefault(current_section, []).append(stripped)
+        if state is True:
+            unconditional.setdefault(current_section, []).append(stripped)
+
+    if stack:
+        raise VerificationError("unterminated preprocessor conditional in rigpanel.iss")
+    return unconditional, reachable
 
 
-def verify_iss(iss_path: Path) -> None:
+def parse_iss_sections(
+    iss_text: str,
+    *,
+    defines: dict[str, str] | None = None,
+    undefines: set[str] | None = None,
+) -> dict[str, list[str]]:
+    unconditional, _ = parse_iss_sections_with_pp(iss_text, defines=defines, undefines=undefines)
+    return unconditional
+
+
+def _extract_iss_source_value(line: str) -> str | None:
+    match = re.search(r'(?i)\bSource:\s*(?:"([^"]*)"|([^;\s]*))', line)
+    if not match:
+        return None
+    return match.group(1) if match.group(1) is not None else match.group(2)
+
+
+def _is_forbidden_iss_source(source_value: str) -> bool:
+    name = source_value.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return name in FORBIDDEN_STAGE_FILENAMES or name.endswith(FORBIDDEN_STAGE_SUFFIXES)
+
+
+def verify_iss(
+    iss_path: Path,
+    *,
+    defines: dict[str, str] | None = None,
+    undefines: set[str] | None = None,
+) -> None:
     raw = read_bounded_plain_file(iss_path, 512 * 1024)
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         raise VerificationError("rigpanel.iss is not valid UTF-8") from exc
-    sections = parse_iss_sections(text)
+    unconditional, reachable = parse_iss_sections_with_pp(text, defines=defines, undefines=undefines)
 
-    setup_lines = "\n".join(sections.get("setup", []))
+    setup_lines = "\n".join(unconditional.get("setup", []))
     if not re.search(r"(?im)^PrivilegesRequired\s*=\s*lowest\s*$", setup_lines):
         raise VerificationError("rigpanel.iss must require lowest privileges (per-user install)")
     if not re.search(r"(?im)^AppId\s*=", setup_lines):
@@ -1250,18 +1710,34 @@ def verify_iss(iss_path: Path) -> None:
         raise VerificationError(
             "rigpanel.iss must set MinVersion=10.0.19041 (Windows 10 2004+ and Windows 11)"
         )
+    for line in reachable.get("setup", []):
+        priv_match = re.match(r"(?i)^PrivilegesRequired\s*=\s*(.+?)\s*$", line)
+        if priv_match and priv_match.group(1).strip().lower() != "lowest":
+            raise VerificationError("rigpanel.iss must require lowest privileges in all reachable branches")
+        mv_match = re.match(r"(?i)^MinVersion\s*=\s*(.+?)\s*$", line)
+        if mv_match and mv_match.group(1).strip() != "10.0.19041":
+            raise VerificationError(
+                "rigpanel.iss must set MinVersion=10.0.19041 in all reachable branches"
+            )
 
-    files_lines = sections.get("files", [])
-    for required in (*REQUIRED_STAGE_BINARIES, REQUIRED_NOTICES_FILE):
+    files_unconditional = unconditional.get("files", [])
+    for required in (*REQUIRED_STAGE_BINARIES, REQUIRED_NOTICES_FILE, REQUIRED_LICENSE_FILE):
         matched = any(
-            re.search(rf'(?i)Source:\s*"[^"]*{re.escape(required)}"', line)
-            and re.search(r'(?i)DestDir:\s*"\{app\}"', line)
-            for line in files_lines
+            re.search(rf'(?i)\bSource:\s*"(?:[^"]*[\\/])?{re.escape(required)}"', line)
+            and re.search(r'(?i)\bDestDir:\s*"\{app\}"', line)
+            for line in files_unconditional
         )
         if not matched:
-            raise VerificationError(f"rigpanel.iss [Files] must bundle {required} into {{app}}")
+            raise VerificationError(
+                f"rigpanel.iss [Files] must unconditionally bundle {required} into {{app}}"
+            )
 
-    for line in sections.get("installdelete", []):
+    for line in reachable.get("files", []):
+        source_val = _extract_iss_source_value(line)
+        if source_val is not None and _is_forbidden_iss_source(source_val):
+            raise VerificationError(f"rigpanel.iss [Files] must not bundle forbidden file: {source_val}")
+
+    for line in reachable.get("installdelete", []):
         lower = line.lower()
         if any(token in lower for token in ("{localappdata}", "grants", "presets", "app-settings.json")):
             raise VerificationError("rigpanel.iss [InstallDelete] must never delete user data")
@@ -1273,19 +1749,20 @@ def verify_iss(iss_path: Path) -> None:
                 "rigpanel.iss [InstallDelete] may only replace owned {app}\\plugin-snapshot"
             )
 
-    for line in sections.get("uninstalldelete", []):
+    for line in reachable.get("uninstalldelete", []):
         lower = line.lower()
         if any(token in lower for token in ("{localappdata}", "grants", "presets", "app-settings.json")):
             raise VerificationError("rigpanel.iss [UninstallDelete] must not unconditionally wipe user data")
 
-    code_text = "\n".join(sections.get("code", []))
-    if "PrepareToInstall" not in code_text or "{localappdata}\\RigPanel" not in code_text:
+    code_unconditional = "\n".join(unconditional.get("code", []))
+    if "PrepareToInstall" not in code_unconditional or "{localappdata}\\RigPanel" not in code_unconditional:
         raise VerificationError("rigpanel.iss must guard install dir against overlapping user data dir")
-    if re.search(r"\bremovelocaldata\b", code_text, flags=re.IGNORECASE):
-        code_lines = sections.get("code", [])
+    code_reachable_lines = reachable.get("code", [])
+    code_reachable_text = "\n".join(code_reachable_lines)
+    if re.search(r"\bremovelocaldata\b", code_reachable_text, flags=re.IGNORECASE):
         routines: dict[str, list[str]] = {}
         current_name = ""
-        for line in code_lines:
+        for line in code_reachable_lines:
             cleaned = re.sub(r"//.*", "", line)
             header = re.match(r"(?i)^(?:procedure|function)\s+([A-Za-z_][A-Za-z0-9_]*)\b", cleaned)
             if header:
@@ -1381,6 +1858,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--snapshot-dir", type=Path, help="signed offline plugin snapshot directory to verify")
     parser.add_argument("--stage-dir", type=Path, help="installer staging/release directory to verify")
     parser.add_argument("--notices-path", type=Path, help="override path to THIRD_PARTY_NOTICES.md when checking --stage-dir")
+    parser.add_argument("--license-path", type=Path, help="override path to LICENSE when checking --stage-dir")
     parser.add_argument("--checksums", type=Path, help="path to SHA256SUMS.txt")
     parser.add_argument("--checksum-root", type=Path, help="root directory for standalone --checksums verification")
     parser.add_argument("--skip-checksums", action="store_true", help="skip SHA256SUMS.txt check for pre-ISCC build inputs")
@@ -1421,6 +1899,7 @@ def main(argv: list[str] | None = None) -> int:
             res = verify_stage_dir(
                 args.stage_dir,
                 notices_path=args.notices_path,
+                license_path=args.license_path,
                 checksums_path=args.checksums,
                 skip_checksums=args.skip_checksums,
             )

@@ -4,7 +4,13 @@ param(
     [Alias('SnapshotDir')]
     [string]$PluginSnapshotPath,
     [string]$OutputDirectory,
-    [switch]$VerifyOnly
+    [switch]$VerifyOnly,
+    [switch]$RequireAllArtifacts,
+    [Nullable[long]]$MinSnapshotSequence,
+    [string[]]$RevokedSnapshotKeys,
+    [string[]]$ForbidPlugins,
+    [string[]]$RequirePlugins,
+    [string]$SnapshotIndexUrl
 )
 
 $ErrorActionPreference = 'Stop'
@@ -12,12 +18,176 @@ $requiredIsccVersion = '7.1.1'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $iscc = $null
 $preparedSnapshot = $null
+$stageDir = $null
+$targetInstallerDir = Join-Path $repoRoot 'target\installer'
+$payloadBinaries = @('rigpanel-desktop.exe', 'rigpanel-cli.exe', 'rigpanel-worker.exe')
+$payloadDocs = @('THIRD_PARTY_NOTICES.md', 'LICENSE')
+
+function Assert-OfficialIndexKeysEnv {
+    $raw = $env:RIGPANEL_OFFICIAL_INDEX_KEYS
+    if ([string]::IsNullOrWhiteSpace($raw)) {
+        throw 'RIGPANEL_OFFICIAL_INDEX_KEYS must be set when -PluginSnapshotPath is provided.'
+    }
+    $trimmed = $raw.Trim()
+    if (-not $trimmed.StartsWith('[')) {
+        throw 'RIGPANEL_OFFICIAL_INDEX_KEYS must be a JSON array of trusted Ed25519 keys.'
+    }
+    try {
+        $parsed = $trimmed | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        throw 'RIGPANEL_OFFICIAL_INDEX_KEYS is not valid JSON.'
+    }
+    $entries = @($parsed)
+    if ($entries.Count -lt 1 -or $entries.Count -gt 16) {
+        throw 'RIGPANEL_OFFICIAL_INDEX_KEYS must contain between 1 and 16 key entries.'
+    }
+    $seenKeyIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    foreach ($entry in $entries) {
+        if ($null -eq $entry -or $entry -isnot [pscustomobject]) {
+            throw 'Each RIGPANEL_OFFICIAL_INDEX_KEYS entry must be a JSON object.'
+        }
+        $propNames = @($entry.PSObject.Properties | ForEach-Object { $_.Name } | Sort-Object)
+        if ($propNames.Count -ne 2 -or $propNames[0] -cne 'key_id' -or $propNames[1] -cne 'public_key') {
+            throw 'Each RIGPANEL_OFFICIAL_INDEX_KEYS entry must contain only key_id and public_key.'
+        }
+        if ($entry.key_id -isnot [string] -or [string]::IsNullOrWhiteSpace($entry.key_id) -or
+            $entry.public_key -isnot [string] -or $entry.public_key -cnotmatch '\A[0-9a-f]{64}\z') {
+            throw 'Each RIGPANEL_OFFICIAL_INDEX_KEYS entry must have a valid key_id and 64 lowercase hex public_key.'
+        }
+        if (-not $seenKeyIds.Add($entry.key_id)) {
+            throw "Duplicate key_id in RIGPANEL_OFFICIAL_INDEX_KEYS: $($entry.key_id)"
+        }
+    }
+}
+
+function Get-SnapshotVerifyArgs {
+    $extra = @()
+    if ($SnapshotIndexUrl) {
+        $extra += @('--index-url', $SnapshotIndexUrl)
+    }
+    if ($null -ne $MinSnapshotSequence) {
+        if ($MinSnapshotSequence -lt 0) {
+            throw 'MinSnapshotSequence must be non-negative.'
+        }
+        $extra += @('--min-sequence', [string]$MinSnapshotSequence)
+    }
+    foreach ($key in @($RevokedSnapshotKeys)) {
+        if ($key) { $extra += @('--revoked-key', $key) }
+    }
+    foreach ($rule in @($ForbidPlugins)) {
+        if ($rule) { $extra += @('--forbid-plugin', $rule) }
+    }
+    foreach ($rule in @($RequirePlugins)) {
+        if ($rule) { $extra += @('--require-plugin', $rule) }
+    }
+    if ($RequireAllArtifacts) {
+        $extra += '--require-all-artifacts'
+    }
+    return $extra
+}
+
+function Assert-PlainFile([string]$Path, [string]$Label) {
+    $item = Get-Item -LiteralPath $Path -ErrorAction Stop
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "$Label must be a plain file (not a directory or reparse point): $Path"
+    }
+    if ($item.Length -le 0) {
+        throw "$Label must not be empty: $Path"
+    }
+    return $item
+}
+
+function Assert-NoReparseChain([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return
+    }
+    $item = Get-Item -LiteralPath $Path -ErrorAction Stop
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing to use symlink or reparse point: $Path"
+    }
+}
+
+function Test-PathSameOrInside([string]$Candidate, [string]$Container) {
+    $c = [IO.Path]::GetFullPath($Candidate).TrimEnd('\')
+    $root = [IO.Path]::GetFullPath($Container).TrimEnd('\')
+    return $c.Equals($root, [StringComparison]::OrdinalIgnoreCase) -or
+        $c.StartsWith("$root\", [StringComparison]::OrdinalIgnoreCase)
+}
+
+function New-VerifiedStageDir([string]$ReleaseDir, [string]$RootDir, [string]$DesiredStageDir, [string]$OutDir, [pscustomobject]$Python) {
+    Assert-NoReparseChain (Join-Path $RootDir 'target')
+    Assert-NoReparseChain $targetInstallerDir
+    Assert-NoReparseChain $ReleaseDir
+    $releaseItem = Get-Item -LiteralPath $ReleaseDir -ErrorAction Stop
+    if (-not $releaseItem.PSIsContainer) {
+        throw "Release directory does not exist: $ReleaseDir"
+    }
+    if (Test-PathSameOrInside $OutDir $DesiredStageDir) {
+        throw "OutputDirectory must not be inside staging directory: $DesiredStageDir"
+    }
+    if (Test-Path -LiteralPath $DesiredStageDir) {
+        $existing = Get-Item -LiteralPath $DesiredStageDir -ErrorAction Stop
+        if ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Refusing to clear reparse point at staging directory: $DesiredStageDir"
+        }
+        if (-not $existing.PSIsContainer) {
+            throw "Staging path exists and is not a directory: $DesiredStageDir"
+        }
+        [IO.Directory]::Delete($existing.FullName, $true)
+    }
+    [IO.Directory]::CreateDirectory($DesiredStageDir) | Out-Null
+    $resolvedStage = (Get-Item -LiteralPath $DesiredStageDir).FullName.TrimEnd('\')
+    try {
+        $stagedNames = New-Object System.Collections.Generic.List[string]
+        foreach ($binary in $payloadBinaries) {
+            $src = Assert-PlainFile (Join-Path $ReleaseDir $binary) $binary
+            $dst = Join-Path $resolvedStage $binary
+            [IO.File]::Copy($src.FullName, $dst, $false)
+            (Get-Item -LiteralPath $dst).IsReadOnly = $false
+            $stagedNames.Add($binary)
+        }
+        foreach ($doc in $payloadDocs) {
+            $src = Assert-PlainFile (Join-Path $RootDir $doc) $doc
+            $dst = Join-Path $resolvedStage $doc
+            [IO.File]::Copy($src.FullName, $dst, $false)
+            (Get-Item -LiteralPath $dst).IsReadOnly = $false
+            $stagedNames.Add($doc)
+        }
+
+        $sortedNames = @($stagedNames.ToArray())
+        [Array]::Sort($sortedNames, [System.StringComparer]::Ordinal)
+        $checksumLines = foreach ($name in $sortedNames) {
+            $digest = (Get-FileHash -LiteralPath (Join-Path $resolvedStage $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$digest  $name"
+        }
+        $stageChecksumsPath = Join-Path $resolvedStage 'SHA256SUMS.txt'
+        [IO.File]::WriteAllText($stageChecksumsPath, ($checksumLines -join "`n") + "`n", [Text.Encoding]::ASCII)
+
+        Invoke-Python $Python @('scripts/verify-installer-snapshot.py', '--stage-dir', $resolvedStage) | Out-Host
+        if ($LASTEXITCODE -ne 0) {
+            throw "Staged installer payload verification failed (exit $LASTEXITCODE)."
+        }
+        return $resolvedStage
+    } catch {
+        if ([IO.Directory]::Exists($resolvedStage)) {
+            $cleanup = Get-Item -LiteralPath $resolvedStage -ErrorAction SilentlyContinue
+            if ($cleanup -and
+                $cleanup.Parent.FullName.TrimEnd('\') -eq $targetInstallerDir.TrimEnd('\') -and
+                $cleanup.Name -ceq 'stage' -and
+                -not ($cleanup.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                [IO.Directory]::Delete($cleanup.FullName, $true)
+            }
+        }
+        throw
+    }
+}
 
 if ($PluginSnapshotPath) {
     $snapshot = Get-Item -LiteralPath $PluginSnapshotPath
     if (-not $snapshot.PSIsContainer -or ($snapshot.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw 'PluginSnapshotPath must be a plain directory.'
     }
+    Assert-OfficialIndexKeysEnv
 }
 
 function Get-VerifiedPluginSnapshotFiles([string]$Cli, [string]$Root) {
@@ -184,27 +354,25 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "Third-party notice verification failed (exit $LASTEXITCODE)."
     }
+    Assert-PlainFile (Join-Path $repoRoot 'LICENSE') 'LICENSE' | Out-Null
     Invoke-Python $python @('scripts/verify-installer-snapshot.py', '--iss-path', 'installer\rigpanel.iss')
     if ($LASTEXITCODE -ne 0) {
         throw "Installer script policy verification failed (exit $LASTEXITCODE)."
     }
+    $desiredStageDir = Join-Path $targetInstallerDir 'stage'
+    $snapshotVerifyArgs = @(Get-SnapshotVerifyArgs)
     if ($VerifyOnly) {
-        $verifyArgs = @(
-            'scripts/verify-installer-snapshot.py',
-            '--stage-dir', 'target\release',
-            '--notices-path', 'THIRD_PARTY_NOTICES.md',
-            '--skip-checksums'
-        )
+        $stageDir = New-VerifiedStageDir (Join-Path $repoRoot 'target\release') $repoRoot $desiredStageDir $outputDir $python
         if ($PluginSnapshotPath) {
-            $verifyArgs += @('--snapshot-dir', $snapshot.FullName)
-            $releaseCli = Join-Path $repoRoot 'target\release\rigpanel-cli.exe'
-            if (Test-Path -LiteralPath $releaseCli -PathType Leaf) {
-                $verifyArgs += @('--cli', $releaseCli)
+            $verifyArgs = @('scripts/verify-installer-snapshot.py', '--snapshot-dir', $snapshot.FullName) + $snapshotVerifyArgs
+            $stagedCli = Join-Path $stageDir 'rigpanel-cli.exe'
+            if (Test-Path -LiteralPath $stagedCli -PathType Leaf) {
+                $verifyArgs += @('--cli', $stagedCli)
             }
-        }
-        Invoke-Python $python $verifyArgs
-        if ($LASTEXITCODE -ne 0) {
-            throw "Installer verification gate failed (exit $LASTEXITCODE)."
+            Invoke-Python $python $verifyArgs
+            if ($LASTEXITCODE -ne 0) {
+                throw "Installer snapshot verification gate failed (exit $LASTEXITCODE)."
+            }
         }
         Write-Host 'Installer preflight verification passed.'
         return
@@ -213,13 +381,10 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build failed (exit $LASTEXITCODE)."
     }
-    Invoke-Python $python @('scripts/verify-installer-snapshot.py', '--stage-dir', 'target\release', '--notices-path', 'THIRD_PARTY_NOTICES.md', '--skip-checksums')
-    if ($LASTEXITCODE -ne 0) {
-        throw "Staged release binary verification failed (exit $LASTEXITCODE)."
-    }
-    $compilerArgs = @("/DAppVersion=$version", "/O$outputDir")
+    $stageDir = New-VerifiedStageDir (Join-Path $repoRoot 'target\release') $repoRoot $desiredStageDir $outputDir $python
+    $compilerArgs = @("/DAppVersion=$version", "/DStageDir=$stageDir", "/O$outputDir")
     if ($PluginSnapshotPath) {
-        $cli = Join-Path $repoRoot 'target\release\rigpanel-cli.exe'
+        $cli = Join-Path $stageDir 'rigpanel-cli.exe'
         $root = $snapshot.FullName
         $allowed = @(Get-VerifiedPluginSnapshotFiles $cli $root)
         $allowed = @($allowed | ForEach-Object { $_.Replace('/', '\') } | Sort-Object -Unique)
@@ -246,7 +411,13 @@ try {
             throw 'Staged snapshot does not match the verified snapshot.'
         }
         [IO.File]::WriteAllText((Join-Path $preparedSnapshot 'rigpanel-owned.txt'), 'RigPanel plugin snapshot v1')
-        Invoke-Python $python @('scripts/verify-installer-snapshot.py', '--snapshot-dir', $preparedSnapshot, '--allow-owned-marker', '--cli', $cli)
+        $verifySnapshotArgs = @(
+            'scripts/verify-installer-snapshot.py',
+            '--snapshot-dir', $preparedSnapshot,
+            '--allow-owned-marker',
+            '--cli', $cli
+        ) + $snapshotVerifyArgs
+        Invoke-Python $python $verifySnapshotArgs
         if ($LASTEXITCODE -ne 0) {
             throw "Signed snapshot verification gate failed (exit $LASTEXITCODE)."
         }
@@ -259,6 +430,15 @@ try {
     }
 } finally {
     Pop-Location
+    if ($stageDir -and [IO.Directory]::Exists($stageDir)) {
+        $resolvedStage = Get-Item -LiteralPath $stageDir
+        if ($resolvedStage.Parent.FullName.TrimEnd('\') -ne $targetInstallerDir.TrimEnd('\') -or
+            $resolvedStage.Name -cne 'stage' -or
+            ($resolvedStage.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Refusing to clean an unexpected payload staging directory.'
+        }
+        [IO.Directory]::Delete($resolvedStage.FullName, $true)
+    }
     if ($preparedSnapshot -and [IO.Directory]::Exists($preparedSnapshot)) {
         $resolved = Get-Item -LiteralPath $preparedSnapshot
         if ($resolved.Parent.FullName.TrimEnd('\') -ne $tempRoot -or

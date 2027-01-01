@@ -1,6 +1,9 @@
 ﻿#ifndef AppVersion
   #error "Pass /DAppVersion=<workspace version> or run scripts/build-installer.ps1."
 #endif
+#ifndef StageDir
+  #error "Pass /DStageDir=<verified staging directory> or run scripts/build-installer.ps1."
+#endif
 #define FileVersion AppVersion
 #define SuffixStart Pos("-", FileVersion)
 #if SuffixStart == 0
@@ -62,13 +65,11 @@ chinesesimplified.SnapshotPathUnsafe=安装位置的插件快照不是可安全�
 english.SnapshotPathUnsafe=The plugin snapshot at the install location is not safe to replace.
 
 [Files]
-Source: "..\target\release\rigpanel-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\release\rigpanel-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\release\rigpanel-worker.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
-#if FileExists(AddBackslash(SourcePath) + "..\LICENSE")
-Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
-#endif
+Source: "{#StageDir}\rigpanel-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\rigpanel-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\rigpanel-worker.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 #ifdef PluginSnapshotPath
 Source: "{#PluginSnapshotPath}\*"; DestDir: "{app}\plugin-snapshot"; Attribs: readonly; Flags: ignoreversion overwritereadonly recursesubdirs uninsremovereadonly
 #endif
