@@ -304,6 +304,26 @@ impl IrRuntime {
         events
     }
 
+    /// Convert and process a read-only `rigpanel_devices::RawInputEvent` edge.
+    /// Non-canonical / `VK_*` names are strictly dropped with zero side effects.
+    pub fn handle_device_raw_input(
+        &mut self,
+        event: rigpanel_devices::RawInputEvent,
+        timestamp: Instant,
+        host_sink: &mut dyn HostInputSink,
+        device_exec: &mut dyn DevicePatchExecutor,
+    ) -> RuntimeEvents {
+        let mut combined = RuntimeEvents::default();
+        for converted in super::adapters::convert_raw_input_event(event, timestamp) {
+            let step = self.handle_input(converted, host_sink, device_exec);
+            combined.device_dispatches.extend(step.device_dispatches);
+            combined.switch_profiles.extend(step.switch_profiles);
+            combined.host_errors.extend(step.host_errors);
+            combined.released_inputs.extend(step.released_inputs);
+        }
+        combined
+    }
+
     /// Process a single read-only raw input edge event tagged with its physical
     /// source device.
     pub fn handle_input(

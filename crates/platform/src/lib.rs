@@ -43,18 +43,24 @@ pub use event_bus::{
 };
 pub use foreground::{
     FOREGROUND_DEBOUNCE, ForegroundLinkageEngine, LinkageItemDiagnostic, LinkageRule,
-    LinkageUpdate, RestoreStatus, TakeoverEntry, normalize_exe_name,
+    LinkageUpdate, RestoreStatus, TakeoverEntry, WindowsForegroundSource,
+    convert_device_foreground_event, normalize_exe_name,
 };
 pub use macros::{
-    BackendBadge, BindingPermissions, BindingResolver, BlockReason, DeviceControlDispatch,
-    DevicePatchExecutor, DeviceTakeoverRecord, ExecutionPlanner, ExecutionRoute, ForegroundEvent,
-    ForegroundSource, HostInputError, HostInputEvent, HostInputSink, IrRuntime, LayerState,
-    MACRO_LIBRARY_SCHEMA_VERSION, MAX_MACRO_ENTRIES, MAX_MACRO_FILE_BYTES, MAX_MACRO_SOURCE_BYTES,
-    MacroCompileBackend, MacroCompileError, MacroCompileStatus, MacroEntryKind, MacroLibrary,
-    MacroLibraryEntry, MacroLibraryError, OnboardFailureAction, OnboardIncompatibility,
-    OnlineDeviceSurface, PlannedOutcome, PlannerPolicy, RawDeviceKey, RawInputEvent,
+    BackendBadge, BindingPermissions, BindingResolver, BlockReason, CoreAudioBackend,
+    CoreAudioEndpointController, DeviceControlDispatch, DevicePatchExecutor, DeviceTakeoverRecord,
+    ExecutionPlanner, ExecutionRoute, ForegroundEvent, ForegroundSource, HostInputError,
+    HostInputEvent, HostInputSink, IrRuntime, LayerState, MACRO_LIBRARY_SCHEMA_VERSION,
+    MAX_MACRO_ENTRIES, MAX_MACRO_FILE_BYTES, MAX_MACRO_SOURCE_BYTES, MacroCompileBackend,
+    MacroCompileError, MacroCompileStatus, MacroEntryKind, MacroLibrary, MacroLibraryEntry,
+    MacroLibraryError, OnboardFailureAction, OnboardIncompatibility, OnlineDeviceSurface,
+    PlannedOutcome, PlannerPolicy, PortCoreAudioBackend, RawDeviceKey, RawInputEvent,
     RawInputSource, ResolvedRule, ResolverContext, RuleActionKind, RuleBindingState, RuntimeEvents,
-    SuspendReason, classify_actions, is_standard_hid_input, to_onboard_macro_ir,
+    SuspendReason, TrackedHostInputAdapter, WindowsCoreAudioBackend, WindowsHostInputSink,
+    WindowsRawInputSource, WorkerMacroCompiler, canonical_input_to_hid_usage,
+    canonical_input_to_mouse_button, classify_actions, compile_macro_with, convert_raw_input_event,
+    hid_usage_to_canonical_input, is_standard_hid_input, mouse_button_to_canonical_input,
+    to_onboard_macro_ir,
 };
 pub use package_resources::{
     LoadedPluginPresets, PluginDeviceImage, PluginDeviceModel, PluginImageFormat,
@@ -76,7 +82,10 @@ pub use profiles::{
     ProfileTarget, TargetAvailability, apply_profile, validate_profile_json,
 };
 use registry::{DirectTrust, Registry};
-pub use rigpanel_devices::UsbId;
+pub use rigpanel_devices::{
+    AudioEndpointFlow, CoreAudioEndpoint, CoreAudioEndpointState, CoreAudioError, CoreAudioTarget,
+    UsbId,
+};
 use rigpanel_devices::{DiscoveryError, HidTopologyRequest, UsbPresence};
 pub use rigpanel_plugin_api::{
     AmplifierMode, AtomicUnit, AttachmentProof, BatteryReading, CanonicalInputId,
