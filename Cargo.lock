@@ -5967,8 +5967,6 @@ dependencies = [
 name = "rigpanel-devices"
 version = "0.2.0"
 dependencies = [
- "windows 0.62.2",
- "windows-future 0.3.2",
  "windows-sys 0.61.2",
 ]
 
@@ -5981,6 +5979,7 @@ dependencies = [
  "rigpanel-plugin-api",
  "rigpanel-plugin-host",
  "rigpanel-plugin-package",
+ "rigpanel-transports",
  "ring",
  "rustls",
  "serde",
@@ -6049,6 +6048,16 @@ name = "rigpanel-presentation"
 version = "0.2.0"
 dependencies = [
  "rigpanel-platform",
+]
+
+[[package]]
+name = "rigpanel-transports"
+version = "0.2.0"
+dependencies = [
+ "rigpanel-devices",
+ "windows 0.62.2",
+ "windows-future 0.3.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

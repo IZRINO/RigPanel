@@ -2,9 +2,9 @@ use super::*;
 use crate::ApplyState;
 use crate::macros::RawDeviceKey;
 use rigpanel_devices::{
-    CoreAudioEndpointCandidate, HID_PAGE_BUTTON, HID_PAGE_CONSUMER, HID_PAGE_KEYBOARD, RawHidUsage,
-    hid_usage_to_scancode,
+    HID_PAGE_BUTTON, HID_PAGE_CONSUMER, HID_PAGE_KEYBOARD, RawHidUsage, hid_usage_to_scancode,
 };
+use rigpanel_transports::CoreAudioEndpointCandidate;
 use std::cell::RefCell;
 use std::rc::Rc;
 

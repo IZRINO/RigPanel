@@ -82,10 +82,7 @@ pub use profiles::{
     ProfileTarget, TargetAvailability, apply_profile, validate_profile_json,
 };
 use registry::{DirectTrust, Registry};
-pub use rigpanel_devices::{
-    AudioEndpointFlow, CoreAudioEndpoint, CoreAudioEndpointState, CoreAudioError, CoreAudioTarget,
-    UsbId,
-};
+pub use rigpanel_devices::UsbId;
 use rigpanel_devices::{DiscoveryError, HidTopologyRequest, UsbPresence};
 pub use rigpanel_plugin_api::{
     AmplifierMode, AtomicUnit, AttachmentProof, BatteryReading, CanonicalInputId,
@@ -102,6 +99,9 @@ pub use rigpanel_plugin_api::{
 };
 pub use rigpanel_plugin_host::worker_fence_flush_count;
 use rigpanel_plugin_host::{self as host, HostError};
+pub use rigpanel_transports::{
+    AudioEndpointFlow, CoreAudioEndpoint, CoreAudioEndpointState, CoreAudioError, CoreAudioTarget,
+};
 use serde::{Deserialize, Serialize};
 
 const TIMEOUT: Duration = Duration::from_secs(4);

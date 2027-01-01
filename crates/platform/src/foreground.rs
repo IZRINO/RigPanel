@@ -3,7 +3,7 @@
 
 use crate::macros::{DevicePatchExecutor, ForegroundEvent, ForegroundSource};
 use crate::profiles::{ApplyOutcome, ApplyState, GlobalProfile, TargetAvailability};
-use rigpanel_devices::{ForegroundObserver, process_image_name};
+use rigpanel_devices::{ForegroundNotification, ForegroundObserver, process_image_name};
 use rigpanel_plugin_api::{LogicalDeviceId, SettingKey, SettingValue};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -111,8 +111,22 @@ pub fn convert_device_foreground_event(
     }
 }
 
+/// Convert a `rigpanel_devices::ForegroundNotification` into a normalized
+/// [`ForegroundEvent`] edge for [`ForegroundLinkageEngine`].
+pub fn convert_device_foreground_notification(
+    notification: ForegroundNotification,
+) -> ForegroundEvent {
+    match notification {
+        ForegroundNotification::FocusChanged(event) => convert_device_foreground_event(event),
+        ForegroundNotification::ProcessExited { process_id } => {
+            ForegroundEvent::ProcessExited { pid: process_id }
+        }
+    }
+}
+
 /// Zero-polling foreground observer adapter backed by
-/// `rigpanel_devices::ForegroundObserver` (`SetWinEventHook(EVENT_SYSTEM_FOREGROUND)`).
+/// `rigpanel_devices::ForegroundObserver` (`SetWinEventHook(EVENT_SYSTEM_FOREGROUND)`
+/// and `RegisterWaitForSingleObject` process-exit waits).
 pub struct WindowsForegroundSource {
     observer: Option<ForegroundObserver>,
 }
@@ -137,8 +151,8 @@ impl ForegroundSource for WindowsForegroundSource {
     fn start(&mut self, sink: Box<dyn FnMut(ForegroundEvent) + Send>) -> Result<(), String> {
         self.stop();
         let sink = Arc::new(Mutex::new(sink));
-        let observer = ForegroundObserver::start(move |event| {
-            let converted = convert_device_foreground_event(event);
+        let observer = ForegroundObserver::start_notifications(move |notification| {
+            let converted = convert_device_foreground_notification(notification);
             if let Ok(mut guard) = sink.lock() {
                 guard(converted);
             }
@@ -1268,6 +1282,26 @@ mod tests {
             ForegroundEvent::FocusChanged {
                 pid: 9,
                 executable: String::new(),
+            }
+        );
+
+        assert_eq!(
+            convert_device_foreground_notification(ForegroundNotification::ProcessExited {
+                process_id: 1234,
+            }),
+            ForegroundEvent::ProcessExited { pid: 1234 }
+        );
+        assert_eq!(
+            convert_device_foreground_notification(ForegroundNotification::FocusChanged(
+                rigpanel_devices::ForegroundEvent {
+                    process_id: 55,
+                    image_path: Some(std::path::PathBuf::from(r"C:\App\Demo.exe")),
+                    image_name: Some("Demo.exe".into()),
+                }
+            )),
+            ForegroundEvent::FocusChanged {
+                pid: 55,
+                executable: "demo.exe".into(),
             }
         );
     }

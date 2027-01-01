@@ -1,4 +1,4 @@
-//! Zero-polling foreground window change observer (`SetWinEventHook`).
+//! Zero-polling foreground window change and tracked process-exit observer.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -9,6 +9,14 @@ pub struct ForegroundEvent {
     pub process_id: u32,
     pub image_path: Option<PathBuf>,
     pub image_name: Option<String>,
+}
+
+/// Notification emitted by [`ForegroundObserver`] via OS window-focus hooks
+/// and kernel process-wait handles (zero polling).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ForegroundNotification {
+    FocusChanged(ForegroundEvent),
+    ProcessExited { process_id: u32 },
 }
 
 /// Error returned when starting the foreground observer.
@@ -36,7 +44,8 @@ pub fn process_image_name(path: &Path) -> Option<String> {
 }
 
 /// Event-driven foreground observer backed by `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)`
-/// on a dedicated message-loop thread with zero timers or polling.
+/// and `RegisterWaitForSingleObject` on a dedicated message-loop thread with zero
+/// timers or polling.
 pub struct ForegroundObserver {
     #[cfg(windows)]
     inner: Option<crate::windows::ForegroundObserver>,
@@ -48,15 +57,25 @@ impl ForegroundObserver {
     pub fn start(
         on_change: impl Fn(ForegroundEvent) + Send + Sync + 'static,
     ) -> Result<Self, ForegroundError> {
+        Self::start_notifications(move |notification| {
+            if let ForegroundNotification::FocusChanged(event) = notification {
+                on_change(event);
+            }
+        })
+    }
+
+    pub fn start_notifications(
+        on_notification: impl Fn(ForegroundNotification) + Send + Sync + 'static,
+    ) -> Result<Self, ForegroundError> {
         #[cfg(windows)]
         {
             Ok(Self {
-                inner: Some(crate::windows::ForegroundObserver::start(on_change)?),
+                inner: Some(crate::windows::ForegroundObserver::start(on_notification)?),
             })
         }
         #[cfg(not(windows))]
         {
-            let _ = on_change;
+            let _ = on_notification;
             Err(ForegroundError::UnsupportedPlatform)
         }
     }

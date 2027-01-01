@@ -1,0 +1,48 @@
+[package]
+name = "rigpanel-transports"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Optional OS transport boundaries (CoreAudio, BLE GATT) isolated from device discovery"
+
+[features]
+core-audio = [
+    "dep:windows",
+    "dep:windows-sys",
+    "windows/std",
+    "windows/Win32_Devices_FunctionDiscovery",
+    "windows/Win32_Foundation",
+    "windows/Win32_Media_Audio",
+    "windows/Win32_Media_Audio_Endpoints",
+    "windows/Win32_System_Com",
+    "windows/Win32_System_Com_StructuredStorage",
+    "windows/Win32_System_Variant",
+    "windows/Win32_UI_Shell_PropertiesSystem",
+    "windows-sys/Win32_Devices_DeviceAndDriverInstallation",
+    "windows-sys/Win32_System_Registry",
+]
+ble-gatt = [
+    "dep:windows",
+    "dep:windows-future",
+    "dep:windows-sys",
+    "windows/std",
+    "windows/Devices_Bluetooth",
+    "windows/Devices_Bluetooth_GenericAttributeProfile",
+    "windows/Foundation",
+    "windows/Foundation_Collections",
+    "windows/Storage_Streams",
+    "windows/Win32_Foundation",
+    "windows/Win32_System_Com",
+    "windows/Win32_System_WinRT",
+    "windows-sys/Win32_Foundation",
+    "windows-sys/Win32_System_Threading",
+]
+
+[dependencies]
+rigpanel-devices = { path = "../devices" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", default-features = false, optional = true }
+windows-future = { version = "0.3", optional = true }
+windows-sys = { version = "0.61.2", optional = true }

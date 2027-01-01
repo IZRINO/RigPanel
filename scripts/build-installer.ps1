@@ -377,9 +377,13 @@ try {
         Write-Host 'Installer preflight verification passed.'
         return
     }
-    & cargo build --release --locked -p rigpanel-desktop -p rigpanel-cli -p rigpanel-worker --target-dir target
+    & cargo build --release --locked -p rigpanel-worker --bin rigpanel-worker --target-dir target
     if ($LASTEXITCODE -ne 0) {
-        throw "cargo build failed (exit $LASTEXITCODE)."
+        throw "cargo build (rigpanel-worker) failed (exit $LASTEXITCODE)."
+    }
+    & cargo build --release --locked -p rigpanel-desktop -p rigpanel-cli --target-dir target
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo build (desktop/cli) failed (exit $LASTEXITCODE)."
     }
     $stageDir = New-VerifiedStageDir (Join-Path $repoRoot 'target\release') $repoRoot $desiredStageDir $outputDir $python
     $compilerArgs = @("/DAppVersion=$version", "/DStageDir=$stageDir", "/O$outputDir")

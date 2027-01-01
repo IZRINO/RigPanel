@@ -22,32 +22,11 @@ pub use hid_metadata::{
     HidParentKind, HidReportMetadata, list_hid_collections,
 };
 
-#[cfg(feature = "core-audio")]
-mod core_audio;
-#[cfg(feature = "core-audio")]
-pub use core_audio::{
-    AudioEndpointFlow, CoreAudioEndpoint, CoreAudioEndpointCandidate, CoreAudioEndpointState,
-    CoreAudioError, CoreAudioPort, CoreAudioTarget, MAX_TOPOLOGY_WALK_HOPS,
-    VOLUME_READBACK_EPSILON, nearest_physical_usb, read_endpoint_state, read_usb_audio_state,
-    resolve_proven_endpoints, resolve_target_endpoint, resolve_usb_audio_endpoint,
-    resolve_usb_audio_endpoints, set_usb_audio_mute, set_usb_audio_volume, validate_volume,
-    verify_endpoint_topology, write_mute_verified, write_volume_verified,
-};
-
-#[cfg(feature = "ble-gatt")]
-mod ble_gatt;
-#[cfg(feature = "ble-gatt")]
-pub use ble_gatt::{
-    BATTERY_LEVEL_CHARACTERISTIC_UUID, BATTERY_SERVICE_UUID, BleGattClient, BleGattError,
-    BleLinkState, BleLinkStateMachine, BleLinkTransition, BleSupervisionTimeout, BleUuid,
-    DEFAULT_BLE_SUPERVISION_TIMEOUT, DEVICE_INFO_SERVICE_UUID,
-    FIRMWARE_REVISION_CHARACTERISTIC_UUID, GattWhitelist, MANUFACTURER_NAME_CHARACTERISTIC_UUID,
-    MAX_BLE_SUPERVISION_TIMEOUT, MAX_GATT_VALUE_BYTES, MIN_BLE_SUPERVISION_TIMEOUT,
-    MODEL_NUMBER_CHARACTERISTIC_UUID,
-};
-
 mod foreground;
-pub use foreground::{ForegroundError, ForegroundEvent, ForegroundObserver, process_image_name};
+pub use foreground::{
+    ForegroundError, ForegroundEvent, ForegroundNotification, ForegroundObserver,
+    process_image_name,
+};
 
 mod raw_input;
 pub use raw_input::{
@@ -359,8 +338,8 @@ impl Inventory {
     }
 }
 
-#[cfg(any(windows, test, feature = "core-audio"))]
-pub(crate) fn physical_usb_model(id: &str) -> Option<UsbId> {
+/// Parse an exact physical USB hardware ID (`USB\VID_xxxx&PID_yyyy`, excluding composite `&MI_xx`).
+pub fn physical_usb_model(id: &str) -> Option<UsbId> {
     if id.len() != 21
         || !id.get(..8)?.eq_ignore_ascii_case(r"USB\VID_")
         || !id.get(12..17)?.eq_ignore_ascii_case("&PID_")

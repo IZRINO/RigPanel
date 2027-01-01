@@ -6,6 +6,7 @@
 
 use std::ptr::null;
 
+use rigpanel_devices::UsbId;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_InstanceId;
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
@@ -20,13 +21,11 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Variant::VT_LPWSTR;
 use windows::core::{HSTRING, PWSTR};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_DRP_HARDWAREID, CM_Get_DevNode_Registry_PropertyW, CM_LOCATE_DEVNODE_NORMAL,
+    CM_DRP_HARDWAREID, CM_Get_DevNode_Registry_PropertyW, CM_Get_Parent, CM_LOCATE_DEVNODE_NORMAL,
     CM_Locate_DevNodeW, CR_BUFFER_SMALL, CR_SUCCESS,
 };
 use windows_sys::Win32::System::Registry::REG_MULTI_SZ;
 
-use super::parent;
-use crate::UsbId;
 use crate::core_audio::{
     AudioEndpointFlow, CoreAudioEndpoint, CoreAudioEndpointCandidate, CoreAudioEndpointState,
     CoreAudioError, CoreAudioPort, CoreAudioTarget, VOLUME_READBACK_EPSILON, read_endpoint_state,
@@ -205,7 +204,10 @@ impl CoreAudioPort for WindowsCoreAudio {
     }
 
     fn parent_devinst(&self, devinst: u32) -> Option<u32> {
-        parent(devinst)
+        let mut parent = 0u32;
+        // SAFETY: `devinst` is a local DEVINST and `parent` is valid writable storage.
+        let status = unsafe { CM_Get_Parent(&mut parent, devinst, 0) };
+        (status == CR_SUCCESS).then_some(parent)
     }
 
     fn hardware_ids(&self, devinst: u32) -> Vec<String> {

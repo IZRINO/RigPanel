@@ -9,15 +9,18 @@ use super::{
 };
 use crate::profiles::{ApplyOutcome, TargetAvailability};
 use rigpanel_devices::{
-    AudioEndpointFlow, CoreAudioEndpoint, CoreAudioEndpointState, CoreAudioError, CoreAudioPort,
-    CoreAudioTarget, HeldInput, HostMouseButton, RawInputObserver, RawInputState, TrackedHostInput,
-    UsbId, VOLUME_READBACK_EPSILON, WindowsSendInputSink, read_endpoint_state,
-    read_usb_audio_state, resolve_target_endpoint, resolve_usb_audio_endpoint, set_usb_audio_mute,
-    set_usb_audio_volume, write_mute_verified, write_volume_verified,
+    HeldInput, HostMouseButton, RawInputObserver, RawInputState, TrackedHostInput, UsbId,
+    WindowsSendInputSink,
 };
 use rigpanel_plugin_api::{
     CanonicalInputId, CapabilityError, CapabilityId, LogicalDeviceId, Setting, SettingKey,
     SettingValue,
+};
+use rigpanel_transports::{
+    AudioEndpointFlow, CoreAudioEndpoint, CoreAudioEndpointState, CoreAudioError, CoreAudioPort,
+    CoreAudioTarget, VOLUME_READBACK_EPSILON, read_endpoint_state, read_usb_audio_state,
+    resolve_target_endpoint, resolve_usb_audio_endpoint, set_usb_audio_mute, set_usb_audio_volume,
+    write_mute_verified, write_volume_verified,
 };
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -522,7 +525,7 @@ pub trait CoreAudioBackend {
 }
 
 /// Production Windows CoreAudio backend delegating strictly to
-/// `rigpanel_devices` topology-proven USB audio APIs (zero default-endpoint
+/// `rigpanel_transports` topology-proven USB audio APIs (zero default-endpoint
 /// fallback, zero audio stream opening).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WindowsCoreAudioBackend;
@@ -676,7 +679,7 @@ impl<B: CoreAudioBackend> CoreAudioEndpointController<B> {
         flow: AudioEndpointFlow,
         volume: f32,
     ) -> Result<f32, CoreAudioError> {
-        rigpanel_devices::validate_volume(volume)?;
+        rigpanel_transports::validate_volume(volume)?;
         let ep = self
             .backend
             .resolve_target(CoreAudioTarget::ProvenUsb { model, flow })?;
