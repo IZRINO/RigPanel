@@ -18,6 +18,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::OnceLock,
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
@@ -231,44 +232,53 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn resolve_fixture_worker() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let dir = exe.parent().unwrap();
-    let name = "rigpanel-worker-fixture.exe";
-    let mut candidates = vec![dir.join(name)];
-    if dir.file_name().is_some_and(|n| n == "deps")
-        && let Some(parent) = dir.parent()
-    {
-        candidates.push(parent.join(name));
-    }
-    if dir.file_name().is_some_and(|n| n == "out")
-        && let Some(build_dir) = dir.parent().and_then(Path::parent).and_then(Path::parent)
-        && build_dir.file_name().is_some_and(|n| n == "build")
-        && let Some(profile_dir) = build_dir.parent()
-    {
-        candidates.push(profile_dir.join(name));
-    }
-    for candidate in candidates {
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let status = Command::new("cargo")
-        .current_dir(&workspace)
-        .args([
-            "build",
-            "--locked",
-            "-p",
-            "rigpanel-worker",
-            "--features",
-            "test-fixtures",
-            "--bin",
-            "rigpanel-worker-fixture",
-        ])
-        .status()
-        .unwrap();
-    assert!(status.success(), "building rigpanel-worker-fixture failed");
-    workspace.join("target/debug").join(name)
+    static FIXTURE_WORKER: OnceLock<PathBuf> = OnceLock::new();
+    FIXTURE_WORKER
+        .get_or_init(|| {
+            if let Some(explicit) = std::env::var_os("RIGPANEL_TEST_WORKER_FIXTURE") {
+                let path = PathBuf::from(explicit);
+                assert!(
+                    path.is_file(),
+                    "RIGPANEL_TEST_WORKER_FIXTURE does not point to a file: {}",
+                    path.display()
+                );
+                return path;
+            }
+            let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let status = Command::new("cargo")
+                .current_dir(&workspace)
+                .args([
+                    "build",
+                    "--locked",
+                    "-p",
+                    "rigpanel-worker",
+                    "--features",
+                    "test-fixtures",
+                    "--bin",
+                    "rigpanel-worker-fixture",
+                ])
+                .status()
+                .expect("failed to invoke cargo build for rigpanel-worker-fixture");
+            assert!(status.success(), "building rigpanel-worker-fixture failed");
+            let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+                .map(PathBuf::from)
+                .map(|dir| {
+                    if dir.is_absolute() {
+                        dir
+                    } else {
+                        workspace.join(dir)
+                    }
+                })
+                .unwrap_or_else(|| workspace.join("target"));
+            let built = target_dir.join("debug").join("rigpanel-worker-fixture.exe");
+            assert!(
+                built.is_file(),
+                "expected built fixture binary at {}",
+                built.display()
+            );
+            built
+        })
+        .clone()
 }
 
 fn install_and_grant(ctx: &PlatformContext, source_name: &str, source: &str) -> ModelRow {
