@@ -638,7 +638,7 @@ impl Panel {
                                             .checked(visible)
                                             .disabled(preferences.saving)
                                             .on_change(cx.listener(
-                                                move |view, &show, window, cx| {
+                                                move |view, &show: &bool, window, cx| {
                                                     view.change_app_setting(
                                                         Change::SetTaskbarDeviceHidden {
                                                             key: key_for_change.clone(),

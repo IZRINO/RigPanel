@@ -16,7 +16,7 @@ $ErrorActionPreference = 'Stop'
 $validSuites = @(
     'full', 'shared-ui', 'home', 'app-settings', 'about',
     'controls', 'preset-groups', 'microphone-gain', 'plugins',
-    'plugin-sources', 'lifecycle', 'zero-plugins', 'workbench'
+    'plugin-sources', 'lifecycle', 'zero-plugins', 'workbench', 'automation'
 )
 $legacyModes = @($PluginSourcesOnly, $MicrophoneGainOnly, $PresetGroupsOnly, $SharedUiOnly, $AppSettingsOnly, $ZeroPluginsOnly | Where-Object { $_ })
 if ($legacyModes.Count -gt 1) {
@@ -78,6 +78,7 @@ Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 . (Join-Path $PSScriptRoot 'smoke\sources.ps1')
 . (Join-Path $PSScriptRoot 'smoke\zero-plugins.ps1')
 . (Join-Path $PSScriptRoot 'smoke\workbench.ps1')
+. (Join-Path $PSScriptRoot 'smoke\automation.ps1')
 
 $root = Split-Path -Parent $PSScriptRoot
 $testName = 'panel::smoke::native_desktop_smoke'
@@ -801,6 +802,11 @@ function Invoke-SmokeSuite([string]$SuiteName) {
                 Start-SmokeSession $SuiteName
                 Test-WorkbenchSmoke
                 $label = 'Workbench'
+            }
+            'automation' {
+                Start-SmokeSession $SuiteName
+                Test-AutomationSmoke
+                $label = 'Automation'
             }
             'full' {
                 Start-SmokeSession $SuiteName
