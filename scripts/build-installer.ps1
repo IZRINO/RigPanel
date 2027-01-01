@@ -41,6 +41,7 @@ function Assert-OfficialIndexKeysEnv {
     if ($entries.Count -lt 1 -or $entries.Count -gt 16) {
         throw 'RIGPANEL_OFFICIAL_INDEX_KEYS must contain between 1 and 16 key entries.'
     }
+    $seenKeyIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
     foreach ($entry in $entries) {
         if ($null -eq $entry -or $entry -isnot [pscustomobject]) {
             throw 'Each RIGPANEL_OFFICIAL_INDEX_KEYS entry must be a JSON object.'
@@ -52,6 +53,9 @@ function Assert-OfficialIndexKeysEnv {
         if ($entry.key_id -isnot [string] -or [string]::IsNullOrWhiteSpace($entry.key_id) -or
             $entry.public_key -isnot [string] -or $entry.public_key -cnotmatch '\A[0-9a-f]{64}\z') {
             throw 'Each RIGPANEL_OFFICIAL_INDEX_KEYS entry must have a valid key_id and 64 lowercase hex public_key.'
+        }
+        if (-not $seenKeyIds.Add($entry.key_id)) {
+            throw "Duplicate key_id in RIGPANEL_OFFICIAL_INDEX_KEYS: $($entry.key_id)"
         }
     }
 }
@@ -103,12 +107,11 @@ function Assert-NoReparseChain([string]$Path) {
     }
 }
 
-function Test-PathsOverlap([string]$Left, [string]$Right) {
-    $l = [IO.Path]::GetFullPath($Left).TrimEnd('\')
-    $r = [IO.Path]::GetFullPath($Right).TrimEnd('\')
-    return $l.Equals($r, [StringComparison]::OrdinalIgnoreCase) -or
-        $l.StartsWith("$r\", [StringComparison]::OrdinalIgnoreCase) -or
-        $r.StartsWith("$l\", [StringComparison]::OrdinalIgnoreCase)
+function Test-PathSameOrInside([string]$Candidate, [string]$Container) {
+    $c = [IO.Path]::GetFullPath($Candidate).TrimEnd('\')
+    $root = [IO.Path]::GetFullPath($Container).TrimEnd('\')
+    return $c.Equals($root, [StringComparison]::OrdinalIgnoreCase) -or
+        $c.StartsWith("$root\", [StringComparison]::OrdinalIgnoreCase)
 }
 
 function New-VerifiedStageDir([string]$ReleaseDir, [string]$RootDir, [string]$DesiredStageDir, [string]$OutDir, [pscustomobject]$Python) {
@@ -119,8 +122,8 @@ function New-VerifiedStageDir([string]$ReleaseDir, [string]$RootDir, [string]$De
     if (-not $releaseItem.PSIsContainer) {
         throw "Release directory does not exist: $ReleaseDir"
     }
-    if (Test-PathsOverlap $DesiredStageDir $OutDir) {
-        throw "OutputDirectory must not overlap staging directory: $DesiredStageDir"
+    if (Test-PathSameOrInside $OutDir $DesiredStageDir) {
+        throw "OutputDirectory must not be inside staging directory: $DesiredStageDir"
     }
     if (Test-Path -LiteralPath $DesiredStageDir) {
         $existing = Get-Item -LiteralPath $DesiredStageDir -ErrorAction Stop
@@ -160,7 +163,7 @@ function New-VerifiedStageDir([string]$ReleaseDir, [string]$RootDir, [string]$De
         $stageChecksumsPath = Join-Path $resolvedStage 'SHA256SUMS.txt'
         [IO.File]::WriteAllText($stageChecksumsPath, ($checksumLines -join "`n") + "`n", [Text.Encoding]::ASCII)
 
-        Invoke-Python $Python @('scripts/verify-installer-snapshot.py', '--stage-dir', $resolvedStage)
+        Invoke-Python $Python @('scripts/verify-installer-snapshot.py', '--stage-dir', $resolvedStage) | Out-Host
         if ($LASTEXITCODE -ne 0) {
             throw "Staged installer payload verification failed (exit $LASTEXITCODE)."
         }
