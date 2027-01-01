@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use crate::{UsbId, physical_usb_model};
+use rigpanel_devices::{UsbId, physical_usb_model};
 
 /// Maximum PnP parent hops when proving USB ancestry for an audio endpoint.
 pub const MAX_TOPOLOGY_WALK_HOPS: usize = 64;

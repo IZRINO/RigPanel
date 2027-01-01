@@ -82,6 +82,11 @@ impl BleSupervisionTimeout {
         Ok(Self(duration))
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_raw_for_test(duration: Duration) -> Self {
+        Self(duration)
+    }
+
     pub const fn as_duration(self) -> Duration {
         self.0
     }
@@ -318,6 +323,8 @@ pub enum BleGattError {
     },
     Timeout,
     NotFound,
+    /// Link dropped below supervision threshold and remains recoverable until timeout expiry.
+    SupervisionLost,
     Disconnected,
     WorkerStopped,
     Windows {
@@ -354,6 +361,9 @@ impl fmt::Display for BleGattError {
             }
             Self::Timeout => f.write_str("BLE GATT operation timed out"),
             Self::NotFound => f.write_str("BLE GATT device, service, or characteristic not found"),
+            Self::SupervisionLost => {
+                f.write_str("BLE GATT link lost supervision (awaiting recovery or timeout)")
+            }
             Self::Disconnected => f.write_str("BLE GATT link disconnected"),
             Self::WorkerStopped => f.write_str("BLE GATT worker thread stopped"),
             Self::Windows { operation, code } => {
@@ -407,6 +417,33 @@ impl BleGattClient {
         #[cfg(not(windows))]
         {
             let _ = (bluetooth_address, service, characteristic);
+            Err(BleGattError::UnsupportedPlatform)
+        }
+    }
+
+    /// Return the current persistent link state for `bluetooth_address` after
+    /// advancing any expired supervision deadline.
+    pub fn connection_state(&self, bluetooth_address: u64) -> Result<BleLinkState, BleGattError> {
+        #[cfg(windows)]
+        {
+            self.inner.connection_state(bluetooth_address)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = bluetooth_address;
+            Err(BleGattError::UnsupportedPlatform)
+        }
+    }
+
+    /// Explicitly disconnect and clear supervision-loss tracking for `bluetooth_address`.
+    pub fn disconnect(&self, bluetooth_address: u64) -> Result<(), BleGattError> {
+        #[cfg(windows)]
+        {
+            self.inner.disconnect(bluetooth_address)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = bluetooth_address;
             Err(BleGattError::UnsupportedPlatform)
         }
     }

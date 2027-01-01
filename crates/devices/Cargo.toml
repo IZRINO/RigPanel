@@ -6,10 +6,6 @@ license.workspace = true
 publish = false
 description = "Local USB discovery, audio endpoint inventory, and HID transport for RigPanel"
 
-[features]
-core-audio = ["dep:windows"]
-ble-gatt = ["dep:windows", "dep:windows-future"]
-
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
@@ -32,20 +28,3 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
-windows = { version = "0.62", optional = true, features = [
-    "Devices_Bluetooth",
-    "Devices_Bluetooth_GenericAttributeProfile",
-    "Foundation",
-    "Foundation_Collections",
-    "Storage_Streams",
-    "Win32_Devices_FunctionDiscovery",
-    "Win32_Foundation",
-    "Win32_Media_Audio",
-    "Win32_Media_Audio_Endpoints",
-    "Win32_System_Com",
-    "Win32_System_Com_StructuredStorage",
-    "Win32_System_Variant",
-    "Win32_System_WinRT",
-    "Win32_UI_Shell_PropertiesSystem",
-] }
-windows-future = { version = "0.3", optional = true }
