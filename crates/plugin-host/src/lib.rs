@@ -1,5 +1,5 @@
 //! Supervises bounded control-plane operations. This crate never opens a device.
-use rigpanel_plugin_api::valid_plugin_id;
+use rigpanel_plugin_api::{MacroProgram, valid_plugin_id};
 use std::{
     fmt, io,
     io::{Read, Write},
@@ -223,7 +223,7 @@ impl From<io::Error> for HostError {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Operation {
     Discover,
     Health(BuiltinPlugin),
@@ -233,6 +233,7 @@ enum Operation {
     ControlExternal,
     Offline,
     OfflineFaultInject,
+    CompileMacro,
 }
 
 impl Operation {
@@ -246,6 +247,7 @@ impl Operation {
             Self::ControlExternal => [b'2', 6, 0],
             Self::Offline => [b'0', 7, 0],
             Self::OfflineFaultInject => [b'0', 8, 0],
+            Self::CompileMacro => [b'0', 9, 0],
         };
         [b'R', b'G', b'P', version, op, target]
     }
@@ -260,13 +262,17 @@ impl Operation {
             [b'R', b'G', b'P', b'2', 6, 0] => Some(Self::ControlExternal),
             [b'R', b'G', b'P', b'0', 7, 0] => Some(Self::Offline),
             [b'R', b'G', b'P', b'0', 8, 0] => Some(Self::OfflineFaultInject),
+            [b'R', b'G', b'P', b'0', 9, 0] => Some(Self::CompileMacro),
             _ => None,
         }
     }
 
     fn length_bytes(self) -> usize {
         match self {
-            Self::Control(_) | Self::InspectExternal | Self::ControlExternal => 2,
+            Self::Control(_)
+            | Self::InspectExternal
+            | Self::ControlExternal
+            | Self::CompileMacro => 2,
             Self::Offline | Self::OfflineFaultInject => 4,
             _ => 0,
         }
@@ -584,6 +590,52 @@ pub fn offline_fault_inject(body: &[u8], timeout: Duration) -> Result<String, Ho
     )
 }
 
+/// Compile a `*.macro.luau` script inside a short-lived, Job-Object-sandboxed
+/// `rigpanel-worker.exe` pure-compute process and return the validated [`MacroProgram`].
+pub fn compile_macro_luau(source: &str, timeout: Duration) -> Result<MacroProgram, HostError> {
+    compile_macro_luau_inner(None, source, timeout)
+}
+
+/// Compile a `*.macro.luau` script using an explicit worker executable path
+/// (used by integration tests and isolated hosts).
+pub fn compile_macro_luau_with_executable(
+    worker: &Path,
+    source: &str,
+    timeout: Duration,
+) -> Result<MacroProgram, HostError> {
+    compile_macro_luau_inner(Some(worker), source, timeout)
+}
+
+fn compile_macro_luau_inner(
+    executable: Option<&Path>,
+    source: &str,
+    timeout: Duration,
+) -> Result<MacroProgram, HostError> {
+    if source.len() > MAX_REQUEST_BYTES {
+        return Err(HostError::RequestTooLarge);
+    }
+    let reply = exchange_with_executable(
+        Operation::CompileMacro,
+        source.as_bytes(),
+        timeout,
+        executable,
+        None,
+        None,
+    )?;
+    let decoded: protocol::macro_wire::MacroCompileReply =
+        serde_json::from_str(&reply).map_err(|_| HostError::InvalidResponse)?;
+    match decoded {
+        protocol::macro_wire::MacroCompileReply::Ok { program } => {
+            program.validate().map_err(|_| HostError::InvalidResponse)?;
+            Ok(program)
+        }
+        protocol::macro_wire::MacroCompileReply::TimedOut => Err(HostError::TimedOut),
+        protocol::macro_wire::MacroCompileReply::OutputTooLarge => Err(HostError::ResponseTooLarge),
+        protocol::macro_wire::MacroCompileReply::MemoryLimitExceeded
+        | protocol::macro_wire::MacroCompileReply::Failed => Err(HostError::OperationFailed),
+    }
+}
+
 /// A monotonic stop signal shared by the offline scheduler and the supervisor.
 #[derive(Clone, Default)]
 pub struct OfflineCancellation(Arc<AtomicBool>);
@@ -763,6 +815,7 @@ pub fn worker_entry_with(
         None::<fn(ExternalTarget<'_>, &str) -> Result<String, String>>,
         None::<fn(&[u8]) -> Result<String, HostError>>,
         None::<fn(&[u8]) -> Result<String, HostError>>,
+        None::<fn(&[u8]) -> Result<String, HostError>>,
     )
 }
 
@@ -779,6 +832,7 @@ pub fn worker_entry_with_control(
         Some(control),
         None::<fn(ExternalTarget<'_>) -> Result<String, String>>,
         None::<fn(ExternalTarget<'_>, &str) -> Result<String, String>>,
+        None::<fn(&[u8]) -> Result<String, HostError>>,
         None::<fn(&[u8]) -> Result<String, HostError>>,
         None::<fn(&[u8]) -> Result<String, HostError>>,
     )
@@ -803,6 +857,7 @@ pub fn worker_entry_with_routes(
         Some(control_external),
         offline,
         None::<fn(&[u8]) -> Result<String, HostError>>,
+        None::<fn(&[u8]) -> Result<String, HostError>>,
     )
 }
 
@@ -821,6 +876,7 @@ pub fn worker_entry_external_only(
         Some(inspect_external),
         Some(control_external),
         offline,
+        None::<fn(&[u8]) -> Result<String, HostError>>,
         None::<fn(&[u8]) -> Result<String, HostError>>,
     )
 }
@@ -842,6 +898,29 @@ pub fn worker_entry_dedicated(
         Some(control_external),
         Some(offline),
         Some(offline_fault_inject),
+        None::<fn(&[u8]) -> Result<String, HostError>>,
+    )
+}
+
+/// Full entry point for `rigpanel-worker.exe` including `RGP0` op 9
+/// (`CompileMacro`) for Compile-Once pure-compute Luau macro compilation.
+pub fn worker_entry_dedicated_with_macro(
+    discover: impl FnOnce() -> Result<String, String>,
+    inspect_external: impl FnOnce(ExternalTarget<'_>) -> Result<String, String>,
+    control_external: impl FnOnce(ExternalTarget<'_>, &str) -> Result<String, String>,
+    offline: impl FnOnce(&[u8]) -> Result<String, HostError>,
+    offline_fault_inject: impl FnOnce(&[u8]) -> Result<String, HostError>,
+    compile_macro: impl FnOnce(&[u8]) -> Result<String, HostError>,
+) -> Option<ExitCode> {
+    worker_entry_inner(
+        discover,
+        None::<fn(BuiltinPlugin) -> Result<String, String>>,
+        None::<fn(BuiltinPlugin, &str) -> Result<String, String>>,
+        Some(inspect_external),
+        Some(control_external),
+        Some(offline),
+        Some(offline_fault_inject),
+        Some(compile_macro),
     )
 }
 
@@ -1060,6 +1139,7 @@ fn has_worker_job() -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn worker_entry_inner(
     discover: impl FnOnce() -> Result<String, String>,
     inspect: Option<impl FnOnce(BuiltinPlugin) -> Result<String, String>>,
@@ -1068,6 +1148,7 @@ fn worker_entry_inner(
     control_external: Option<impl FnOnce(ExternalTarget<'_>, &str) -> Result<String, String>>,
     offline: Option<impl FnOnce(&[u8]) -> Result<String, HostError>>,
     offline_fault_inject: Option<impl FnOnce(&[u8]) -> Result<String, HostError>>,
+    compile_macro: Option<impl FnOnce(&[u8]) -> Result<String, HostError>>,
 ) -> Option<ExitCode> {
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() != Some(std::ffi::OsStr::new(WORKER_ARG)) {
@@ -1085,6 +1166,7 @@ fn worker_entry_inner(
                 Operation::ControlExternal => control_external.is_some() && has_worker_job(),
                 Operation::Offline => offline.is_some() && has_worker_job(),
                 Operation::OfflineFaultInject => offline_fault_inject.is_some() && has_worker_job(),
+                Operation::CompileMacro => compile_macro.is_some() && has_worker_job(),
                 Operation::Discover => true,
             })?;
         let private =
@@ -1109,6 +1191,7 @@ fn worker_entry_inner(
             }
             Operation::Offline => offline?(&body),
             Operation::OfflineFaultInject => offline_fault_inject?(&body),
+            Operation::CompileMacro => compile_macro?(&body),
         };
         let (code, text) = match &result {
             Ok(text) if text.len() <= MAX_REPLY_BYTES => (0, text.as_bytes()),
@@ -1127,4 +1210,43 @@ fn worker_entry_inner(
     } else {
         ExitCode::FAILURE
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operation_compile_macro_preserves_existing_prefixes() {
+        let slot = BuiltinPlugin::new(3).unwrap();
+        let cases = [
+            (Operation::Discover, *b"RGP1\x01\x00", 0),
+            (Operation::Health(slot), *b"RGP1\x02\x03", 0),
+            (Operation::Inspect(slot), *b"RGP1\x03\x03", 0),
+            (Operation::Control(slot), *b"RGP2\x04\x03", 2),
+            (Operation::InspectExternal, *b"RGP1\x05\x00", 2),
+            (Operation::ControlExternal, *b"RGP2\x06\x00", 2),
+            (Operation::Offline, *b"RGP0\x07\x00", 4),
+            (Operation::OfflineFaultInject, *b"RGP0\x08\x00", 4),
+            (Operation::CompileMacro, *b"RGP0\x09\x00", 2),
+        ];
+        for (op, expected_prefix, expected_len_bytes) in cases {
+            assert_eq!(op.prefix(), expected_prefix);
+            assert_eq!(Operation::parse(&expected_prefix), Some(op));
+            assert_eq!(op.length_bytes(), expected_len_bytes);
+        }
+    }
+
+    #[test]
+    fn compile_macro_rejects_oversized_source_and_zero_timeout_before_spawn() {
+        let huge = " ".repeat(MAX_REQUEST_BYTES + 1);
+        assert!(matches!(
+            compile_macro_luau(&huge, Duration::from_secs(1)),
+            Err(HostError::RequestTooLarge)
+        ));
+        assert!(matches!(
+            compile_macro_luau("return {}", Duration::ZERO),
+            Err(HostError::TimedOut)
+        ));
+    }
 }
