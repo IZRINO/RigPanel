@@ -398,16 +398,13 @@ impl PlatformControlExecutor {
         if !perms.settings.read {
             return TargetAvailability::Unauthorized;
         }
-        let scope_unauthorized = self
-            .with_verified_package(row, |package| {
-                direct_write_scope(package.manifest(), key)
-                    .is_ok_and(|class| !perms.settings.permits(class))
-            })
-            .unwrap_or(false);
-        if scope_unauthorized {
-            return TargetAvailability::Unauthorized;
+        match self.with_verified_package(row, |package| direct_write_scope(package.manifest(), key))
+        {
+            Some(Ok(class)) if perms.settings.permits(class) => TargetAvailability::Ready,
+            Some(Ok(_)) => TargetAvailability::Unauthorized,
+            Some(Err(_)) => TargetAvailability::Unsupported,
+            None => TargetAvailability::Unverified,
         }
-        TargetAvailability::Ready
     }
 
     fn resolve_ready_row(
@@ -674,5 +671,168 @@ fn map_apply_result(
             | CapabilityError::ResponseTooLarge),
         ) => ApplyOutcome::unverified_not_restored(format!("{err}")),
         Err(err) => ApplyOutcome::not_executed(format!("{err}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ConnectionEpoch, ControlPermissions, DirectAuthorizationEpoch, plugin_management};
+    use rigpanel_plugin_api::DeviceCategory;
+    use std::fs;
+
+    const EXECUTOR_TEST_PLUGIN: &str = r#"--[[rigpanel
+schema_version = 3
+version = "1.0.0"
+grant_version = 1
+plugin_id = "example.executor-check"
+device = "Executor Check Device"
+short_name = "ExecCheck"
+category = "dac_amp"
+power_source = "wired_only"
+
+capabilities = [
+    { id = "device.firmware_version", type = "firmware_version", access = "read", readback = "exact" },
+    { id = "audio.device.volume", type = "integer", unit = "percent", min = 0, max = 100, step = 1, access = "adjust", readback = "exact" },
+]
+
+[match]
+vid = 0x3302
+pid = 0x4399
+connection = "usb_type_c"
+
+[hid]
+interface = 0
+usage_page = 0x000c
+usage = 0x0001
+input_bytes = 64
+output_bytes = 64
+input_report_id = 0x4b
+output_report_id = 0x4b
+]]
+return {
+    read = function() return 0 end,
+    encode = function() return {} end,
+}
+"#;
+
+    fn make_row(plugin_id: &str, sha: &str, adjust: bool) -> ModelRow {
+        let perms = plugin_management::PluginPermissions {
+            inspect: true,
+            settings: ControlPermissions {
+                read: true,
+                adjust,
+                onboard: false,
+            },
+            background_battery: false,
+        };
+        ModelRow {
+            name: "Executor Check Device".to_owned(),
+            vendor_id: 0x3302,
+            product_id: 0x4399,
+            connection: crate::Connection::UsbTypeC,
+            category: DeviceCategory::DacAmp,
+            power_source: crate::PowerSource::WiredOnly,
+            package_image_declared: false,
+            package_presets_declared: false,
+            connected_count: 1,
+            connection_epoch: Some(ConnectionEpoch::fixture(1)),
+            hid_interface: Some(0),
+            hid_topology: None,
+            plugin_id: plugin_id.to_owned(),
+            short_name: "ExecCheck".to_owned(),
+            inspect_capability: CapabilityId::DeviceFirmwareVersion,
+            content_sha256: Some(sha.to_owned()),
+            declared_capabilities: vec![
+                CapabilityId::DeviceFirmwareVersion,
+                CapabilityId::AudioDeviceVolume,
+            ],
+            custom_settings: Vec::new(),
+            connected: true,
+            direct_permissions: perms,
+            direct_authorization: Some(DirectAuthorizationEpoch::fixture(1)),
+            direct_inspect_authorization: None,
+            direct_read_authorization: None,
+            direct_available: perms,
+            direct_settings: Vec::new(),
+            eq_sample_rate_hz: None,
+            telemetry: crate::ModelTelemetryInfo::default(),
+        }
+    }
+
+    #[test]
+    fn check_single_row_fails_closed_when_package_missing_or_scope_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = PlatformContext::from_root(temp.path().join("RigPanel")).unwrap();
+        let target = LogicalDeviceId::new("example.executor-check");
+        let vol_key = SettingKey::Standard(CapabilityId::AudioDeviceVolume);
+        let fw_key = SettingKey::Standard(CapabilityId::DeviceFirmwareVersion);
+
+        // Missing package must fail closed as Unverified, never Ready.
+        let missing_row = make_row("example.executor-check", &"a".repeat(64), true);
+        let exec = PlatformControlExecutor::new(
+            ctx.clone(),
+            Dashboard {
+                devices: vec![missing_row],
+                connected_models: Vec::new(),
+            },
+        );
+        assert_eq!(
+            exec.check_target(&target, &vol_key),
+            TargetAvailability::Unverified
+        );
+
+        // Install a verified package.
+        let src_path = temp.path().join("exec-check.rgp.luau");
+        fs::write(&src_path, EXECUTOR_TEST_PLUGIN).unwrap();
+        let preview = plugin_management::preview_import_with(&ctx, &src_path).unwrap();
+        let sha = preview.summary().content_sha256.clone();
+        plugin_management::commit_import_with(&ctx, &preview).unwrap();
+
+        // SHA mismatch (with_verified_package -> None) must fail closed as Unverified.
+        let wrong_sha_row = make_row("example.executor-check", &"b".repeat(64), true);
+        let exec = PlatformControlExecutor::new(
+            ctx.clone(),
+            Dashboard {
+                devices: vec![wrong_sha_row],
+                connected_models: Vec::new(),
+            },
+        );
+        assert_eq!(
+            exec.check_target(&target, &vol_key),
+            TargetAvailability::Unverified
+        );
+
+        // Read-only capability (direct_write_scope -> Err) must fail closed as Unsupported.
+        let authorized_row = make_row("example.executor-check", &sha, true);
+        let exec = PlatformControlExecutor::new(
+            ctx.clone(),
+            Dashboard {
+                devices: vec![authorized_row],
+                connected_models: Vec::new(),
+            },
+        );
+        assert_eq!(
+            exec.check_target(&target, &fw_key),
+            TargetAvailability::Unsupported
+        );
+        assert_eq!(
+            exec.check_target(&target, &vol_key),
+            TargetAvailability::Ready
+        );
+
+        // Missing adjust grant must return Unauthorized.
+        let read_only_row = make_row("example.executor-check", &sha, false);
+        let exec = PlatformControlExecutor::new(
+            ctx,
+            Dashboard {
+                devices: vec![read_only_row],
+                connected_models: Vec::new(),
+            },
+        );
+        assert_eq!(
+            exec.check_target(&target, &vol_key),
+            TargetAvailability::Unauthorized
+        );
     }
 }

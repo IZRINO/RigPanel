@@ -1185,7 +1185,19 @@ pub fn subscribe_reports_with(
         }
         let root = ctx.data_dir().grants();
         let registry = ctx.plugin_cache().for_id_verified(&row.plugin_id);
-        let (package, target_usb, _) = resolve_foreground_direct_target(&root, &registry, row)?;
+        let (package, target_usb, epoch) = resolve_foreground_direct_target(&root, &registry, row)?;
+        let topology = row
+            .hid_topology
+            .as_ref()
+            .filter(|topology| !topology.0.is_empty() && topology.0.len() <= MAX_INSPECTION_TARGETS)
+            .ok_or(CapabilityError::TargetInvalid)?;
+        if topology
+            .0
+            .iter()
+            .any(|&target| !epoch.matches_hid_target(target))
+        {
+            return Err(CapabilityError::TargetInvalid);
+        }
         let manifest = package.manifest();
         if manifest.schema_version < 4 || manifest.hid_collection(alias).is_none() {
             return Err(CapabilityError::UnsupportedOperation);

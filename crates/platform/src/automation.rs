@@ -497,6 +497,9 @@ impl WorkerState {
                 self.publish();
             }
             HostEvent::TriggerReleaseAll(reason) => {
+                if reason == MacroReleaseReason::PowerSuspend {
+                    self.linkage.on_system_suspend();
+                }
                 let ev = self.runtime.release_all_inputs(self.host_sink.as_mut());
                 self.last_release_reason = Some(reason);
                 self.record_runtime_events(ev);
@@ -512,11 +515,15 @@ impl WorkerState {
     fn finish_shutdown(&mut self, reason: MacroReleaseReason) {
         let ev = self.runtime.shutdown(self.host_sink.as_mut());
         self.record_runtime_events(ev);
-        let _ = self
-            .runtime
-            .restore_device_takeovers(self.executor.as_dyn_mut());
-        let update = self.linkage.shutdown(self.executor.as_dyn_mut());
-        self.linkage_diagnostics = update.diagnostics;
+        if reason == MacroReleaseReason::PowerSuspend {
+            self.linkage.on_system_suspend();
+        } else {
+            let _ = self
+                .runtime
+                .restore_device_takeovers(self.executor.as_dyn_mut());
+            let update = self.linkage.shutdown(self.executor.as_dyn_mut());
+            self.linkage_diagnostics = update.diagnostics;
+        }
         self.last_release_reason = Some(reason);
         self.running = false;
         self.publish();
@@ -668,11 +675,13 @@ impl AutomationHost {
             running: true,
             on_snapshot,
         };
-        state.publish();
+        let on_snapshot_err = Arc::clone(&state.on_snapshot);
+        let mut degraded_snapshot = state.snapshot();
 
-        let thread = thread::Builder::new()
+        let spawned = thread::Builder::new()
             .name("rigpanel-automation-host".into())
             .spawn(move || {
+                state.publish();
                 loop {
                     let event = match state.next_deadline() {
                         None => match rx.recv() {
@@ -712,17 +721,33 @@ impl AutomationHost {
                         }
                     }
                 }
-            })
-            .expect("failed to spawn automation host thread");
+            });
 
-        Self {
-            tx,
-            sources: Mutex::new(Some(LiveSources {
-                foreground,
-                raw_input,
-                _push_guard: push_guard,
-            })),
-            thread: Mutex::new(Some(thread)),
+        match spawned {
+            Ok(thread) => Self {
+                tx,
+                sources: Mutex::new(Some(LiveSources {
+                    foreground,
+                    raw_input,
+                    _push_guard: push_guard,
+                })),
+                thread: Mutex::new(Some(thread)),
+            },
+            Err(err) => {
+                foreground.stop();
+                raw_input.stop();
+                drop(push_guard);
+                degraded_snapshot.running = false;
+                degraded_snapshot
+                    .source_errors
+                    .push(format!("automation host thread unavailable: {err}"));
+                (on_snapshot_err)(degraded_snapshot);
+                Self {
+                    tx,
+                    sources: Mutex::new(None),
+                    thread: Mutex::new(None),
+                }
+            }
         }
     }
 
@@ -1245,6 +1270,167 @@ mod tests {
             Some(MacroReleaseReason::WindowClose)
         );
         assert!(*release_calls.lock().unwrap() >= 1);
+    }
+
+    #[test]
+    fn power_suspend_clears_linkage_takeovers_and_releases_held_keys() {
+        let (fg_src, fg_rx) = FakeFgSource::pair();
+        let (raw_src, raw_rx) = FakeRawSource::pair();
+        let release_calls = Arc::new(Mutex::new(0usize));
+        let host_events = Arc::new(Mutex::new(Vec::new()));
+        let sink = RecordingSink {
+            released_calls: Arc::clone(&release_calls),
+            held: BTreeSet::new(),
+            events: Arc::clone(&host_events),
+        };
+        let dac = LogicalDeviceId::new("test.dac");
+        let vol_key = SettingKey::Standard(rigpanel_plugin_api::CapabilityId::AudioDeviceVolume);
+        let shared_exec_state = Arc::new(Mutex::new(BTreeMap::from([(
+            (dac.clone(), vol_key.clone()),
+            SettingValue::Standard(Setting::DeviceVolume(40)),
+        )])));
+
+        struct SharedExec(Arc<Mutex<BTreeMap<(LogicalDeviceId, SettingKey), SettingValue>>>);
+        impl DevicePatchExecutor for SharedExec {
+            fn check_target(
+                &self,
+                _target: &LogicalDeviceId,
+                _key: &SettingKey,
+            ) -> TargetAvailability {
+                TargetAvailability::Ready
+            }
+            fn read_verified(
+                &self,
+                target: &LogicalDeviceId,
+                key: &SettingKey,
+            ) -> Result<Option<SettingValue>, CapabilityError> {
+                Ok(self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .get(&(target.clone(), key.clone()))
+                    .cloned())
+            }
+            fn apply_setting(
+                &mut self,
+                target: &LogicalDeviceId,
+                value: &SettingValue,
+            ) -> ApplyOutcome {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .insert((target.clone(), value.key()), value.clone());
+                ApplyOutcome::verified(value.clone())
+            }
+        }
+
+        let (snap_tx, snap_rx) = mpsc::channel();
+        let host = AutomationHost::start_with_backends(
+            Box::new(fg_src),
+            Box::new(raw_src),
+            Box::new(sink),
+            Box::new(SharedExec(Arc::clone(&shared_exec_state))),
+            Dashboard {
+                devices: Vec::new(),
+                connected_models: Vec::new(),
+            },
+            move |snap| {
+                let _ = snap_tx.send(snap);
+            },
+        );
+        let mut fg_sink = fg_rx.recv().unwrap();
+        let mut raw_sink = raw_rx.recv().unwrap();
+
+        host.update_profiles(vec![GlobalProfile {
+            schema_version: PROFILE_SCHEMA_VERSION,
+            id: "game".into(),
+            name: "Game".into(),
+            description: None,
+            macro_set_id: None,
+            targets: vec![ProfileTarget {
+                logical_device: dac.clone(),
+                settings: vec![SettingValue::Standard(Setting::DeviceVolume(75))],
+            }],
+        }]);
+        host.update_linkage_rules(vec![LinkageRule {
+            id: "game-rule".into(),
+            name: "Game Rule".into(),
+            process_names: vec!["game.exe".into()],
+            priority: 10,
+            profile_id: Some("game".into()),
+            macro_set_id: None,
+            pause_host_macros: false,
+            enabled: true,
+        }]);
+        host.update_macro_programs(vec![MacroProgram {
+            ir_version: MACRO_IR_VERSION,
+            name: "Hold".into(),
+            description: None,
+            rules: vec![MacroRule {
+                id: "hold_c".into(),
+                name: "Hold C".into(),
+                trigger: CanonicalInputId::parse("mouse_forward").unwrap(),
+                modifiers: Vec::new(),
+                layer: None,
+                trigger_mode: MacroTriggerMode::WhileHeld,
+                repeat_interval_ms: None,
+                repeat_count: None,
+                preference: Some(ExecutionPreference::HostFallbackAllowed),
+                actions: vec![MacroAction::Hid(MacroHidAction::KeyDown {
+                    input: CanonicalInputId::parse("KeyC").unwrap(),
+                })],
+            }],
+        }]);
+        wait_for(&snap_rx, |s| s.resolved_rules.len() == 1);
+
+        fg_sink(ForegroundEvent::FocusChanged {
+            pid: 100,
+            executable: "game.exe".into(),
+        });
+        wait_for(&snap_rx, |s| {
+            s.winning_profiles.get(&dac).map(String::as_str) == Some("game")
+        });
+        assert_eq!(
+            shared_exec_state
+                .lock()
+                .unwrap()
+                .get(&(dac.clone(), vol_key.clone())),
+            Some(&SettingValue::Standard(Setting::DeviceVolume(75)))
+        );
+
+        raw_sink(RawInputEvent {
+            device: RawDeviceKey {
+                usb: Some(UsbId {
+                    vid: 0x046D,
+                    pid: 0xC547,
+                }),
+                device_handle: 99,
+                path_hash: 88,
+            },
+            input: CanonicalInputId::parse("mouse_forward").unwrap(),
+            pressed: true,
+            timestamp: Instant::now(),
+        });
+        wait_for(&snap_rx, |s| {
+            s.held_host_inputs
+                .contains(&CanonicalInputId::parse("KeyC").unwrap())
+        });
+
+        host.trigger_release_all(MacroReleaseReason::PowerSuspend);
+        let suspended = wait_for(&snap_rx, |s| {
+            s.last_release_reason == Some(MacroReleaseReason::PowerSuspend)
+        });
+        assert!(suspended.held_host_inputs.is_empty());
+        assert!(suspended.winning_profiles.is_empty());
+        assert!(*release_calls.lock().unwrap() >= 1);
+
+        // Shutting down must NOT restore the cleared pre-suspend volume (40).
+        host.shutdown(MacroReleaseReason::WindowClose);
+        wait_for(&snap_rx, |s| !s.running);
+        assert_eq!(
+            shared_exec_state.lock().unwrap().get(&(dac, vol_key)),
+            Some(&SettingValue::Standard(Setting::DeviceVolume(75)))
+        );
     }
 
     #[test]
