@@ -9,6 +9,7 @@ use rigpanel_plugin_luau::BytecodeCache;
 use std::{path::PathBuf, process::ExitCode};
 
 mod discovery;
+mod macro_compile;
 mod offline;
 mod scoped;
 mod v4_runtime;
@@ -65,7 +66,7 @@ fn main() -> ExitCode {
         return code;
     }
     // Short-lived RGP0/RGP1/RGP2 mode.
-    if let Some(code) = host::worker_entry_dedicated(
+    if let Some(code) = host::worker_entry_dedicated_with_macro(
         || {
             let Some((_, plugins)) = dirs.as_ref() else {
                 return discovery::discover(std::path::Path::new(""));
@@ -83,6 +84,7 @@ fn main() -> ExitCode {
         },
         offline::offline_worker,
         offline::offline_fault_inject_worker,
+        macro_compile::compile_macro_worker,
     ) {
         return code;
     }

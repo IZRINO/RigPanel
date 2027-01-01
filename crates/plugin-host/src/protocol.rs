@@ -1260,3 +1260,20 @@ pub mod grant_reader {
         Ok((model_lock, grant_lock))
     }
 }
+
+pub mod macro_wire {
+    use rigpanel_plugin_api::MacroProgram;
+    use serde::{Deserialize, Serialize};
+
+    pub const MAX_SOURCE_BYTES: usize = crate::MAX_REQUEST_BYTES;
+
+    #[derive(Debug, Deserialize, Serialize)]
+    #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum MacroCompileReply {
+        Ok { program: MacroProgram },
+        TimedOut,
+        MemoryLimitExceeded,
+        OutputTooLarge,
+        Failed,
+    }
+}

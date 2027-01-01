@@ -12,6 +12,7 @@ use std::{
     process::ExitCode,
 };
 
+mod macro_compile;
 mod offline;
 #[allow(dead_code)]
 mod scoped;
@@ -290,12 +291,13 @@ fn main() -> ExitCode {
     ) {
         return code;
     }
-    if let Some(code) = host::worker_entry_dedicated(
+    if let Some(code) = host::worker_entry_dedicated_with_macro(
         || Err(String::new()),
         |_| Err(String::new()),
         |target, text| dispatch(target, text, &mut cache.borrow_mut()),
         offline::offline_worker,
         offline::offline_fault_inject_worker,
+        macro_compile::compile_macro_worker,
     ) {
         return code;
     }
