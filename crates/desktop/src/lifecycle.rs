@@ -16,7 +16,9 @@ pub(crate) use tray::TrayPresentation;
 
 use std::sync::{Mutex, OnceLock};
 
-type ReleaseHook = Box<dyn Fn(&'static str) + Send + Sync + 'static>;
+use rigpanel_platform::MacroReleaseReason;
+
+type ReleaseHook = Box<dyn Fn(MacroReleaseReason) + Send + Sync + 'static>;
 
 fn release_hooks() -> &'static Mutex<Vec<ReleaseHook>> {
     static HOOKS: OnceLock<Mutex<Vec<ReleaseHook>>> = OnceLock::new();
@@ -24,17 +26,18 @@ fn release_hooks() -> &'static Mutex<Vec<ReleaseHook>> {
 }
 
 /// Register a shutdown/suspend/exit/pause callback that releases any held macro
-/// inputs (`IrRuntime::release_all_inputs` / `shutdown`) so keys never stick.
-pub(crate) fn register_macro_release_hook(hook: impl Fn(&'static str) + Send + Sync + 'static) {
+/// inputs (`AutomationHost` / `IrRuntime`) so keys never stick.
+pub(crate) fn register_macro_release_hook(
+    hook: impl Fn(MacroReleaseReason) + Send + Sync + 'static,
+) {
     if let Ok(mut hooks) = release_hooks().lock() {
         hooks.push(Box::new(hook));
     }
 }
 
-/// Invoke all registered macro release hooks with a diagnostic reason string
-/// (`"window_close"`, `"exit"`, `"shutdown"`, `"power_suspend"`, `"global_pause"`).
+/// Invoke all registered macro release hooks with a typed [`MacroReleaseReason`].
 /// Idempotent and safe to call from any exit path.
-pub(crate) fn trigger_macro_release_all(reason: &'static str) {
+pub(crate) fn trigger_macro_release_all(reason: MacroReleaseReason) {
     if let Ok(guard) = release_hooks().lock() {
         for hook in guard.iter() {
             hook(reason);
@@ -119,7 +122,7 @@ mod tests {
     fn macro_release_hooks_fire_for_exit_suspend_shutdown_and_pause_reasons() {
         use std::sync::{Arc, Mutex};
 
-        let recorded: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded: Arc<Mutex<Vec<MacroReleaseReason>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&recorded);
         register_macro_release_hook(move |reason| {
             if let Ok(mut guard) = sink.lock() {
@@ -127,11 +130,10 @@ mod tests {
             }
         });
         for reason in [
-            "global_pause",
-            "power_suspend",
-            "window_close",
-            "exit",
-            "shutdown",
+            MacroReleaseReason::GlobalPause,
+            MacroReleaseReason::PowerSuspend,
+            MacroReleaseReason::WindowClose,
+            MacroReleaseReason::Shutdown,
         ] {
             trigger_macro_release_all(reason);
         }
@@ -139,11 +141,10 @@ mod tests {
         assert_eq!(
             *guard,
             vec![
-                "global_pause",
-                "power_suspend",
-                "window_close",
-                "exit",
-                "shutdown"
+                MacroReleaseReason::GlobalPause,
+                MacroReleaseReason::PowerSuspend,
+                MacroReleaseReason::WindowClose,
+                MacroReleaseReason::Shutdown,
             ]
         );
     }

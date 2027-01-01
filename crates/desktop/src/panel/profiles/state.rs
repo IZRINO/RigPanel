@@ -5,17 +5,45 @@
 //! unit-testable.
 
 use std::cmp::Reverse;
-#[cfg(test)]
-use std::time::Instant;
+use std::collections::BTreeMap;
 
 #[cfg(test)]
-use rigpanel_platform::ForegroundEvent;
 use rigpanel_platform::{
-    ApplyOutcome, ApplyState, CapabilityError, DevicePatchExecutor, FOREGROUND_DEBOUNCE,
-    ForegroundLinkageEngine, GlobalProfile, LinkageRule, LogicalDeviceId, PROFILE_SCHEMA_VERSION,
-    ProfileApplyReport, ProfileError, SettingKey, SettingValue, TargetAvailability,
+    ApplyOutcome, CapabilityError, DevicePatchExecutor, ForegroundEvent, ForegroundLinkageEngine,
+    SettingKey, SettingValue,
+};
+use rigpanel_platform::{
+    ApplyState, AutomationSnapshot, FOREGROUND_DEBOUNCE, GlobalProfile, LinkageRule,
+    LogicalDeviceId, PROFILE_SCHEMA_VERSION, ProfileApplyReport, ProfileError, TargetAvailability,
     normalize_exe_name, validate_profile_json,
 };
+
+use crate::panel::id::generate_safe_id;
+
+/// Single cohesive offline fixture executor strictly confined to `#[cfg(test)]`
+/// (unit tests and synthetic native smoke runs) so zero fake executors ship in
+/// production binaries and tests never touch hardware or OS input injection.
+#[cfg(test)]
+pub(in crate::panel) struct OfflineFixtureExecutor;
+
+#[cfg(test)]
+impl DevicePatchExecutor for OfflineFixtureExecutor {
+    fn check_target(&self, _: &LogicalDeviceId, _: &SettingKey) -> TargetAvailability {
+        TargetAvailability::Offline
+    }
+
+    fn read_verified(
+        &self,
+        _: &LogicalDeviceId,
+        _: &SettingKey,
+    ) -> Result<Option<SettingValue>, CapabilityError> {
+        Ok(None)
+    }
+
+    fn apply_setting(&mut self, _: &LogicalDeviceId, _: &SettingValue) -> ApplyOutcome {
+        ApplyOutcome::not_executed("离线预览环境未连接实时控制通道，未写入任何设备")
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ProfileNoticeKind {
@@ -99,10 +127,65 @@ pub(super) const fn availability_label(avail: TargetAvailability) -> &'static st
     }
 }
 
+/// Convert raw platform apply details into honest plain-Chinese copy so internal
+/// Rust/protocol identifiers never leak into player-facing diagnostics.
+pub(super) fn sanitize_apply_detail(
+    state: ApplyState,
+    skip_reason: Option<TargetAvailability>,
+    detail: Option<&str>,
+) -> String {
+    if let Some(raw) = detail {
+        let contains_chinese = raw
+            .chars()
+            .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch));
+        let contains_internal = [
+            "GrantClass",
+            "HostOSBackend",
+            "WorkerFence",
+            "onboard_macro",
+            "CompareAndCommit",
+            "ReadbackRule",
+            "SendInput",
+            "rigpanel-worker",
+            "target not ready",
+        ]
+        .iter()
+        .any(|needle| raw.contains(needle));
+        if contains_chinese && !contains_internal {
+            return match skip_reason {
+                Some(avail) => format!("{} · {raw}", availability_label(avail)),
+                None => raw.to_owned(),
+            };
+        }
+    }
+    match (state, skip_reason) {
+        (ApplyState::Verified, _) => "写后读回核验一致".into(),
+        (ApplyState::NotExecuted, Some(TargetAvailability::Offline)) => {
+            "设备离线 · 已安全跳过，未执行写入".into()
+        }
+        (ApplyState::NotExecuted, Some(TargetAvailability::Unauthorized)) => {
+            "未授权 · 缺少调节权限，已安全跳过".into()
+        }
+        (ApplyState::NotExecuted, Some(TargetAvailability::Unverified)) => {
+            "连接未核验 · 已安全跳过，请刷新设备后重试".into()
+        }
+        (ApplyState::NotExecuted, Some(TargetAvailability::Ambiguous)) => {
+            "多设备冲突 · 请仅保留单台目标设备后重试".into()
+        }
+        (ApplyState::NotExecuted, Some(TargetAvailability::Unsupported)) => {
+            "能力不支持 · 当前设备未提供该项设置".into()
+        }
+        (ApplyState::NotExecuted, _) => "未满足写入条件，已安全跳过".into(),
+        (ApplyState::UnverifiedNotRestored, _) => {
+            "未能确认设备写入结果，已停止自动恢复与重试".into()
+        }
+    }
+}
+
 pub(super) fn format_profile_error(err: &ProfileError) -> String {
     match err {
         ProfileError::ForbiddenField(field) => format!(
-            "导入已拒绝：包含禁止字段「{field}」。全局配置严禁携带协议帧、授权凭据、会话 ID 或设备路径。"
+            "导入已拒绝：包含禁止字段「{field}」。全局配置不能携带设备通信数据、授权凭据或连接标识。"
         ),
         ProfileError::InvalidSchemaVersion(version) => format!(
             "导入已拒绝：不支持的配置版本 v{version}（当前仅支持 v{PROFILE_SCHEMA_VERSION}）。"
@@ -111,50 +194,28 @@ pub(super) fn format_profile_error(err: &ProfileError) -> String {
             format!("导入已拒绝：配置体积超出上限（{bytes} B > {max} B）。")
         }
         ProfileError::InvalidId(id) => {
-            format!("配置 ID 无效（「{id}」）：仅允许小写字母、数字、下划线和连字符。")
+            format!("配置编号无效（「{id}」）：仅允许小写字母、数字、下划线和连字符。")
         }
-        ProfileError::InvalidProfile(reason) => format!("配置校验未通过：{reason}"),
-        ProfileError::Corrupt(reason) => format!("配置 JSON 解析失败：{reason}"),
+        ProfileError::InvalidProfile(reason) => {
+            let clean = if reason.contains("duplicate") {
+                "存在重复的配置或规则编号"
+            } else if reason.contains("process_names") {
+                "进程文件名数量无效"
+            } else if reason.contains("process name") {
+                "包含无效的进程文件名"
+            } else {
+                "内容不符合格式要求"
+            };
+            format!("配置校验未通过：{clean}。")
+        }
+        ProfileError::Corrupt(_) => "配置 JSON 格式有误，请检查括号、引号与字段名称后重试。".into(),
         ProfileError::NotFound(id) => format!("未找到配置：{id}"),
         ProfileError::LimitExceeded(max) => format!("配置数量已达上限（最多 {max} 个）。"),
         ProfileError::IdMismatch { expected, actual } => {
-            format!("配置 ID 与文件名不匹配（文件「{expected}」，内容「{actual}」）。")
+            format!("配置编号与文件名不一致（文件「{expected}」，内容「{actual}」）。")
         }
-        ProfileError::Storage(reason) => format!("配置存储失败：{reason}"),
+        ProfileError::Storage(_) => "保存或读取配置文件失败，请检查本地数据目录权限后重试。".into(),
     }
-}
-
-pub(in crate::panel) fn generate_safe_id(prefix: &str, existing: &[String]) -> String {
-    let base: String = prefix
-        .chars()
-        .flat_map(|ch| ch.to_lowercase())
-        .map(|ch| {
-            if ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-' {
-                ch
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let trimmed = base.trim_matches(|ch| ch == '-' || ch == '_');
-    let stem = if trimmed.is_empty() {
-        "profile"
-    } else {
-        trimmed
-    };
-    let stem: String = stem.chars().take(36).collect();
-    if !existing.iter().any(|id| id == &stem)
-        && rigpanel_platform::profiles::valid_safe_entry_id(&stem)
-    {
-        return stem;
-    }
-    for index in 2..=999 {
-        let candidate = format!("{stem}-{index}");
-        if !existing.iter().any(|id| id == &candidate) {
-            return candidate;
-        }
-    }
-    "profile-new".into()
 }
 
 pub(super) fn parse_process_names_csv(raw: &str) -> Vec<String> {
@@ -168,31 +229,15 @@ pub(super) fn parse_process_names_csv(raw: &str) -> Vec<String> {
     names
 }
 
-struct OfflineReadOnlyExecutor;
-
-impl DevicePatchExecutor for OfflineReadOnlyExecutor {
-    fn check_target(&self, _: &LogicalDeviceId, _: &SettingKey) -> TargetAvailability {
-        TargetAvailability::Offline
-    }
-
-    fn read_verified(
-        &self,
-        _: &LogicalDeviceId,
-        _: &SettingKey,
-    ) -> Result<Option<SettingValue>, CapabilityError> {
-        Ok(None)
-    }
-
-    fn apply_setting(&mut self, _: &LogicalDeviceId, _: &SettingValue) -> ApplyOutcome {
-        ApplyOutcome::not_executed("未连接实时写入通道，未执行任何设备写入")
-    }
-}
-
 pub(super) struct ProfilesState {
     pub(super) profiles: Vec<GlobalProfile>,
     pub(super) selected_id: Option<String>,
     pub(super) rules: Vec<LinkageRule>,
-    pub(super) engine: ForegroundLinkageEngine,
+    pub(super) pinned_profile_id: Option<String>,
+    pub(super) linkage_enabled: bool,
+    pub(super) winning_profiles: BTreeMap<LogicalDeviceId, String>,
+    pub(super) active_macro_set: Option<String>,
+    pub(super) source_warnings: Vec<String>,
     pub(super) last_focused_exe: Option<String>,
     pub(super) last_apply_report: Option<ProfileApplyReport>,
     pub(super) import_error: Option<String>,
@@ -200,6 +245,8 @@ pub(super) struct ProfilesState {
     pub(super) notice: Option<ProfileNotice>,
     pub(super) known_devices: Vec<(LogicalDeviceId, String)>,
     pub(super) loaded_from_disk: bool,
+    #[cfg(test)]
+    pub(super) engine: ForegroundLinkageEngine,
 }
 
 impl Default for ProfilesState {
@@ -214,7 +261,11 @@ impl ProfilesState {
             profiles: Vec::new(),
             selected_id: None,
             rules: Vec::new(),
-            engine: ForegroundLinkageEngine::new(),
+            pinned_profile_id: None,
+            linkage_enabled: true,
+            winning_profiles: BTreeMap::new(),
+            active_macro_set: None,
+            source_warnings: Vec::new(),
             last_focused_exe: None,
             last_apply_report: None,
             import_error: None,
@@ -222,6 +273,8 @@ impl ProfilesState {
             notice: None,
             known_devices: Vec::new(),
             loaded_from_disk: false,
+            #[cfg(test)]
+            engine: ForegroundLinkageEngine::new(),
         }
     }
 
@@ -250,27 +303,56 @@ impl ProfilesState {
     }
 
     pub(super) fn pinned_profile_id(&self) -> Option<&str> {
-        self.engine.pinned_profile_id()
+        self.pinned_profile_id.as_deref()
+    }
+
+    pub(super) fn sync_automation_snapshot(&mut self, snapshot: &AutomationSnapshot) -> bool {
+        let warnings: Vec<String> = snapshot
+            .source_errors
+            .iter()
+            .map(|raw| {
+                if raw.contains("foreground") {
+                    "前台窗口监听未能启用，自动切换暂不可用，仍可手动应用或固定配置。".into()
+                } else {
+                    "设备按键监听未能启用，后台宏触发暂不可用。".into()
+                }
+            })
+            .collect();
+        let changed = self.pinned_profile_id != snapshot.pinned_profile_id
+            || self.linkage_enabled != snapshot.linkage_enabled
+            || self.winning_profiles != snapshot.winning_profiles
+            || self.active_macro_set != snapshot.active_macro_set
+            || self.source_warnings != warnings;
+        if changed {
+            self.pinned_profile_id = snapshot.pinned_profile_id.clone();
+            self.linkage_enabled = snapshot.linkage_enabled;
+            self.winning_profiles = snapshot.winning_profiles.clone();
+            self.active_macro_set = snapshot.active_macro_set.clone();
+            self.source_warnings = warnings;
+        }
+        changed
     }
 
     pub(super) fn diagnostic_banner(&self) -> DiagnosticBanner {
-        if let Some(pinned_id) = self.engine.pinned_profile_id() {
+        if let Some(pinned_id) = self.pinned_profile_id.as_deref() {
             let name = self.profile_name(pinned_id).unwrap_or(pinned_id);
             return DiagnosticBanner {
                 mode: DiagnosticBannerMode::ManualPin,
                 title: format!("已手动固定：{name}"),
                 detail: format!(
-                    "手动固定优先级高于所有自动前景规则；解除固定后将按规则优先级恢复自动切换（Alt-Tab 防抖 {} ms）。",
+                    "手动固定优先级高于所有自动前景规则；解除固定后将按规则优先级恢复自动切换（防抖 {} ms）。",
                     Self::debounce_ms()
                 ),
             };
         }
-        if !self.engine.is_enabled() {
+        if !self.linkage_enabled {
             return DiagnosticBanner {
                 mode: DiagnosticBannerMode::Idle,
                 title: "未接管 / 前景联动已停用".into(),
-                detail: "仅按手动操作应用配置；启用前景联动后将在焦点稳定 300 ms 后自动匹配规则。"
-                    .into(),
+                detail: format!(
+                    "仅按手动操作应用配置；启用前景联动后将在焦点稳定 {} ms 后自动匹配规则。",
+                    Self::debounce_ms()
+                ),
             };
         }
         if let Some(exe) = &self.last_focused_exe {
@@ -304,7 +386,7 @@ impl ProfilesState {
                     mode: DiagnosticBannerMode::ForegroundLinkage,
                     title: format!("前景规则联动中（{exe}）"),
                     detail: format!(
-                        "命中规则「{}」（优先级 {}，{}）；Alt-Tab 防抖 {} ms。",
+                        "命中规则「{}」（优先级 {}，{}）；防抖 {} ms。",
                         rule.name,
                         rule.priority,
                         action_text,
@@ -312,6 +394,24 @@ impl ProfilesState {
                     ),
                 };
             }
+        }
+        if !self.winning_profiles.is_empty() || self.active_macro_set.is_some() {
+            let mut parts = Vec::new();
+            if let Some((_dev, pid)) = self.winning_profiles.iter().next() {
+                parts.push(format!("配置「{}」", self.profile_name(pid).unwrap_or(pid)));
+            }
+            if let Some(set_id) = self.active_macro_set.as_deref() {
+                parts.push(format!("宏集「{set_id}」"));
+            }
+            return DiagnosticBanner {
+                mode: DiagnosticBannerMode::ForegroundLinkage,
+                title: "前景规则联动中".into(),
+                detail: format!(
+                    "当前生效：{}（焦点切换防抖 {} ms）。",
+                    parts.join(" · "),
+                    Self::debounce_ms()
+                ),
+            };
         }
         DiagnosticBanner {
             mode: DiagnosticBannerMode::Idle,
@@ -335,6 +435,34 @@ impl ProfilesState {
         self.known_devices = devices;
     }
 
+    pub(super) fn replace_loaded(&mut self, profiles: Vec<GlobalProfile>, rules: Vec<LinkageRule>) {
+        self.loaded_from_disk = true;
+        #[cfg(test)]
+        {
+            self.engine = ForegroundLinkageEngine::new();
+            for p in &profiles {
+                self.engine.register_profile(p.clone());
+            }
+            let mut exec = OfflineFixtureExecutor;
+            self.engine.set_rules(rules.clone(), &mut exec);
+            self.engine.set_enabled(self.linkage_enabled, &mut exec);
+        }
+        self.profiles = profiles;
+        self.rules = rules;
+        if let Some(pinned) = self.pinned_profile_id.as_deref()
+            && !self.profiles.iter().any(|p| p.id == pinned)
+        {
+            self.pinned_profile_id = None;
+        }
+        if self
+            .selected_id
+            .as_deref()
+            .is_none_or(|id| !self.profiles.iter().any(|p| p.id == id))
+        {
+            self.selected_id = self.profiles.first().map(|p| p.id.clone());
+        }
+    }
+
     pub(super) fn create_profile(
         &mut self,
         name: &str,
@@ -343,7 +471,7 @@ impl ProfilesState {
     ) -> Result<String, String> {
         let name = name.trim();
         let existing: Vec<String> = self.profiles.iter().map(|p| p.id.clone()).collect();
-        let id = generate_safe_id(name, &existing);
+        let id = generate_safe_id(name, "profile", &existing);
         let desc = description
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -363,6 +491,7 @@ impl ProfilesState {
         profile
             .validate()
             .map_err(|err| format_profile_error(&err))?;
+        #[cfg(test)]
         self.engine.register_profile(profile.clone());
         self.profiles.push(profile);
         self.selected_id = Some(id.clone());
@@ -398,6 +527,7 @@ impl ProfilesState {
             .validate()
             .map_err(|err| format_profile_error(&err))?;
         let display = updated.name.clone();
+        #[cfg(test)]
         self.engine.register_profile(updated.clone());
         self.profiles[idx] = updated;
         self.notice = Some(ProfileNotice::online(
@@ -415,7 +545,7 @@ impl ProfilesState {
             .cloned()
             .ok_or_else(|| format!("未找到配置：{id}"))?;
         let existing: Vec<String> = self.profiles.iter().map(|p| p.id.clone()).collect();
-        let new_id = generate_safe_id(&format!("{}-copy", source.id), &existing);
+        let new_id = generate_safe_id(&format!("{}-copy", source.id), "profile", &existing);
         let mut copy_name = format!("{} 副本", source.name);
         if copy_name.chars().count() > rigpanel_platform::MAX_PROFILE_NAME_CHARS {
             copy_name = copy_name
@@ -429,6 +559,7 @@ impl ProfilesState {
             ..source
         };
         copy.validate().map_err(|err| format_profile_error(&err))?;
+        #[cfg(test)]
         self.engine.register_profile(copy.clone());
         self.profiles.push(copy);
         self.selected_id = Some(new_id.clone());
@@ -446,14 +577,20 @@ impl ProfilesState {
             .position(|p| p.id == id)
             .ok_or_else(|| format!("未找到配置：{id}"))?;
         let removed = self.profiles.remove(idx);
-        let mut noop = OfflineReadOnlyExecutor;
-        self.engine.remove_profile(id, &mut noop);
+        if self.pinned_profile_id.as_deref() == Some(id) {
+            self.pinned_profile_id = None;
+        }
         for rule in &mut self.rules {
             if rule.profile_id.as_deref() == Some(id) {
                 rule.profile_id = None;
             }
         }
-        self.engine.set_rules(self.rules.clone(), &mut noop);
+        #[cfg(test)]
+        {
+            let mut exec = OfflineFixtureExecutor;
+            self.engine.remove_profile(id, &mut exec);
+            self.engine.set_rules(self.rules.clone(), &mut exec);
+        }
         if self.selected_id.as_deref() == Some(id) {
             self.selected_id = self.profiles.first().map(|p| p.id.clone());
         }
@@ -483,6 +620,7 @@ impl ProfilesState {
         };
         let id = parsed.id.clone();
         let name = parsed.name.clone();
+        #[cfg(test)]
         self.engine.register_profile(parsed.clone());
         if let Some(existing) = self.profiles.iter_mut().find(|p| p.id == id) {
             *existing = parsed;
@@ -493,7 +631,7 @@ impl ProfilesState {
         self.import_error = None;
         self.notice = Some(ProfileNotice::online(
             "已导入配置",
-            format!("配置「{name}」（{id}）已通过 schema 校验"),
+            format!("配置「{name}」（{id}）已通过格式校验"),
         ));
         Ok(id)
     }
@@ -508,23 +646,49 @@ impl ProfilesState {
             .validate()
             .map_err(|err| format_profile_error(&err))?;
         let json = serde_json::to_string_pretty(profile)
-            .map_err(|err| format!("配置导出序列化失败：{err}"))?;
+            .map_err(|_| "配置导出序列化失败，请检查配置内容后重试。".to_owned())?;
         self.export_preview = Some(json.clone());
         self.notice = Some(ProfileNotice::info(
             "已生成导出 JSON",
             format!(
-                "配置「{}」不包含任何协议帧、授权凭据或会话字段。",
+                "配置「{}」不包含任何设备通信帧、授权凭据或连接标识。",
                 profile.name
             ),
         ));
         Ok(json)
     }
 
-    pub(super) fn pin_profile(&mut self, id: &str) -> Result<(), String> {
-        let mut noop = OfflineReadOnlyExecutor;
-        self.pin_profile_with(id, &mut noop)
+    pub(super) fn set_pinned_local(&mut self, id: Option<&str>) -> Result<(), String> {
+        if let Some(profile_id) = id {
+            if self.profile_name(profile_id).is_none() {
+                return Err(format!("未找到配置：{profile_id}"));
+            }
+            self.pinned_profile_id = Some(profile_id.to_owned());
+            self.selected_id = Some(profile_id.to_owned());
+            #[cfg(test)]
+            {
+                let mut exec = OfflineFixtureExecutor;
+                self.engine.pin_profile(profile_id, &mut exec);
+            }
+        } else {
+            self.pinned_profile_id = None;
+            #[cfg(test)]
+            {
+                let mut exec = OfflineFixtureExecutor;
+                self.engine.unpin_profile(&mut exec);
+            }
+        }
+        self.notice = None;
+        Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) fn pin_profile(&mut self, id: &str) -> Result<(), String> {
+        let mut exec = OfflineFixtureExecutor;
+        self.pin_profile_with(id, &mut exec)
+    }
+
+    #[cfg(test)]
     pub(super) fn pin_profile_with(
         &mut self,
         id: &str,
@@ -534,27 +698,20 @@ impl ProfilesState {
             return Err(format!("未找到配置：{id}"));
         }
         self.engine.pin_profile(id, executor);
+        self.pinned_profile_id = Some(id.to_owned());
         self.selected_id = Some(id.to_owned());
         self.notice = None;
         Ok(())
     }
 
-    pub(super) fn unpin_profile(&mut self) {
-        let mut noop = OfflineReadOnlyExecutor;
-        self.unpin_profile_with(&mut noop);
-    }
-
+    #[cfg(test)]
     pub(super) fn unpin_profile_with(&mut self, executor: &mut dyn DevicePatchExecutor) {
         self.engine.unpin_profile(executor);
+        self.pinned_profile_id = None;
         self.notice = None;
     }
 
-    pub(super) fn apply_selected_profile(
-        &mut self,
-        executor: &mut dyn DevicePatchExecutor,
-    ) -> Option<ProfileApplyReport> {
-        let profile = self.selected_profile()?.clone();
-        let report = rigpanel_platform::apply_profile(&profile, executor);
+    pub(super) fn record_apply_report(&mut self, report: ProfileApplyReport) {
         let verified = report.verified_count();
         let not_exec = report.not_executed_count();
         let unverified = report.unverified_not_restored_count();
@@ -568,7 +725,17 @@ impl ProfilesState {
         } else {
             ProfileNotice::online("配置已逐项核验", detail)
         });
-        self.last_apply_report = Some(report.clone());
+        self.last_apply_report = Some(report);
+    }
+
+    #[cfg(test)]
+    pub(super) fn apply_selected_profile(
+        &mut self,
+        executor: &mut dyn DevicePatchExecutor,
+    ) -> Option<ProfileApplyReport> {
+        let profile = self.selected_profile()?.clone();
+        let report = rigpanel_platform::apply_profile(&profile, executor);
+        self.record_apply_report(report.clone());
         Some(report)
     }
 
@@ -593,7 +760,7 @@ impl ProfilesState {
             return Err("请至少选择目标配置、宏集或勾选「暂停主机模拟宏」。".into());
         }
         let existing: Vec<String> = self.rules.iter().map(|r| r.id.clone()).collect();
-        let id = generate_safe_id(&format!("rule-{name}"), &existing);
+        let id = generate_safe_id(&format!("rule-{name}"), "rule", &existing);
         self.rules.push(LinkageRule {
             id: id.clone(),
             name: name.to_owned(),
@@ -604,6 +771,7 @@ impl ProfilesState {
             pause_host_macros,
             enabled: true,
         });
+        #[cfg(test)]
         self.sync_engine_rules();
         self.notice = Some(ProfileNotice::online(
             "已添加前景规则",
@@ -616,6 +784,7 @@ impl ProfilesState {
         let before = self.rules.len();
         self.rules.retain(|r| r.id != rule_id);
         let removed = self.rules.len() != before;
+        #[cfg(test)]
         if removed {
             self.sync_engine_rules();
         }
@@ -626,6 +795,7 @@ impl ProfilesState {
         if let Some(rule) = self.rules.iter_mut().find(|r| r.id == rule_id) {
             rule.enabled = !rule.enabled;
             let state = rule.enabled;
+            #[cfg(test)]
             self.sync_engine_rules();
             return state;
         }
@@ -636,6 +806,7 @@ impl ProfilesState {
         if let Some(rule) = self.rules.iter_mut().find(|r| r.id == rule_id) {
             rule.pause_host_macros = !rule.pause_host_macros;
             let state = rule.pause_host_macros;
+            #[cfg(test)]
             self.sync_engine_rules();
             return state;
         }
@@ -650,6 +821,7 @@ impl ProfilesState {
             return false;
         }
         self.rules.swap(pos - 1, pos);
+        #[cfg(test)]
         self.sync_engine_rules();
         true
     }
@@ -662,13 +834,18 @@ impl ProfilesState {
             return false;
         }
         self.rules.swap(pos, pos + 1);
+        #[cfg(test)]
         self.sync_engine_rules();
         true
     }
 
     pub(super) fn set_linkage_enabled(&mut self, enabled: bool) {
-        let mut noop = OfflineReadOnlyExecutor;
-        self.engine.set_enabled(enabled, &mut noop);
+        self.linkage_enabled = enabled;
+        #[cfg(test)]
+        {
+            let mut exec = OfflineFixtureExecutor;
+            self.engine.set_enabled(enabled, &mut exec);
+        }
         self.notice = Some(ProfileNotice::info(
             if enabled {
                 "已启用前景联动"
@@ -676,9 +853,12 @@ impl ProfilesState {
                 "已停用前景联动"
             },
             if enabled {
-                "窗口焦点切换经 300 ms 防抖后匹配启用的规则；手动固定仍拥有最高优先级。"
+                format!(
+                    "窗口焦点切换经 {} ms 防抖后匹配启用的规则；手动固定仍拥有最高优先级。",
+                    Self::debounce_ms()
+                )
             } else {
-                "已停止自动切换，仅保留手动固定与手动应用。"
+                "已停止自动切换，仅保留手动固定与手动应用。".into()
             },
         ));
     }
@@ -688,7 +868,7 @@ impl ProfilesState {
         &mut self,
         pid: u32,
         executable: &str,
-        now: Instant,
+        now: std::time::Instant,
         executor: &mut dyn DevicePatchExecutor,
     ) -> bool {
         let normalized = normalize_exe_name(executable);
@@ -710,23 +890,23 @@ impl ProfilesState {
     #[cfg(test)]
     pub(super) fn advance_focus_to(
         &mut self,
-        now: Instant,
+        now: std::time::Instant,
         executor: &mut dyn DevicePatchExecutor,
     ) -> bool {
         let before_deadline = self.engine.next_deadline();
         if before_deadline.is_some_and(|deadline| now >= deadline) {
             let update = self.engine.advance_to(now, executor);
             if update.is_some() {
-                // Re-derive focused exe from matching rule if engine transitioned.
                 return true;
             }
         }
         false
     }
 
+    #[cfg(test)]
     fn sync_engine_rules(&mut self) {
-        let mut noop = OfflineReadOnlyExecutor;
-        self.engine.set_rules(self.rules.clone(), &mut noop);
+        let mut exec = OfflineFixtureExecutor;
+        self.engine.set_rules(self.rules.clone(), &mut exec);
     }
 }
 
@@ -737,7 +917,7 @@ mod tests {
         CapabilityId, DigitalFilter, ProfileApplyItemReport, ProfileTarget, Setting,
     };
     use std::collections::BTreeMap;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     fn dac() -> LogicalDeviceId {
         LogicalDeviceId::new("nicehck.pureaural")
@@ -893,7 +1073,7 @@ mod tests {
             targets: vec![
                 ProfileTarget {
                     logical_device: mouse(),
-                    settings: vec![filter.clone()],
+                    settings: vec![filter],
                 },
                 ProfileTarget {
                     logical_device: kb(),
@@ -928,6 +1108,26 @@ mod tests {
                 .unwrap()
                 .detail
                 .contains("并非原子事务")
+        );
+    }
+
+    #[test]
+    fn sanitize_apply_detail_removes_internal_jargon() {
+        assert_eq!(
+            sanitize_apply_detail(
+                ApplyState::NotExecuted,
+                Some(TargetAvailability::Unauthorized),
+                Some("missing GrantClass::Onboard permission"),
+            ),
+            "未授权 · 缺少调节权限，已安全跳过"
+        );
+        assert_eq!(
+            sanitize_apply_detail(
+                ApplyState::UnverifiedNotRestored,
+                None,
+                Some("target not ready (Unverified)"),
+            ),
+            "未能确认设备写入结果，已停止自动恢复与重试"
         );
     }
 
@@ -982,7 +1182,6 @@ mod tests {
             vec![r_top, r_tie_first.clone(), r_tie_second.clone(), r_low]
         );
 
-        // Swapping saved order breaks priority ties deterministically.
         assert!(state.move_rule_up(&r_tie_second));
         let order_after: Vec<&str> = state
             .sorted_rule_indices()
@@ -992,7 +1191,6 @@ mod tests {
         assert_eq!(order_after[1], r_tie_second);
         assert_eq!(order_after[2], r_tie_first);
 
-        // Toggle enabled off -> stays in list but marked disabled.
         assert!(!state.toggle_rule_enabled(&r_tie_second));
         assert!(
             !state
@@ -1003,7 +1201,6 @@ mod tests {
                 .enabled
         );
 
-        // 300 ms debounce + manual pin precedence.
         assert_eq!(ProfilesState::debounce_ms(), 300);
         let mut exec = MockExecutor::new();
         let t0 = Instant::now();
