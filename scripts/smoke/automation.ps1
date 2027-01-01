@@ -78,6 +78,10 @@ function Test-AutomationSmoke {
     Click-Element (Wait-SmokeId 'macros-global-pause' -Enabled)
 
     # Reject Windows VK_* trigger input in the editor (scroll down to editor card)
+    $flashBtn = Invoke-ScrollIntoView 'macros-flash-onboard'
+    Click-Element $flashBtn
+    [void](Wait-SmokeId 'macros-flash-notice')
+    [void](Wait-Node '板载宏未执行')
     $triggerEl = Invoke-ScrollIntoView 'macros-trigger-input'
     $applyBtn = Invoke-ScrollIntoView 'macros-apply-trigger'
     $triggerBox = $triggerEl.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)

@@ -1,9 +1,9 @@
-//! GPUI view for the decoupled Macro IR visual editor, `*.macro.luau`
-//! Compile-Once script manager (compiling off the UI thread via
-//! `rigpanel_platform::compile_macro_with`), honest backend badges, missing-key
-//! `Dormant` isolation, `Blocked` recovery hints, `Suspended` badges, and
+//! GPUI view for the visual macro rule editor, `*.macro.luau` background
+//! sandbox script manager, honest backend badges, missing-key `Dormant`
+//! isolation, `Blocked`/`Suspended` hints, onboard firmware flashing, and
 //! prominent non-anti-cheat disclosure.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::{
@@ -16,15 +16,20 @@ use gpui_kit::{
     *,
 };
 use rigpanel_platform::{
-    CanonicalInputId, MACRO_IR_VERSION, MacroHidAction, MacroTriggerMode, PlatformContext,
+    AutomationHost, AutomationSnapshot, CanonicalInputId, Dashboard, ExecutionPreference,
+    MACRO_LIBRARY_SCHEMA_VERSION, MacroAction, MacroCompileStatus, MacroEntryKind, MacroHidAction,
+    MacroLibrary, MacroLibraryEntry, MacroReleaseReason, MacroTriggerMode, OnlineDeviceSurface,
+    PlatformContext, PlatformControlExecutor,
 };
 
-use super::ir_dto::{ExecutionPreferenceDraft, MacroActionDraft, MacroProgramDraft};
 use super::state::{
-    CANONICAL_TRIGGER_CHOICES, HOST_OS_DISCLOSURE_BODY, HOST_OS_DISCLOSURE_TITLE, LuauImportState,
-    MODIFIER_CHOICES, MacrosState, RuleViewMeta, TRIGGER_MODES, trigger_mode_label,
+    CANONICAL_TRIGGER_CHOICES, EXECUTION_PREFERENCES, FlashNoticeTone, HOST_OS_DISCLOSURE_BODY,
+    HOST_OS_DISCLOSURE_TITLE, LayerActionKind, LuauImportState, MODIFIER_CHOICES, MacrosState,
+    RuleViewMeta, TRIGGER_MODES, execution_preference_code, execution_preference_label,
+    flash_notice_from_result, format_compile_error, format_library_error, macro_action_summary,
+    trigger_mode_label,
 };
-use crate::panel::{rail, shell::PageShell};
+use crate::panel::{id::generate_safe_id, rail, shell::PageShell};
 use crate::theme::controls::{
     Button, Field, NoticeBar, NoticeTone, Switch, chamfer_backdrop, mixed_telemetry_text,
     page_heading, section_heading, status_pill,
@@ -35,17 +40,21 @@ use crate::theme::{
 };
 
 const COMPILE_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_STORED_ERROR_CHARS: usize = 512;
 
 pub(in crate::panel) struct MacrosPage {
     state: MacrosState,
     platform_ctx: Option<PlatformContext>,
+    automation_host: Option<Arc<AutomationHost>>,
+    latest_dashboard: Option<Dashboard>,
+    flashing: bool,
     #[cfg(test)]
     synthetic: bool,
     show_new_rule_form: bool,
     new_rule_name: Entity<InputState>,
     new_rule_trigger: Entity<InputState>,
     new_rule_mode: MacroTriggerMode,
-    new_rule_pref: ExecutionPreferenceDraft,
+    new_rule_pref: ExecutionPreference,
     trigger_edit: Entity<InputState>,
     luau_name: Entity<InputState>,
     luau_source: Entity<TextareaState>,
@@ -55,6 +64,7 @@ pub(in crate::panel) struct MacrosPage {
 impl MacrosPage {
     pub(in crate::panel) fn new(
         platform_ctx: Option<PlatformContext>,
+        automation_host: Option<Arc<AutomationHost>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -63,6 +73,9 @@ impl MacrosPage {
         Self {
             state,
             platform_ctx,
+            automation_host,
+            latest_dashboard: None,
+            flashing: false,
             #[cfg(test)]
             synthetic: false,
             show_new_rule_form: false,
@@ -70,19 +83,19 @@ impl MacrosPage {
                 .new(|cx| InputState::new(window, cx).placeholder("例如：侧键快捷连发")),
             new_rule_trigger: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("如 mouse_back / F9（严禁 VK_*）")
+                    .placeholder("例如 mouse_back / F9")
                     .default_value("F9")
             }),
             new_rule_mode: MacroTriggerMode::OnceOnPress,
-            new_rule_pref: ExecutionPreferenceDraft::OnboardOnly,
+            new_rule_pref: ExecutionPreference::OnboardOnly,
             trigger_edit: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("规范输入 ID，如 KeyA / mouse_back")
+                InputState::new(window, cx).placeholder("标准按键名称，例如 KeyA / mouse_back")
             }),
             luau_name: cx
                 .new(|cx| InputState::new(window, cx).placeholder("例如：combo.macro.luau")),
             luau_source: cx.new(|cx| {
                 TextareaState::new(window, cx)
-                    .placeholder("粘贴 *.macro.luau 脚本（Compile-Once 隔离沙箱编译，无常驻 VM）")
+                    .placeholder("粘贴 *.macro.luau 脚本（导入时在后台一次性安全编译）")
             }),
             focus: cx.focus_handle(),
         }
@@ -92,12 +105,247 @@ impl MacrosPage {
         self.focus.focus(window, cx);
     }
 
-    pub(in crate::panel) fn release_all_inputs(&mut self, reason: &'static str) -> usize {
+    pub(in crate::panel) fn set_dashboard(&mut self, dashboard: Dashboard) {
+        #[cfg(test)]
+        if self.synthetic {
+            return;
+        }
+        self.latest_dashboard = Some(dashboard);
+    }
+
+    pub(in crate::panel) fn set_online_surfaces(
+        &mut self,
+        surfaces: Vec<OnlineDeviceSurface>,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(test)]
+        if self.synthetic {
+            return;
+        }
+        self.state.set_online_surfaces(surfaces);
+        cx.notify();
+    }
+
+    pub(in crate::panel) fn sync_automation_snapshot(
+        &mut self,
+        snapshot: &AutomationSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.sync_automation_snapshot(snapshot) {
+            cx.notify();
+        }
+    }
+
+    pub(in crate::panel) fn apply_loaded_entries(
+        &mut self,
+        entries: Vec<MacroLibraryEntry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.replace_loaded_entries(entries);
+        if let Some(selected) = self.state.selected_rule() {
+            let trig = selected.trigger.as_str().to_owned();
+            self.trigger_edit
+                .update(cx, |s, cx| s.set_value(trig, window, cx));
+        }
+        self.sync_macros_to_host();
+        cx.notify();
+    }
+
+    pub(in crate::panel) fn load_from_disk_if_needed(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(test)]
+        if self.synthetic {
+            return;
+        }
+        if self.state.loaded_from_disk {
+            return;
+        }
+        let Some(ctx) = self.platform_ctx.clone() else {
+            return;
+        };
+        let work = cx
+            .background_executor()
+            .spawn(async move { MacroLibrary::from_data_dir(ctx.data_dir()).list() });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = work.await;
+            let _ = view.update_in(cx, |page, window, cx| {
+                page.state.loaded_from_disk = true;
+                match result {
+                    Ok(entries) => page.apply_loaded_entries(entries, window, cx),
+                    Err(err) => {
+                        page.state.last_error = Some(format_library_error(&err));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::panel) fn release_all_inputs(&mut self, reason: MacroReleaseReason) -> usize {
+        if let Some(host) = &self.automation_host {
+            host.trigger_release_all(reason);
+        }
         self.state.release_all_inputs(reason)
     }
 
-    pub(in crate::panel) fn set_global_paused(&mut self, paused: bool, reason: &'static str) {
+    pub(in crate::panel) fn set_global_paused(
+        &mut self,
+        paused: bool,
+        reason: Option<MacroReleaseReason>,
+    ) {
+        if let Some(host) = &self.automation_host {
+            host.set_global_pause(paused);
+        }
         let _ = self.state.set_global_paused(paused, reason);
+    }
+
+    fn sync_macros_to_host(&self) {
+        if let Some(host) = &self.automation_host {
+            host.update_macro_programs(self.state.active_programs());
+            host.update_macro_sets(self.state.compiled_macro_sets());
+        }
+    }
+
+    fn persist_visual_program_async(&self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if self.synthetic {
+            return;
+        }
+        self.sync_macros_to_host();
+        let Some(ctx) = self.platform_ctx.clone() else {
+            return;
+        };
+        let entry = self.state.visual_library_entry();
+        let is_empty = self.state.program.rules.is_empty();
+        let work = cx.background_executor().spawn(async move {
+            let library = MacroLibrary::from_data_dir(ctx.data_dir());
+            if let Some(entry) = entry {
+                library.save(&entry)
+            } else if is_empty {
+                match library.delete(super::state::VISUAL_MACROS_ENTRY_ID) {
+                    Ok(()) | Err(rigpanel_platform::MacroLibraryError::NotFound(_)) => Ok(()),
+                    Err(err) => Err(err),
+                }
+            } else {
+                Ok(())
+            }
+        });
+        cx.spawn(async move |view, cx| {
+            if let Err(err) = work.await {
+                let _ = view.update(cx, |page, cx| {
+                    page.state.last_error = Some(format_library_error(&err));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn remove_script_async(&self, id: String, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if self.synthetic {
+            return;
+        }
+        self.sync_macros_to_host();
+        let Some(ctx) = self.platform_ctx.clone() else {
+            return;
+        };
+        let work = cx.background_executor().spawn(async move {
+            let library = MacroLibrary::from_data_dir(ctx.data_dir());
+            match library.delete(&id) {
+                Ok(()) | Err(rigpanel_platform::MacroLibraryError::NotFound(_)) => Ok(()),
+                Err(err) => Err(err),
+            }
+        });
+        cx.spawn(async move |view, cx| {
+            if let Err(err) = work.await {
+                let _ = view.update(cx, |page, cx| {
+                    page.state.last_error = Some(format_library_error(&err));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn flash_selected_onboard(&mut self, cx: &mut Context<Self>) {
+        if self.flashing {
+            return;
+        }
+        let Some((rule_id, target, ir, max_slots)) = self.state.selected_onboard_route() else {
+            return;
+        };
+        let slot = self.state.onboard_slot.min(max_slots.saturating_sub(1));
+        #[cfg(test)]
+        if self.synthetic {
+            let mut exec = crate::panel::profiles::state::OfflineFixtureExecutor;
+            let outcome = rigpanel_platform::flash_onboard_rule(
+                &rule_id,
+                &rigpanel_platform::ExecutionRoute::OnboardFirmware { target, ir },
+                slot,
+                &mut exec,
+            );
+            self.state.last_flash_notice = Some(flash_notice_from_result(slot, outcome));
+            cx.notify();
+            return;
+        }
+        let host = self.automation_host.clone();
+        let ctx = self.platform_ctx.clone();
+        let dashboard = self.latest_dashboard.clone();
+        self.flashing = true;
+        let work = cx.background_executor().spawn(async move {
+            if let Some(host) = host {
+                host.flash_onboard_rule(rule_id, slot)
+            } else if let (Some(ctx), Some(dashboard)) = (ctx, dashboard) {
+                let mut exec = PlatformControlExecutor::new(ctx, dashboard);
+                let outcome = exec.apply_onboard_macro_in_profile(&target, slot, None, &ir);
+                let failure_action = match outcome.state {
+                    rigpanel_platform::ApplyState::Verified => None,
+                    rigpanel_platform::ApplyState::UnverifiedNotRestored => {
+                        Some(rigpanel_platform::OnboardFailureAction {
+                            error: rigpanel_platform::CapabilityError::Unconfirmed,
+                            fallback_to_host: false,
+                            message: String::new(),
+                        })
+                    }
+                    rigpanel_platform::ApplyState::NotExecuted => {
+                        Some(rigpanel_platform::OnboardFailureAction {
+                            error: rigpanel_platform::CapabilityError::WorkerFailed,
+                            fallback_to_host: false,
+                            message: String::new(),
+                        })
+                    }
+                };
+                Ok(rigpanel_platform::OnboardFlashResult {
+                    rule_id,
+                    target,
+                    slot,
+                    outcome,
+                    failure_action,
+                })
+            } else {
+                Err(rigpanel_platform::OnboardFailureAction {
+                    error: rigpanel_platform::CapabilityError::TargetInvalid,
+                    fallback_to_host: false,
+                    message: String::new(),
+                })
+            }
+        });
+        cx.spawn(async move |view, cx| {
+            let result = work.await;
+            let _ = view.update(cx, |page, cx| {
+                page.flashing = false;
+                page.state.last_flash_notice = Some(flash_notice_from_result(slot, result));
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     #[cfg(test)]
@@ -108,11 +356,12 @@ impl MacrosPage {
     ) {
         use rigpanel_platform::{
             BindingPermissions, CapabilityId, DeviceCategory, InputSurfaceSpec, InputTriggerSpec,
-            LogicalDeviceId, OnlineDeviceSurface, PhysicalDeviceKey, TriggerSource,
+            LogicalDeviceId, MACRO_IR_VERSION, MacroProgram, PhysicalDeviceKey, TriggerSource,
         };
         use std::collections::BTreeSet;
 
         self.synthetic = true;
+        self.state.loaded_from_disk = true;
         self.state.devices = vec![
             OnlineDeviceSurface {
                 logical_device: LogicalDeviceId::new("example.atk-f1-extreme-demo"),
@@ -156,11 +405,11 @@ impl MacrosPage {
             },
         ];
 
-        let tap_r = MacroActionDraft::Hid(MacroHidAction::KeyTap {
+        let tap_r = MacroAction::Hid(MacroHidAction::KeyTap {
             input: CanonicalInputId::parse("KeyR").unwrap(),
             hold_ms: Some(12),
         });
-        let tap_a = MacroActionDraft::Hid(MacroHidAction::KeyTap {
+        let tap_a = MacroAction::Hid(MacroHidAction::KeyTap {
             input: CanonicalInputId::parse("KeyA").unwrap(),
             hold_ms: Some(10),
         });
@@ -171,7 +420,7 @@ impl MacrosPage {
                 "板载侧键换弹",
                 "mouse_back",
                 MacroTriggerMode::OnceOnPress,
-                ExecutionPreferenceDraft::OnboardOnly,
+                ExecutionPreference::OnboardOnly,
                 vec![tap_r],
             )
             .ok();
@@ -179,18 +428,18 @@ impl MacrosPage {
             "耳放一键静音",
             "F10",
             MacroTriggerMode::OnceOnPress,
-            ExecutionPreferenceDraft::DeviceControlOnly,
-            vec![MacrosState::sample_device_patch_action("nicehck.pureaural")],
+            ExecutionPreference::DeviceControlOnly,
+            vec![MacrosState::device_patch_action("nicehck.pureaural")],
         );
         let _ = self.state.add_rule(
             "办公文本快捷序列",
             "F9",
             MacroTriggerMode::OnceOnPress,
-            ExecutionPreferenceDraft::HostFallbackAllowed,
+            ExecutionPreference::HostFallbackAllowed,
             vec![
                 tap_a.clone(),
-                MacroActionDraft::Hid(MacroHidAction::Delay { ms: 20 }),
-                MacroActionDraft::Hid(MacroHidAction::MouseClick {
+                MacroAction::Hid(MacroHidAction::Delay { ms: 20 }),
+                MacroAction::Hid(MacroHidAction::MouseClick {
                     input: CanonicalInputId::parse("mouse_left").unwrap(),
                     hold_ms: Some(15),
                 }),
@@ -200,28 +449,25 @@ impl MacrosPage {
             "按键 + 耳放联动宏",
             "F8",
             MacroTriggerMode::OnceOnPress,
-            ExecutionPreferenceDraft::HostFallbackAllowed,
+            ExecutionPreference::HostFallbackAllowed,
             vec![
                 tap_a.clone(),
-                MacrosState::sample_device_patch_action("nicehck.pureaural"),
+                MacrosState::device_patch_action("nicehck.pureaural"),
             ],
         );
         let _ = self.state.add_rule(
             "键盘编码器宏（缺键）",
             "encoder_press:0",
             MacroTriggerMode::OnceOnPress,
-            ExecutionPreferenceDraft::HostFallbackAllowed,
+            ExecutionPreference::HostFallbackAllowed,
             vec![tap_a.clone()],
         );
         let _ = self.state.add_rule(
             "混合规则未授权主机",
             "F12",
             MacroTriggerMode::OnceOnPress,
-            ExecutionPreferenceDraft::OnboardOnly,
-            vec![
-                tap_a.clone(),
-                MacrosState::sample_device_patch_action("nicehck.pureaural"),
-            ],
+            ExecutionPreference::OnboardOnly,
+            vec![tap_a, MacrosState::device_patch_action("nicehck.pureaural")],
         );
         self.state.selected_rule_id = first_id;
         if let Some(rule) = self.state.selected_rule() {
@@ -230,10 +476,10 @@ impl MacrosPage {
                 .update(cx, |s, cx| s.set_value(trig, window, cx));
         }
 
-        let sample_prog = MacroProgramDraft {
+        let sample_prog = MacroProgram {
             ir_version: MACRO_IR_VERSION,
             name: "办公脚本".into(),
-            description: Some("示例 Compile-Once 编译产物".into()),
+            description: Some("示例脚本编译结果".into()),
             rules: vec![self.state.program.rules[0].clone()],
         };
         let entry = MacrosState::make_demo_entry(
@@ -254,6 +500,12 @@ impl MacrosPage {
         source: String,
         cx: &mut Context<Self>,
     ) {
+        let prev_ir = self
+            .state
+            .scripts
+            .iter()
+            .find(|s| s.id == id)
+            .and_then(|s| s.last_valid_program.clone());
         self.state
             .begin_luau_import(id.clone(), name.clone(), source.clone(), None);
         let ctx = self.platform_ctx.clone();
@@ -261,24 +513,67 @@ impl MacrosPage {
         let synthetic = self.synthetic;
         #[cfg(not(test))]
         let synthetic = false;
+        let entry_id = id.clone();
+        let entry_name = name;
         let work = cx.background_executor().spawn(async move {
             let Some(ctx) = ctx else {
-                if synthetic {
-                    return Err("未配置沙箱 worker 路径，已保留先前有效 IR（若有）".to_owned());
-                }
-                return Err("本地平台上下文不可用，无法启动隔离编译沙箱。".to_owned());
+                let err = if synthetic {
+                    "当前为离线预览环境，未启动安全编译，已保留先前有效规则（若有）。".to_owned()
+                } else {
+                    "本地环境未就绪，无法启动安全编译。".to_owned()
+                };
+                return (Err(err), None);
             };
-            let compiled = rigpanel_platform::compile_macro_with(&ctx, &source, COMPILE_TIMEOUT)
-                .map_err(|err| err.to_string())?;
-            let json =
-                serde_json::to_value(&compiled).map_err(|err| format!("IR 序列化失败：{err}"))?;
-            serde_json::from_value::<MacroProgramDraft>(json)
-                .map_err(|err| format!("IR 解析失败：{err}"))
+            let compile_res =
+                match rigpanel_platform::compile_macro_with(&ctx, &source, COMPILE_TIMEOUT) {
+                    Ok(program) => match program.validate() {
+                        Ok(()) => Ok(program),
+                        Err(err) => Err(format!(
+                            "编译结果未通过规则校验：{}",
+                            rigpanel_presentation::error(err)
+                        )),
+                    },
+                    Err(err) => Err(format_compile_error(&err)),
+                };
+            if synthetic {
+                return (compile_res, None);
+            }
+            let (stored_ir, status) = match &compile_res {
+                Ok(program) => (Some(program.clone()), MacroCompileStatus::Compiled),
+                Err(err) => {
+                    let truncated: String = err.chars().take(MAX_STORED_ERROR_CHARS).collect();
+                    let safe_err = if truncated.is_empty() {
+                        "脚本编译失败".to_owned()
+                    } else {
+                        truncated
+                    };
+                    (prev_ir, MacroCompileStatus::Failed { error: safe_err })
+                }
+            };
+            let entry = MacroLibraryEntry {
+                schema_version: MACRO_LIBRARY_SCHEMA_VERSION,
+                id: entry_id,
+                name: entry_name,
+                entry: MacroEntryKind::LuauScript {
+                    source,
+                    compiled_ir: stored_ir,
+                    compile_status: status,
+                },
+            };
+            let save_err = MacroLibrary::from_data_dir(ctx.data_dir())
+                .save(&entry)
+                .err()
+                .map(|err| format_library_error(&err));
+            (compile_res, save_err)
         });
         cx.spawn(async move |view, cx| {
-            let result = work.await;
+            let (result, save_err) = work.await;
             let _ = view.update(cx, |page, cx| {
                 page.state.finish_luau_compile(&id, result);
+                page.sync_macros_to_host();
+                if let Some(err) = save_err {
+                    page.state.last_error = Some(err);
+                }
                 cx.notify();
             });
         })
@@ -288,200 +583,246 @@ impl MacrosPage {
 
     fn render_rules_list(&self, two_col: bool, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         let selected_id = self.state.selected_rule_id.clone();
-        let rows = self.state.program.rules.iter().map(|rule| {
-            let id = rule.id.clone();
-            let sel_id = id.clone();
-            let del_id = id.clone();
-            let is_selected = selected_id.as_deref() == Some(id.as_str());
-            let meta = self.state.rule_meta(&id).unwrap_or(RuleViewMeta {
-                rule_id: id.clone(),
-                status_pill: "待校验",
-                backend_badge: None,
-                is_dormant: false,
-                missing_input: None,
-                detail_hint: "规则尚未通过校验".into(),
-                recovery_hint: None,
-                requires_anti_cheat_notice: false,
-            });
-            let status_ink = match meta.status_pill {
-                "运行中" => p.online_ink,
-                "缺键降级" => p.muted,
-                "条件受阻" => p.danger_ink,
-                "策略暂停" => p.warning_ink,
-                _ => p.secondary,
-            };
-            let badge_ink = match meta.backend_badge {
-                Some("板载固件") => p.online_ink,
-                Some("设备控制") => p.accent_ink,
-                Some("主机模拟") | Some("主机模拟 + 设备控制") => p.warning_ink,
-                _ => p.secondary,
-            };
-            let border_color = if is_selected {
-                p.accent
-            } else if meta.status_pill == "条件受阻" {
-                p.danger
-            } else if meta.is_dormant {
-                p.control_border
-            } else {
-                p.border
-            };
-            let bg = if meta.is_dormant {
-                p.canvas
-            } else if is_selected {
-                p.accent_subtle
-            } else {
-                p.well
-            };
+        let total = self.state.program.rules.len();
+        let rows = self
+            .state
+            .program
+            .rules
+            .iter()
+            .enumerate()
+            .map(|(idx, rule)| {
+                let id = rule.id.clone();
+                let sel_id = id.clone();
+                let del_id = id.clone();
+                let is_selected = selected_id.as_deref() == Some(id.as_str());
+                let meta = self.state.rule_meta(&id).unwrap_or(RuleViewMeta {
+                    rule_id: id.clone(),
+                    status_pill: "待校验",
+                    backend_badge: None,
+                    is_dormant: false,
+                    missing_input: None,
+                    detail_hint: "规则尚未通过校验".into(),
+                    recovery_hint: None,
+                    requires_anti_cheat_notice: false,
+                });
+                let tinted_selected = is_selected && !meta.is_dormant;
+                let tinted_danger =
+                    !tinted_selected && !meta.is_dormant && meta.status_pill == "条件受阻";
+                let status_ink = match meta.status_pill {
+                    "运行中" => p.online_ink,
+                    "缺键降级" => p.muted,
+                    "条件受阻" => p.danger_ink,
+                    "策略暂停" => p.warning_ink,
+                    _ => p.secondary,
+                };
+                let badge_ink = match meta.backend_badge {
+                    Some("板载固件") => p.online_ink,
+                    Some("设备控制") => p.accent_ink,
+                    Some("主机模拟") | Some("主机模拟 + 设备控制") => p.warning_ink,
+                    _ => p.secondary,
+                };
+                let bg = if meta.is_dormant {
+                    p.canvas
+                } else if tinted_selected {
+                    p.accent_subtle
+                } else if tinted_danger {
+                    p.danger_bg
+                } else {
+                    p.well
+                };
+                // Zero-Gray-On-Tint: never place `p.muted` / `p.secondary` directly on `p.accent_subtle` or `p.danger_bg`.
+                let label_ink = if meta.is_dormant {
+                    p.muted
+                } else if tinted_selected || tinted_danger {
+                    p.ink
+                } else {
+                    p.secondary
+                };
+                let code_ink = if meta.is_dormant {
+                    p.muted
+                } else if tinted_selected {
+                    p.accent_ink
+                } else if tinted_danger {
+                    p.ink
+                } else {
+                    p.secondary
+                };
+                let count_ink = if meta.is_dormant {
+                    p.muted
+                } else if tinted_selected {
+                    p.accent_ink
+                } else if tinted_danger {
+                    p.ink
+                } else {
+                    p.muted
+                };
+                let detail_ink = if meta.is_dormant {
+                    p.muted
+                } else if tinted_danger {
+                    p.danger_ink
+                } else if tinted_selected {
+                    p.ink
+                } else {
+                    p.secondary
+                };
+                let recovery_ink =
+                    if tinted_selected || tinted_danger || meta.status_pill == "条件受阻" {
+                        p.ink
+                    } else {
+                        p.muted
+                    };
+                let show_divider = !two_col && idx + 1 < total;
 
-            div()
-                .id(format!("macro-rule-card:{id}"))
-                .accessibility_id(format!("macro-rule-card:{id}"))
-                .role(Role::Button)
-                .aria_label(format!(
-                    "{} · {} · {}",
-                    rule.name,
-                    meta.status_pill,
-                    meta.backend_badge.unwrap_or("无绑定后端")
-                ))
-                .cursor_pointer()
-                .px_3()
-                .py_3()
-                .rounded(RADIUS_SHARP)
-                .border_1()
-                .border_color(border_color)
-                .bg(bg)
-                .when(meta.is_dormant, |d| d.border_dashed())
-                .focus_visible(move |s| focus_outline(s, p))
-                .on_click(cx.listener(move |page, _, window, cx| {
-                    page.state.selected_rule_id = Some(sel_id.clone());
-                    if let Some(selected) = page.state.selected_rule() {
-                        let trig = selected.trigger.as_str().to_owned();
-                        page.trigger_edit
-                            .update(cx, |s, cx| s.set_value(trig, window, cx));
-                    }
-                    cx.notify();
-                }))
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    Label::new(rule.name.clone())
-                                        .text_size(BODY)
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if meta.is_dormant { p.muted } else { p.ink }),
-                                )
-                                .child(status_pill(
-                                    format!("macro-status:{id}"),
-                                    meta.status_pill,
-                                    status_ink,
-                                    p,
-                                ))
-                                .when_some(meta.backend_badge, |row, badge| {
-                                    row.child(status_pill(
-                                        format!("macro-badge:{id}"),
-                                        badge,
-                                        badge_ink,
+                div()
+                    .id(format!("macro-rule-card:{id}"))
+                    .accessibility_id(format!("macro-rule-card:{id}"))
+                    .role(Role::Button)
+                    .aria_label(format!(
+                        "{} · {} · {}",
+                        rule.name,
+                        meta.status_pill,
+                        meta.backend_badge.unwrap_or("无绑定方式")
+                    ))
+                    .cursor_pointer()
+                    .px_3()
+                    .py_3()
+                    .rounded(RADIUS_SHARP)
+                    .bg(bg)
+                    .when(show_divider, |d| d.border_b_1().border_color(p.border))
+                    .focus_visible(move |s| focus_outline(s, p))
+                    .on_click(cx.listener(move |page, _, window, cx| {
+                        page.state.selected_rule_id = Some(sel_id.clone());
+                        page.state.onboard_slot = 0;
+                        if let Some(selected) = page.state.selected_rule() {
+                            let trig = selected.trigger.as_str().to_owned();
+                            page.trigger_edit
+                                .update(cx, |s, cx| s.set_value(trig, window, cx));
+                        }
+                        cx.notify();
+                    }))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Label::new(rule.name.clone())
+                                            .text_size(BODY)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if meta.is_dormant {
+                                                p.muted
+                                            } else {
+                                                p.ink
+                                            }),
+                                    )
+                                    .when(is_selected, |row| {
+                                        row.child(status_pill(
+                                            format!("macro-selected:{id}"),
+                                            "编辑中",
+                                            p.accent_ink,
+                                            p,
+                                        ))
+                                    })
+                                    .child(status_pill(
+                                        format!("macro-status:{id}"),
+                                        meta.status_pill,
+                                        status_ink,
                                         p,
                                     ))
-                                }),
-                        )
-                        .child(
-                            Button::new(format!("macro-rule-del:{del_id}"))
-                                .accessibility_id(format!("macro-rule-del:{del_id}"))
-                                .xsmall()
-                                .danger_outline()
-                                .label("删除")
-                                .on_click(cx.listener(move |page, _, _, cx| {
-                                    cx.stop_propagation();
-                                    page.state.delete_rule(&del_id);
-                                    cx.notify();
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Label::new(format!("触发：{}", rule.trigger.as_str()))
-                                .font(mono_font(cx))
-                                .text_size(CAPTION)
-                                .text_color(if meta.is_dormant {
-                                    p.muted
-                                } else {
-                                    p.secondary
-                                }),
-                        )
-                        .child(
-                            Label::new(trigger_mode_label(rule.trigger_mode))
-                                .text_size(CAPTION)
-                                .text_color(p.muted),
-                        )
-                        .when_some(rule.preference, |row, pref| {
-                            row.child(status_pill(
-                                format!("macro-pref:{id}"),
-                                pref.label(),
-                                p.secondary,
-                                p,
-                            ))
-                        })
-                        .child(
-                            Label::new(format!("{} 步", rule.actions.len()))
-                                .font(mono_font(cx))
-                                .text_size(CAPTION)
-                                .text_color(p.muted),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(CAPTION)
-                        .line_height(LH_CAPTION)
-                        .whitespace_normal()
-                        .child(mixed_telemetry_text(
-                            meta.detail_hint,
-                            if meta.is_dormant {
-                                p.muted
-                            } else if meta.status_pill == "条件受阻" {
-                                p.danger_ink
-                            } else {
-                                p.secondary
-                            },
-                            cx,
-                        )),
-                )
-                .when_some(meta.recovery_hint, |col, recovery| {
-                    col.child(
+                                    .when_some(meta.backend_badge, |row, badge| {
+                                        row.child(status_pill(
+                                            format!("macro-badge:{id}"),
+                                            badge,
+                                            badge_ink,
+                                            p,
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                Button::new(format!("macro-rule-del:{del_id}"))
+                                    .accessibility_id(format!("macro-rule-del:{del_id}"))
+                                    .xsmall()
+                                    .danger_outline()
+                                    .label("删除")
+                                    .on_click(cx.listener(move |page, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if page.state.delete_rule(&del_id) {
+                                            page.persist_visual_program_async(cx);
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Label::new("触发：")
+                                            .text_size(CAPTION)
+                                            .text_color(label_ink),
+                                    )
+                                    .child(
+                                        Label::new(rule.trigger.as_str().to_owned())
+                                            .font(mono_font(cx))
+                                            .text_size(CAPTION)
+                                            .text_color(code_ink),
+                                    ),
+                            )
+                            .child(
+                                Label::new(trigger_mode_label(rule.trigger_mode))
+                                    .text_size(CAPTION)
+                                    .text_color(label_ink),
+                            )
+                            .when_some(rule.preference, |row, pref| {
+                                row.child(status_pill(
+                                    format!("macro-pref:{id}"),
+                                    execution_preference_label(pref),
+                                    p.secondary,
+                                    p,
+                                ))
+                            })
+                            .child(div().text_size(CAPTION).child(mixed_telemetry_text(
+                                format!("{} 步", rule.actions.len()),
+                                count_ink,
+                                cx,
+                            ))),
+                    )
+                    .child(
                         div()
                             .text_size(CAPTION)
                             .line_height(LH_CAPTION)
                             .whitespace_normal()
-                            .child(mixed_telemetry_text(
-                                recovery,
-                                if meta.status_pill == "条件受阻" {
-                                    p.ink
-                                } else {
-                                    p.muted
-                                },
-                                cx,
-                            )),
+                            .child(mixed_telemetry_text(meta.detail_hint, detail_ink, cx)),
                     )
-                })
-        });
+                    .when_some(meta.recovery_hint, |col, recovery| {
+                        col.child(
+                            div()
+                                .text_size(CAPTION)
+                                .line_height(LH_CAPTION)
+                                .whitespace_normal()
+                                .child(mixed_telemetry_text(recovery, recovery_ink, cx)),
+                        )
+                    })
+            });
 
         div()
             .id("macros-rules-card")
@@ -510,10 +851,23 @@ impl MacrosPage {
                         cx,
                     ))
                     .child(
-                        Label::new(format!("共 {} 条", self.state.program.rules.len()))
-                            .font(mono_font(cx))
-                            .text_size(CAPTION)
-                            .text_color(p.muted),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when_some(self.state.active_macro_set.as_deref(), |row, set_id| {
+                                row.child(status_pill(
+                                    "macros-active-set",
+                                    format!("当前宏集 {set_id}"),
+                                    p.online_ink,
+                                    p,
+                                ))
+                            })
+                            .child(div().text_size(CAPTION).child(mixed_telemetry_text(
+                                format!("共 {total} 条"),
+                                p.muted,
+                                cx,
+                            ))),
                     ),
             )
             .child(if self.state.program.rules.is_empty() {
@@ -523,11 +877,9 @@ impl MacrosPage {
                     .rounded(RADIUS_CONTROL)
                     .bg(p.well)
                     .child(
-                        Label::new(
-                            "当前没有宏规则。点击右上角「新增规则」创建纯数据 Macro IR 规则。",
-                        )
-                        .text_size(BODY)
-                        .text_color(p.muted),
+                        Label::new("当前没有宏规则。点击右上角「新增规则」创建第一条规则。")
+                            .text_size(BODY)
+                            .text_color(p.muted),
                     )
                     .into_any_element()
             } else if two_col {
@@ -540,25 +892,21 @@ impl MacrosPage {
                     .children(rows)
                     .into_any_element()
             } else {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .children(rows)
-                    .into_any_element()
+                div().flex().flex_col().children(rows).into_any_element()
             })
             .into_any_element()
     }
 
     fn render_editor_card(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let onboard_route = self.state.selected_onboard_route();
         let new_rule_form = self.show_new_rule_form.then(|| {
             div()
                 .id("macros-new-rule-form")
                 .p_3()
-                .rounded(RADIUS_CONTROL)
                 .bg(p.well)
-                .border_1()
-                .border_color(p.control_border)
+                .border_t_1()
+                .border_b_1()
+                .border_color(p.border)
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -578,21 +926,24 @@ impl MacrosPage {
                             Field::text(&self.new_rule_trigger)
                                 .id("macros-new-trigger")
                                 .accessibility_id("macros-new-trigger")
-                                .aria_label("新宏触发输入 ID")
+                                .aria_label("新宏触发按键名称")
                                 .mono()
                                 .min_w(px(180.)),
                         ),
                 )
                 .child(div().flex().flex_wrap().items_center().gap_2().children(
-                    ExecutionPreferenceDraft::ALL.into_iter().map(|pref| {
-                        Button::new(format!("macros-new-pref:{}", pref.short_code()))
-                            .xsmall()
-                            .selected(self.new_rule_pref == pref)
-                            .label(pref.label())
-                            .on_click(cx.listener(move |page, _, _, cx| {
-                                page.new_rule_pref = pref;
-                                cx.notify();
-                            }))
+                    EXECUTION_PREFERENCES.into_iter().map(|pref| {
+                        Button::new(format!(
+                            "macros-new-pref:{}",
+                            execution_preference_code(pref)
+                        ))
+                        .xsmall()
+                        .selected(self.new_rule_pref == pref)
+                        .label(execution_preference_label(pref))
+                        .on_click(cx.listener(move |page, _, _, cx| {
+                            page.new_rule_pref = pref;
+                            cx.notify();
+                        }))
                     }),
                 ))
                 .child(
@@ -619,11 +970,10 @@ impl MacrosPage {
                                 .on_click(cx.listener(|page, _, window, cx| {
                                     let name = page.new_rule_name.read(cx).value().to_string();
                                     let trig = page.new_rule_trigger.read(cx).value().to_string();
-                                    let default_action =
-                                        MacroActionDraft::Hid(MacroHidAction::KeyTap {
-                                            input: CanonicalInputId::parse("KeyA").unwrap(),
-                                            hold_ms: Some(15),
-                                        });
+                                    let default_action = MacroAction::Hid(MacroHidAction::KeyTap {
+                                        input: CanonicalInputId::parse("KeyA").unwrap(),
+                                        hold_ms: Some(15),
+                                    });
                                     if page
                                         .state
                                         .add_rule(
@@ -640,6 +990,7 @@ impl MacrosPage {
                                             .update(cx, |s, cx| s.set_value("", window, cx));
                                         page.trigger_edit
                                             .update(cx, |s, cx| s.set_value(trig, window, cx));
+                                        page.persist_visual_program_async(cx);
                                     }
                                     cx.notify();
                                 })),
@@ -668,67 +1019,73 @@ impl MacrosPage {
                 let steps = rule.actions.clone();
                 let step_count = steps.len();
 
-                let quick_steps: Vec<(&'static str, MacroActionDraft)> = vec![
+                let quick_steps: Vec<(&'static str, MacroAction)> = vec![
                     (
                         "按下 KeyA",
-                        MacroActionDraft::Hid(MacroHidAction::KeyDown {
+                        MacroAction::Hid(MacroHidAction::KeyDown {
                             input: CanonicalInputId::parse("KeyA").unwrap(),
                         }),
                     ),
                     (
                         "抬起 KeyA",
-                        MacroActionDraft::Hid(MacroHidAction::KeyUp {
+                        MacroAction::Hid(MacroHidAction::KeyUp {
                             input: CanonicalInputId::parse("KeyA").unwrap(),
                         }),
                     ),
                     (
                         "轻按 KeyR",
-                        MacroActionDraft::Hid(MacroHidAction::KeyTap {
+                        MacroAction::Hid(MacroHidAction::KeyTap {
                             input: CanonicalInputId::parse("KeyR").unwrap(),
                             hold_ms: Some(15),
                         }),
                     ),
                     (
                         "鼠标按下",
-                        MacroActionDraft::Hid(MacroHidAction::MouseDown {
+                        MacroAction::Hid(MacroHidAction::MouseDown {
                             input: CanonicalInputId::parse("mouse_left").unwrap(),
                         }),
                     ),
                     (
                         "鼠标抬起",
-                        MacroActionDraft::Hid(MacroHidAction::MouseUp {
+                        MacroAction::Hid(MacroHidAction::MouseUp {
                             input: CanonicalInputId::parse("mouse_left").unwrap(),
                         }),
                     ),
                     (
                         "鼠标点击",
-                        MacroActionDraft::Hid(MacroHidAction::MouseClick {
+                        MacroAction::Hid(MacroHidAction::MouseClick {
                             input: CanonicalInputId::parse("mouse_left").unwrap(),
                             hold_ms: Some(15),
                         }),
                     ),
                     (
                         "相对移动",
-                        MacroActionDraft::Hid(MacroHidAction::MouseMoveRel { dx: 12, dy: 0 }),
+                        MacroAction::Hid(MacroHidAction::MouseMoveRel { dx: 12, dy: 0 }),
                     ),
                     (
                         "滚轮向下",
-                        MacroActionDraft::Hid(MacroHidAction::MouseWheel {
+                        MacroAction::Hid(MacroHidAction::MouseWheel {
                             delta_x: 0,
                             delta_y: -1,
                         }),
                     ),
                     (
                         "延时 50ms",
-                        MacroActionDraft::Hid(MacroHidAction::Delay { ms: 50 }),
+                        MacroAction::Hid(MacroHidAction::Delay { ms: 50 }),
                     ),
-                    ("按住切层 L1", MacrosState::sample_layer_action(1, 0)),
-                    ("切换图层 L1", MacrosState::sample_layer_action(1, 1)),
-                    ("设为基底层 L0", MacrosState::sample_layer_action(0, 2)),
                     (
-                        "设备控制（静音）",
-                        MacrosState::sample_device_patch_action("nicehck.pureaural"),
+                        "按住切层 L1",
+                        MacrosState::sample_layer_action(1, LayerActionKind::Momentary),
                     ),
+                    (
+                        "切换图层 L1",
+                        MacrosState::sample_layer_action(1, LayerActionKind::Toggle),
+                    ),
+                    (
+                        "设为基底层 L0",
+                        MacrosState::sample_layer_action(0, LayerActionKind::Set),
+                    ),
+                    ("设备控制（静音）", self.state.sample_device_patch_action()),
                     (
                         "切换配置",
                         MacrosState::sample_switch_profile_action("fps-arena"),
@@ -747,26 +1104,101 @@ impl MacrosPage {
                             .justify_between()
                             .gap_2()
                             .child(
-                                Label::new(format!("正在编辑：{rule_name}"))
-                                    .text_size(BODY)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.ink),
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        Label::new(format!("正在编辑：{rule_name}"))
+                                            .text_size(BODY)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.ink),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Label::new("当前触发：")
+                                                    .text_size(CAPTION)
+                                                    .text_color(p.secondary),
+                                            )
+                                            .child(
+                                                Label::new(current_trigger)
+                                                    .font(mono_font(cx))
+                                                    .text_size(CAPTION)
+                                                    .text_color(p.accent_ink),
+                                            ),
+                                    ),
                             )
-                            .child(
-                                Label::new(format!("当前触发：{current_trigger}"))
-                                    .font(mono_font(cx))
-                                    .text_size(CAPTION)
-                                    .text_color(p.accent_ink),
-                            ),
+                            .when_some(onboard_route, |row, (_, _, _, max_slots)| {
+                                let slot = self.state.onboard_slot.min(max_slots.saturating_sub(1));
+                                row.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Button::new("macros-slot-dec")
+                                                .xsmall()
+                                                .outline()
+                                                .label("-")
+                                                .disabled(slot == 0 || self.flashing)
+                                                .on_click(cx.listener(|page, _, _, cx| {
+                                                    page.state.onboard_slot =
+                                                        page.state.onboard_slot.saturating_sub(1);
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(div().text_size(CAPTION).child(
+                                            mixed_telemetry_text(
+                                                format!("槽位 {slot}"),
+                                                p.secondary,
+                                                cx,
+                                            ),
+                                        ))
+                                        .child(
+                                            Button::new("macros-slot-inc")
+                                                .xsmall()
+                                                .outline()
+                                                .label("+")
+                                                .disabled(slot + 1 >= max_slots || self.flashing)
+                                                .on_click(cx.listener(move |page, _, _, cx| {
+                                                    page.state.onboard_slot =
+                                                        (page.state.onboard_slot + 1)
+                                                            .min(max_slots.saturating_sub(1));
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("macros-flash-onboard")
+                                                .accessibility_id("macros-flash-onboard")
+                                                .small()
+                                                .outline()
+                                                .label(if self.flashing {
+                                                    "正在写入…"
+                                                } else {
+                                                    "写入板载固件"
+                                                })
+                                                .disabled(self.flashing)
+                                                .on_click(cx.listener(|page, _, _, cx| {
+                                                    page.flash_selected_onboard(cx);
+                                                })),
+                                        ),
+                                )
+                            }),
                     )
-                    // Trigger input (CanonicalInputId only — never VK_*)
+                    // Trigger input (standard logical names only)
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_2()
                             .child(
-                                Label::new("触发输入（规范 CanonicalInputId，严禁 Windows VK_*）")
+                                Label::new("触发按键（标准按键名称）")
                                     .text_size(CAPTION)
                                     .text_color(p.secondary),
                             )
@@ -780,7 +1212,7 @@ impl MacrosPage {
                                         Field::text(&self.trigger_edit)
                                             .id("macros-trigger-input")
                                             .accessibility_id("macros-trigger-input")
-                                            .aria_label("触发输入 CanonicalInputId")
+                                            .aria_label("触发按键名称")
                                             .mono()
                                             .min_w(px(220.)),
                                     )
@@ -793,7 +1225,10 @@ impl MacrosPage {
                                             .on_click(cx.listener(|page, _, _, cx| {
                                                 let raw =
                                                     page.trigger_edit.read(cx).value().to_string();
-                                                let _ = page.state.update_selected_trigger(&raw);
+                                                if page.state.update_selected_trigger(&raw).is_ok()
+                                                {
+                                                    page.persist_visual_program_async(cx);
+                                                }
                                                 cx.notify();
                                             })),
                                     ),
@@ -802,12 +1237,14 @@ impl MacrosPage {
                                 CANONICAL_TRIGGER_CHOICES.iter().map(|&(cid, label)| {
                                     Button::new(format!("macros-trig-pick:{cid}"))
                                         .xsmall()
-                                        .selected(current_trigger == cid)
+                                        .selected(rule.trigger.as_str() == cid)
                                         .label(label)
                                         .on_click(cx.listener(move |page, _, window, cx| {
                                             page.trigger_edit
                                                 .update(cx, |s, cx| s.set_value(cid, window, cx));
-                                            let _ = page.state.update_selected_trigger(cid);
+                                            if page.state.update_selected_trigger(cid).is_ok() {
+                                                page.persist_visual_program_async(cx);
+                                            }
                                             cx.notify();
                                         }))
                                 }),
@@ -832,7 +1269,9 @@ impl MacrosPage {
                                     .selected(active)
                                     .label(label)
                                     .on_click(cx.listener(move |page, _, _, cx| {
-                                        let _ = page.state.toggle_selected_modifier(cid);
+                                        if page.state.toggle_selected_modifier(cid).is_ok() {
+                                            page.persist_visual_program_async(cx);
+                                        }
                                         cx.notify();
                                     }))
                             })),
@@ -856,6 +1295,7 @@ impl MacrosPage {
                                     .label(label)
                                     .on_click(cx.listener(move |page, _, _, cx| {
                                         page.state.set_selected_trigger_mode(mode);
+                                        page.persist_visual_program_async(cx);
                                         cx.notify();
                                     }))
                             })),
@@ -872,22 +1312,21 @@ impl MacrosPage {
                                     .text_size(CAPTION)
                                     .text_color(p.secondary),
                             )
-                            .children(ExecutionPreferenceDraft::ALL.into_iter().map(|pref| {
-                                Button::new(format!("macros-pref-set:{}", pref.short_code()))
-                                    .accessibility_id(format!(
-                                        "macros-pref-set:{}",
-                                        pref.short_code()
-                                    ))
+                            .children(EXECUTION_PREFERENCES.into_iter().map(|pref| {
+                                let code = execution_preference_code(pref);
+                                Button::new(format!("macros-pref-set:{code}"))
+                                    .accessibility_id(format!("macros-pref-set:{code}"))
                                     .xsmall()
                                     .selected(current_pref == Some(pref))
-                                    .label(pref.label())
+                                    .label(execution_preference_label(pref))
                                     .on_click(cx.listener(move |page, _, _, cx| {
                                         page.state.set_selected_preference(pref);
+                                        page.persist_visual_program_async(cx);
                                         cx.notify();
                                     }))
                             }))
                             .child(
-                                Label::new("（主机模拟基于 SendInput，无反作弊安全承诺）")
+                                Label::new("（主机模拟基于标准软件输入，无反作弊安全承诺）")
                                     .text_size(CAPTION)
                                     .text_color(p.warning_ink),
                             ),
@@ -918,6 +1357,7 @@ impl MacrosPage {
                                                 .label(label)
                                                 .on_click(cx.listener(move |page, _, _, cx| {
                                                     page.state.append_step_to_selected(act.clone());
+                                                    page.persist_visual_program_async(cx);
                                                     cx.notify();
                                                 }))
                                         }),
@@ -950,7 +1390,7 @@ impl MacrosPage {
                                                 .text_color(p.muted),
                                         )
                                         .child(
-                                            Label::new(step.summary())
+                                            Label::new(macro_action_summary(&step))
                                                 .text_size(CAPTION)
                                                 .text_color(p.ink),
                                         ),
@@ -967,7 +1407,9 @@ impl MacrosPage {
                                                 .label("上移")
                                                 .disabled(idx == 0)
                                                 .on_click(cx.listener(move |page, _, _, cx| {
-                                                    page.state.move_selected_step_up(idx);
+                                                    if page.state.move_selected_step_up(idx) {
+                                                        page.persist_visual_program_async(cx);
+                                                    }
                                                     cx.notify();
                                                 })),
                                         )
@@ -978,7 +1420,9 @@ impl MacrosPage {
                                                 .label("下移")
                                                 .disabled(idx + 1 >= step_count)
                                                 .on_click(cx.listener(move |page, _, _, cx| {
-                                                    page.state.move_selected_step_down(idx);
+                                                    if page.state.move_selected_step_down(idx) {
+                                                        page.persist_visual_program_async(cx);
+                                                    }
                                                     cx.notify();
                                                 })),
                                         )
@@ -988,7 +1432,9 @@ impl MacrosPage {
                                                 .danger_outline()
                                                 .label("移除")
                                                 .on_click(cx.listener(move |page, _, _, cx| {
-                                                    page.state.remove_step_from_selected(idx);
+                                                    if page.state.remove_step_from_selected(idx) {
+                                                        page.persist_visual_program_async(cx);
+                                                    }
                                                     cx.notify();
                                                 })),
                                         ),
@@ -1026,19 +1472,38 @@ impl MacrosPage {
                         cx,
                     ))
                     .child(status_pill(
-                        "macros-ir-version",
-                        format!("Macro IR v{MACRO_IR_VERSION}"),
+                        "macros-rule-scope",
+                        "跨设备纯数据规则",
                         p.secondary,
                         p,
                     )),
             )
             .children(new_rule_form)
+            .when_some(self.state.last_flash_notice.as_ref(), |col, notice| {
+                let tone = match notice.tone {
+                    FlashNoticeTone::Online => NoticeTone::Online,
+                    FlashNoticeTone::Warning => NoticeTone::Warning,
+                    FlashNoticeTone::Danger => NoticeTone::Danger,
+                };
+                col.child(
+                    NoticeBar::new("macros-flash-notice", tone, notice.title.clone())
+                        .detail(notice.detail.clone())
+                        .dismiss(
+                            Button::new("macros-dismiss-flash")
+                                .accessibility_label("关闭提示")
+                                .on_click(cx.listener(|page, _, _, cx| {
+                                    page.state.last_flash_notice = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .when_some(self.state.validation_error.as_ref(), |col, err| {
                 col.child(
                     NoticeBar::new(
                         "macros-editor-validation",
                         NoticeTone::Danger,
-                        "IR 校验错误",
+                        "规则校验错误",
                     )
                     .detail(err.clone()),
                 )
@@ -1048,6 +1513,7 @@ impl MacrosPage {
     }
 
     fn render_luau_card(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let script_count = self.state.scripts.len();
         div()
             .id("macros-luau-card")
             .accessibility_id("macros-luau-card")
@@ -1073,7 +1539,7 @@ impl MacrosPage {
                         cx,
                     ))
                     .child(
-                        Label::new("所有脚本均在后台线程经隔离的 rigpanel-worker.exe 一次性编译为纯数据 IR（Compile-Once 沙箱，不阻塞界面线程，零常驻脚本虚拟机）。")
+                        Label::new("脚本将在后台安全沙箱中一次性编译为宏规则，不阻塞界面，后台不常驻脚本引擎。")
                             .text_size(CAPTION)
                             .line_height(LH_CAPTION)
                             .text_color(p.secondary)
@@ -1096,7 +1562,7 @@ impl MacrosPage {
                         Button::new("macros-luau-compile")
                             .accessibility_id("macros-luau-compile")
                             .small()
-                            .primary()
+                            .outline()
                             .label("后台编译并导入")
                             .on_click(cx.listener(|page, _, _, cx| {
                                 let name = page.luau_name.read(cx).value().trim().to_owned();
@@ -1106,9 +1572,16 @@ impl MacrosPage {
                                     name
                                 };
                                 let source = page.luau_source.read(cx).value().to_string();
-                                let id = crate::panel::profiles::state::generate_safe_id(
+                                let existing: Vec<String> = page
+                                    .state
+                                    .scripts
+                                    .iter()
+                                    .map(|s| s.id.clone())
+                                    .collect();
+                                let id = generate_safe_id(
                                     display_name.trim_end_matches(".macro.luau"),
-                                    &[],
+                                    "script",
+                                    &existing,
                                 );
                                 page.compile_luau_async(id, display_name, source, cx);
                             })),
@@ -1136,39 +1609,58 @@ impl MacrosPage {
                             .w_full(),
                     ),
             )
-            .children(self.state.scripts.iter().map(|script| {
+            .children(self.state.scripts.iter().enumerate().map(|(idx, script)| {
+                let is_last = idx + 1 == script_count;
                 let id = script.id.clone();
                 let reload_id = id.clone();
                 let reload_name = script.name.clone();
                 let reload_src = script.source.clone();
                 let remove_id = id.clone();
+                let active_count = self
+                    .state
+                    .resolved_scripts
+                    .get(&id)
+                    .map(|rules| {
+                        rules
+                            .iter()
+                            .filter(|r| {
+                                matches!(r.state, rigpanel_platform::RuleBindingState::Active { .. })
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
                 let (status_text, status_ink, error_line) = match &script.status {
-                    #[cfg(test)]
                     LuauImportState::Pending => ("待编译".to_owned(), p.muted, None),
                     LuauImportState::Compiling => ("后台编译中…".to_owned(), p.accent_ink, None),
-                    LuauImportState::Compiled { rule_count } => {
-                        (format!("已编译（{rule_count} 条规则）"), p.online_ink, None)
-                    }
+                    LuauImportState::Compiled { rule_count } => (
+                        if active_count == *rule_count {
+                            format!("已编译（{rule_count} 条规则）")
+                        } else {
+                            format!("已编译（{rule_count} 条，{active_count} 条就绪）")
+                        },
+                        p.online_ink,
+                        None,
+                    ),
                     LuauImportState::Failed {
                         error,
-                        preserved_previous_ir,
+                        preserved_previous_rules,
                     } => {
-                        let label = if *preserved_previous_ir {
-                            "编译失败 · 已保留上次有效 IR".to_owned()
+                        let label = if *preserved_previous_rules {
+                            "编译失败 · 已保留上次有效规则".to_owned()
                         } else {
                             "编译失败".to_owned()
                         };
                         (label, p.danger_ink, Some(error.clone()))
                     }
                 };
+                let failed = error_line.is_some();
                 div()
                     .id(format!("macros-script-row:{id}"))
                     .px_3()
                     .py_2()
                     .rounded(RADIUS_SHARP)
-                    .bg(p.well)
-                    .border_1()
-                    .border_color(if error_line.is_some() { p.danger } else { p.border })
+                    .bg(if failed { p.danger_bg } else { p.well })
+                    .when(!is_last, |d| d.border_b_1().border_color(p.border))
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -1186,10 +1678,11 @@ impl MacrosPage {
                                     .items_center()
                                     .gap_2()
                                     .child(
-                                        Label::new(script.name.clone())
-                                            .font(mono_font(cx))
-                                            .text_size(BODY)
-                                            .text_color(p.ink),
+                                        div().text_size(BODY).child(mixed_telemetry_text(
+                                            script.name.clone(),
+                                            p.ink,
+                                            cx,
+                                        )),
                                     )
                                     .child(status_pill(
                                         format!("macros-script-status:{id}"),
@@ -1222,7 +1715,9 @@ impl MacrosPage {
                                             .danger_outline()
                                             .label("移除")
                                             .on_click(cx.listener(move |page, _, _, cx| {
-                                                page.state.remove_script(&remove_id);
+                                                if page.state.remove_script(&remove_id) {
+                                                    page.remove_script_async(remove_id.clone(), cx);
+                                                }
                                                 cx.notify();
                                             })),
                                     ),
@@ -1233,7 +1728,7 @@ impl MacrosPage {
                             Label::new(err)
                                 .text_size(CAPTION)
                                 .line_height(LH_CAPTION)
-                                .text_color(p.danger_ink)
+                                .text_color(p.ink)
                                 .whitespace_normal(),
                         )
                     })
@@ -1285,6 +1780,26 @@ impl Render for MacrosPage {
             .child(self.render_editor_card(p, cx))
             .child(self.render_luau_card(p, cx));
 
+        let add_rule_btn = {
+            let btn = Button::new("macros-add-rule-toggle")
+                .accessibility_id("macros-add-rule-toggle")
+                .small()
+                .label(if self.show_new_rule_form {
+                    "收起新建"
+                } else {
+                    "新增规则"
+                })
+                .on_click(cx.listener(|page, _, _, cx| {
+                    page.show_new_rule_form = !page.show_new_rule_form;
+                    cx.notify();
+                }));
+            if self.show_new_rule_form {
+                btn.outline()
+            } else {
+                btn.primary()
+            }
+        };
+
         div()
             .id("macros-page")
             .track_focus(&self.focus)
@@ -1330,16 +1845,13 @@ impl Render for MacrosPage {
                                                     .accessibility_label("全局暂停宏")
                                                     .checked(self.state.global_paused)
                                                     .on_change(cx.listener(
-                                                        |page, &paused, _, cx| {
-                                                            let reason = if paused {
-                                                                "global_pause"
-                                                            } else {
-                                                                "resume"
-                                                            };
+                                                        |page, &paused: &bool, _, cx| {
+                                                            let reason = paused
+                                                                .then_some(MacroReleaseReason::GlobalPause);
                                                             page.set_global_paused(paused, reason);
                                                             if paused {
                                                                 crate::lifecycle::trigger_macro_release_all(
-                                                                    "global_pause",
+                                                                    MacroReleaseReason::GlobalPause,
                                                                 );
                                                             }
                                                             cx.notify();
@@ -1359,28 +1871,16 @@ impl Render for MacrosPage {
                                             .outline()
                                             .label("释放按下键")
                                             .on_click(cx.listener(|page, _, _, cx| {
-                                                let _ = page.release_all_inputs("manual_release");
+                                                let _ = page.release_all_inputs(
+                                                    MacroReleaseReason::ManualRelease,
+                                                );
                                                 crate::lifecycle::trigger_macro_release_all(
-                                                    "manual_release",
+                                                    MacroReleaseReason::ManualRelease,
                                                 );
                                                 cx.notify();
                                             })),
                                     )
-                                    .child(
-                                        Button::new("macros-add-rule-toggle")
-                                            .accessibility_id("macros-add-rule-toggle")
-                                            .small()
-                                            .primary()
-                                            .label(if self.show_new_rule_form {
-                                                "收起新建"
-                                            } else {
-                                                "新增规则"
-                                            })
-                                            .on_click(cx.listener(|page, _, _, cx| {
-                                                page.show_new_rule_form = !page.show_new_rule_form;
-                                                cx.notify();
-                                            })),
-                                    ),
+                                    .child(add_rule_btn),
                             ),
                     ),
             )

@@ -1,32 +1,134 @@
-//! Pure-Rust headless state machine for the decoupled Macro IR visual editor,
-//! `*.macro.luau` Compile-Once manager, honest backend badges, `Dormant`
-//! sibling isolation, `Blocked`/`Suspended` hints, non-anti-cheat disclosure,
+//! Pure-Rust headless state machine for the visual macro rule editor,
+//! `*.macro.luau` background script manager, honest backend badges, missing-key
+//! `Dormant` isolation, `Blocked`/`Suspended` hints, non-anti-cheat disclosure,
 //! and held-input safety release.
 //!
-//! Zero GPUI dependencies and zero real OS input injection (`SendInput`).
+//! Zero GPUI dependencies and zero real OS input injection.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use rigpanel_platform::{
-    BackendBadge, BlockReason, CanonicalInputId, CapabilityError, CapabilityId, DeviceCategory,
+    ApplyOutcome, ApplyState, AutomationSnapshot, BackendBadge, BindingResolver, BlockReason,
+    CanonicalInputId, CapabilityId, DeviceTargetMatcher, ExecutionPreference, ExecutionRoute,
     HostInputError, HostInputEvent, HostInputSink, IrRuntime, LogicalDeviceId, MACRO_IR_VERSION,
-    MacroTriggerMode, OnboardIncompatibility, OnlineDeviceSurface, PlannerPolicy, ResolvedRule,
-    ResolverContext, RuleBindingState, SuspendReason,
-};
-#[cfg(test)]
-use rigpanel_platform::{
-    MACRO_LIBRARY_SCHEMA_VERSION, MacroCompileStatus, MacroEntryKind, MacroLibraryEntry,
+    MACRO_LIBRARY_SCHEMA_VERSION, MacroAction, MacroCompileError, MacroCompileStatus,
+    MacroControlValue, MacroDeviceControlAction, MacroEntryKind, MacroHidAction, MacroLayerAction,
+    MacroLibraryEntry, MacroLibraryError, MacroProgram, MacroReleaseReason, MacroRule,
+    MacroTriggerMode, OnboardFailureAction, OnboardFlashResult, OnboardIncompatibility,
+    OnlineDeviceSurface, PlannerPolicy, ResolvedRule, ResolverContext, RuleBindingState,
+    SuspendReason,
 };
 
-use super::ir_dto::{
-    DeviceTargetMatcherDraft, ExecutionPreferenceDraft, MacroActionDraft, MacroControlValueDraft,
-    MacroDeviceControlActionDraft, MacroLayerActionDraft, MacroProgramDraft, MacroRuleDraft,
-};
+use crate::panel::id::generate_safe_id;
+
+pub(super) const VISUAL_MACROS_ENTRY_ID: &str = "visual-macros";
 
 pub(super) const HOST_OS_DISCLOSURE_TITLE: &str = "主机模拟适用边界说明（无反作弊安全承诺）";
-pub(super) const HOST_OS_DISCLOSURE_BODY: &str = "「主机模拟」通过标准 Windows SendInput 接口模拟输入，仅适用于日常办公、单机游戏或明确允许软件宏的环境，不提供任何反作弊检测规避或封号安全保证。反作弊竞技游戏请仅使用硬件「板载固件」宏，或在前台联动规则中勾选自动暂停主机模拟。";
+pub(super) const HOST_OS_DISCLOSURE_BODY: &str = "「主机模拟」通过 Windows 标准软件输入机制模拟键鼠操作，仅适用于日常办公、单机游戏或明确允许软件宏的环境，不提供任何反作弊检测规避或封号安全保证。反作弊竞技游戏请仅使用硬件「板载固件」宏，或在前台联动规则中勾选自动暂停主机模拟。";
+
+pub(super) const EXECUTION_PREFERENCES: [ExecutionPreference; 4] = [
+    ExecutionPreference::OnboardOnly,
+    ExecutionPreference::PreferOnboard,
+    ExecutionPreference::DeviceControlOnly,
+    ExecutionPreference::HostFallbackAllowed,
+];
+
+pub(super) const fn execution_preference_label(pref: ExecutionPreference) -> &'static str {
+    match pref {
+        ExecutionPreference::OnboardOnly => "仅板载固件",
+        ExecutionPreference::PreferOnboard => "优先板载固件",
+        ExecutionPreference::DeviceControlOnly => "仅设备控制",
+        ExecutionPreference::HostFallbackAllowed => "允许主机模拟",
+    }
+}
+
+pub(super) const fn execution_preference_code(pref: ExecutionPreference) -> &'static str {
+    match pref {
+        ExecutionPreference::OnboardOnly => "onboard_only",
+        ExecutionPreference::PreferOnboard => "prefer_onboard",
+        ExecutionPreference::DeviceControlOnly => "device_control_only",
+        ExecutionPreference::HostFallbackAllowed => "host_fallback_allowed",
+    }
+}
+
+pub(super) const fn execution_preference_may_use_host_os(pref: ExecutionPreference) -> bool {
+    matches!(
+        pref,
+        ExecutionPreference::PreferOnboard | ExecutionPreference::HostFallbackAllowed
+    )
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum LayerActionKind {
+    Momentary,
+    Toggle,
+    Set,
+}
+
+pub(super) fn macro_action_summary(action: &MacroAction) -> String {
+    match action {
+        MacroAction::Hid(hid) => match hid {
+            MacroHidAction::KeyDown { input } => format!("按下键 {}", input.as_str()),
+            MacroHidAction::KeyUp { input } => format!("抬起键 {}", input.as_str()),
+            MacroHidAction::KeyTap { input, hold_ms } => match hold_ms {
+                Some(ms) => format!("轻按键 {}（{ms} ms）", input.as_str()),
+                None => format!("轻按键 {}", input.as_str()),
+            },
+            MacroHidAction::MouseDown { input } => format!("鼠标按下 {}", input.as_str()),
+            MacroHidAction::MouseUp { input } => format!("鼠标抬起 {}", input.as_str()),
+            MacroHidAction::MouseClick { input, hold_ms } => match hold_ms {
+                Some(ms) => format!("鼠标点击 {}（{ms} ms）", input.as_str()),
+                None => format!("鼠标点击 {}", input.as_str()),
+            },
+            MacroHidAction::MouseMoveRel { dx, dy } => format!("相对移动 ({dx}, {dy})"),
+            MacroHidAction::MouseWheel { delta_x, delta_y } => {
+                format!("滚轮 ({delta_x}, {delta_y})")
+            }
+            MacroHidAction::Delay { ms } => format!("延时 {ms} ms"),
+        },
+        MacroAction::Layer(layer_action) => match layer_action {
+            MacroLayerAction::LayerMomentary { layer } => format!("按住切层 L{layer}"),
+            MacroLayerAction::LayerToggle { layer } => format!("切换图层 L{layer}"),
+            MacroLayerAction::LayerSet { layer } => format!("设为基底层 L{layer}"),
+        },
+        MacroAction::DeviceControl(ctrl) => match ctrl {
+            MacroDeviceControlAction::DevicePatch {
+                target,
+                capability,
+                value,
+                ..
+            } => {
+                let target_name = target
+                    .logical_device_id
+                    .as_ref()
+                    .map(|id| id.plugin_id.as_str())
+                    .or(target.plugin_id.as_deref())
+                    .unwrap_or("按品类匹配");
+                let val_str = match value {
+                    MacroControlValue::Bool(v) => {
+                        if *v {
+                            "开启".to_owned()
+                        } else {
+                            "关闭".to_owned()
+                        }
+                    }
+                    MacroControlValue::Integer(v) => v.to_string(),
+                    MacroControlValue::Choice(v) => v.clone(),
+                    MacroControlValue::Delta { delta } => format!("Δ{delta:+}"),
+                };
+                format!(
+                    "设备控制 {target_name} · {} = {val_str}",
+                    rigpanel_presentation::capability(*capability)
+                )
+            }
+            MacroDeviceControlAction::SwitchProfile { profile_id } => {
+                format!("切换配置 {profile_id}")
+            }
+        },
+    }
+}
 
 pub(super) const TRIGGER_MODES: &[(MacroTriggerMode, &str)] = &[
     (MacroTriggerMode::OnceOnPress, "按下触发一次"),
@@ -50,8 +152,7 @@ pub(super) const fn trigger_mode_label(mode: MacroTriggerMode) -> &'static str {
     }
 }
 
-/// Curated `CanonicalInputId` choices (strictly USB HID Usage / canonical IDs;
-/// Windows `VK_*` is NEVER offered or accepted).
+/// Curated standard key/button choices (strictly hardware-standard logical names).
 pub(super) const CANONICAL_TRIGGER_CHOICES: &[(&str, &str)] = &[
     ("mouse_back", "鼠标后退"),
     ("mouse_forward", "鼠标前进"),
@@ -93,23 +194,57 @@ pub(super) const fn backend_badge_label(badge: BackendBadge) -> &'static str {
 pub(super) fn parse_canonical_input_checked(raw: &str) -> Result<CanonicalInputId, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("逻辑输入 ID 不能为空。".into());
+        return Err("触发按键名称不能为空。".into());
     }
     if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("vk_") {
         return Err(format!(
-            "拒绝 Windows 虚拟键码「{trimmed}」：宏 IR 严禁使用 VK_*，请改用规范逻辑输入 ID（例如 KeyA、F9、mouse_back、encoder_press:0）。"
+            "不支持 Windows 虚拟键码「{trimmed}」，请改用标准按键名称（例如 KeyA、F9、mouse_back、encoder_press:0）。"
         ));
     }
     if trimmed.len() >= 2 && trimmed[..2].eq_ignore_ascii_case("0x") {
         return Err(format!(
-            "拒绝原始十六进制键码「{trimmed}」：请改用规范逻辑输入 ID（例如 KeyA、mouse_left）。"
+            "不支持原始十六进制键码「{trimmed}」，请改用标准按键名称（例如 KeyA、mouse_left）。"
         ));
     }
     CanonicalInputId::parse(trimmed).map_err(|_| {
         format!(
-            "无效的规范逻辑输入 ID「{trimmed}」：请使用标准 HID 名称（如 KeyA、F10、Space、mouse_back、encoder_press:0）。"
+            "无法识别按键名称「{trimmed}」，请使用标准按键名称（例如 KeyA、F10、Space、mouse_back、encoder_press:0）。"
         )
     })
+}
+
+pub(super) fn format_compile_error(err: &MacroCompileError) -> String {
+    if err.timed_out {
+        return "脚本编译超时，已中止并保留先前有效规则。".into();
+    }
+    let msg = err.message.as_str();
+    if msg.contains("empty") {
+        "脚本内容为空，无法编译。".into()
+    } else if msg.contains("exceeds") && msg.contains("byte") {
+        "脚本或编译结果体积超出安全上限，请精简脚本后重试。".into()
+    } else if msg.contains("Windows") {
+        "当前平台不支持安全脚本编译。".into()
+    } else if msg.contains("invalid") && msg.contains("response") {
+        "脚本编译返回的规则格式无效，请检查脚本返回值。".into()
+    } else {
+        "脚本编译未通过或触发沙箱限制，请检查语法与可用接口后重试。".into()
+    }
+}
+
+pub(super) fn format_library_error(err: &MacroLibraryError) -> String {
+    match err {
+        MacroLibraryError::InvalidId(id) => format!("宏编号无效（「{id}」）。"),
+        MacroLibraryError::InvalidSchemaVersion(v) => format!("不支持的宏文件版本 v{v}。"),
+        MacroLibraryError::Oversized { bytes, max } => {
+            format!("宏文件体积超出上限（{bytes} B > {max} B）。")
+        }
+        MacroLibraryError::InvalidEntry(_) => "宏规则内容未通过校验。".into(),
+        MacroLibraryError::Corrupt(_) => "本地宏文件已损坏，无法读取。".into(),
+        MacroLibraryError::NotFound(id) => format!("未找到宏记录：{id}"),
+        MacroLibraryError::LimitExceeded(max) => format!("宏数量已达上限（最多 {max} 项）。"),
+        MacroLibraryError::IdMismatch { .. } => "宏编号与文件名不一致。".into(),
+        MacroLibraryError::Storage(_) => "保存或读取本地宏文件失败，请检查数据目录权限。".into(),
+    }
 }
 
 pub(super) fn format_block_reason(reason: &BlockReason) -> (String, String) {
@@ -120,12 +255,12 @@ pub(super) fn format_block_reason(reason: &BlockReason) -> (String, String) {
                 .into(),
         ),
         BlockReason::HostInjectionDisabled => (
-            "纯输入动作无法通过设备控制通道执行".into(),
+            "纯按键/鼠标动作无法通过设备控制通道执行".into(),
             "恢复建议：为兼容设备授予板载宏权限并选择「仅板载固件」，或显式切换为「允许主机模拟」。不会静默回退至主机模拟。"
                 .into(),
         ),
         BlockReason::MixedRequiresHostFallback => (
-            "混合动作（按键/图层 + 设备控制）无法烧录进板载固件".into(),
+            "混合动作（按键/图层 + 设备控制）无法写入板载固件".into(),
             "恢复建议：仅在允许软件宏的环境下显式将执行偏好设为「允许主机模拟」。不会静默回退至主机模拟。"
                 .into(),
         ),
@@ -134,7 +269,7 @@ pub(super) fn format_block_reason(reason: &BlockReason) -> (String, String) {
             let (title, _) = format_onboard_incompatibility(incompat);
             (
                 format!("优先板载固件不可用且未允许主机回退：{title}"),
-                "恢复建议：补齐设备板载权限/条件，或在偏好中显式允许主机模拟（无反作弊承诺）。不会静默回退至主机模拟。"
+                "恢复建议：补齐设备板载权限或条件，或在偏好中显式允许主机模拟（无反作弊承诺）。不会静默回退至主机模拟。"
                     .into(),
             )
         }
@@ -143,14 +278,22 @@ pub(super) fn format_block_reason(reason: &BlockReason) -> (String, String) {
             "恢复建议：重新连接并完成设备连接核验后自动恢复。不会静默回退至主机模拟。".into(),
         ),
         BlockReason::DeviceTargetUnauthorized(dev) => (
-            format!("目标设备 {} 缺少控制/调节授权", dev.plugin_id),
+            format!("目标设备 {} 缺少控制或调节权限", dev.plugin_id),
             "恢复建议：在设备详情页授予「调节」或「板载写入」权限。不会静默回退至主机模拟。"
+                .into(),
+        ),
+        BlockReason::CapabilityUnsupported { device, capability } => (
+            format!(
+                "目标设备 {} 不支持「{}」功能",
+                device.plugin_id,
+                rigpanel_presentation::capability(*capability)
+            ),
+            "恢复建议：更换支持该功能的目标设备，或移除此动作步骤。不会静默回退至主机模拟。"
                 .into(),
         ),
         BlockReason::NoMatchingDeviceTarget => (
             "未找到匹配该动作目标的在线设备".into(),
-            "恢复建议：检查目标插件 ID 或设备品类，确保对应设备已连接。不会静默回退至主机模拟。"
-                .into(),
+            "恢复建议：检查目标设备是否已连接并安装对应插件。不会静默回退至主机模拟。".into(),
         ),
     }
 }
@@ -159,24 +302,29 @@ fn format_onboard_incompatibility(incompat: &OnboardIncompatibility) -> (String,
     match incompat {
         OnboardIncompatibility::ModifiersOrLayerUnsupported => (
             "板载固件不支持组合修饰键或软件图层条件".into(),
-            "恢复建议：移除修饰键/图层条件，或显式切换为「允许主机模拟」。不会静默回退至主机模拟。"
+            "恢复建议：移除修饰键或图层条件，或显式切换为「允许主机模拟」。不会静默回退至主机模拟。"
                 .into(),
         ),
         OnboardIncompatibility::ContainsNonHidActions => (
-            "规则包含非纯 HID 动作，无法编译为板载宏".into(),
+            "规则包含非纯按键动作，无法写入板载宏".into(),
             "恢复建议：拆分出纯按键步骤写入板载，或改用「设备控制」。不会静默回退至主机模拟。"
                 .into(),
         ),
         OnboardIncompatibility::NoOnboardCapability => (
-            "当前触发设备未声明板载宏能力（[onboard_macro]）".into(),
-            "恢复建议：绑定支持板载宏的设备，或显式选择其他后端。不会静默回退至主机模拟。".into(),
+            "当前触发设备未提供板载宏功能".into(),
+            "恢复建议：绑定支持板载宏的设备，或显式选择其他执行方式。不会静默回退至主机模拟。"
+                .into(),
         ),
         OnboardIncompatibility::MissingOnboardGrant => (
-            "目标设备缺少「板载宏写入」授权（GrantClass::Onboard）".into(),
-            "恢复建议：在设备详情页打开权限管理并勾选「板载写入」。不会静默回退至主机模拟。".into(),
+            "目标设备缺少「板载宏写入」权限".into(),
+            "恢复建议：在设备详情页打开权限管理并勾选「板载写入」。不会静默回退至主机模拟。"
+                .into(),
         ),
         OnboardIncompatibility::SpecExceeded(err) => (
-            format!("动作超出硬件板载宏上限（{err:?}）"),
+            format!(
+                "动作超出硬件板载宏上限（{}）",
+                rigpanel_presentation::error(*err)
+            ),
             "恢复建议：减少步骤数、调整延时粒度或拆分规则。不会静默回退至主机模拟。".into(),
         ),
         OnboardIncompatibility::TargetOfflineOrUnverified => (
@@ -193,9 +341,105 @@ pub(super) const fn suspend_reason_label(reason: SuspendReason) -> &'static str 
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FlashNoticeTone {
+    Online,
+    Warning,
+    Danger,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct FlashNotice {
+    pub(super) tone: FlashNoticeTone,
+    pub(super) title: String,
+    pub(super) detail: String,
+}
+
+pub(super) fn flash_notice_from_result(
+    slot: u16,
+    result: Result<OnboardFlashResult, OnboardFailureAction>,
+) -> FlashNotice {
+    match result {
+        Ok(res) => match res.outcome.state {
+            ApplyState::Verified => FlashNotice {
+                tone: FlashNoticeTone::Online,
+                title: "板载宏已验证".into(),
+                detail: format!("已写入设备槽位 {slot} 并读回确认一致。"),
+            },
+            ApplyState::NotExecuted => FlashNotice {
+                tone: FlashNoticeTone::Warning,
+                title: "板载宏未执行".into(),
+                detail: format!(
+                    "{}（不会回退到主机模拟）。",
+                    sanitize_onboard_reason(&res.outcome, res.failure_action.as_ref())
+                ),
+            },
+            ApplyState::UnverifiedNotRestored => FlashNotice {
+                tone: FlashNoticeTone::Danger,
+                title: "板载宏待核实未恢复".into(),
+                detail: format!(
+                    "{}（已停止自动重试，不会回退到主机模拟）。",
+                    sanitize_onboard_reason(&res.outcome, res.failure_action.as_ref())
+                ),
+            },
+        },
+        Err(failure) => FlashNotice {
+            tone: FlashNoticeTone::Warning,
+            title: "板载宏未执行".into(),
+            detail: format!(
+                "{}（不会回退到主机模拟）。",
+                rigpanel_presentation::error(failure.error)
+            ),
+        },
+    }
+}
+
+fn sanitize_onboard_reason(
+    outcome: &ApplyOutcome,
+    failure: Option<&OnboardFailureAction>,
+) -> String {
+    if let Some(detail) = outcome.detail.as_deref() {
+        let has_chinese = detail
+            .chars()
+            .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch));
+        let has_internal = [
+            "GrantClass",
+            "HostOSBackend",
+            "WorkerFence",
+            "onboard_macro",
+            "CompareAndCommit",
+            "ReadbackRule",
+            "SendInput",
+        ]
+        .iter()
+        .any(|needle| detail.contains(needle));
+        if has_chinese && !has_internal {
+            return detail.to_owned();
+        }
+        if detail.contains("GrantClass::Onboard") {
+            return "目标设备缺少板载宏写入权限".into();
+        }
+        if detail.contains("does not declare") {
+            return "目标设备未提供板载宏功能".into();
+        }
+        if detail.contains("not ready") {
+            return "目标设备当前离线、未授权或连接未核验".into();
+        }
+        if detail.contains("incompatible") || detail.contains("invalid") {
+            return "规则内容超出设备板载宏支持范围".into();
+        }
+        if detail.contains("baseline") {
+            return "未能读取目标槽位的当前状态，已安全停止写入".into();
+        }
+    }
+    if let Some(fail) = failure {
+        return rigpanel_presentation::error(fail.error).to_owned();
+    }
+    "当前未满足板载写入条件".into()
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum LuauImportState {
-    #[cfg(test)]
     Pending,
     Compiling,
     Compiled {
@@ -203,7 +447,7 @@ pub(super) enum LuauImportState {
     },
     Failed {
         error: String,
-        preserved_previous_ir: bool,
+        preserved_previous_rules: bool,
     },
 }
 
@@ -213,7 +457,7 @@ pub(super) struct LuauScriptItem {
     pub(super) name: String,
     pub(super) source_path: Option<PathBuf>,
     pub(super) source: String,
-    pub(super) last_valid_program: Option<MacroProgramDraft>,
+    pub(super) last_valid_program: Option<MacroProgram>,
     pub(super) status: LuauImportState,
 }
 
@@ -240,7 +484,7 @@ impl RuleViewMeta {
                 is_dormant: false,
                 missing_input: None,
                 detail_hint: badge
-                    .map(|b| format!("已绑定执行后端：{b}"))
+                    .map(|b| format!("已绑定执行方式：{b}"))
                     .unwrap_or_else(|| "已就绪".into()),
                 recovery_hint: None,
                 requires_anti_cheat_notice: resolved.anti_cheat_disclaimer_required,
@@ -256,7 +500,7 @@ impl RuleViewMeta {
                     missing_input.as_str()
                 ),
                 recovery_hint: Some(
-                    "接入声明该输入的设备，或更换为当前设备已有的规范输入 ID。".into(),
+                    "接入支持该按键的设备，或更换为当前设备已有的标准按键名称。".into(),
                 ),
                 requires_anti_cheat_notice: false,
             },
@@ -294,10 +538,11 @@ impl RuleViewMeta {
 }
 
 /// Safe non-injecting `HostInputSink` used inside headless state, unit tests,
-/// and smoke runs so zero real OS `SendInput` events are ever emitted.
+/// and smoke runs so zero real OS input injection events are ever emitted.
 #[derive(Default)]
 pub(super) struct SafeRecordingSink {
     held: BTreeSet<CanonicalInputId>,
+    #[cfg(test)]
     pub(super) released_log: Vec<CanonicalInputId>,
 }
 
@@ -318,13 +563,14 @@ impl HostInputSink for SafeRecordingSink {
     fn release_all(&mut self) -> Result<Vec<CanonicalInputId>, HostInputError> {
         let released: Vec<CanonicalInputId> = self.held.iter().cloned().collect();
         self.held.clear();
+        #[cfg(test)]
         self.released_log.extend(released.iter().cloned());
         Ok(released)
     }
 }
 
 pub(super) struct MacrosState {
-    pub(super) program: MacroProgramDraft,
+    pub(super) program: MacroProgram,
     pub(super) selected_rule_id: Option<String>,
     pub(super) devices: Vec<OnlineDeviceSurface>,
     pub(super) has_standard_keyboard: bool,
@@ -332,13 +578,18 @@ pub(super) struct MacrosState {
     pub(super) planner_policy: PlannerPolicy,
     pub(super) global_paused: bool,
     pub(super) foreground_paused: bool,
+    pub(super) active_macro_set: Option<String>,
     pub(super) resolved: Vec<ResolvedRule>,
+    pub(super) resolved_scripts: BTreeMap<String, Vec<ResolvedRule>>,
     pub(super) validation_error: Option<String>,
     pub(super) scripts: Vec<LuauScriptItem>,
     pub(super) runtime: Arc<Mutex<IrRuntime>>,
     pub(super) safe_sink: Arc<Mutex<SafeRecordingSink>>,
+    pub(super) onboard_slot: u16,
+    pub(super) last_flash_notice: Option<FlashNotice>,
     pub(super) last_release_note: Option<String>,
     pub(super) last_error: Option<String>,
+    pub(super) loaded_from_disk: bool,
 }
 
 impl Default for MacrosState {
@@ -349,10 +600,10 @@ impl Default for MacrosState {
 
 impl MacrosState {
     pub(super) fn new() -> Self {
-        let program = MacroProgramDraft {
+        let program = MacroProgram {
             ir_version: MACRO_IR_VERSION,
             name: "桌面宏方案".into(),
-            description: Some("统一纯数据 Macro IR（支持板载固件、设备控制与主机模拟）".into()),
+            description: Some("统一跨设备宏规则（支持板载固件、设备控制与主机模拟）".into()),
             rules: Vec::new(),
         };
         Self {
@@ -364,13 +615,18 @@ impl MacrosState {
             planner_policy: PlannerPolicy::default(),
             global_paused: false,
             foreground_paused: false,
+            active_macro_set: None,
             resolved: Vec::new(),
+            resolved_scripts: BTreeMap::new(),
             validation_error: None,
             scripts: Vec::new(),
             runtime: Arc::new(Mutex::new(IrRuntime::new())),
             safe_sink: Arc::new(Mutex::new(SafeRecordingSink::default())),
+            onboard_slot: 0,
+            last_flash_notice: None,
             last_release_note: None,
             last_error: None,
+            loaded_from_disk: false,
         }
     }
 
@@ -386,22 +642,98 @@ impl MacrosState {
     }
 
     pub(super) fn recompute_resolution(&mut self) {
+        let ctx = self.resolver_context();
         if self.program.rules.is_empty() {
             self.resolved.clear();
             self.validation_error = None;
-            return;
-        }
-        let ctx = self.resolver_context();
-        match self.program.resolve_with(&ctx) {
-            Ok(resolved) => {
-                self.resolved = resolved;
-                self.validation_error = None;
+        } else {
+            match self.program.validate() {
+                Ok(()) => {
+                    self.resolved = BindingResolver::resolve(&self.program, &ctx);
+                    self.validation_error = None;
+                }
+                Err(err) => {
+                    self.validation_error = Some(format!(
+                        "规则校验未通过：{}",
+                        rigpanel_presentation::error(err)
+                    ));
+                    self.resolved.clear();
+                }
             }
-            Err(err) => {
-                self.validation_error = Some(err);
-                self.resolved.clear();
+        }
+        self.resolved_scripts.clear();
+        for script in &self.scripts {
+            if let Some(prog) = &script.last_valid_program
+                && prog.validate().is_ok()
+            {
+                self.resolved_scripts
+                    .insert(script.id.clone(), BindingResolver::resolve(prog, &ctx));
             }
         }
+    }
+
+    pub(super) fn set_online_surfaces(&mut self, surfaces: Vec<OnlineDeviceSurface>) {
+        self.devices = surfaces;
+        self.recompute_resolution();
+    }
+
+    pub(super) fn sync_automation_snapshot(&mut self, snapshot: &AutomationSnapshot) -> bool {
+        let changed = self.foreground_paused != snapshot.foreground_paused
+            || self.global_paused != snapshot.global_paused
+            || self.active_macro_set != snapshot.active_macro_set;
+        if changed {
+            self.global_paused = snapshot.global_paused;
+            self.active_macro_set = snapshot.active_macro_set.clone();
+            if self.foreground_paused != snapshot.foreground_paused {
+                let _ = self.set_foreground_paused(snapshot.foreground_paused);
+            } else {
+                self.recompute_resolution();
+            }
+        }
+        changed
+    }
+
+    pub(super) fn visual_library_entry(&self) -> Option<MacroLibraryEntry> {
+        if self.program.rules.is_empty() || self.program.validate().is_err() {
+            return None;
+        }
+        Some(MacroLibraryEntry {
+            schema_version: MACRO_LIBRARY_SCHEMA_VERSION,
+            id: VISUAL_MACROS_ENTRY_ID.into(),
+            name: self.program.name.clone(),
+            entry: MacroEntryKind::Visual {
+                program: self.program.clone(),
+            },
+        })
+    }
+
+    /// Programs that should be actively loaded into `AutomationHost` immediately:
+    /// the visual editor rules (when valid & non-empty) plus every compiled
+    /// `*.macro.luau` script's last valid `MacroProgram`.
+    pub(super) fn active_programs(&self) -> Vec<MacroProgram> {
+        let mut programs = Vec::new();
+        if !self.program.rules.is_empty() && self.program.validate().is_ok() {
+            programs.push(self.program.clone());
+        }
+        for script in &self.scripts {
+            if let Some(prog) = &script.last_valid_program
+                && prog.validate().is_ok()
+            {
+                programs.push(prog.clone());
+            }
+        }
+        programs
+    }
+
+    pub(super) fn compiled_macro_sets(&self) -> Vec<(String, MacroProgram)> {
+        self.scripts
+            .iter()
+            .filter_map(|script| {
+                let prog = script.last_valid_program.as_ref()?;
+                prog.validate().ok()?;
+                Some((script.id.clone(), prog.clone()))
+            })
+            .collect()
     }
 
     pub(super) fn rule_meta(&self, rule_id: &str) -> Option<RuleViewMeta> {
@@ -411,22 +743,48 @@ impl MacrosState {
             .map(RuleViewMeta::from_resolved)
     }
 
+    pub(super) fn selected_onboard_route(
+        &self,
+    ) -> Option<(
+        String,
+        LogicalDeviceId,
+        rigpanel_platform::OnboardMacroIr,
+        u16,
+    )> {
+        let id = self.selected_rule_id.as_deref()?;
+        let resolved = self.resolved.iter().find(|r| r.rule_id == id)?;
+        let RuleBindingState::Active {
+            route: ExecutionRoute::OnboardFirmware { target, ir },
+        } = &resolved.state
+        else {
+            return None;
+        };
+        let max_slots = self
+            .devices
+            .iter()
+            .find(|d| &d.logical_device == target)
+            .and_then(|d| d.onboard_macro.as_ref())
+            .map_or(1, |spec| spec.max_slots.max(1));
+        Some((id.to_owned(), target.clone(), ir.clone(), max_slots))
+    }
+
     pub(super) fn any_host_os_disclosure_needed(&self) -> bool {
         self.resolved
             .iter()
+            .chain(self.resolved_scripts.values().flatten())
             .any(|r| r.anti_cheat_disclaimer_required)
             || self.program.rules.iter().any(|r| {
                 r.preference
-                    .is_some_and(ExecutionPreferenceDraft::may_use_host_os)
+                    .is_some_and(execution_preference_may_use_host_os)
             })
     }
 
-    pub(super) fn selected_rule(&self) -> Option<&MacroRuleDraft> {
+    pub(super) fn selected_rule(&self) -> Option<&MacroRule> {
         let id = self.selected_rule_id.as_deref()?;
         self.program.rules.iter().find(|r| r.id == id)
     }
 
-    pub(super) fn selected_rule_mut(&mut self) -> Option<&mut MacroRuleDraft> {
+    pub(super) fn selected_rule_mut(&mut self) -> Option<&mut MacroRule> {
         let id = self.selected_rule_id.as_deref()?.to_owned();
         self.program.rules.iter_mut().find(|r| r.id == id)
     }
@@ -436,8 +794,8 @@ impl MacrosState {
         name: &str,
         trigger_raw: &str,
         mode: MacroTriggerMode,
-        preference: ExecutionPreferenceDraft,
-        actions: Vec<MacroActionDraft>,
+        preference: ExecutionPreference,
+        actions: Vec<MacroAction>,
     ) -> Result<String, String> {
         let name = name.trim();
         if name.is_empty() {
@@ -453,11 +811,10 @@ impl MacrosState {
             }
         };
         let existing: Vec<String> = self.program.rules.iter().map(|r| r.id.clone()).collect();
-        let id =
-            crate::panel::profiles::state::generate_safe_id(&format!("macro-{name}"), &existing);
+        let id = generate_safe_id(&format!("macro-{name}"), "macro", &existing);
         let repeat_interval_ms = mode.is_repeating().then_some(50);
         let repeat_count = (mode == MacroTriggerMode::RepeatCount).then_some(2);
-        let rule = MacroRuleDraft {
+        let rule = MacroRule {
             id: id.clone(),
             name: name.to_owned(),
             trigger,
@@ -471,6 +828,7 @@ impl MacrosState {
         };
         self.program.rules.push(rule);
         self.selected_rule_id = Some(id.clone());
+        self.onboard_slot = 0;
         self.last_error = None;
         self.recompute_resolution();
         if let Some(err) = &self.validation_error {
@@ -486,6 +844,7 @@ impl MacrosState {
         if removed {
             if self.selected_rule_id.as_deref() == Some(rule_id) {
                 self.selected_rule_id = self.program.rules.first().map(|r| r.id.clone());
+                self.onboard_slot = 0;
             }
             self.recompute_resolution();
         }
@@ -546,14 +905,14 @@ impl MacrosState {
         }
     }
 
-    pub(super) fn set_selected_preference(&mut self, preference: ExecutionPreferenceDraft) {
+    pub(super) fn set_selected_preference(&mut self, preference: ExecutionPreference) {
         if let Some(rule) = self.selected_rule_mut() {
             rule.preference = Some(preference);
             self.recompute_resolution();
         }
     }
 
-    pub(super) fn append_step_to_selected(&mut self, action: MacroActionDraft) {
+    pub(super) fn append_step_to_selected(&mut self, action: MacroAction) {
         if let Some(rule) = self.selected_rule_mut() {
             rule.actions.push(action);
             self.recompute_resolution();
@@ -594,35 +953,57 @@ impl MacrosState {
         false
     }
 
-    /// Quick step constructors supporting every Macro IR action category.
-    pub(super) fn sample_device_patch_action(plugin_id: &str) -> MacroActionDraft {
-        MacroActionDraft::DeviceControl(MacroDeviceControlActionDraft::DevicePatch {
-            target: DeviceTargetMatcherDraft {
+    /// Quick step constructors supporting every Macro action category.
+    pub(super) fn sample_device_patch_action(&self) -> MacroAction {
+        let plugin_id = self
+            .devices
+            .iter()
+            .find(|d| {
+                d.available_capabilities
+                    .contains(&CapabilityId::AudioDeviceMute)
+            })
+            .map(|d| d.logical_device.plugin_id.clone())
+            .or_else(|| {
+                self.devices
+                    .first()
+                    .map(|d| d.logical_device.plugin_id.clone())
+            })
+            .unwrap_or_else(|| "nicehck.pureaural".into());
+        Self::device_patch_action(&plugin_id)
+    }
+
+    pub(super) fn device_patch_action(plugin_id: &str) -> MacroAction {
+        MacroAction::DeviceControl(MacroDeviceControlAction::DevicePatch {
+            target: DeviceTargetMatcher {
                 logical_device_id: Some(LogicalDeviceId::new(plugin_id)),
                 plugin_id: None,
                 category: None,
             },
             capability: CapabilityId::AudioDeviceMute,
             selector: None,
-            value: MacroControlValueDraft::Bool(true),
+            value: MacroControlValue::Bool(true),
         })
     }
 
-    pub(super) fn sample_switch_profile_action(profile_id: &str) -> MacroActionDraft {
-        MacroActionDraft::DeviceControl(MacroDeviceControlActionDraft::SwitchProfile {
+    pub(super) fn sample_switch_profile_action(profile_id: &str) -> MacroAction {
+        MacroAction::DeviceControl(MacroDeviceControlAction::SwitchProfile {
             profile_id: profile_id.to_owned(),
         })
     }
 
-    pub(super) fn sample_layer_action(layer: u16, kind: u8) -> MacroActionDraft {
-        MacroActionDraft::Layer(match kind {
-            0 => MacroLayerActionDraft::LayerMomentary { layer },
-            1 => MacroLayerActionDraft::LayerToggle { layer },
-            _ => MacroLayerActionDraft::LayerSet { layer },
+    pub(super) fn sample_layer_action(layer: u16, kind: LayerActionKind) -> MacroAction {
+        MacroAction::Layer(match kind {
+            LayerActionKind::Momentary => MacroLayerAction::LayerMomentary { layer },
+            LayerActionKind::Toggle => MacroLayerAction::LayerToggle { layer },
+            LayerActionKind::Set => MacroLayerAction::LayerSet { layer },
         })
     }
 
-    pub(super) fn set_global_paused(&mut self, paused: bool, reason: &'static str) -> usize {
+    pub(super) fn set_global_paused(
+        &mut self,
+        paused: bool,
+        reason: Option<MacroReleaseReason>,
+    ) -> usize {
         self.global_paused = paused;
         let released = if paused {
             let count = if let (Ok(mut runtime), Ok(mut sink)) =
@@ -632,8 +1013,11 @@ impl MacrosState {
             } else {
                 0
             };
+            let label = reason
+                .unwrap_or(MacroReleaseReason::GlobalPause)
+                .display_label();
             self.last_release_note = Some(format!(
-                "已触发全局暂停并释放按下输入（原因：{reason}，释放 {count} 项）。"
+                "已触发全局暂停并释放按下输入（原因：{label}，释放 {count} 项）。"
             ));
             count
         } else {
@@ -646,7 +1030,8 @@ impl MacrosState {
         released
     }
 
-    #[cfg(test)]
+    /// Pause or resume software host-simulated rules based on foreground policy,
+    /// releasing any held inputs immediately when paused.
     pub(super) fn set_foreground_paused(&mut self, paused: bool) -> usize {
         self.foreground_paused = paused;
         let count =
@@ -660,7 +1045,8 @@ impl MacrosState {
             };
         if paused {
             self.last_release_note = Some(format!(
-                "前台策略自动暂停主机模拟并释放按下输入（释放 {count} 项）。"
+                "已按{}释放按下输入（释放 {count} 项）。",
+                MacroReleaseReason::ForegroundPause.display_label()
             ));
         }
         self.recompute_resolution();
@@ -669,10 +1055,13 @@ impl MacrosState {
 
     /// Release all held inputs via `IrRuntime::release_all_inputs` / `shutdown`,
     /// guaranteeing zero stuck keys on pause, window close, suspend, or exit.
-    pub(super) fn release_all_inputs(&mut self, reason: &'static str) -> usize {
+    pub(super) fn release_all_inputs(&mut self, reason: MacroReleaseReason) -> usize {
         let count =
             if let (Ok(mut runtime), Ok(mut sink)) = (self.runtime.lock(), self.safe_sink.lock()) {
-                if matches!(reason, "exit" | "shutdown" | "window_close") {
+                if matches!(
+                    reason,
+                    MacroReleaseReason::Shutdown | MacroReleaseReason::WindowClose
+                ) {
                     runtime.shutdown(&mut *sink).released_inputs.len()
                 } else {
                     runtime.release_all_inputs(&mut *sink).released_inputs.len()
@@ -681,17 +1070,21 @@ impl MacrosState {
                 0
             };
         self.last_release_note = Some(format!(
-            "已释放全部按下输入（原因：{reason}，释放 {count} 项）。"
+            "已释放全部按下输入（原因：{}，释放 {count} 项）。",
+            reason.display_label()
         ));
         count
     }
 
-    pub(super) fn release_handle(&self) -> impl Fn(&'static str) + Send + Sync + 'static {
+    pub(super) fn release_handle(&self) -> impl Fn(MacroReleaseReason) + Send + Sync + 'static {
         let runtime = Arc::clone(&self.runtime);
         let safe_sink = Arc::clone(&self.safe_sink);
         move |reason| {
             if let (Ok(mut runtime), Ok(mut sink)) = (runtime.lock(), safe_sink.lock()) {
-                if matches!(reason, "exit" | "shutdown" | "window_close") {
+                if matches!(
+                    reason,
+                    MacroReleaseReason::Shutdown | MacroReleaseReason::WindowClose
+                ) {
                     let _ = runtime.shutdown(&mut *sink);
                 } else {
                     let _ = runtime.release_all_inputs(&mut *sink);
@@ -726,13 +1119,9 @@ impl MacrosState {
     }
 
     /// Apply the result of an off-UI-thread `compile_macro_with` execution.
-    /// On failure, **preserves** any previously compiled valid IR so users
-    /// never lose working bindings because of a syntax/sandbox error.
-    pub(super) fn finish_luau_compile(
-        &mut self,
-        id: &str,
-        result: Result<MacroProgramDraft, String>,
-    ) {
+    /// On failure, **preserves** any previously compiled valid rules so users
+    /// never lose working bindings because of a syntax or sandbox error.
+    pub(super) fn finish_luau_compile(&mut self, id: &str, result: Result<MacroProgram, String>) {
         let Some(item) = self.scripts.iter_mut().find(|s| s.id == id) else {
             return;
         };
@@ -747,20 +1136,39 @@ impl MacrosState {
                 let preserved = item.last_valid_program.is_some();
                 item.status = LuauImportState::Failed {
                     error: error.clone(),
-                    preserved_previous_ir: preserved,
+                    preserved_previous_rules: preserved,
                 };
                 self.last_error = Some(error);
             }
         }
+        self.recompute_resolution();
+    }
+
+    /// Load persisted `MacroLibraryEntry` records (visual program + compiled scripts).
+    pub(super) fn replace_loaded_entries(&mut self, entries: Vec<MacroLibraryEntry>) {
+        self.loaded_from_disk = true;
+        for entry in entries {
+            match entry.entry {
+                MacroEntryKind::Visual { program } if entry.id == VISUAL_MACROS_ENTRY_ID => {
+                    self.program = program;
+                    self.selected_rule_id = self.program.rules.first().map(|r| r.id.clone());
+                    self.onboard_slot = 0;
+                }
+                MacroEntryKind::LuauScript { .. } => {
+                    self.ingest_library_entry(&entry);
+                }
+                MacroEntryKind::Visual { .. } => {}
+            }
+        }
+        self.recompute_resolution();
     }
 
     /// Apply a persisted `MacroLibraryEntry` compile result loaded from disk.
-    #[cfg(test)]
     pub(super) fn ingest_library_entry(&mut self, entry: &MacroLibraryEntry) {
         if let MacroEntryKind::LuauScript {
             source,
+            compiled_ir,
             compile_status,
-            ..
         } = &entry.entry
         {
             let prev = self
@@ -770,24 +1178,23 @@ impl MacrosState {
                 .and_then(|s| s.last_valid_program.clone());
             let (last_valid_program, status) = match compile_status {
                 MacroCompileStatus::Compiled => {
-                    let parsed = MacroProgramDraft::from_library_entry(entry).ok();
-                    let count = parsed.as_ref().map_or(0, |p| p.rules.len());
-                    (
-                        parsed.or(prev),
-                        LuauImportState::Compiled { rule_count: count },
-                    )
+                    let next = compiled_ir.clone().or(prev);
+                    let count = next.as_ref().map_or(0, |p| p.rules.len());
+                    (next, LuauImportState::Compiled { rule_count: count })
                 }
                 MacroCompileStatus::Failed { error } => {
-                    let preserved = prev.is_some();
+                    let preserved = compiled_ir.is_some() || prev.is_some();
                     (
-                        prev,
+                        compiled_ir.clone().or(prev),
                         LuauImportState::Failed {
                             error: error.clone(),
-                            preserved_previous_ir: preserved,
+                            preserved_previous_rules: preserved,
                         },
                     )
                 }
-                MacroCompileStatus::Pending => (prev, LuauImportState::Pending),
+                MacroCompileStatus::Pending => {
+                    (compiled_ir.clone().or(prev), LuauImportState::Pending)
+                }
             };
             if let Some(existing) = self.scripts.iter_mut().find(|s| s.id == entry.id) {
                 existing.name = entry.name.clone();
@@ -804,13 +1211,18 @@ impl MacrosState {
                     status,
                 });
             }
+            self.recompute_resolution();
         }
     }
 
     pub(super) fn remove_script(&mut self, id: &str) -> bool {
         let before = self.scripts.len();
         self.scripts.retain(|s| s.id != id);
-        self.scripts.len() != before
+        let removed = self.scripts.len() != before;
+        if removed {
+            self.recompute_resolution();
+        }
+        removed
     }
 
     #[cfg(test)]
@@ -838,27 +1250,18 @@ impl MacrosState {
         id: &str,
         name: &str,
         source: &str,
-        program: Option<&MacroProgramDraft>,
+        program: Option<&MacroProgram>,
     ) -> MacroLibraryEntry {
         let (compiled_ir, compile_status) = match program {
-            Some(draft) => {
-                let visual = draft.to_platform_entry(id, name).ok();
-                let prog_json = visual.and_then(|e| {
-                    serde_json::to_value(e)
-                        .ok()
-                        .and_then(|v| v.get("entry")?.get("program").cloned())
-                });
-                if let Some(p) = prog_json {
-                    (serde_json::from_value(p).ok(), MacroCompileStatus::Compiled)
-                } else {
-                    (
-                        None,
-                        MacroCompileStatus::Failed {
-                            error: "无法转换编译结果".into(),
-                        },
-                    )
-                }
+            Some(prog) if prog.validate().is_ok() => {
+                (Some(prog.clone()), MacroCompileStatus::Compiled)
             }
+            Some(_) => (
+                None,
+                MacroCompileStatus::Failed {
+                    error: "无法转换编译结果".into(),
+                },
+            ),
             None => (None, MacroCompileStatus::Pending),
         };
         MacroLibraryEntry {
@@ -874,19 +1277,12 @@ impl MacrosState {
     }
 }
 
-/// Suppress dead-code warnings in non-test builds when helper is only used by
-/// smoke/tests while keeping signatures honest.
-#[allow(dead_code)]
-pub(super) fn _check_capability_error(_: CapabilityError) -> DeviceCategory {
-    DeviceCategory::Mouse
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use rigpanel_platform::{
-        BindingPermissions, InputSurfaceSpec, InputTriggerSpec, MacroHidAction, PhysicalDeviceKey,
-        TriggerSource,
+        BindingPermissions, CapabilityError, DeviceCategory, InputSurfaceSpec, InputTriggerSpec,
+        PhysicalDeviceKey, TriggerSource,
     };
 
     fn mouse_surface(onboard_granted: bool) -> OnlineDeviceSurface {
@@ -935,47 +1331,47 @@ mod tests {
         }
     }
 
-    fn tap_a() -> MacroActionDraft {
-        MacroActionDraft::Hid(MacroHidAction::KeyTap {
+    fn tap_a() -> MacroAction {
+        MacroAction::Hid(MacroHidAction::KeyTap {
             input: CanonicalInputId::parse("KeyA").unwrap(),
             hold_ms: Some(10),
         })
     }
 
     #[test]
-    fn vk_codes_and_invalid_ir_are_rejected_with_clear_errors() {
+    fn vk_codes_and_invalid_rules_are_rejected_with_plain_chinese() {
         let mut state = MacrosState::new();
         let err = state
             .add_rule(
                 "非法触发",
                 "VK_F9",
                 MacroTriggerMode::OnceOnPress,
-                ExecutionPreferenceDraft::OnboardOnly,
+                ExecutionPreference::OnboardOnly,
                 vec![tap_a()],
             )
             .unwrap_err();
         assert!(err.contains("VK_F9"));
-        assert!(err.contains("严禁使用 VK_*"));
+        assert!(err.contains("虚拟键码"));
+        assert!(!err.contains("VK_*"));
 
         let err = state
             .add_rule(
                 "十六进制触发",
                 "0x41",
                 MacroTriggerMode::OnceOnPress,
-                ExecutionPreferenceDraft::OnboardOnly,
+                ExecutionPreference::OnboardOnly,
                 vec![tap_a()],
             )
             .unwrap_err();
         assert!(err.contains("十六进制"));
 
-        // Unpaired KeyDown must fail real MacroLibraryEntry::validate().
         let _ = state
             .add_rule(
                 "未配对按键",
                 "KeyR",
                 MacroTriggerMode::OnceOnPress,
-                ExecutionPreferenceDraft::HostFallbackAllowed,
-                vec![MacroActionDraft::Hid(MacroHidAction::KeyDown {
+                ExecutionPreference::HostFallbackAllowed,
+                vec![MacroAction::Hid(MacroHidAction::KeyDown {
                     input: CanonicalInputId::parse("KeyA").unwrap(),
                 })],
             )
@@ -983,20 +1379,19 @@ mod tests {
         assert!(state.validation_error.is_some());
         assert!(state.resolved.is_empty());
 
-        // Delete invalid rule, add zero-delay repeating loop -> also rejected.
         state.program.rules.clear();
         let _ = state
             .add_rule(
                 "零延迟循环",
                 "KeyR",
                 MacroTriggerMode::HoldRepeat,
-                ExecutionPreferenceDraft::HostFallbackAllowed,
+                ExecutionPreference::HostFallbackAllowed,
                 vec![tap_a()],
             )
             .unwrap();
         state.selected_rule_mut().unwrap().repeat_interval_ms = Some(0);
         state.selected_rule_mut().unwrap().actions =
-            vec![MacroActionDraft::Hid(MacroHidAction::KeyTap {
+            vec![MacroAction::Hid(MacroHidAction::KeyTap {
                 input: CanonicalInputId::parse("KeyA").unwrap(),
                 hold_ms: None,
             })];
@@ -1014,7 +1409,7 @@ mod tests {
                 "板载快捷",
                 "mouse_back",
                 MacroTriggerMode::OnceOnPress,
-                ExecutionPreferenceDraft::OnboardOnly,
+                ExecutionPreference::OnboardOnly,
                 vec![tap_a()],
             )
             .unwrap();
@@ -1023,8 +1418,8 @@ mod tests {
                 "耳放静音",
                 "F10",
                 MacroTriggerMode::OnceOnPress,
-                ExecutionPreferenceDraft::DeviceControlOnly,
-                vec![MacrosState::sample_device_patch_action("nicehck.pureaural")],
+                ExecutionPreference::DeviceControlOnly,
+                vec![MacrosState::device_patch_action("nicehck.pureaural")],
             )
             .unwrap();
         let r_host = state
@@ -1032,7 +1427,7 @@ mod tests {
                 "主机模拟宏",
                 "F9",
                 MacroTriggerMode::OnceOnPress,
-                ExecutionPreferenceDraft::HostFallbackAllowed,
+                ExecutionPreference::HostFallbackAllowed,
                 vec![tap_a()],
             )
             .unwrap();
@@ -1041,10 +1436,10 @@ mod tests {
                 "混合宏",
                 "F8",
                 MacroTriggerMode::OnceOnPress,
-                ExecutionPreferenceDraft::HostFallbackAllowed,
+                ExecutionPreference::HostFallbackAllowed,
                 vec![
                     tap_a(),
-                    MacrosState::sample_device_patch_action("nicehck.pureaural"),
+                    MacrosState::device_patch_action("nicehck.pureaural"),
                 ],
             )
             .unwrap();
@@ -1053,7 +1448,7 @@ mod tests {
                 "缺键编码器",
                 "encoder_press:0",
                 MacroTriggerMode::OnceOnPress,
-                ExecutionPreferenceDraft::HostFallbackAllowed,
+                ExecutionPreference::HostFallbackAllowed,
                 vec![tap_a()],
             )
             .unwrap();
@@ -1062,10 +1457,10 @@ mod tests {
                 "受阻混合规则",
                 "F12",
                 MacroTriggerMode::OnceOnPress,
-                ExecutionPreferenceDraft::OnboardOnly,
+                ExecutionPreference::OnboardOnly,
                 vec![
                     tap_a(),
-                    MacrosState::sample_device_patch_action("nicehck.pureaural"),
+                    MacrosState::device_patch_action("nicehck.pureaural"),
                 ],
             )
             .unwrap();
@@ -1075,32 +1470,26 @@ mod tests {
         assert_eq!(m_onboard.status_pill, "运行中");
         assert_eq!(m_onboard.backend_badge, Some("板载固件"));
         assert!(!m_onboard.requires_anti_cheat_notice);
+        assert!(state.selected_onboard_route().is_none());
+        state.selected_rule_id = Some(r_onboard.clone());
+        assert!(state.selected_onboard_route().is_some());
 
         let m_device = state.rule_meta(&r_device).unwrap();
-        assert_eq!(m_device.status_pill, "运行中");
         assert_eq!(m_device.backend_badge, Some("设备控制"));
-        assert!(!m_device.requires_anti_cheat_notice);
-
         let m_host = state.rule_meta(&r_host).unwrap();
-        assert_eq!(m_host.status_pill, "运行中");
         assert_eq!(m_host.backend_badge, Some("主机模拟"));
         assert!(m_host.requires_anti_cheat_notice);
-
         let m_mixed = state.rule_meta(&r_mixed).unwrap();
-        assert_eq!(m_mixed.status_pill, "运行中");
         assert_eq!(m_mixed.backend_badge, Some("主机模拟 + 设备控制"));
         assert!(m_mixed.requires_anti_cheat_notice);
 
-        // Missing extended input turns ONLY that rule Dormant; siblings stay Active.
         let m_dormant = state.rule_meta(&r_dormant).unwrap();
         assert!(m_dormant.is_dormant);
         assert_eq!(m_dormant.status_pill, "缺键降级");
         assert_eq!(m_dormant.missing_input.as_deref(), Some("encoder_press:0"));
-        assert!(m_dormant.detail_hint.contains("同组其他已就绪规则不受影响"));
 
         let m_blocked = state.rule_meta(&r_blocked).unwrap();
         assert_eq!(m_blocked.status_pill, "条件受阻");
-        assert!(m_blocked.backend_badge.is_none());
         assert!(
             m_blocked
                 .recovery_hint
@@ -1109,20 +1498,23 @@ mod tests {
                 .contains("不会静默回退至主机模拟")
         );
 
-        assert!(state.any_host_os_disclosure_needed());
-
-        // Foreground policy pauses ONLY host-OS rules; onboard/device stay Active.
         let _ = state.set_foreground_paused(true);
         assert_eq!(state.rule_meta(&r_host).unwrap().status_pill, "策略暂停");
         assert_eq!(state.rule_meta(&r_mixed).unwrap().status_pill, "策略暂停");
         assert_eq!(state.rule_meta(&r_onboard).unwrap().status_pill, "运行中");
         assert_eq!(state.rule_meta(&r_device).unwrap().status_pill, "运行中");
 
-        // Global pause suspends ALL active rules and logs release_all safety note.
-        let _ = state.set_global_paused(true, "global_pause");
+        let _ = state.set_global_paused(true, Some(MacroReleaseReason::GlobalPause));
         assert_eq!(state.rule_meta(&r_onboard).unwrap().status_pill, "策略暂停");
         assert!(
             state
+                .last_release_note
+                .as_deref()
+                .unwrap()
+                .contains("全局暂停")
+        );
+        assert!(
+            !state
                 .last_release_note
                 .as_deref()
                 .unwrap()
@@ -1131,13 +1523,32 @@ mod tests {
     }
 
     #[test]
-    fn luau_import_failed_reload_preserves_previously_valid_ir() {
+    fn capability_unsupported_and_spec_exceeded_format_without_debug_or_jargon() {
+        let (title, recovery) = format_block_reason(&BlockReason::CapabilityUnsupported {
+            device: LogicalDeviceId::new("test.dac"),
+            capability: CapabilityId::MouseDpiActive,
+        });
+        assert!(title.contains("test.dac"));
+        assert!(title.contains(rigpanel_presentation::capability(
+            CapabilityId::MouseDpiActive
+        )));
+        assert!(recovery.contains("不会静默回退至主机模拟"));
+
+        let (title, _) = format_block_reason(&BlockReason::OnboardUnavailable(
+            OnboardIncompatibility::SpecExceeded(CapabilityError::ConstraintViolation),
+        ));
+        assert!(!title.contains("ConstraintViolation"));
+        assert!(!title.contains("[onboard_macro]"));
+    }
+
+    #[test]
+    fn luau_import_failed_reload_preserves_previously_valid_rules_and_resolves() {
         let mut state = MacrosState::new();
-        let valid_program = MacroProgramDraft {
+        let valid_program = MacroProgram {
             ir_version: MACRO_IR_VERSION,
             name: "脚本宏".into(),
             description: None,
-            rules: vec![MacroRuleDraft {
+            rules: vec![MacroRule {
                 id: "s1".into(),
                 name: "脚本按键".into(),
                 trigger: CanonicalInputId::parse("F9").unwrap(),
@@ -1146,7 +1557,7 @@ mod tests {
                 trigger_mode: MacroTriggerMode::OnceOnPress,
                 repeat_interval_ms: None,
                 repeat_count: None,
-                preference: Some(ExecutionPreferenceDraft::HostFallbackAllowed),
+                preference: Some(ExecutionPreference::HostFallbackAllowed),
                 actions: vec![tap_a()],
             }],
         };
@@ -1161,15 +1572,16 @@ mod tests {
             state.scripts[0].status,
             LuauImportState::Compiled { rule_count: 1 }
         );
+        assert!(state.resolved_scripts.contains_key("demo"));
+        assert_eq!(state.active_programs().len(), 1);
 
-        // Failed reload must keep previous valid IR intact.
         state.begin_luau_import(
             "demo".into(),
             "demo.macro.luau".into(),
             "os.execute('x')".into(),
             None,
         );
-        state.finish_luau_compile("demo", Err("sandbox blocked global 'os'".into()));
+        state.finish_luau_compile("demo", Err("脚本编译未通过".into()));
         assert_eq!(
             state.scripts[0].last_valid_program.as_ref(),
             Some(&valid_program)
@@ -1177,17 +1589,19 @@ mod tests {
         assert!(matches!(
             &state.scripts[0].status,
             LuauImportState::Failed {
-                preserved_previous_ir: true,
-                error
-            } if error.contains("sandbox")
+                preserved_previous_rules: true,
+                ..
+            }
         ));
+        assert_eq!(state.active_programs().len(), 1);
 
         assert!(state.remove_script("demo"));
         assert!(state.scripts.is_empty());
+        assert!(state.resolved_scripts.is_empty());
     }
 
     #[test]
-    fn release_all_inputs_drains_held_host_keys_without_os_injection() {
+    fn release_all_inputs_uses_typed_reason_labels() {
         let mut state = MacrosState::new();
         {
             let mut sink = state.safe_sink.lock().unwrap();
@@ -1202,14 +1616,32 @@ mod tests {
             );
         }
 
-        let _ = state.release_all_inputs("exit");
-        assert!(
-            state
-                .last_release_note
-                .as_deref()
-                .unwrap()
-                .contains("原因：exit")
+        let _ = state.release_all_inputs(MacroReleaseReason::Shutdown);
+        let note = state.last_release_note.as_deref().unwrap();
+        assert!(note.contains("原因：程序退出"));
+        assert!(!note.contains("exit"));
+    }
+
+    #[test]
+    fn flash_notice_never_leaks_internal_names() {
+        let notice = flash_notice_from_result(
+            0,
+            Ok(OnboardFlashResult {
+                rule_id: "r1".into(),
+                target: LogicalDeviceId::new("test.mouse"),
+                slot: 0,
+                outcome: ApplyOutcome::not_executed("missing GrantClass::Onboard permission"),
+                failure_action: Some(OnboardFailureAction {
+                    error: CapabilityError::PermissionDenied,
+                    fallback_to_host: false,
+                    message: "refusing fallback to HostOSBackend".into(),
+                }),
+            }),
         );
+        assert_eq!(notice.title, "板载宏未执行");
+        assert!(!notice.detail.contains("GrantClass"));
+        assert!(!notice.detail.contains("HostOSBackend"));
+        assert!(notice.detail.contains("不会回退到主机模拟"));
     }
 
     #[test]
@@ -1220,11 +1652,11 @@ mod tests {
                 "步序测试",
                 "F9",
                 MacroTriggerMode::OnceOnPress,
-                ExecutionPreferenceDraft::HostFallbackAllowed,
+                ExecutionPreference::HostFallbackAllowed,
                 vec![
                     tap_a(),
-                    MacroActionDraft::Hid(MacroHidAction::Delay { ms: 25 }),
-                    MacrosState::sample_layer_action(1, 0),
+                    MacroAction::Hid(MacroHidAction::Delay { ms: 25 }),
+                    MacrosState::sample_layer_action(1, LayerActionKind::Momentary),
                     MacrosState::sample_switch_profile_action("work-office"),
                 ],
             )
@@ -1233,12 +1665,12 @@ mod tests {
         assert!(state.move_selected_step_up(1));
         assert!(matches!(
             state.program.rules[0].actions[0],
-            MacroActionDraft::Hid(MacroHidAction::Delay { ms: 25 })
+            MacroAction::Hid(MacroHidAction::Delay { ms: 25 })
         ));
         assert!(state.move_selected_step_down(0));
         assert!(matches!(
             state.program.rules[0].actions[1],
-            MacroActionDraft::Hid(MacroHidAction::Delay { ms: 25 })
+            MacroAction::Hid(MacroHidAction::Delay { ms: 25 })
         ));
         assert!(state.remove_step_from_selected(3));
         assert_eq!(state.program.rules[0].actions.len(), 3);

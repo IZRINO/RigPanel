@@ -30,12 +30,12 @@ use windows_sys::Win32::{
             DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, FLASHW_ALL, FLASHWINFO,
             FlashWindowEx, GWLP_USERDATA, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, HICON,
             ICONINFO, IMAGE_ICON, IsIconic, IsWindowVisible, LR_DEFAULTCOLOR, LoadImageW,
-            MB_ICONWARNING, MB_OK, MF_STRING, MessageBoxW, PostMessageW, RegisterClassW,
-            RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOW,
-            SW_SHOWNA, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TPM_NONOTIFY,
+            MB_ICONWARNING, MB_OK, MF_STRING, MessageBoxW, PBT_APMSUSPEND, PostMessageW,
+            RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SW_HIDE, SW_RESTORE,
+            SW_SHOW, SW_SHOWNA, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TPM_NONOTIFY,
             TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, UnregisterClassW, WM_APP, WM_CLOSE,
             WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_NULL,
-            WM_SETTINGCHANGE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+            WM_POWERBROADCAST, WM_SETTINGCHANGE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
         },
     },
 };
@@ -806,6 +806,12 @@ unsafe extern "system" fn window_proc(
         (WM_CLOSE, Some(state)) => {
             state.exit();
             return 0;
+        }
+        (WM_POWERBROADCAST, Some(_)) if wparam == PBT_APMSUSPEND as usize => {
+            crate::lifecycle::trigger_macro_release_all(
+                rigpanel_platform::MacroReleaseReason::PowerSuspend,
+            );
+            return 1;
         }
         (REQUEST_WAKE, Some(state)) => return state.accept_wake() as LRESULT,
         (SHOW_WINDOW, Some(state)) => {

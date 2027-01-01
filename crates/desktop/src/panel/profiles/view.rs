@@ -2,6 +2,8 @@
 //! 3-state multi-device apply diagnostics, foreground linkage / auto-pause
 //! rules, and strict JSON import/export.
 
+use std::sync::Arc;
+
 use gpui_kit::{
     ClipboardItem,
     component::{
@@ -13,13 +15,13 @@ use gpui_kit::{
     *,
 };
 use rigpanel_platform::{
-    ApplyState, CapabilityError, DevicePatchExecutor, LogicalDeviceId, PlatformContext,
-    ProfileStore, SettingKey, SettingValue, TargetAvailability,
+    ApplyState, AutomationHost, AutomationSnapshot, Dashboard, LinkageRuleStore, LogicalDeviceId,
+    PlatformContext, PlatformControlExecutor, ProfileStore, SettingKey,
 };
 
 use super::state::{
     DiagnosticBannerMode, ProfileNotice, ProfileNoticeKind, ProfilesState, apply_state_label,
-    availability_label,
+    format_profile_error, sanitize_apply_detail,
 };
 use crate::panel::{rail, shell::PageShell};
 use crate::theme::controls::{
@@ -31,33 +33,27 @@ use crate::theme::{
     focus_outline, mono_font, ui_font,
 };
 
-struct UiPreviewExecutor;
-
-impl DevicePatchExecutor for UiPreviewExecutor {
-    fn check_target(&self, _: &LogicalDeviceId, _: &SettingKey) -> TargetAvailability {
-        TargetAvailability::Offline
-    }
-
-    fn read_verified(
-        &self,
-        _: &LogicalDeviceId,
-        _: &SettingKey,
-    ) -> Result<Option<SettingValue>, CapabilityError> {
-        Ok(None)
-    }
-
-    fn apply_setting(
-        &mut self,
-        _: &LogicalDeviceId,
-        _: &SettingValue,
-    ) -> rigpanel_platform::ApplyOutcome {
-        rigpanel_platform::ApplyOutcome::not_executed("未连接授权实时写入通道，已安全跳过")
+fn setting_key_display(key: &SettingKey) -> String {
+    match key {
+        SettingKey::Standard(cap) => rigpanel_presentation::capability(*cap).to_owned(),
+        SettingKey::Indexed {
+            capability,
+            selector,
+        } => format!(
+            "{} · {}",
+            rigpanel_presentation::capability(*capability),
+            rigpanel_presentation::selector_label(selector)
+        ),
+        SettingKey::Custom(custom) => custom.id.clone(),
     }
 }
 
 pub(in crate::panel) struct ProfilesPage {
     state: ProfilesState,
     platform_ctx: Option<PlatformContext>,
+    automation_host: Option<Arc<AutomationHost>>,
+    latest_dashboard: Option<Dashboard>,
+    applying: bool,
     #[cfg(test)]
     synthetic: bool,
     show_create_form: bool,
@@ -79,12 +75,16 @@ pub(in crate::panel) struct ProfilesPage {
 impl ProfilesPage {
     pub(in crate::panel) fn new(
         platform_ctx: Option<PlatformContext>,
+        automation_host: Option<Arc<AutomationHost>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
             state: ProfilesState::new(),
             platform_ctx,
+            automation_host,
+            latest_dashboard: None,
+            applying: false,
             #[cfg(test)]
             synthetic: false,
             show_create_form: false,
@@ -106,9 +106,8 @@ impl ProfilesPage {
             rule_pause_host: false,
             rule_target_profile: None,
             import_json: cx.new(|cx| {
-                TextareaState::new(window, cx).placeholder(
-                    "粘贴配置 JSON（禁止包含 hid_frame、protocol_frame、grant、session_id 等字段）",
-                )
+                TextareaState::new(window, cx)
+                    .placeholder("粘贴全局配置 JSON（不支持携带设备通信数据、授权凭据或连接标识）")
             }),
             focus: cx.focus_handle(),
         }
@@ -118,8 +117,48 @@ impl ProfilesPage {
         self.focus.focus(window, cx);
     }
 
-    pub(in crate::panel) fn set_known_devices(&mut self, devices: Vec<(LogicalDeviceId, String)>) {
+    pub(in crate::panel) fn set_dashboard(&mut self, dashboard: Dashboard) {
+        #[cfg(test)]
+        if self.synthetic {
+            return;
+        }
+        let devices = dashboard
+            .devices
+            .iter()
+            .map(|row| {
+                (
+                    row.telemetry
+                        .logical_device
+                        .clone()
+                        .unwrap_or_else(|| LogicalDeviceId::new(row.plugin_id.clone())),
+                    row.name.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
         self.state.set_known_devices(devices);
+        self.latest_dashboard = Some(dashboard);
+    }
+
+    pub(in crate::panel) fn sync_automation_snapshot(
+        &mut self,
+        snapshot: &AutomationSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.sync_automation_snapshot(snapshot) {
+            cx.notify();
+        }
+    }
+
+    pub(in crate::panel) fn apply_loaded_data(
+        &mut self,
+        profiles: Vec<rigpanel_platform::GlobalProfile>,
+        rules: Vec<rigpanel_platform::LinkageRule>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.replace_loaded(profiles, rules);
+        self.sync_profiles_to_host();
+        self.sync_rules_to_host();
+        cx.notify();
     }
 
     pub(in crate::panel) fn load_from_disk_if_needed(&mut self, cx: &mut Context<Self>) {
@@ -133,32 +172,25 @@ impl ProfilesPage {
         let Some(ctx) = self.platform_ctx.clone() else {
             return;
         };
-        let store = ProfileStore::from_data_dir(ctx.data_dir());
-        let work = cx.background_executor().spawn(async move { store.list() });
+        let work = cx.background_executor().spawn(async move {
+            let profiles = ProfileStore::from_data_dir(ctx.data_dir()).list();
+            let rules = LinkageRuleStore::from_data_dir(ctx.data_dir()).load();
+            (profiles, rules)
+        });
         cx.spawn(async move |view, cx| {
-            let result = work.await;
+            let (profiles_res, rules_res) = work.await;
             let _ = view.update(cx, |page, cx| {
                 page.state.loaded_from_disk = true;
-                match result {
-                    Ok(profiles) => {
-                        page.state.engine = rigpanel_platform::ForegroundLinkageEngine::new();
-                        for p in &profiles {
-                            page.state.engine.register_profile(p.clone());
-                        }
-                        let mut noop = UiPreviewExecutor;
-                        page.state
-                            .engine
-                            .set_rules(page.state.rules.clone(), &mut noop);
-                        page.state.profiles = profiles;
-                        if page.state.selected_id.is_none() {
-                            page.state.selected_id =
-                                page.state.profiles.first().map(|p| p.id.clone());
-                        }
+                match (profiles_res, rules_res) {
+                    (Ok(profiles), Ok(rules)) => {
+                        page.state.replace_loaded(profiles, rules);
+                        page.sync_profiles_to_host();
+                        page.sync_rules_to_host();
                     }
-                    Err(err) => {
+                    (Err(err), _) | (_, Err(err)) => {
                         page.state.notice = Some(ProfileNotice::danger(
-                            "未能读取配置列表",
-                            super::state::format_profile_error(&err),
+                            "未能读取本地配置或规则",
+                            format_profile_error(&err),
                         ));
                     }
                 }
@@ -168,11 +200,24 @@ impl ProfilesPage {
         .detach();
     }
 
+    fn sync_profiles_to_host(&self) {
+        if let Some(host) = &self.automation_host {
+            host.update_profiles(self.state.profiles.clone());
+        }
+    }
+
+    fn sync_rules_to_host(&self) {
+        if let Some(host) = &self.automation_host {
+            host.update_linkage_rules(self.state.rules.clone());
+        }
+    }
+
     fn persist_profile_async(&self, profile_id: &str, cx: &mut Context<Self>) {
         #[cfg(test)]
         if self.synthetic {
             return;
         }
+        self.sync_profiles_to_host();
         let Some(ctx) = self.platform_ctx.clone() else {
             return;
         };
@@ -194,7 +239,7 @@ impl ProfilesPage {
                 let _ = view.update(cx, |page, cx| {
                     page.state.notice = Some(ProfileNotice::danger(
                         "未能保存配置",
-                        super::state::format_profile_error(&err),
+                        format_profile_error(&err),
                     ));
                     cx.notify();
                 });
@@ -208,6 +253,8 @@ impl ProfilesPage {
         if self.synthetic {
             return;
         }
+        self.sync_profiles_to_host();
+        self.persist_rules_async(cx);
         let Some(ctx) = self.platform_ctx.clone() else {
             return;
         };
@@ -215,17 +262,95 @@ impl ProfilesPage {
             let store = ProfileStore::from_data_dir(ctx.data_dir());
             store.delete(&profile_id)
         });
-        cx.spawn(async move |_, _| {
-            let _ = work.await;
+        cx.spawn(async move |view, cx| {
+            if let Err(err) = work.await {
+                let _ = view.update(cx, |page, cx| {
+                    page.state.notice = Some(ProfileNotice::danger(
+                        "未能删除本地配置文件",
+                        format_profile_error(&err),
+                    ));
+                    cx.notify();
+                });
+            }
         })
         .detach();
+    }
+
+    fn persist_rules_async(&self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if self.synthetic {
+            return;
+        }
+        self.sync_rules_to_host();
+        let Some(ctx) = self.platform_ctx.clone() else {
+            return;
+        };
+        let rules = self.state.rules.clone();
+        let work = cx.background_executor().spawn(async move {
+            let store = LinkageRuleStore::from_data_dir(ctx.data_dir());
+            store.save(&rules)
+        });
+        cx.spawn(async move |view, cx| {
+            if let Err(err) = work.await {
+                let _ = view.update(cx, |page, cx| {
+                    page.state.notice = Some(ProfileNotice::danger(
+                        "未能保存前景联动规则",
+                        format_profile_error(&err),
+                    ));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn apply_selected_profile_action(&mut self, cx: &mut Context<Self>) {
+        if self.applying {
+            return;
+        }
+        #[cfg(test)]
+        if self.synthetic {
+            let mut exec = super::state::OfflineFixtureExecutor;
+            let _ = self.state.apply_selected_profile(&mut exec);
+            cx.notify();
+            return;
+        }
+        let Some(profile) = self.state.selected_profile().cloned() else {
+            return;
+        };
+        let (Some(ctx), Some(dashboard)) =
+            (self.platform_ctx.clone(), self.latest_dashboard.clone())
+        else {
+            self.state.notice = Some(ProfileNotice::warning(
+                "尚未就绪",
+                "请先返回「我的设备」完成设备扫描后再应用配置。",
+            ));
+            cx.notify();
+            return;
+        };
+        self.applying = true;
+        let work = cx.background_executor().spawn(async move {
+            let mut executor = PlatformControlExecutor::new(ctx, dashboard);
+            rigpanel_platform::apply_profile(&profile, &mut executor)
+        });
+        cx.spawn(async move |view, cx| {
+            let report = work.await;
+            let _ = view.update(cx, |page, cx| {
+                page.applying = false;
+                page.state.record_apply_report(report);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     #[cfg(test)]
     pub(in crate::panel) fn install_smoke_fixture(&mut self, cx: &mut Context<Self>) {
         use rigpanel_platform::{
             CapabilityId, DigitalFilter, GlobalProfile, PROFILE_SCHEMA_VERSION,
-            ProfileApplyItemReport, ProfileApplyReport, ProfileTarget, Setting,
+            ProfileApplyItemReport, ProfileApplyReport, ProfileTarget, Setting, SettingValue,
+            TargetAvailability,
         };
         self.synthetic = true;
         self.state.loaded_from_disk = true;
@@ -243,7 +368,7 @@ impl ProfilesPage {
                 schema_version: PROFILE_SCHEMA_VERSION,
                 id: "fps-arena".into(),
                 name: "竞技 FPS".into(),
-                description: Some("低延时回报率 + 脚步声均衡器预设".into()),
+                description: Some("低延时回报率与脚步声均衡器预设".into()),
                 macro_set_id: Some("fps-set".into()),
                 targets: vec![
                     ProfileTarget {
@@ -337,7 +462,7 @@ impl ProfilesPage {
             items: vec![
                 ProfileApplyItemReport {
                     target: mouse_id,
-                    key: SettingKey::Standard(CapabilityId::MouseDpiActive),
+                    key: rigpanel_platform::SettingKey::Standard(CapabilityId::MouseDpiActive),
                     state: ApplyState::Verified,
                     skip_reason: None,
                     verified_value: Some(SettingValue::Standard(Setting::DeviceVolume(65))),
@@ -345,26 +470,26 @@ impl ProfilesPage {
                 },
                 ProfileApplyItemReport {
                     target: kb_id,
-                    key: SettingKey::Standard(CapabilityId::KeyboardActuation),
+                    key: rigpanel_platform::SettingKey::Standard(CapabilityId::KeyboardActuation),
                     state: ApplyState::NotExecuted,
                     skip_reason: Some(TargetAvailability::Unauthorized),
                     verified_value: None,
-                    detail: Some("目标未授予调节权限，已安全跳过（零猜测写入）".into()),
+                    detail: Some("目标未授予调节权限，已安全跳过".into()),
                 },
                 ProfileApplyItemReport {
                     target: dac_id,
-                    key: SettingKey::Standard(CapabilityId::AudioDeviceVolume),
+                    key: rigpanel_platform::SettingKey::Standard(CapabilityId::AudioDeviceVolume),
                     state: ApplyState::UnverifiedNotRestored,
                     skip_reason: None,
                     verified_value: None,
-                    detail: Some("写后读回超时，停止自动恢复与重试".into()),
+                    detail: Some("写后读回超时，已停止自动恢复与重试".into()),
                 },
             ],
         });
         cx.notify();
     }
 
-    fn render_notice(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_notice(&self, _p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let notice = self.state.notice.as_ref()?;
         let tone = match notice.kind {
             ProfileNoticeKind::Info => NoticeTone::Info,
@@ -372,7 +497,6 @@ impl ProfilesPage {
             ProfileNoticeKind::Warning => NoticeTone::Warning,
             ProfileNoticeKind::Danger => NoticeTone::Danger,
         };
-        let _ = p;
         Some(
             NoticeBar::new("profiles-notice", tone, notice.title.clone())
                 .detail(notice.detail.clone())
@@ -389,126 +513,150 @@ impl ProfilesPage {
         )
     }
 
-    fn render_profiles_card(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_profiles_card(
+        &self,
+        any_form_open: bool,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let selected_id = self.state.selected_id.clone();
         let pinned_id = self.state.pinned_profile_id().map(str::to_owned);
         let selected_is_pinned =
             selected_id.is_some() && selected_id.as_deref() == pinned_id.as_deref();
         let has_selected = selected_id.is_some();
+        let profile_count = self.state.profiles.len();
 
-        let rows = self.state.profiles.iter().map(|profile| {
-            let id = profile.id.clone();
-            let is_selected = selected_id.as_deref() == Some(id.as_str());
-            let is_pinned = pinned_id.as_deref() == Some(id.as_str());
-            let target_count = profile.targets.len();
-            let name = profile.name.clone();
-            let desc = profile.description.clone();
-            let macro_set = profile.macro_set_id.clone();
-            div()
-                .id(format!("profile-row:{id}"))
-                .accessibility_id(format!("profile-row:{id}"))
-                .role(Role::Button)
-                .aria_label(format!(
-                    "{name}{}",
-                    if is_pinned {
-                        "（已手动固定）"
-                    } else {
-                        ""
-                    }
-                ))
-                .cursor_pointer()
-                .px_3()
-                .py_3()
-                .rounded(RADIUS_CONTROL)
-                .border_1()
-                .border_color(if is_selected { p.accent } else { p.border })
-                .bg(if is_selected { p.accent_subtle } else { p.well })
-                .focus_visible(move |s| focus_outline(s, p))
-                .on_click(cx.listener(move |page, _, _, cx| {
-                    page.state.selected_id = Some(id.clone());
-                    page.show_rename_form = false;
-                    cx.notify();
-                }))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    Label::new(name)
-                                        .text_size(BODY)
-                                        .line_height(LH_BODY)
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.ink),
-                                )
-                                .when(is_pinned, |row| {
-                                    row.child(status_pill(
-                                        format!("profile-pinned-pill:{}", profile.id),
-                                        "已固定",
-                                        p.accent_ink,
-                                        p,
-                                    ))
-                                }),
-                        )
-                        .child(
-                            Label::new(format!("{target_count} 台设备"))
-                                .font(mono_font(cx))
-                                .text_size(CAPTION)
-                                .line_height(LH_CAPTION)
-                                .text_color(p.muted),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Label::new(profile.id.clone())
-                                .font(mono_font(cx))
-                                .text_size(CAPTION)
-                                .line_height(LH_CAPTION)
-                                .text_color(if is_selected { p.secondary } else { p.muted }),
-                        )
-                        .when_some(macro_set, |row, set_id| {
-                            row.child(status_pill(
-                                format!("profile-macro-set:{}", profile.id),
-                                format!("宏集 {set_id}"),
-                                p.secondary,
-                                p,
-                            ))
-                        }),
-                )
-                .when_some(desc, |col, text| {
-                    col.child(
-                        Label::new(text)
-                            .text_size(CAPTION)
-                            .line_height(LH_CAPTION)
-                            .text_color(p.secondary)
-                            .whitespace_normal(),
+        let rows = self
+            .state
+            .profiles
+            .iter()
+            .enumerate()
+            .map(|(index, profile)| {
+                let id = profile.id.clone();
+                let is_selected = selected_id.as_deref() == Some(id.as_str());
+                let is_pinned = pinned_id.as_deref() == Some(id.as_str());
+                let is_last = index + 1 == profile_count;
+                let target_count = profile.targets.len();
+                let name = profile.name.clone();
+                let desc = profile.description.clone();
+                let macro_set = profile.macro_set_id.clone();
+                // Zero-Gray-On-Tint: selected rows on `p.accent_subtle` use `p.ink` or `p.accent_ink`, never neutral gray.
+                let meta_ink = if is_selected { p.accent_ink } else { p.muted };
+                let desc_ink = if is_selected { p.ink } else { p.secondary };
+                div()
+                    .id(format!("profile-row:{id}"))
+                    .accessibility_id(format!("profile-row:{id}"))
+                    .role(Role::Button)
+                    .aria_label(format!(
+                        "{name}{}",
+                        if is_pinned {
+                            "（已手动固定）"
+                        } else if is_selected {
+                            "（当前选中）"
+                        } else {
+                            ""
+                        }
+                    ))
+                    .cursor_pointer()
+                    .px_3()
+                    .py_3()
+                    .rounded(RADIUS_SHARP)
+                    .bg(if is_selected { p.accent_subtle } else { p.well })
+                    .when(!is_last, |d| d.border_b_1().border_color(p.border))
+                    .focus_visible(move |s| focus_outline(s, p))
+                    .on_click(cx.listener(move |page, _, _, cx| {
+                        page.state.selected_id = Some(id.clone());
+                        page.show_rename_form = false;
+                        cx.notify();
+                    }))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Label::new(name)
+                                            .text_size(BODY)
+                                            .line_height(LH_BODY)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.ink),
+                                    )
+                                    .when(is_selected, |row| {
+                                        row.child(status_pill(
+                                            format!("profile-selected-pill:{}", profile.id),
+                                            "当前选中",
+                                            p.accent_ink,
+                                            p,
+                                        ))
+                                    })
+                                    .when(is_pinned, |row| {
+                                        row.child(status_pill(
+                                            format!("profile-pinned-pill:{}", profile.id),
+                                            "已固定",
+                                            p.accent_ink,
+                                            p,
+                                        ))
+                                    }),
+                            )
+                            .child(div().text_size(CAPTION).line_height(LH_CAPTION).child(
+                                mixed_telemetry_text(
+                                    format!("{target_count} 台设备"),
+                                    meta_ink,
+                                    cx,
+                                ),
+                            )),
                     )
-                })
-        });
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Label::new(profile.id.clone())
+                                    .font(mono_font(cx))
+                                    .text_size(CAPTION)
+                                    .line_height(LH_CAPTION)
+                                    .text_color(meta_ink),
+                            )
+                            .when_some(macro_set, |row, set_id| {
+                                row.child(status_pill(
+                                    format!("profile-macro-set:{}", profile.id),
+                                    format!("宏集 {set_id}"),
+                                    p.secondary,
+                                    p,
+                                ))
+                            }),
+                    )
+                    .when_some(desc, |col, text| {
+                        col.child(
+                            Label::new(text)
+                                .text_size(CAPTION)
+                                .line_height(LH_CAPTION)
+                                .text_color(desc_ink)
+                                .whitespace_normal(),
+                        )
+                    })
+            });
 
         let create_form = self.show_create_form.then(|| {
             div()
                 .id("profiles-create-form")
                 .p_3()
-                .rounded(RADIUS_CONTROL)
                 .bg(p.well)
-                .border_1()
-                .border_color(p.control_border)
+                .border_t_1()
+                .border_b_1()
+                .border_color(p.border)
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -580,10 +728,10 @@ impl ProfilesPage {
             div()
                 .id("profiles-rename-form")
                 .p_3()
-                .rounded(RADIUS_CONTROL)
                 .bg(p.well)
-                .border_1()
-                .border_color(p.control_border)
+                .border_t_1()
+                .border_b_1()
+                .border_color(p.border)
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -650,6 +798,26 @@ impl ProfilesPage {
                 )
         });
 
+        let apply_btn = {
+            let btn = Button::new("profiles-apply")
+                .accessibility_id("profiles-apply")
+                .small()
+                .label(if self.applying {
+                    "正在应用…"
+                } else {
+                    "应用到已连接设备"
+                })
+                .disabled(!has_selected || self.applying)
+                .on_click(cx.listener(|page, _, _, cx| {
+                    page.apply_selected_profile_action(cx);
+                }));
+            if any_form_open {
+                btn.outline()
+            } else {
+                btn.primary()
+            }
+        };
+
         div()
             .id("profiles-list-card")
             .accessibility_id("profiles-list-card")
@@ -673,10 +841,11 @@ impl ProfilesPage {
                     .gap_2()
                     .child(section_heading("profiles-list-heading", "全局配置", cx))
                     .child(
-                        Label::new(format!("共 {} 份", self.state.profiles.len()))
-                            .font(mono_font(cx))
-                            .text_size(CAPTION)
-                            .text_color(p.muted),
+                        div().text_size(CAPTION).child(mixed_telemetry_text(
+                            format!("共 {profile_count} 份"),
+                            p.muted,
+                            cx,
+                        )),
                     ),
             )
             .children(create_form)
@@ -699,7 +868,6 @@ impl ProfilesPage {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_2()
                     .children(rows)
                     .into_any_element()
             })
@@ -725,11 +893,21 @@ impl ProfilesPage {
                             .disabled(!has_selected)
                             .on_click(cx.listener(|page, _, _, cx| {
                                 if let Some(id) = page.state.selected_id.clone() {
-                                    if page.state.pinned_profile_id() == Some(id.as_str()) {
-                                        page.state.unpin_profile();
-                                    } else if let Err(err) = page.state.pin_profile(&id) {
-                                        page.state.notice =
-                                            Some(ProfileNotice::danger("固定失败", err));
+                                    let unpin =
+                                        page.state.pinned_profile_id() == Some(id.as_str());
+                                    let target = (!unpin).then_some(id.as_str());
+                                    match page.state.set_pinned_local(target) {
+                                        Ok(()) => {
+                                            if let Some(host) = &page.automation_host {
+                                                host.set_pinned_profile(
+                                                    (!unpin).then_some(id),
+                                                );
+                                            }
+                                        }
+                                        Err(err) => {
+                                            page.state.notice =
+                                                Some(ProfileNotice::danger("固定失败", err));
+                                        }
                                     }
                                     cx.notify();
                                 }
@@ -752,6 +930,7 @@ impl ProfilesPage {
                                         .update(cx, |s, cx| s.set_value(desc, window, cx));
                                     page.show_rename_form = !page.show_rename_form;
                                     page.show_create_form = false;
+                                    page.show_rule_form = false;
                                     cx.notify();
                                 }
                             })),
@@ -796,19 +975,7 @@ impl ProfilesPage {
                                 }
                             })),
                     )
-                    .child(
-                        Button::new("profiles-apply")
-                            .accessibility_id("profiles-apply")
-                            .small()
-                            .primary()
-                            .label("应用到已连接设备")
-                            .disabled(!has_selected)
-                            .on_click(cx.listener(|page, _, _, cx| {
-                                let mut exec = UiPreviewExecutor;
-                                let _ = page.state.apply_selected_profile(&mut exec);
-                                cx.notify();
-                            })),
-                    ),
+                    .child(apply_btn),
             )
             .into_any_element()
     }
@@ -869,107 +1036,127 @@ impl ProfilesPage {
                             .whitespace_normal(),
                     )
                     .into_any_element(),
-                Some(report) => div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(status_pill(
-                                "profiles-diag-verified-count",
-                                format!("已验证 {}", report.verified_count()),
-                                p.online_ink,
-                                p,
-                            ))
-                            .child(status_pill(
-                                "profiles-diag-skipped-count",
-                                format!("未执行 {}", report.not_executed_count()),
-                                p.muted,
-                                p,
-                            ))
-                            .child(status_pill(
-                                "profiles-diag-unverified-count",
-                                format!("待核实未恢复 {}", report.unverified_not_restored_count()),
-                                p.danger_ink,
-                                p,
-                            )),
-                    )
-                    .children(report.items.iter().enumerate().map(|(idx, item)| {
-                        let state_text = apply_state_label(item.state);
-                        let state_ink = match item.state {
-                            ApplyState::Verified => p.online_ink,
-                            ApplyState::NotExecuted => p.muted,
-                            ApplyState::UnverifiedNotRestored => p.danger_ink,
-                        };
-                        let dev_name = self.state.device_display_name(&item.target);
-                        let detail_line = match (item.skip_reason, item.detail.as_deref()) {
-                            (Some(avail), Some(detail)) => {
-                                format!("{} · {detail}", availability_label(avail))
-                            }
-                            (Some(avail), None) => availability_label(avail).to_owned(),
-                            (None, Some(detail)) => detail.to_owned(),
-                            (None, None) => String::new(),
-                        };
-                        div()
-                            .id(format!("profiles-diag-item:{idx}"))
-                            .px_3()
-                            .py_2()
-                            .rounded(RADIUS_SHARP)
-                            .bg(p.well)
-                            .border_1()
-                            .border_color(match item.state {
-                                ApplyState::Verified => p.border,
-                                ApplyState::NotExecuted => p.border,
-                                ApplyState::UnverifiedNotRestored => p.danger,
-                            })
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        Label::new(dev_name)
-                                            .text_size(BODY)
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.ink),
-                                    )
-                                    .child(status_pill(
-                                        format!("profiles-diag-state:{idx}"),
-                                        state_text,
-                                        state_ink,
-                                        p,
-                                    )),
-                            )
-                            .child(
-                                Label::new(format!(
-                                    "{} · {}",
-                                    item.target.plugin_id,
-                                    item.key.display_name()
+                Some(report) => {
+                    let total_items = report.items.len();
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(status_pill(
+                                    "profiles-diag-verified-count",
+                                    format!("已验证 {}", report.verified_count()),
+                                    p.online_ink,
+                                    p,
                                 ))
-                                .font(mono_font(cx))
-                                .text_size(CAPTION)
-                                .text_color(p.muted),
-                            )
-                            .when(!detail_line.is_empty(), |col| {
-                                col.child(
+                                .child(status_pill(
+                                    "profiles-diag-skipped-count",
+                                    format!("未执行 {}", report.not_executed_count()),
+                                    p.muted,
+                                    p,
+                                ))
+                                .child(status_pill(
+                                    "profiles-diag-unverified-count",
+                                    format!(
+                                        "待核实未恢复 {}",
+                                        report.unverified_not_restored_count()
+                                    ),
+                                    p.danger_ink,
+                                    p,
+                                )),
+                        )
+                        .children(report.items.iter().enumerate().map(|(idx, item)| {
+                            let is_last = idx + 1 == total_items;
+                            let is_unverified = item.state == ApplyState::UnverifiedNotRestored;
+                            let state_text = apply_state_label(item.state);
+                            let state_ink = match item.state {
+                                ApplyState::Verified => p.online_ink,
+                                ApplyState::NotExecuted => p.muted,
+                                ApplyState::UnverifiedNotRestored => p.danger_ink,
+                            };
+                            let dev_name = self.state.device_display_name(&item.target);
+                            let detail_line = sanitize_apply_detail(
+                                item.state,
+                                item.skip_reason,
+                                item.detail.as_deref(),
+                            );
+                            // Zero-Gray-On-Tint: use `p.ink` on `p.danger_bg`.
+                            let sub_ink = if is_unverified { p.ink } else { p.muted };
+                            let detail_ink = if is_unverified { p.ink } else { p.secondary };
+                            div()
+                                .id(format!("profiles-diag-item:{idx}"))
+                                .px_3()
+                                .py_2()
+                                .rounded(RADIUS_SHARP)
+                                .bg(if is_unverified { p.danger_bg } else { p.well })
+                                .when(!is_last, |d| d.border_b_1().border_color(p.border))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
                                     div()
-                                        .text_size(CAPTION)
-                                        .line_height(LH_CAPTION)
-                                        .whitespace_normal()
-                                        .child(mixed_telemetry_text(detail_line, p.secondary, cx)),
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            Label::new(dev_name)
+                                                .text_size(BODY)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.ink),
+                                        )
+                                        .child(status_pill(
+                                            format!("profiles-diag-state:{idx}"),
+                                            state_text,
+                                            state_ink,
+                                            p,
+                                        )),
                                 )
-                            })
-                    }))
-                    .into_any_element(),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            Label::new(item.target.plugin_id.clone())
+                                                .font(mono_font(cx))
+                                                .text_size(CAPTION)
+                                                .text_color(sub_ink),
+                                        )
+                                        .child(
+                                            Label::new("·")
+                                                .text_size(CAPTION)
+                                                .text_color(sub_ink),
+                                        )
+                                        .child(
+                                            Label::new(setting_key_display(&item.key))
+                                                .text_size(CAPTION)
+                                                .text_color(sub_ink),
+                                        ),
+                                )
+                                .when(!detail_line.is_empty(), |col| {
+                                    col.child(
+                                        div()
+                                            .text_size(CAPTION)
+                                            .line_height(LH_CAPTION)
+                                            .whitespace_normal()
+                                            .child(mixed_telemetry_text(
+                                                detail_line,
+                                                detail_ink,
+                                                cx,
+                                            )),
+                                    )
+                                })
+                        }))
+                        .into_any_element()
+                }
             })
             .into_any_element()
     }
@@ -987,10 +1174,10 @@ impl ProfilesPage {
             div()
                 .id("profiles-rule-form")
                 .p_3()
-                .rounded(RADIUS_CONTROL)
                 .bg(p.well)
-                .border_1()
-                .border_color(p.control_border)
+                .border_t_1()
+                .border_b_1()
+                .border_color(p.border)
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -1127,6 +1314,7 @@ impl ProfilesPage {
                                                         s.set_value("", window, cx)
                                                     });
                                                     page.rule_pause_host = false;
+                                                    page.persist_rules_async(cx);
                                                 }
                                                 Err(err) => {
                                                     page.state.notice = Some(
@@ -1174,7 +1362,7 @@ impl ProfilesPage {
                             ))
                             .child(
                                 Label::new(format!(
-                                    "按优先级降序评估；同优先级严格按保存顺序决胜 · Alt-Tab 防抖 {} ms",
+                                    "按优先级降序评估；同优先级严格按保存顺序决胜 · 窗口切换防抖 {} ms",
                                     ProfilesState::debounce_ms()
                                 ))
                                 .text_size(CAPTION)
@@ -1195,6 +1383,10 @@ impl ProfilesPage {
                             })
                             .on_click(cx.listener(|page, _, _, cx| {
                                 page.show_rule_form = !page.show_rule_form;
+                                if page.show_rule_form {
+                                    page.show_create_form = false;
+                                    page.show_rename_form = false;
+                                }
                                 cx.notify();
                             })),
                     ),
@@ -1216,8 +1408,8 @@ impl ProfilesPage {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_2()
                     .children(sorted_indices.into_iter().enumerate().map(|(rank, idx)| {
+                        let is_last = rank + 1 == total;
                         let rule = &self.state.rules[idx];
                         let rule_id = rule.id.clone();
                         let move_up_id = rule_id.clone();
@@ -1240,10 +1432,8 @@ impl ProfilesPage {
                             .px_3()
                             .py_3()
                             .rounded(RADIUS_SHARP)
-                            .border_1()
-                            .border_color(if enabled { p.border } else { p.control_border })
-                            .when(!enabled, |d| d.border_dashed().bg(p.canvas))
-                            .when(enabled, |d| d.bg(p.well))
+                            .bg(if enabled { p.well } else { p.canvas })
+                            .when(!is_last, |d| d.border_b_1().border_color(p.border))
                             .flex()
                             .flex_col()
                             .gap_2()
@@ -1300,7 +1490,9 @@ impl ProfilesPage {
                                                     .label("上移")
                                                     .disabled(!can_up)
                                                     .on_click(cx.listener(move |page, _, _, cx| {
-                                                        page.state.move_rule_up(&move_up_id);
+                                                        if page.state.move_rule_up(&move_up_id) {
+                                                            page.persist_rules_async(cx);
+                                                        }
                                                         cx.notify();
                                                     })),
                                             )
@@ -1311,7 +1503,9 @@ impl ProfilesPage {
                                                     .label("下移")
                                                     .disabled(!can_down)
                                                     .on_click(cx.listener(move |page, _, _, cx| {
-                                                        page.state.move_rule_down(&move_down_id);
+                                                        if page.state.move_rule_down(&move_down_id) {
+                                                            page.persist_rules_async(cx);
+                                                        }
                                                         cx.notify();
                                                     })),
                                             )
@@ -1326,6 +1520,7 @@ impl ProfilesPage {
                                                     page.state.toggle_rule_pause_host_macros(
                                                         &pause_toggle_id,
                                                     );
+                                                    page.persist_rules_async(cx);
                                                     cx.notify();
                                                 })),
                                             )
@@ -1335,6 +1530,7 @@ impl ProfilesPage {
                                                     .checked(enabled)
                                                     .on_change(cx.listener(move |page, _, _, cx| {
                                                         page.state.toggle_rule_enabled(&toggle_id);
+                                                        page.persist_rules_async(cx);
                                                         cx.notify();
                                                     })),
                                             )
@@ -1344,7 +1540,9 @@ impl ProfilesPage {
                                                     .danger_outline()
                                                     .label("删除")
                                                     .on_click(cx.listener(move |page, _, _, cx| {
-                                                        page.state.delete_rule(&delete_id);
+                                                        if page.state.delete_rule(&delete_id) {
+                                                            page.persist_rules_async(cx);
+                                                        }
                                                         cx.notify();
                                                     })),
                                             ),
@@ -1357,10 +1555,21 @@ impl ProfilesPage {
                                     .items_center()
                                     .gap_2()
                                     .child(
-                                        Label::new(format!("进程：{procs}"))
-                                            .font(mono_font(cx))
-                                            .text_size(CAPTION)
-                                            .text_color(p.secondary),
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Label::new("进程：")
+                                                    .text_size(CAPTION)
+                                                    .text_color(p.secondary),
+                                            )
+                                            .child(
+                                                Label::new(procs)
+                                                    .font(mono_font(cx))
+                                                    .text_size(CAPTION)
+                                                    .text_color(p.secondary),
+                                            ),
                                     )
                                     .when_some(profile_text, |row, text| {
                                         row.child(status_pill(
@@ -1422,8 +1631,7 @@ impl ProfilesPage {
                         cx,
                     ))
                     .child(
-                        Label::new("严格 schema_version = 1 · 拒绝帧/授权/会话字段")
-                            .font(mono_font(cx))
+                        Label::new("仅接受纯净配置 JSON · 自动拒绝设备通信与授权字段")
                             .text_size(CAPTION)
                             .text_color(p.muted),
                     ),
@@ -1470,7 +1678,7 @@ impl ProfilesPage {
                         Button::new("profiles-import-btn")
                             .accessibility_id("profiles-import-btn")
                             .small()
-                            .primary()
+                            .outline()
                             .label("校验并导入")
                             .on_click(cx.listener(|page, _, _, cx| {
                                 let raw = page.import_json.read(cx).value().to_string();
@@ -1505,7 +1713,7 @@ impl ProfilesPage {
                                     cx.write_to_clipboard(ClipboardItem::new_string(json.clone()));
                                     page.state.notice = Some(ProfileNotice::online(
                                         "已复制到剪贴板",
-                                        "导出 JSON 已复制（不含敏感会话与硬件路径）。",
+                                        "导出 JSON 已复制，不包含敏感连接信息或设备路径。",
                                     ));
                                     cx.notify();
                                 })),
@@ -1523,8 +1731,6 @@ impl ProfilesPage {
                         .p_3()
                         .rounded(RADIUS_SHARP)
                         .bg(p.well)
-                        .border_1()
-                        .border_color(p.border)
                         .child(
                             Label::new(preview.clone())
                                 .font(mono_font(cx))
@@ -1546,6 +1752,7 @@ impl Render for ProfilesPage {
         let shell = PageShell::for_viewport(width, rail::rail_width(width));
         let two_col = width >= px(1040.);
         let is_pinned = self.state.pinned_profile_id().is_some();
+        let any_form_open = self.show_create_form || self.show_rename_form || self.show_rule_form;
 
         let banner = self.state.diagnostic_banner();
         let diag_tone = match banner.mode {
@@ -1583,12 +1790,26 @@ impl Render for ProfilesPage {
                                 .outline()
                                 .label("解除固定")
                                 .on_click(cx.listener(|page, _, _, cx| {
-                                    page.state.unpin_profile();
+                                    let _ = page.state.set_pinned_local(None);
+                                    if let Some(host) = &page.automation_host {
+                                        host.set_pinned_profile(None);
+                                    }
                                     cx.notify();
                                 })),
                         )
                     }),
             )
+            .when_some(self.state.source_warnings.first(), |col, warning| {
+                col.child(
+                    NoticeBar::new(
+                        "profiles-source-warning",
+                        NoticeTone::Warning,
+                        "监听未完全启用",
+                    )
+                    .detail(warning.clone())
+                    .alert(false),
+                )
+            })
             .when_some(self.render_notice(p, cx), |col, notice| col.child(notice))
             .child(if two_col {
                 div()
@@ -1597,7 +1818,7 @@ impl Render for ProfilesPage {
                     .grid_cols(2)
                     .gap_4()
                     .items_start()
-                    .child(self.render_profiles_card(p, cx))
+                    .child(self.render_profiles_card(any_form_open, p, cx))
                     .child(self.render_diagnostics_card(p, cx))
                     .into_any_element()
             } else {
@@ -1606,7 +1827,7 @@ impl Render for ProfilesPage {
                     .flex()
                     .flex_col()
                     .gap_4()
-                    .child(self.render_profiles_card(p, cx))
+                    .child(self.render_profiles_card(any_form_open, p, cx))
                     .child(self.render_diagnostics_card(p, cx))
                     .into_any_element()
             })
@@ -1661,10 +1882,15 @@ impl Render for ProfilesPage {
                                             .child(
                                                 Switch::new("profiles-linkage-switch")
                                                     .accessibility_label("启用前景联动")
-                                                    .checked(self.state.engine.is_enabled())
+                                                    .checked(self.state.linkage_enabled)
                                                     .on_change(cx.listener(
                                                         |page, &enabled, _, cx| {
                                                             page.state.set_linkage_enabled(enabled);
+                                                            if let Some(host) =
+                                                                &page.automation_host
+                                                            {
+                                                                host.set_linkage_enabled(enabled);
+                                                            }
                                                             cx.notify();
                                                         },
                                                     )),
@@ -1679,11 +1905,14 @@ impl Render for ProfilesPage {
                                         Button::new("profiles-new-btn")
                                             .accessibility_id("profiles-new-btn")
                                             .small()
-                                            .primary()
+                                            .outline()
                                             .label("新建配置")
                                             .on_click(cx.listener(|page, _, _, cx| {
                                                 page.show_create_form = !page.show_create_form;
-                                                page.show_rename_form = false;
+                                                if page.show_create_form {
+                                                    page.show_rename_form = false;
+                                                    page.show_rule_form = false;
+                                                }
                                                 cx.notify();
                                             })),
                                     ),
